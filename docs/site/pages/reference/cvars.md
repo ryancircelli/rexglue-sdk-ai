@@ -343,6 +343,7 @@ This setting exists while the SDL3 UI driver is selected. Declared by `SDL3UIDri
 | Name | Type | Default | Life | Meaning |
 |---|---|---|---|---|
 | `ui.sdl.video_driver` | `string` | `""` | startup only | Empty uses the SDL default. `dummy` runs with no display. |
+| `ui.sdl.start_minimized` | `bool` | `false` | startup only | Starts the window minimized, without activating the app, and windowed. For test runs. Old name `window_start_minimized`. |
 
 ### log.categories
 

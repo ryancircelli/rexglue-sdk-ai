@@ -202,6 +202,7 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     {"window_width", "ui.window_width"},
     {"window_height", "ui.window_height"},
     {"fullscreen", "ui.fullscreen"},
+    {"window_start_minimized", "ui.sdl.start_minimized"},
     {"fullscreen_exclusive", "ui.fullscreen_exclusive"},
     {"monitor", "ui.monitor"},
     {"video_mode_width", "ui.video_mode_width"},

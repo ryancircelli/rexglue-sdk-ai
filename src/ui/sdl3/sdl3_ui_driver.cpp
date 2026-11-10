@@ -487,6 +487,15 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
     return Err(ErrorCategory::kRuntime, "a window is already open");
   }
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
+  const bool minimized = start_minimized.Get();
+  if (minimized) {
+    // Created hidden, so SDL keeps the minimize pending and applies it at SDL_ShowWindow below.
+    // Without the activation hints, showing (and raising) the window would still make it key and
+    // bring the app to the front.
+    flags |= SDL_WINDOW_MINIMIZED;
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED, "0");
+  }
 #if REX_PLATFORM_LINUX
   if (config.vulkan_surface) {
     flags |= SDL_WINDOW_VULKAN;
@@ -512,7 +521,8 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   s.monitor = config.monitor;
   SetLimits(config.min_width, config.min_height, config.aspect_ratio);
   s.CenterOnMonitor();
-  if (s.fullscreen) {
+  // A fullscreen window takes over the screen whether or not it is activated.
+  if (s.fullscreen && !minimized) {
     s.ApplyFullscreenMode();
     SDL_SetWindowFullscreen(s.window, true);
   }
