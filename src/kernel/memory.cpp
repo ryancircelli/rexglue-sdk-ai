@@ -242,6 +242,12 @@ bool GuestAddressSpace::Initialize() {
     REX_ASSERT_ALWAYS();
     return false;
   }
+  // Remove the name right away. The descriptor and every view keep the object alive, and the
+  // kernel frees it when the last one goes, however the process ends. Unlinking only on close
+  // leaked the whole guest memory object (every page the game touched, about 1.3 GB per launch)
+  // until reboot on macOS whenever the process exited without running the destructor: a hard
+  // exit, a kill or a crash. Nothing opens it by name again.
+  rex::memory::UnlinkFileMappingName(file_name_);
 
 #if REX_PLATFORM_MAC
   if (MapViewsMac()) {

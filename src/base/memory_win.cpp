@@ -203,6 +203,11 @@ std::filesystem::path CreateFileMappingName(std::string_view prefix) {
 
 void RemoveStaleFileMappings([[maybe_unused]] std::string_view prefix) {}
 
+void UnlinkFileMappingName([[maybe_unused]] const std::filesystem::path& path) {
+  // A Windows section object lives only as long as its handles and views, so it never outlives
+  // the process.
+}
+
 void CloseFileMappingHandle(FileMappingHandle handle,
                             [[maybe_unused]] const std::filesystem::path& path) {
   CloseHandle(handle);

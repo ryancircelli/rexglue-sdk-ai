@@ -414,9 +414,17 @@ void RemoveStaleFileMappings([[maybe_unused]] std::string_view prefix) {
 #endif
 }
 
+void UnlinkFileMappingName([[maybe_unused]] const std::filesystem::path& path) {
+#if !REX_PLATFORM_ANDROID
+  auto full_path = BuildSHMName(path);
+  shm_unlink(full_path.c_str());
+#endif
+}
+
 void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
   close(handle);
 #if !REX_PLATFORM_ANDROID
+  // Normally already unlinked at creation, so ENOENT here is expected.
   auto full_path = BuildSHMName(path);
   shm_unlink(full_path.c_str());
 #endif

@@ -173,6 +173,16 @@ REX_API std::filesystem::path CreateFileMappingName(std::string_view prefix);
 REX_API void RemoveStaleFileMappings(std::string_view prefix);
 
 /**
+ * Removes the name of an object CreateFileMappingHandle created. The handle and every view stay
+ * valid, the system frees the object with the last of them however the process ends, and the
+ * name can be created again. POSIX unlinks the name; Windows objects never outlive the process,
+ * so it does nothing there.
+ *
+ * @param path Name the object was created with.
+ */
+REX_API void UnlinkFileMappingName(const std::filesystem::path& path);
+
+/**
  * Closes a handle CreateFileMappingHandle returned. POSIX unlinks the object.
  *
  * @param path Name the object was created with.

@@ -29,7 +29,10 @@
 using rex::memory::CloseFileMappingHandle;
 using rex::memory::CreateFileMappingHandle;
 using rex::memory::kFileMappingHandleInvalid;
+using rex::memory::MapFileView;
 using rex::memory::PageAccess;
+using rex::memory::UnlinkFileMappingName;
+using rex::memory::UnmapFileView;
 
 REX_TEST_CASE("Creating a file mapping under a name that exists fails", "[base][file_mapping]") {
   const std::filesystem::path name =
@@ -42,6 +45,29 @@ REX_TEST_CASE("Creating a file mapping under a name that exists fails", "[base][
   if (second != kFileMappingHandleInvalid) {
     CloseFileMappingHandle(second, name);
   }
+  CloseFileMappingHandle(first, name);
+}
+
+REX_TEST_CASE("An unlinked file mapping stays usable and frees its name", "[base][file_mapping]") {
+  const std::filesystem::path name =
+      std::format("rex_file_mapping_test_{:08x}", static_cast<rex::u32>(std::random_device{}()));
+  const auto first = CreateFileMappingHandle(name, 0x10000, PageAccess::kReadWrite, false);
+  REQUIRE(first != kFileMappingHandleInvalid);
+  UnlinkFileMappingName(name);
+
+  void* view = MapFileView(first, nullptr, 0x10000, PageAccess::kReadWrite, 0);
+  REQUIRE(view != nullptr);
+  static_cast<volatile rex::u8*>(view)[0x1234] = 0x5A;
+  CHECK(static_cast<volatile rex::u8*>(view)[0x1234] == 0x5A);
+  UnmapFileView(first, view, 0x10000);
+
+#if !REX_PLATFORM_WIN32
+  const auto second = CreateFileMappingHandle(name, 0x10000, PageAccess::kReadWrite, false);
+  CHECK(second != kFileMappingHandleInvalid);
+  if (second != kFileMappingHandleInvalid) {
+    CloseFileMappingHandle(second, name);
+  }
+#endif
   CloseFileMappingHandle(first, name);
 }
 
