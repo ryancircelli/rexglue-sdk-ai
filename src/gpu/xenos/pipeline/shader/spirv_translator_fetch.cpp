@@ -454,9 +454,11 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
   }
   u32 used_result_component_count = rex::BitCount(used_result_components);
   if (!used_result_nonzero_components) {
-    if (used_result_components) {
-      StoreResult(instr.result, const_float_vectors_0[used_result_component_count - 1]);
-    }
+    // Nothing to fetch, only constant 0/1 writes - simplify the rest of the
+    // function so it doesn't have to handle this case.
+    StoreResult(instr.result, used_result_components
+                                  ? const_float_vectors_0[used_result_component_count - 1]
+                                  : spv::NoResult);
     return;
   }
 
