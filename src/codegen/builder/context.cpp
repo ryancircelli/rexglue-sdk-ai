@@ -390,6 +390,14 @@ void BuilderContext::EmitConditionalBranch(bool negate, std::string_view cond) {
       break;
 
     case TargetType::kUnknown:
+      // ClassifyTarget finds the caller through a by-base lookup that an overlapping node with a
+      // higher base can shadow, so a target that is one of this function's own blocks can land
+      // here instead of kInternalLabel. Fall back to the own blocks, as the b builder does.
+      if (fn.ContainsAddress(target)) {
+        Println("\tif ({}{}.{}) goto loc_{:08X};", negate ? "!" : "", CR(insn.operands[0]), cond,
+                target);
+        break;
+      }
       REXCG_ERROR("Unresolved conditional branch to 0x{:08X} from 0x{:08X}", target, base);
       Println("\t// ERROR: conditional branch to unknown address 0x{:08X}", target);
       Println("\tif ({}{}.{}) REXCPU_FATAL(\"Unresolved branch from 0x{:08X} to 0x{:08X}\");",
