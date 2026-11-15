@@ -144,3 +144,23 @@ REX_TEST_CASE("A scaled timeval keeps the fraction of its seconds", "[base][chro
   CHECK(usec == 0);
   rex::Clock::SetGuestTimeScalar(scalar);
 }
+
+namespace {
+std::chrono::steady_clock::time_point FileTimeToSteady(rex::i64 filetime_ticks) {
+  const WinSystemClock::time_point t{WinSystemClock::duration(filetime_ticks)};
+  return std::chrono::clock_cast<std::chrono::steady_clock>(t);
+}
+}  // namespace
+
+REX_TEST_CASE("Early FILETIME due times convert to a steady time in the past", "[base][chrono]") {
+  const auto now = std::chrono::steady_clock::now();
+  for (const rex::i64 filetime : {rex::i64{0}, rex::i64{1}, rex::i64{166666}}) {
+    REQUIRE(FileTimeToSteady(filetime) < now);
+  }
+}
+
+REX_TEST_CASE("Far future FILETIME due times convert to a steady time in the future",
+              "[base][chrono]") {
+  const auto now = std::chrono::steady_clock::now();
+  REQUIRE(FileTimeToSteady(INT64_MAX / 2) > now);
+}
