@@ -45,7 +45,18 @@ endif ()
 set(CMAKE_FOLDER "sdk")
 
 option(REXGLUE_BUILD_TESTS "Build unit tests" ${PROJECT_IS_TOP_LEVEL})
-option(REXGLUE_BUILD_PPC_TESTS "Build PPC instruction tests" OFF)
+# REXGLUE_PPC_TOOLS_DIR is the metal360 name for a powerpc-none-elf binutils folder (the bundled
+# binutils only run on Linux and Windows). Setting it turns the PPC instruction tests on and points
+# REXGLUE_PPC_BINUTILS_DIR at it.
+set(REXGLUE_PPC_TOOLS_DIR "" CACHE PATH "Alias of REXGLUE_PPC_BINUTILS_DIR that also builds the PPC tests")
+if (REXGLUE_PPC_TOOLS_DIR)
+  option(REXGLUE_BUILD_PPC_TESTS "Build PPC instruction tests" ON)
+  set(REXGLUE_PPC_BINUTILS_DIR "${REXGLUE_PPC_TOOLS_DIR}" CACHE PATH
+      "Directory holding the powerpc-none-elf binutils for the PPC instruction tests" FORCE
+  )
+else ()
+  option(REXGLUE_BUILD_PPC_TESTS "Build PPC instruction tests" OFF)
+endif ()
 option(REXGLUE_REGISTER_PACKAGE "Register the install prefix in the CMake user package registry"
        OFF
 )
