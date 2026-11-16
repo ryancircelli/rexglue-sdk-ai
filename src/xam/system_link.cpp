@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: 0BSD
+#include <atomic>
+
+#include <rex/instance_env.h>
+#include "xam/categories.h"
+#include "xam/system_link.h"
+
+namespace rex::xam::system_link {
+
+namespace {
+
+// A privileged guest port P uses slot P % 16 of a copy's block. Which P that was cannot be read
+// back from the host port, so each slot remembers the last guest port this process mapped to it
+// (the copies run the same title, so they use the same ports).
+std::atomic<uint16_t> privileged_slot_ports[kPortsPerInstance];
+
+}  // namespace
+
+std::optional<uint32_t> ParseInstance(const char* value) {
+  if (!value || !*value) {
+    return std::nullopt;
+  }
+  uint32_t instance = 0;
+  for (const char* c = value; *c; ++c) {
+    if (*c < '0' || *c > '9') {
+      return std::nullopt;
+    }
+    instance = instance * 10 + uint32_t(*c - '0');
+    if (instance >= kMaxInstances) {
+      return std::nullopt;
+    }
+  }
+  return instance;
+}
+
+std::optional<uint32_t> LocalInstance() {
+  static const std::optional<uint32_t> instance = [] {
+    auto parsed = ParseInstance(InstanceEnv());
+    if (parsed) {
+      REXXAM_INFO("System Link: copy {} of this title, title address 127.0.1.{}", *parsed,
+                  *parsed + 1);
+    }
+    return parsed;
+  }();
+  return instance;
+}
+
+std::optional<uint32_t> InstanceOfAddress(uint32_t address) {
+  if (address >= kFirstInstanceAddress && address < kFirstInstanceAddress + kMaxInstances) {
+    return address - kFirstInstanceAddress;
+  }
+  return std::nullopt;
+}
+
+bool IsMappedPort(uint16_t guest_port) {
+  return guest_port == kSystemLinkPort || (guest_port > 0 && guest_port < 1024);
+}
+
+uint16_t HostPort(uint32_t instance, uint16_t guest_port) {
+  if (guest_port == kSystemLinkPort) {
+    return uint16_t(kSystemLinkPort + kPortsPerInstance * instance);
+  }
+  if (IsMappedPort(guest_port)) {
+    const uint16_t slot = guest_port % kPortsPerInstance;
+    privileged_slot_ports[slot].store(guest_port, std::memory_order_relaxed);
+    return uint16_t(kPrivilegedPortBase + kPortsPerInstance * instance + slot);
+  }
+  return guest_port;
+}
+
+std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
+  if (host_port >= kSystemLinkPort &&
+      host_port < kSystemLinkPort + kPortsPerInstance * kMaxInstances &&
+      (host_port - kSystemLinkPort) % kPortsPerInstance == 0) {
+    return GuestEndpoint{uint32_t(host_port - kSystemLinkPort) / kPortsPerInstance,
+                         kSystemLinkPort};
+  }
+  if (host_port >= kPrivilegedPortBase &&
+      host_port < kPrivilegedPortBase + kPortsPerInstance * kMaxInstances) {
+    const uint32_t offset = host_port - kPrivilegedPortBase;
+    const uint16_t guest_port =
+        privileged_slot_ports[offset % kPortsPerInstance].load(std::memory_order_relaxed);
+    // A slot this process never used: the host port itself still reaches that socket.
+    return GuestEndpoint{offset / kPortsPerInstance, guest_port ? guest_port : host_port};
+  }
+  return std::nullopt;
+}
+
+bool IsBroadcastAddress(uint32_t address) {
+  return address == 0xFFFFFFFF || (address & 0xFF) == 0xFF;
+}
+
+}  // namespace rex::xam::system_link

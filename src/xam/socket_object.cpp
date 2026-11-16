@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stop_token>
 #include <thread>
 #include <utility>
@@ -26,6 +27,7 @@
 #include <rex/platform/socket.h>
 #include <rex/platform.h>
 #include "xam/socket_object.h"
+#include "xam/system_link.h"
 
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/thread_registry.h>
@@ -165,6 +167,18 @@ sockaddr_in ToHost(const N_XSOCKADDR& name) {
   std::memcpy(&host.sin_port, name.sa_data, sizeof(host.sin_port));
   std::memcpy(&host.sin_addr, name.sa_data + sizeof(host.sin_port), sizeof(host.sin_addr));
   return host;
+}
+
+// With REX_INSTANCE set, a datagram from another copy on this host arrives from 127.0.0.1 and that
+// copy's host port; report the copy's title address and the guest port it used instead.
+void ToGuestSource(u32& address, u16& port) {
+  if (!system_link::LocalInstance() || address != system_link::kLoopbackAddress) {
+    return;
+  }
+  if (auto source = system_link::GuestEndpointOfHostPort(port)) {
+    address = system_link::InstanceAddress(source->instance);
+    port = source->port;
+  }
 }
 
 void FromHost(const sockaddr_in& host, N_XSOCKADDR& name) {
@@ -511,7 +525,15 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
   if (name_len < sizeof(XSOCKADDR_IN) || name_len > kMaxSocketLength) {
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
-  const sockaddr_in host = ToHost(*name);
+  sockaddr_in host = ToHost(*name);
+  if (auto instance = system_link::LocalInstance()) {
+    // Only 127.0.0.1 exists on the host's loopback interface; the copies tell each other apart by
+    // port instead.
+    if (system_link::InstanceOfAddress(name->sin_addr)) {
+      host.sin_addr.s_addr = htonl(system_link::kLoopbackAddress);
+    }
+    host.sin_port = htons(system_link::HostPort(*instance, name->sin_port));
+  }
   int ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
   if (ret < 0) {
     return kernel::X_STATUS_UNSUCCESSFUL;
@@ -611,10 +633,15 @@ int SocketObject::RecvFrom(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* from
     ret = socket.RecvFrom(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
                           reinterpret_cast<sockaddr*>(&nfrom), &nfromlen);
   } while (ret == -1 && WaitToRetry(*this, SocketReady::kRead));
+  u32 from_address = ntohl(nfrom.sin_addr.s_addr);
+  u16 from_port = ntohs(nfrom.sin_port);
+  if (ret >= 0) {
+    ToGuestSource(from_address, from_port);
+  }
   if (from) {
     from->sin_family = nfrom.sin_family;
-    from->sin_addr = ntohl(nfrom.sin_addr.s_addr);
-    from->sin_port = ntohs(nfrom.sin_port);
+    from->sin_addr = from_address;
+    from->sin_port = from_port;
     std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
   }
 
@@ -637,9 +664,12 @@ ReceiveResult SocketObject::TryRecvFrom(u8* buf, u32 buf_len, u32 flags) const {
     result.error = rex::platform::GetSocketError();
     return result;
   }
+  u32 from_address = ntohl(nfrom.sin_addr.s_addr);
+  u16 from_port = ntohs(nfrom.sin_port);
+  ToGuestSource(from_address, from_port);
   result.from.sin_family = nfrom.sin_family;
-  result.from.sin_addr = ntohl(nfrom.sin_addr.s_addr);
-  result.from.sin_port = ntohs(nfrom.sin_port);
+  result.from.sin_addr = from_address;
+  result.from.sin_port = from_port;
   std::memset(result.from.x_sin_zero, 0, sizeof(result.from.x_sin_zero));
   result.from_len = static_cast<u32>(nfromlen);
   return result;
@@ -705,14 +735,54 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
   if ((to && to_len < sizeof(XSOCKADDR_IN)) || buf_len > kMaxSocketLength) {
     return -1;
   }
-  const sockaddr_in nto = to ? ToHost(*to) : sockaddr_in{};
+  auto send = [&](const sockaddr_in* nto) {
+    int ret;
+    do {
+      ret = socket.SendTo(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
+                          reinterpret_cast<const sockaddr*>(nto),
+                          nto ? static_cast<i32>(sizeof(*nto)) : 0);
+    } while (ret == -1 && WaitToRetry(*this, SocketReady::kWrite));
+    return ret;
+  };
+  auto send_to = [&](u32 address, u16 port) {
+    sockaddr_in nto{};
+    nto.sin_family = AF_INET;
+    nto.sin_port = htons(port);
+    nto.sin_addr.s_addr = htonl(address);
+    return send(&nto);
+  };
 
   int ret;
-  do {
-    ret = socket.SendTo(buf, static_cast<i32>(buf_len), static_cast<i32>(flags),
-                        to ? reinterpret_cast<const sockaddr*>(&nto) : nullptr,
-                        to ? static_cast<i32>(sizeof(nto)) : 0);
-  } while (ret == -1 && WaitToRetry(*this, SocketReady::kWrite));
+  const auto instance = system_link::LocalInstance();
+  if (!to) {
+    ret = send(nullptr);
+  } else if (!instance) {
+    const sockaddr_in nto = ToHost(*to);
+    ret = send(&nto);
+  } else {
+    const u32 address = to->sin_addr;
+    const u16 port = to->sin_port;
+    std::optional<u32> target = system_link::InstanceOfAddress(address);
+    if (!target && address == system_link::kLoopbackAddress) {
+      // 127.0.0.1 is this copy itself.
+      target = instance;
+    }
+    if (system_link::IsBroadcastAddress(address) && system_link::IsMappedPort(port)) {
+      // The host does not hand a broadcast to other processes' sockets on loopback, so every
+      // other copy also gets its own unicast copy.
+      ret = send_to(address, port);
+      for (u32 other = 0; other < system_link::kMaxInstances; ++other) {
+        if (other != *instance &&
+            send_to(system_link::kLoopbackAddress, system_link::HostPort(other, port)) >= 0) {
+          ret = static_cast<int>(buf_len);
+        }
+      }
+    } else if (target) {
+      ret = send_to(system_link::kLoopbackAddress, system_link::HostPort(*target, port));
+    } else {
+      ret = send_to(address, port);
+    }
+  }
   if (ret == -1) {
     SetSendError(*this);
   }

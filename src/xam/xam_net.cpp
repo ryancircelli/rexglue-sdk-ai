@@ -33,6 +33,7 @@
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/object.h>
 #include "xam/socket_object.h"
+#include "xam/system_link.h"
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/platform/sync.h>
@@ -469,9 +470,13 @@ u32 NetDll_WSASendTo_entry([[maybe_unused]] u32 caller, u32 socket_handle,
     combined_buffer_offset += buffers[i].len;
   }
 
-  N_XSOCKADDR_IN native_to(to_ptr);
-  const int sent =
-      socket->SendTo(combined_buffer_mem.data(), combined_buffer_size, flags, &native_to, to_len);
+  // A null destination sends on a connected socket.
+  N_XSOCKADDR_IN native_to;
+  if (to_ptr) {
+    native_to = *to_ptr;
+  }
+  const int sent = socket->SendTo(combined_buffer_mem.data(), combined_buffer_size, flags,
+                                  to_ptr ? &native_to : nullptr, to_len);
   const u32 error = sent == -1 ? CallError(*socket) : 0;
   const u32 bytes = sent == -1 ? 0 : static_cast<u32>(sent);
   if (num_bytes_sent) {
@@ -619,7 +624,23 @@ struct XnAddrStatus {
   static const u32 kXNetGetXNAddrTroubleshoot = 0x00008000;
 };
 
+// The XNADDR that System Link copy `instance` reports (see xam/system_link.h). Each copy gets its
+// own title address and a distinct last MAC byte.
+static void FillInstanceXnAddr(XNADDR* addr, u32 instance) {
+  addr->ina.s_addr = htonl(system_link::InstanceAddress(instance));
+  addr->inaOnline.s_addr = 0;
+  addr->wPortOnline = 0;
+  std::memset(addr->abEnet, 0xCC, 6);
+  addr->abEnet[5] = static_cast<u8>(0xCC + instance);
+  std::memset(addr->abOnline, 0, 20);
+}
+
 u32 NetDll_XNetGetTitleXnAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> addr_ptr) {
+  if (auto instance = system_link::LocalInstance()) {
+    // 127.0.0.1 would mean "this console" to XNet, so each copy reports its own address.
+    FillInstanceXnAddr(addr_ptr, *instance);
+    return XnAddrStatus::kXNetGetXNAddrStatic;
+  }
   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
   addr_ptr->inaOnline.s_addr = 0;
   addr_ptr->wPortOnline = 0;
@@ -650,17 +671,26 @@ void NetDll_XNetInAddrToString_entry([[maybe_unused]] u32 caller, [[maybe_unused
   rex::string::CopyTruncating(string_out, "666.666.666.666", string_size);
 }
 
-u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller,
-                                    [[maybe_unused]] GuestPtrT<XNADDR> xn_addr,
-                                    [[maybe_unused]] MappedVoid xid,
-                                    [[maybe_unused]] MappedVoid in_addr) {
+u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> xn_addr,
+                                    [[maybe_unused]] MappedVoid xid, MappedVoid in_addr) {
+  // System Link copies on this host are reached at their title address.
+  if (system_link::LocalInstance() && xn_addr && in_addr &&
+      system_link::InstanceOfAddress(ntohl(xn_addr->ina.s_addr))) {
+    std::memcpy(static_cast<void*>(in_addr), &xn_addr->ina.s_addr, sizeof(xn_addr->ina.s_addr));
+    return 0;
+  }
   return 1;
 }
 
-u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller,
-                                    [[maybe_unused]] MappedVoid in_addr,
-                                    [[maybe_unused]] GuestPtrT<XNADDR> xn_addr,
-                                    [[maybe_unused]] MappedVoid xid) {
+// The IN_ADDR is passed by value.
+u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller, u32 in_addr,
+                                    GuestPtrT<XNADDR> xn_addr, [[maybe_unused]] MappedVoid xid) {
+  if (system_link::LocalInstance() && xn_addr) {
+    if (auto instance = system_link::InstanceOfAddress(in_addr)) {
+      FillInstanceXnAddr(xn_addr, *instance);
+      return 0;
+    }
+  }
   return 1;
 }
 
@@ -1134,6 +1164,12 @@ u32 NetDll_recvfrom_entry([[maybe_unused]] u32 caller, u32 socket_handle, Mapped
     return -1;
   }
 
+  // The source address is 16 bytes; a shorter buffer cannot take it.
+  if (from_ptr && fromlen_ptr && fromlen_ptr.GetValue() < sizeof(XSOCKADDR_IN)) {
+    CurrentThread().SetLastError(kWSAEFAULT);
+    return -1;
+  }
+
   N_XSOCKADDR_IN native_from;
   if (from_ptr) {
     native_from = *from_ptr;
@@ -1190,8 +1226,13 @@ u32 NetDll_sendto_entry([[maybe_unused]] u32 caller, u32 socket_handle, MappedVo
     return -1;
   }
 
-  N_XSOCKADDR_IN native_to(to_ptr);
-  const int ret = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  // A null destination sends on a connected socket.
+  N_XSOCKADDR_IN native_to;
+  if (to_ptr) {
+    native_to = *to_ptr;
+  }
+  const int ret =
+      socket->SendTo(buf_ptr, buf_len, flags, to_ptr ? &native_to : nullptr, to_len);
   if (ret == -1) {
     SetCallError(*socket);
   }

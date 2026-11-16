@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: 0BSD
+// System Link between several copies of one game on one host. With REX_INSTANCE = N (0 to 15) copy
+// N reports title address 127.0.1.(N+1) and its System Link ports are moved to host ports of its
+// own, so the copies can all bind them on the host's 127.0.0.1 and still find each other. Without
+// REX_INSTANCE none of this applies.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+
+#include <rex/platform.h>
+
+namespace rex::xam::system_link {
+
+constexpr uint32_t kMaxInstances = 16;
+constexpr uint32_t kLoopbackAddress = 0x7F000001;       // 127.0.0.1
+constexpr uint32_t kFirstInstanceAddress = 0x7F000101;  // 127.0.1.1, the address of copy 0
+constexpr uint16_t kSystemLinkPort = 3074;
+constexpr uint16_t kPortsPerInstance = 16;
+// Guest ports below 1024 live in a 16-port block per copy starting here (host ports 33074-33329).
+constexpr uint16_t kPrivilegedPortBase = 33074;
+
+// The copy number in an REX_INSTANCE value: 0 to 15, else none.
+REX_XAM_API std::optional<uint32_t> ParseInstance(const char* value);
+// This process's copy number, read from the environment once.
+REX_XAM_API std::optional<uint32_t> LocalInstance();
+
+// Title address of copy `instance` (host byte order).
+constexpr uint32_t InstanceAddress(uint32_t instance) {
+  return kFirstInstanceAddress + instance;
+}
+// The copy whose title address is `address` (host byte order), if it is one.
+REX_XAM_API std::optional<uint32_t> InstanceOfAddress(uint32_t address);
+
+// True for the guest ports that get a host port per copy: 3074 and 1 to 1023.
+REX_XAM_API bool IsMappedPort(uint16_t guest_port);
+// Host port that copy `instance` uses for `guest_port`. Ports that are not mapped stay the same.
+REX_XAM_API uint16_t HostPort(uint32_t instance, uint16_t guest_port);
+
+struct GuestEndpoint {
+  uint32_t instance;
+  uint16_t port;
+};
+// The copy and guest port behind a mapped host port, if it is one.
+REX_XAM_API std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port);
+
+// 255.255.255.255 or a subnet broadcast address (host byte order).
+REX_XAM_API bool IsBroadcastAddress(uint32_t address);
+
+}  // namespace rex::xam::system_link
