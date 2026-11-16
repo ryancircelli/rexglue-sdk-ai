@@ -138,6 +138,8 @@ struct Logger::State {
 
   mutable std::mutex sinks_mutex;
   std::shared_ptr<log::SinkLogger> engine;
+  /** Absolute path of the open log file, empty when none; guarded by sinks_mutex. */
+  std::filesystem::path file_path;
   std::vector<std::shared_ptr<spdlog::sinks::sink>> sinks;
   std::vector<Consumer> consumers;
   std::shared_ptr<spdlog::sinks::sink> debugger;

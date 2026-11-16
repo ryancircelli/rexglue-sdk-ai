@@ -245,6 +245,12 @@ class REX_API Logger final : public SettingOwner, public ILogger {
 
   void Emit(const log::Message& message) override;
 
+  /**
+   * Returns the absolute path of the file the logger writes to now, empty when it writes to no
+   * file (not opened yet, log.file off, or after shutdown). Any thread may call it.
+   */
+  std::filesystem::path GetFilePath() const;
+
   struct State;
 
  private:
@@ -264,5 +270,8 @@ class REX_API Logger final : public SettingOwner, public ILogger {
 REX_API Logger& GetLogger();
 
 #define REX_LOGGER() ::rex::GetLogger()
+
+/** Returns REX_LOGGER().GetFilePath(): the log file written now, empty when none. */
+REX_API std::filesystem::path CurrentLogFile();
 
 }  // namespace rex

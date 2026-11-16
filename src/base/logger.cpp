@@ -688,6 +688,7 @@ void Logger::State::EndSession() {
   {
     std::lock_guard lock(sinks_mutex);
     file.reset();
+    file_path.clear();
     SetCrashFile({});
     kept.clear();
     keeping = true;
@@ -714,12 +715,18 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
   {
     std::lock_guard lock(sinks_mutex);
     file.reset();
+    file_path.clear();
     SetCrashFile({});
     if (const auto path = log::ResolveLogFile(config); !path.empty()) {
       try {
         auto opened = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), false);
         opened->set_formatter(log::MakeFormatter(pattern));
         file = std::move(opened);
+        std::error_code ec;
+        file_path = std::filesystem::absolute(path, ec);
+        if (ec) {
+          file_path = path;
+        }
         SetCrashFile(path);
         Replay(*file, true);
       } catch (const std::exception&) {
@@ -800,6 +807,15 @@ void Logger::ApplySettled() {
 
 void Logger::EndSession() {
   state_->EndSession();
+}
+
+std::filesystem::path Logger::GetFilePath() const {
+  std::lock_guard lock(state_->sinks_mutex);
+  return state_->file_path;
+}
+
+std::filesystem::path CurrentLogFile() {
+  return GetLogger().GetFilePath();
 }
 
 Result<void> Logger::OpenFile(const std::filesystem::path& log_root, std::string_view app_name) {
