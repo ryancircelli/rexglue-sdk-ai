@@ -1,0 +1,7 @@
+# Title manifest of the sample title pack, compiled in by rexglue_game_manifest().
+[game]
+name = "foo"
+executable = "game:\\default.xex"
+
+[defaults]
+local_profile_count = 2

@@ -2,6 +2,7 @@
 #   rexglue_apply_target_settings(<target>)  - common compile/platform flags
 #   rexglue_configure_target(<target> [NO_COPY] [EXCLUDE <name>...]) - host application
 #   rexglue_get_runtime_files(<target> <out>) - files staged next to the host
+#   rexglue_game_manifest(<target> <game.toml>) - compiles a title manifest into the target
 include_guard(GLOBAL)
 
 include(${CMAKE_CURRENT_LIST_DIR}/rexglue_codegen.cmake)
@@ -566,4 +567,40 @@ function (rexglue_configure_target target_name)
   if (NOT ARG_NO_COPY)
     _rexglue_stage_runtime_files(${target_name} ${ARG_EXCLUDE})
   endif ()
+endfunction ()
+
+# rexglue_game_manifest(<target> <game.toml>)
+# Compiles a title manifest (games/<name>/game.toml, read by rex::LoadGameManifest) into the
+# target as text: generates rex_game_manifest.h, which defines rex::kGameManifest, on the
+# target's include path. Reconfigures when the file changes.
+function (rexglue_game_manifest target_name manifest_path)
+  if (NOT TARGET ${target_name})
+    message(FATAL_ERROR "rexglue_game_manifest: no target named ${target_name}")
+  endif ()
+  get_filename_component(manifest "${manifest_path}" ABSOLUTE)
+  if (NOT EXISTS "${manifest}")
+    message(FATAL_ERROR "rexglue_game_manifest: ${manifest} does not exist")
+  endif ()
+  file(READ "${manifest}" manifest_text)
+  if (manifest_text MATCHES "\\)rexgm\"")
+    message(FATAL_ERROR "rexglue_game_manifest: ${manifest} contains the raw-string delimiter")
+  endif ()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
+  set(header_dir "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_game_manifest")
+  set(header "${header_dir}/rex_game_manifest.h")
+  string(
+    CONCAT content
+    "// Generated from ${manifest} by rexglue_game_manifest(). Do not edit.\n"
+    "#pragma once\n\nnamespace rex {\n"
+    "inline constexpr const char kGameManifest[] = R\"rexgm(${manifest_text})rexgm\";\n"
+    "}  // namespace rex\n"
+  )
+  set(old_content "")
+  if (EXISTS "${header}")
+    file(READ "${header}" old_content)
+  endif ()
+  if (NOT old_content STREQUAL content)
+    file(WRITE "${header}" "${content}")
+  endif ()
+  target_include_directories(${target_name} PRIVATE "${header_dir}")
 endfunction ()
