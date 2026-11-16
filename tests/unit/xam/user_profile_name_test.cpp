@@ -2,6 +2,9 @@
 // Gamertags of the local offline profiles: printable ASCII, at most 15 characters.
 #include "rex_test.h"
 
+#include <atomic>
+#include <thread>
+
 #include <rex/kernel/types/status.h>
 #include <rex/xam/user_profile.h>
 
@@ -71,4 +74,30 @@ REX_TEST_CASE("Queries for a player who is not signed in fail", "[xam][user_prof
     CHECK(c.XAM("XamUserGetIndexFromXUID", {0xB13EBABEBABEBABFull, 0, index}) ==
           rex::kernel::X_E_NO_SUCH_USER);
   });
+}
+
+REX_TEST_CASE("SetName renames the profile and keeps the XUID", "[xam][user_profile]") {
+  UserProfile profile(0, "User", true);
+  const auto xuid = profile.GetXUID();
+  profile.SetName("Renamed");
+  CHECK(profile.GetName() == "Renamed");
+  CHECK(profile.GetXUID() == xuid);
+}
+
+REX_TEST_CASE("SetName is safe against a concurrent name reader", "[xam][user_profile]") {
+  UserProfile profile(0, "Alpha", true);
+  std::atomic<bool> stop{false};
+  std::atomic<bool> torn{false};
+  std::thread reader([&] {
+    while (!stop) {
+      const auto name = profile.GetName();
+      if (name != "Alpha" && name != "Beta") torn = true;
+    }
+  });
+  for (int i = 0; i < 2000; ++i) {
+    profile.SetName(i % 2 ? "Alpha" : "Beta");
+  }
+  stop = true;
+  reader.join();
+  CHECK_FALSE(torn);
 }

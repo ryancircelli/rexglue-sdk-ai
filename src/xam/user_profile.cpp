@@ -23,6 +23,12 @@ namespace rex::xam {
 
 UserProfile::UserProfile() : UserProfile(0, "User", true) {}
 
+void UserProfile::SetName(std::string_view name) {
+  std::string clean = SanitizeName(name);
+  std::lock_guard lock(name_mutex_);
+  name_ = std::move(clean);
+}
+
 std::string UserProfile::SanitizeName(std::string_view name) {
   std::string sanitized;
   for (char c : name) {
@@ -140,13 +146,13 @@ UserProfile::Setting* UserProfile::GetSetting(u32 setting_id) {
 
 void UserProfile::LoadSetting(UserProfile::Setting* setting) {
   if (setting->IsTitleSpecific()) {
-    auto content_dir = content_->ResolveGameUserContentPath(name_);
+    auto content_dir = content_->ResolveGameUserContentPath(GetName());
     auto setting_id = std::format("{:08X}", setting->setting_id);
     auto file_path = content_dir / setting_id;
     if (auto serialized_data = rex::platform::ReadHostFile(file_path)) {
       setting->Deserialize(*serialized_data);
       setting->loaded_title_id = title_id_();
-      REXSYS_INFO("[save] profile setting {} of {} ({} bytes) read from {}", setting_id, name_,
+      REXSYS_INFO("[save] profile setting {} of {} ({} bytes) read from {}", setting_id, GetName(),
                   serialized_data->size(), rex::string::PathToUTF8(file_path));
     }
   } else {
@@ -157,14 +163,14 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
 void UserProfile::SaveSetting(UserProfile::Setting* setting) {
   if (setting->IsTitleSpecific()) {
     auto serialized_setting = setting->Serialize();
-    auto content_dir = content_->ResolveGameUserContentPath(name_);
+    auto content_dir = content_->ResolveGameUserContentPath(GetName());
     std::filesystem::create_directories(content_dir);
     auto setting_id = std::format("{:08X}", setting->setting_id);
     auto file_path = content_dir / setting_id;
     if (auto written = rex::platform::WriteHostFile(file_path, serialized_setting); !written) {
       REXSYS_WARN("profile setting is not saved, {}", written.error().message);
     } else {
-      REXSYS_INFO("[save] profile setting {} of {} ({} bytes) written to {}", setting_id, name_,
+      REXSYS_INFO("[save] profile setting {} of {} ({} bytes) written to {}", setting_id, GetName(),
                   serialized_setting.size(), rex::string::PathToUTF8(file_path));
     }
   } else {

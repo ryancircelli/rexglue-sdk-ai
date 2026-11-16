@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <format>
@@ -277,7 +278,16 @@ class UserProfile {
 
   u64 GetXUID() const { return xuid_; }
 
-  std::string GetName() const { return name_; }
+  std::string GetName() const {
+    std::lock_guard lock(name_mutex_);
+    return name_;
+  }
+
+  /**
+   * Renames the gamertag reported from now on, sanitized with SanitizeName; the XUID is unchanged.
+   * Any thread may call it.
+   */
+  REX_XAM_API void SetName(std::string_view name);
 
   /** Returns the controller slot of the profile, 0 to 3. */
   u32 GetUserIndex() const { return user_index_; }
@@ -308,6 +318,7 @@ class UserProfile {
 
  private:
   u64 xuid_;
+  mutable std::mutex name_mutex_;
   std::string name_;
   u32 user_index_ = 0;
   bool signed_in_ = true;
