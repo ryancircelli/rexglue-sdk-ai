@@ -12,6 +12,7 @@
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 #include <rex/platform/timer.h>
+#include <rex/thread_audio.h>
 
 static_assert(REX_PLATFORM_WIN32, "This file is Windows-only");
 
@@ -705,3 +706,13 @@ void Thread::Exit(int exit_code) {
 }
 
 }  // namespace rex::platform
+
+namespace rex::thread {
+
+std::string SetThreadAudioPriority(std::string_view policy, rex::platform::Thread* thread) {
+  (void)thread;
+  return "unchanged (audio_thread_policy = " + std::string(policy) +
+         "; no audio scheduling class on this platform)";
+}
+
+}  // namespace rex::thread

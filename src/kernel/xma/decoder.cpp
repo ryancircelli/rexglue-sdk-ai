@@ -23,6 +23,7 @@
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/runtime_settings.h>
+#include <rex/thread_audio.h>
 #include <rex/platform/sync.h>
 #include "kernel/settings_access.h"
 
@@ -100,6 +101,8 @@ X_STATUS XMADecoder::Setup() {
 }
 
 void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
+  REXAPU_INFO("XMA Decoder: {}", rex::thread::SetThreadAudioPriority(
+                                     GetRuntimeSettings().audio_thread_policy.Get()));
   while (!stop.stop_requested()) {
     bool did_work = false;
     for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {

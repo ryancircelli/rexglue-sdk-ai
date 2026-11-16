@@ -192,6 +192,8 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     {"scribble_heap", "runtime.scribble_heap"},
     {"ignore_thread_priorities", "runtime.ignore_thread_priorities"},
     {"ignore_thread_affinities", "runtime.ignore_thread_affinities"},
+    {"audio_thread_policy", "runtime.audio_thread_policy"},
+    {"audio_guest_threads", "runtime.audio_guest_threads"},
     {"window_width", "ui.window_width"},
     {"window_height", "ui.window_height"},
     {"fullscreen", "ui.fullscreen"},

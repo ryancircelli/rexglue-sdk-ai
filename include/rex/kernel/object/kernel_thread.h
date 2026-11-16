@@ -287,6 +287,11 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
  protected:
   void FreeStack();
   void InitializeGuestObject();
+  /**
+   * Moves a guest thread named in runtime.audio_guest_threads into the audio scheduling class,
+   * once. Needs thread_lock_ held and the host thread created.
+   */
+  void EnterAudioClassIfListed();
 
   void RundownAPCs();
   void CallThreadNotifyRoutines(bool create);
@@ -308,6 +313,8 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   u32 stack_limit_ = 0;
   bool guest_thread_ = false;
   bool main_thread_ = false;
+  /** In the audio scheduling class (runtime.audio_guest_threads). Guarded by thread_lock_. */
+  bool audio_class_ = false;
   std::atomic<bool> running_{false};
   /** True once the thread began exiting, which makes CheckStop return without throwing. */
   std::atomic<bool> exiting_{false};

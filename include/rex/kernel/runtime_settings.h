@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <rex/platform.h>
 #include <rex/setting.h>
 #include <rex/types.h>
@@ -29,6 +31,15 @@ class REX_KERNEL_API RuntimeSettings final : public SettingOwner {
   REX_SETTING(bool, scribble_heap, false, "Fill new heap memory with a pattern", kUntilLaunch);
   REX_SETTING(bool, ignore_thread_priorities, true, "Ignore guest thread priorities");
   REX_SETTING(bool, ignore_thread_affinities, true, "Ignore guest thread affinities");
+  REX_SETTING(std::string, audio_thread_policy, "realtime",
+              "How the threads that produce sound (Audio Worker, XMA Decoder and the guest threads "
+              "named in audio_guest_threads) are scheduled on macOS: realtime = Mach "
+              "time-constraint policy, as Core Audio's own I/O thread; fifo = fixed priority 47 "
+              "(SCHED_FIFO); off = the user-interactive QoS class every thread has");
+  REX_SETTING(std::string, audio_guest_threads, "",
+              "Guest threads to schedule like the host audio threads (audio_thread_policy): name "
+              "prefixes, comma separated, matched against the name the game gives the thread. "
+              "Empty = none. A title pack may set it (BO2: Sound Mix, the game's mixing thread)");
   REX_SETTING(bool, ffmpeg_verbose, false, "Log FFmpeg messages for XMA decoding");
   REX_SETTING(u32, terminate_timeout_ms, 2000, "Time Unload waits for guest threads to exit",
               Range{0, 60000});

@@ -40,6 +40,7 @@
 #include <rex/utility.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/runtime_settings.h>
+#include <rex/thread_audio.h>
 #include "kernel/delay_observer.h"
 #include "kernel/thread_registry.h"
 #include "kernel/guest_stack.h"
@@ -235,7 +236,30 @@ void KernelThread::SetName(const std::string_view name) {
 
   if (thread_) {
     thread_->SetName(thread_name_);
+    EnterAudioClassIfListed();
   }
+}
+
+namespace {
+// Host threads that produce sound. SetName stores the name with the handle appended
+// ("Audio Worker (F8000014)"), so the prefix is compared.
+bool IsHostAudioThread(std::string_view name) {
+  return name.starts_with("Audio Worker");
+}
+}  // namespace
+
+void KernelThread::EnterAudioClassIfListed() {
+  if (!guest_thread_ || audio_class_ || !thread_) {
+    return;
+  }
+  if (!rex::thread::NameMatchesPrefixList(thread_name_,
+                                          GetRuntimeSettings().audio_guest_threads.Get())) {
+    return;
+  }
+  audio_class_ = true;
+  REXSYS_INFO("{}: guest audio thread, {}", thread_name_,
+              rex::thread::SetThreadAudioPriority(GetRuntimeSettings().audio_thread_policy.Get(),
+                                                  thread_.get()));
 }
 
 void KernelThread::InitializeGuestObject() {
@@ -452,6 +476,11 @@ X_STATUS KernelThread::Create() {
     rex::platform::SetCallerThreadID(GetHandle());
 
     thread_->SetName(thread_name_);
+    if (!guest_thread_ && IsHostAudioThread(thread_name_)) {
+      REXSYS_INFO("{}: {}", thread_name_,
+                  rex::thread::SetThreadAudioPriority(
+                      GetRuntimeSettings().audio_thread_policy.Get()));
+    }
 
     REX_PROFILE_THREAD(thread_name_.c_str());
     REX_PERF_INC("active_threads");
@@ -484,8 +513,14 @@ X_STATUS KernelThread::Create() {
     SetName(std::format("XThread{:04X}", thread_->GetSystemID()));
   }
 
-  if (creation_params_.creation_flags & 0x60) {
-    thread_->SetPriority(creation_params_.creation_flags & 0x20 ? 1 : 0);
+  {
+    // A guest thread named before it was created enters the audio class now; the creation-flag
+    // priority hint below would take it back out, so it is skipped for such a thread.
+    std::lock_guard<std::mutex> lock(thread_lock_);
+    EnterAudioClassIfListed();
+    if ((creation_params_.creation_flags & 0x60) && !audio_class_) {
+      thread_->SetPriority(creation_params_.creation_flags & 0x20 ? 1 : 0);
+    }
   }
 
   SetActiveCPU(cpu_index);

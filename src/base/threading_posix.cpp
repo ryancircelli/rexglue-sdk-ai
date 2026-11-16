@@ -41,6 +41,11 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <poll.h>
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread/qos.h>
+#endif
 #include <semaphore.h>
 
 #include <fcntl.h>
@@ -62,6 +67,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <rex/chrono.h>
 #include <rex/math.h>
 #include <rex/platform/timer.h>
+#include <rex/thread_audio.h>
 
 #include "base/signal_context.h"
 
@@ -1990,6 +1996,20 @@ thread_local PosixThread* g_current_thread = nullptr;
 thread_local std::unique_ptr<PosixThread> g_owned_current_thread;
 thread_local bool g_catches_exit = false;
 
+// Blocks the suspend and user-callback signals on the calling thread, right before it ends. From
+// then on the thread tears down its thread-local storage, and a signal landing then runs
+// SignalHandler while libmalloc is mid-free: its thread_local access can re-instantiate the TLV
+// block (a malloc), which aborts with "Trying to recursively lock an os_unfair_lock". Seen at quit,
+// when the title's threads are woken while some are exiting. A blocked signal still pending when
+// the thread dies is discarded.
+static void BlockThreadSignalsForExit() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, GetSystemSignal(SignalType::kThreadSuspend));
+  sigaddset(&set, GetSystemSignal(SignalType::kThreadUserCallback));
+  pthread_sigmask(SIG_BLOCK, &set, nullptr);
+}
+
 void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
 #if !REX_PLATFORM_ANDROID
   if (pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr) != 0) {
@@ -1999,6 +2019,12 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   SetCurrentThreadName("");
   detail::RegisterCurrentThread();
   PrepareThreadForCrash();
+#if defined(__APPLE__)
+  // Every thread (game, render, audio) at the user-interactive QoS class, as the main thread
+  // already is: the default class lets macOS move them to efficiency cores and delay their
+  // wake-ups. Only a thread itself can set its class once it runs.
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
 
   std::unique_ptr<ThreadStartData> start_data(static_cast<ThreadStartData*>(parameter));
   REX_ASSERT(start_data != nullptr);
@@ -2044,6 +2070,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
 
   thread->handle_.SignalExit(exit_code);
 
+  BlockThreadSignalsForExit();
   g_current_thread = nullptr;
   g_current_thread_condition = nullptr;
   return nullptr;
@@ -2121,3 +2148,47 @@ static void SignalHandler(int signal, siginfo_t* /*info*/, void* context) {
 }
 
 }  // namespace rex::platform
+
+namespace rex::thread {
+
+std::string SetThreadAudioPriority(std::string_view policy, rex::platform::Thread* thread) {
+#if defined(__APPLE__)
+  const pthread_t target =
+      thread ? reinterpret_cast<pthread_t>(thread->GetNativeHandle()) : pthread_self();
+  if (policy == "realtime") {
+    // One 256-sample block at 48 kHz is 5.33 ms: the thread asks for that period, may compute for
+    // up to 2 ms of it and must finish within the period. A thread that keeps overrunning its
+    // computation is demoted by the kernel to the default policy (the fail-safe), so a spinning
+    // guest thread cannot take a core for good.
+    mach_timebase_info_data_t timebase{};
+    mach_timebase_info(&timebase);
+    const double abs_per_ms = 1e6 * double(timebase.denom) / double(timebase.numer);
+    thread_time_constraint_policy_data_t constraint{};
+    constraint.period = static_cast<u32>(5.333 * abs_per_ms);
+    constraint.computation = static_cast<u32>(2.0 * abs_per_ms);
+    constraint.constraint = static_cast<u32>(5.333 * abs_per_ms);
+    constraint.preemptible = 1;
+    const kern_return_t result = thread_policy_set(
+        pthread_mach_thread_np(target), THREAD_TIME_CONSTRAINT_POLICY,
+        reinterpret_cast<thread_policy_t>(&constraint), THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    return result == KERN_SUCCESS
+               ? std::string("real-time (time constraint 5.33 ms, 2 ms computation)")
+               : "real-time REFUSED (" + std::to_string(result) + ")";
+  }
+  if (policy == "fifo") {
+    sched_param param{};
+    param.sched_priority = 47;
+    const int result = pthread_setschedparam(target, SCHED_FIFO, &param);
+    return result == 0 ? std::string("fixed priority 47 (SCHED_FIFO)")
+                       : "SCHED_FIFO 47 REFUSED (" + std::to_string(result) + ")";
+  }
+  return "unchanged (audio_thread_policy = " + std::string(policy) + ")";
+#else
+  (void)policy;
+  (void)thread;
+  return "unchanged (no audio scheduling class on this platform)";
+#endif
+}
+
+}  // namespace rex::thread
+
