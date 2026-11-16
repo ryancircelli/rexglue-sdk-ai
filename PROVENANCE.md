@@ -1,9 +1,13 @@
 # PROVENANCE
 
-This branch (`metal360`) is the rexglue-sdk that metal360 pins. It starts from upstream
-rexglue-sdk `c94f5ebdcb3c9d1a460ca48e04f9758448f8d518` and carries only code that is either upstream's,
-Ryan Circelli's, or re-implemented in a clean room from behaviour specs. It carries no code first written
-by Alvaro Pena for the bo2-360-nx SDK fork (GPL), and none of that fork's Nintendo Switch layer.
+This branch (`metal360-v0.11`) is the rexglue-sdk that metal360 pins. It starts from upstream
+rexglue-sdk v0.11.0 (`a3e1d82678ca20d68d4837a8e9ee4652ff073745`) and carries only code that is either
+upstream's, Ryan Circelli's, or re-implemented in a clean room from behaviour specs. It carries no code first
+written by Alvaro Pena for the bo2-360-nx SDK fork (GPL), and none of that fork's Nintendo Switch layer.
+
+It was made by porting the `metal360` branch (upstream v0.10.0 `c94f5ebdcb3c9d1a460ca48e04f9758448f8d518`
+plus our commits, up to `f822bff6`) onto v0.11.0; see "Rebase onto v0.11.0" at the end. The sections up to
+"Other notes" describe how the `metal360` branch itself was built and use v0.10 paths.
 
 ## How it was built
 1. Every file of the old trunk `sdk/` (bo2-360-nx `f5cf20c3`) was classified by who changed it since the
@@ -230,3 +234,77 @@ and internet play (join codes, relay, UPnP), which BO2 uses only for online lobb
   context against the c94 sources. His extra check in `PrimitiveProcessor::MemoryInvalidationCallback` (skip
   an entry still being converted) is therefore not on this branch.
 - His `REXGLUE_OUTPUT_DIR` build option is not on this branch; library outputs stay in the build tree.
+
+## Rebase onto v0.11.0
+`metal360` was replayed onto v0.11.0 one commit at a time, keeping each commit's author, date and message.
+Inputs were only that branch, upstream history, and the clean-room specs; nothing was taken from the
+bo2-360-nx trees. Where v0.11 moved or rewrote the code a commit touched, the behaviour was ported onto the
+v0.11 code and the commit message gained a "Ported to v0.11:" paragraph naming the new places. No upstream
+v0.11 change was reverted.
+
+### Dropped: v0.11 already has the change
+| Our commit | Upstream equivalent in v0.11 |
+|---|---|
+| d60ac262 fix(ppc): read the FPSCR rounding mode back correctly on arm64 | e007b1d6 |
+| bca0be24 feat(codegen): add sync fences for sync, lwsync, and eieio | bd833a2a (same commit) |
+| 56cf621f Read the SPIR-V texture exponent bias from fetch constant dword 3 | 71275d34 |
+| 2d88da99 srad/sraw set CA from the sign when every bit shifts out | 02a002f8 |
+| 841c7f5f fctid/fctidz saturate at exactly 2^63 | c9f19382 |
+| 6a419eb7 mtmsrd writes only the EE and RI bits | e5b48481 |
+| 59826fcf fctiw/fctiwz give INT_MIN for NaN | 80c6aba8 |
+| b0fadf8a fix(xam): compare content results against X_ERROR_SUCCESS | ee20900e (same change) |
+| 1e46bed0 read 64-bit export arguments whole | 48eafbbc |
+| 8471bef5 take guest size arguments as 32-bit | 99745357 (crt replaced by the shim registry, sizes are u32) |
+| 510f198b never trust a handle stash that names another object's body | ac825b74 and the object table rewrite (no handle stash in guest bodies) |
+| ee2b78a9 cvar aliases | the v0.11 settings registry has aliases (`SettingsRegistry::AddAlias`); the BO2 names belong to the title pack |
+| cf525712 chrono test: link rex::core | the test moved into v0.11's `unit_tests` |
+| ca53a31f tests: build the unit and ppc suites on Apple silicon; ae8847d2 depfile test escapes | v0.11 builds and passes both suites on Apple silicon without them |
+
+### Squashed
+| Into | What was squashed |
+|---|---|
+| d818798c (f8ece32f, audio guest threads) | 86cfca2e's threading changes: `SetThreadAudioPriority`, user-interactive QoS for every thread, signal block before a thread ends, Audio Worker and XMA Decoder threads in the audio class |
+| 569bd383 game_api on TitleApp | a517144f (manifest `offline_user_count` alias and unknown-default warning) |
+
+### 86cfca2e split by area
+86cfca2e ("Port our changes in files that also carry code not on this branch") touched 35 files that v0.11
+moved or rewrote. Its parts are now separate commits with its author and date: c25b42d9 (codegen fallback for
+unresolved conditional branch targets), 86bfca4e (XAM privileges and user queries), 6140e186
+(`rexglue_game_manifest()`), c5d6293d (MoltenVK strip primitive restart); the threading part is in d818798c.
+Dropped because v0.11 already does it: MoltenVK ICD path, storage file reopened at offset 0, `_Exit` on a
+title data error (v0.11 ends the title), access-violation log throttle (v0.11 reports through the crash
+reporter), decorated shared library names (`DynamicLibrary::LoadNamed`), profile save logs, `config_file`
+cvar (`app.config_file`), `XN_SYS_INPUTDEVICESCHANGED` broadcast, finished-thread check before
+`pthread_kill`, title self-exit through the window close path. Not ported: see below.
+
+### Re-ported onto moved code
+Every commit whose message has a "Ported to v0.11:" paragraph, among them the clean-room ones:
+| Original | On this branch | Where it lives now |
+|---|---|---|
+| 6e169d02 hooks | 0648a9a2 | `App::OnConfigLoaded`, `TitleApp::OnHoldModuleLaunch` (`include/rex/app/`) |
+| f8ece32f audio guest threads | d818798c | `runtime.audio_guest_threads`, `src/kernel/kernel_thread.cpp`, `tests/unit/base/thread_audio_names_test.cpp` |
+| b8701a84 four offline profiles | 8d4774cc | `kernel.local_profile_count`, `src/xam/xam_state.cpp`, `tests/unit/xam/user_profile_name_test.cpp` |
+| 9828e809 users 2-4 | 0d837780 | `src/xam/xam_user.cpp` |
+| b8f9a8af System Link | f0461065 | `src/xam/system_link.{h,cpp}`, `src/xam/socket_object.cpp`, `src/xam/xam_net.cpp`, `tests/unit/xam/system_link_test.cpp` |
+| 3e7a6e29 CurrentLogFile | ee0ceebf | `<rex/logging/logger.h>`, `src/base/logger.cpp` |
+| 057b1b51 profile rename | 3857f6dc | `UserProfile::SetName` in `include/rex/xam/user_profile.h` |
+| 666c5c96 HideSettingsInMenu | 87e8efe4 | `include/rex/ui/hidden_settings.h` |
+| 4b724eb7 Vulkan capabilities | 8c6ff174 | `src/gpu/xenos/host/vulkan/vulkan_device.{h,cpp}` |
+| 84ab88b1 XamPartyGetUserList | dbaae45e | `src/xam/xam_party.cpp` |
+| be4e2268 session info | 50423425 | `src/xam/session_info.{h,cpp}`, `src/xam/app/xgi_app.cpp`, `src/xam/xam_net.cpp` |
+| a6161294, e1e009b2, 30a36089, 219bf820, 4e42bfd2 game_api | replayed, then 569bd383 | `GameApp` is now a `rex::app::TitleApp`; `src/app/game_manifest.cpp` |
+
+### Carried, not built
+v0.11 replaced the subsystems the Metal backend, the GPU trace/replay tools, the split-screen input stack and
+the codegen self-check headers plugged into. They are kept unbuilt under `carried/v0.10/` (see its README) so
+their history stays on the branch until each is ported.
+
+### Not ported
+- Metal backend, frame-dump `PrepareForHardExit`, swap hook, GPU trace/replay and `rex-gputest` (carried).
+- Split-screen input stack (pad slots, ownership, Steam detection, state log, scripted pads, `rex-padtest`) and
+  86cfca2e's input system hunks (carried).
+- Vulkan shared-memory upload hoisting (67fffb83) and background storage pipeline creation (dd91ca68).
+- Codegen self-checks: reference twins, ABI poison checks, inlined save/restore helpers (9a70838f, 86cfca2e).
+- `guest_fake_cpu_start`: v0.11 no longer hands round-robin CPU numbers to new guest threads.
+- Audio callback timing and mix level diagnostics (86cfca2e).
+- His `REXGLUE_OUTPUT_DIR` option stays off this branch, as before.
