@@ -53,3 +53,22 @@ REX_TEST_CASE("By default only player 1 is signed in and the others answer no us
     CHECK(c.XAM("XamUserGetXUID", {0, 1, xuid}) == rex::kernel::X_E_SUCCESS);
   });
 }
+
+REX_TEST_CASE("Queries for a player who is not signed in fail", "[xam][user_profile]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 out = c.Alloc(4);
+    CHECK(c.XAM("XamUserCheckPrivilege", {1, 254, out}) == rex::kernel::X_ERROR_NO_SUCH_USER);
+    CHECK(c.XAM("XamUserContentRestrictionGetFlags", {1, out}) ==
+          rex::kernel::X_ERROR_NO_SUCH_USER);
+    CHECK(c.XAM("XamUserGetAgeGroup", {1, out, 0}) == rex::kernel::X_ERROR_NO_SUCH_USER);
+    CHECK(c.XAM("XamUserAreUsersFriends", {1, 0, 0, out, 0}) ==
+          rex::kernel::X_ERROR_NOT_LOGGED_ON);
+    CHECK(c.XAM("XamUserIsOnlineEnabled", {0}) == 1);
+    CHECK(c.XAM("XamUserIsOnlineEnabled", {1}) == 0);
+    CHECK(c.XAM("XamUserGetMembershipTierFromXUID", {0xB13EBABEBABEBABFull}) == 0);
+    const u32 index = c.Alloc(4);
+    CHECK(c.XAM("XamUserGetIndexFromXUID", {0xB13EBABEBABEBABFull, 0, index}) ==
+          rex::kernel::X_E_NO_SUCH_USER);
+  });
+}

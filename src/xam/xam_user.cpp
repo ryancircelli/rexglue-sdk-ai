@@ -144,6 +144,21 @@ struct X_USER_READ_PROFILE_SETTINGS {
 };
 REX_STATIC_ASSERT_SIZE(X_USER_READ_PROFILE_SETTINGS, 8);
 
+/** Finds the controller slot of the signed-in local profile with a XUID. */
+static bool FindUserIndexForXuid(u64 xuid, u32* index_out) {
+  if (!xuid) {
+    return false;
+  }
+  for (u32 i = 0; i < 4; ++i) {
+    auto* profile = CurrentXAM().SignedInProfile(i);
+    if (profile && profile->GetXUID() == xuid) {
+      *index_out = i;
+      return true;
+    }
+  }
+  return false;
+}
+
 u32 XamUserReadProfileSettingsEx([[maybe_unused]] u32 title_id, u32 user_index, u32 xuid_count,
                                  be_u64* xuids, u32 setting_count, be_u32* setting_ids,
                                  [[maybe_unused]] u32 unk, be_u32* buffer_size_ptr, u8* buffer,
@@ -191,7 +206,8 @@ u32 XamUserReadProfileSettingsEx([[maybe_unused]] u32 title_id, u32 user_index, 
     return kernel::X_ERROR_INSUFFICIENT_BUFFER;
   }
 
-  if (!by_xuid && user_index) {
+  auto* indexed_profile = by_xuid ? nullptr : CurrentXAM().SignedInProfile(user_index);
+  if (!by_xuid && !indexed_profile) {
     if (overlapped) {
       CurrentTitle().overlapped_dispatcher.Complete(
           CurrentTitle().membase.HostToGuestVirtual(overlapped),
@@ -200,8 +216,6 @@ u32 XamUserReadProfileSettingsEx([[maybe_unused]] u32 title_id, u32 user_index, 
     }
     return kernel::X_ERROR_NO_SUCH_USER;
   }
-
-  auto& user_profile = CurrentXAM().GetUserProfile();
 
   auto out_header = reinterpret_cast<X_USER_READ_PROFILE_SETTINGS*>(buffer);
   auto out_setting = reinterpret_cast<rex::xam::X_USER_PROFILE_SETTING*>(&out_header[1]);
@@ -212,12 +226,16 @@ u32 XamUserReadProfileSettingsEx([[maybe_unused]] u32 title_id, u32 user_index, 
       CurrentTitle().membase.HostToGuestVirtual(buffer), buffer, buffer_size, needed_header_size);
   for (u32 x = 0; x < xuid_entries; ++x) {
     const u64 xuid = by_xuid ? static_cast<u64>(xuids[x]) : 0;
-    const bool own_profile = !by_xuid || xuid == user_profile.GetXUID();
+    // A XUID reads the signed-in local profile that owns it; any other XUID reads no values.
+    rex::xam::UserProfile* profile = indexed_profile;
+    u32 xuid_index = 0;
+    if (by_xuid && FindUserIndexForXuid(xuid, &xuid_index)) {
+      profile = CurrentXAM().SignedInProfile(xuid_index);
+    }
     for (u32 n = 0; n < setting_count; ++n) {
       u32 setting_id = setting_ids[n];
-      rex::xam::UserProfile::Setting* setting =
-          own_profile ? user_profile.GetSetting(setting_id) : nullptr;
-      if (own_profile && !setting) {
+      rex::xam::UserProfile::Setting* setting = profile ? profile->GetSetting(setting_id) : nullptr;
+      if (profile && !setting) {
         REX_XAM_STUB("XamUserReadProfileSettingsEx setting {:08X}", setting_id);
       }
 
@@ -269,7 +287,8 @@ u32 XamUserWriteProfileSettings_entry([[maybe_unused]] u32 title_id, u32 user_in
     return kernel::X_ERROR_INVALID_PARAMETER;
   }
 
-  if (user_index) {
+  auto* write_profile = CurrentXAM().SignedInProfile(user_index);
+  if (!write_profile) {
     if (overlapped) {
       CurrentTitle().overlapped_dispatcher.Complete(overlapped.GetGuestAddress(),
                                                     {.result = kernel::X_ERROR_NO_SUCH_USER});
@@ -277,8 +296,7 @@ u32 XamUserWriteProfileSettings_entry([[maybe_unused]] u32 title_id, u32 user_in
     }
     return kernel::X_ERROR_NO_SUCH_USER;
   }
-
-  auto& user_profile = CurrentXAM().GetUserProfile();
+  auto& user_profile = *write_profile;
 
   REXXAM_INFO("XamUserWriteProfileSettings: user {} ({}), {} setting(s), first {:08X}", user_index,
               user_profile.GetName(), setting_count, static_cast<u32>(settings[0].setting_id));
@@ -335,7 +353,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, MappedU32 out_value) {
       return kernel::X_ERROR_INVALID_PARAMETER;
     }
 
-    if (user_index) {
+    if (!CurrentXAM().SignedInProfile(user_index)) {
       return kernel::X_ERROR_NO_SUCH_USER;
     }
   }
@@ -362,7 +380,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, MappedU32 out_value) {
 }
 
 u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, MappedU32 out_flags) {
-  if (user_index) {
+  if (!CurrentXAM().SignedInProfile(user_index)) {
     return kernel::X_ERROR_NO_SUCH_USER;
   }
 
@@ -372,7 +390,7 @@ u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, MappedU32 out_flags)
 
 u32 XamUserContentRestrictionGetRating_entry(u32 user_index, [[maybe_unused]] u32 unk1,
                                              MappedU32 out_unk2, MappedU32 out_unk3) {
-  if (user_index) {
+  if (!CurrentXAM().SignedInProfile(user_index)) {
     return kernel::X_ERROR_NO_SUCH_USER;
   }
 
@@ -395,32 +413,22 @@ u32 XamUserContentRestrictionCheckAccess_entry([[maybe_unused]] u32 user_index,
   return kernel::X_ERROR_SUCCESS;
 }
 
-u32 XamUserIsOnlineEnabled_entry([[maybe_unused]] u32 user_index) {
-  return 1;
+u32 XamUserIsOnlineEnabled_entry(u32 user_index) {
+  // Only player 1 reports online access; players 2 to 4 are offline-only profiles.
+  return user_index == 0 ? 1 : 0;
 }
 
 u32 XamUserGetMembershipTier_entry(u32 user_index) {
   // The return value is the tier itself, never an error code: an error here
   // reads as a tier of 0x525 to the game. Profiles 2 to 4 are offline-only,
   // so they report no tier.
-  if (user_index != 0) {
+  if (user_index != 0 || !CurrentXAM().SignedInProfile(user_index)) {
     return 0 /* none */;
   }
   return 6 /* 6 appears to be Gold */;
 }
 
 // Local profile index for an offline XUID (the only kind this SDK hands out).
-static bool FindUserIndexForXuid(u64 xuid, u32* index_out) {
-  if (!xuid) {
-    return false;
-  }
-  if (CurrentXAM().GetUserProfile().GetXUID() == xuid) {
-    *index_out = 0;
-    return true;
-  }
-  return false;
-}
-
 u32 XamUserGetIndexFromXUID_entry(u64 xuid, [[maybe_unused]] u32 flags, MappedU32 index_ptr) {
   if (!index_ptr) {
     return kernel::X_E_INVALIDARG;
@@ -458,7 +466,7 @@ u32 XamUserGetAgeGroup_entry(u32 user_index, MappedU32 age_group_ptr, u32 overla
   kernel::X_RESULT result = kernel::X_ERROR_SUCCESS;
   if (user_index >= 4) {
     result = kernel::X_ERROR_INVALID_PARAMETER;
-  } else if (user_index != 0) {
+  } else if (!CurrentXAM().SignedInProfile(user_index)) {
     result = kernel::X_ERROR_NO_SUCH_USER;
   } else if (age_group_ptr) {
     *age_group_ptr = 2 /* XUSER_AGE_GROUP_ADULT */;
@@ -479,16 +487,14 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, [[maybe_unused]] u32 unk1,
   if (user_index >= 4) {
     result = kernel::X_ERROR_INVALID_PARAMETER;
   } else {
-    if (user_index == 0) {
-      auto& user_profile = CurrentXAM().GetUserProfile();
-      if (user_profile.GetSigninState() == 0) {
-        result = kernel::X_ERROR_NOT_LOGGED_ON;
-      } else {
-        are_friends = 0;
-        result = kernel::X_ERROR_SUCCESS;
-      }
-    } else {
+    auto* user_profile = CurrentXAM().GetUserProfile(user_index);
+    if (!user_profile) {
       result = kernel::X_ERROR_NO_SUCH_USER;
+    } else if (user_profile->GetSigninState() == 0) {
+      result = kernel::X_ERROR_NOT_LOGGED_ON;
+    } else {
+      are_friends = 0;
+      result = kernel::X_ERROR_SUCCESS;
     }
   }
 
