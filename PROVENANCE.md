@@ -213,6 +213,20 @@ Written from behaviour specs by an implementer that never read his code, the old
 | Four local offline profiles (`local_profile_count`, `local_profile_N_name`) | b8701a84 | `src/system/kernel_state.cpp`, `src/system/xam/content_manager.cpp`, `src/system/xam/user_profile.cpp`, `src/kernel/xam/xam_user.cpp`, `tests/unit/system/user_profile_name_test.cpp` |
 | XAM user queries for players 2-4 | 9828e809 | `src/kernel/xam/xam_user.cpp` |
 | System Link between copies on one Mac (`REX_INSTANCE`), minimal guest/host socket address translation | b8f9a8af | `include/rex/system/system_link.h`, `src/system/system_link.cpp`, `src/system/xsocket.cpp`, `include/rex/system/xsocket.h`, `src/kernel/xam/xam_net.cpp`, CMake lists, `tests/unit/system/system_link_test.cpp` |
+| `rex::CurrentLogFile()` (path of the open log file) | 3e7a6e29 | `include/rex/logging/api.h`, `src/core/logging.cpp`, `tests/unit/core/current_log_file_test.cpp` |
+| Rename of a signed-in profile (`UserProfile::set_name`) | 057b1b51 | `include/rex/system/xam/user_profile.h`, `src/system/xam/user_profile.cpp`, `tests/unit/system/user_profile_name_test.cpp` |
+| Hide settings from the in-game menu (`rex::ui::HideSettingsInMenu`) | 666c5c96 | `include/rex/ui/overlay/hidden_settings.h` (new), `src/ui/overlay/hidden_settings.cpp` (new), `src/ui/overlay/settings_overlay.cpp`, `tests/unit/ui/settings_hidden_test.cpp` |
+| Vulkan device capability fields used by games (Vulkan 1.2/1.3 features, `VK_EXT_external_memory_host`) | 4b724eb7 | `include/rex/ui/vulkan/device.h`, `src/ui/vulkan/vulkan_device.cpp` |
+| Manifest default `offline_user_count` accepted as `local_profile_count`; unknown defaults warn | a517144f | `src/core/game_manifest.cpp`, `tests/unit/core/game_defaults_test.cpp` |
+| `XamPartyGetUserList` writes an empty list when there is no party | 84ab88b1 | `src/kernel/xam/xam_party.cpp` |
+| System Link session create fills the host session info and nonce; session leave and QoS listen succeed | be4e2268 | `src/kernel/xam/apps/xgi_app.cpp`, `src/kernel/xam/xam_net.cpp`, `include/rex/kernel/xam/session_info.h` (new), `tests/unit/kernel/session_info_test.cpp` |
 
 Specs written but not implemented (only needed if a game shows the gap): System Link across Macs, XMA decode
-continuity across input buffers, real flush of file buffers, input enumeration rate limit and thread safety.
+continuity across input buffers, real flush of file buffers, input enumeration rate limit and thread safety,
+and internet play (join codes, relay, UPnP), which BO2 uses only for online lobbies.
+
+## Other notes
+- The Metal backend's `sdk-metal.patch` had context lines from his code in two hunks; fab3f318 rewrote that
+  context against the c94 sources. His extra check in `PrimitiveProcessor::MemoryInvalidationCallback` (skip
+  an entry still being converted) is therefore not on this branch.
+- His `REXGLUE_OUTPUT_DIR` build option is not on this branch; library outputs stay in the build tree.
