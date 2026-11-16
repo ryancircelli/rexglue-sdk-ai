@@ -211,6 +211,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
     size_t length = 0;
   };
 
+ public:
+  using IndexBufferInfo = IndexBuffer;
+
+ protected:
+
   void WorkerThreadMain();
 
   /**

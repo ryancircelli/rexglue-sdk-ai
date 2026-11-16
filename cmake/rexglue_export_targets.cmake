@@ -31,6 +31,10 @@ set(REXGLUE_MODULE_TARGETS
     rexgpu-xenos-null
     rexgpu-xenos-vulkan
 )
+
+if (REXGLUE_USE_METAL)
+  list(APPEND REXGLUE_MODULE_TARGETS rexgpu-xenos-metal)
+endif ()
 if (WIN32)
   list(APPEND REXGLUE_MODULE_TARGETS rexhid-xinput)
 endif ()

@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Sources of the native Metal Xenos driver. All paths are relative to this directory.
+set(REXGPU_METAL_SOURCES
+  metal_xenos_provider.cpp
+  metal_flag_compat.cpp
+  port/rex/graphics/util/draw.cpp
+  port/rex/graphics/metal/metal_deferred_render_encoder.cc
+  port/rex/graphics/metal/metal_frame_dump.cc
+  port/rex/graphics/metal/metal_frame_log.cc
+  port/rex/graphics/metal/metal_vsync_lock.cc
+  port/rex/graphics/metal/metal_readiness.cc
+  port/rex/graphics/metal/metal_trace.cc
+  port/rex/graphics/metal/metal_pass_trace.cc
+  port/rex/graphics/metal/metal_heap_pool.cc
+  port/rex/graphics/metal/metal_zpd_visibility_pool.cc
+  port/rex/graphics/metal/metal_zpd_real.cc
+  port/rex/graphics/metal/metal_render_target_cache.cc
+  port/rex/graphics/metal/metal_shader.cc
+  port/rex/graphics/metal/metal_msl_translator.cc
+  port/rex/graphics/metal/metal_air_optimizer.cc
+  port/rex/graphics/metal/metal_ref_tessellator.cc
+  port/rex/graphics/metal/metal_ns_specialize.cc
+  port/rex/graphics/metal/metal_geometry_shader.cc
+  port/rex/graphics/metal/ir_runtime_impl.mm
+  port/rex/graphics/metal/metal_shared_memory.cc
+  port/rex/graphics/metal/metal_pipeline_cache.cc
+  port/rex/graphics/metal/metal_upload_buffer_pool.cc
+  port/rex/graphics/metal/metal_shader_cache.cc
+  port/rex/graphics/metal/metal_direct_host_resolve.cc
+  port/rex/graphics/metal/metal_resolve_to_texture.cc
+  port/rex/graphics/metal/metal_tile_resolve.cc
+  port/rex/graphics/metal/metal_tex_rename.cc
+  port/rex/graphics/metal/metal_tex_content_check.cc
+  port/rex/graphics/metal/metal_miplod_proof.cc
+  port/rex/graphics/metal/metal_miplod_draw.cc
+  port/rex/graphics/metal/metal_graphics_system.cc
+  port/rex/graphics/metal/metal_primitive_processor.cc
+  port/rex/graphics/metal/metal_backend_telemetry.cc
+  port/rex/graphics/metal/metal_stage_compile_cache.cc
+  port/rex/graphics/metal/metal_command_processor.cc
+  port/rex/graphics/metal/metal_texture_cache.cc
+  port/rex/ui/metal/metal_api.cc
+  port/rex/ui/metal/metal_provider.cc
+  port/rex/ui/metal/metal_presenter.mm
+  port/rex/ui/metal/metal_frame_interp.mm
+  port/rex/ui/metal/metal_immediate_drawer.mm
+  port/rex/ui/metal/metal_gpu_completion_timeline.cc
+  port/rex/ui/metal/metal_test_control.mm
+  port/rex/ui/metal/metal_startup_wait.mm
+  port/rex/graphics/pipeline/shader/dxbc_geometry_shader.cc
+  port/rex/graphics/metal/metal_converter_stubs.cc
+)

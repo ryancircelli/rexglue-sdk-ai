@@ -72,6 +72,12 @@ else ()
   set(REXGLUE_GPU_D3D12 OFF)
 endif ()
 
+if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+  option(REXGLUE_USE_METAL "Build the native Metal Xenos driver" ON)
+else ()
+  set(REXGLUE_USE_METAL OFF)
+endif ()
+
 # Root of the SDK source tree
 set(REXGLUE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -312,6 +318,9 @@ add_subdirectory(src/ppc)
 add_subdirectory(src/filesystem)
 add_subdirectory(src/gpu)
 add_subdirectory(src/gpu/xenos)
+if (REXGLUE_USE_METAL)
+  add_subdirectory(src/gpu/xenos/metal)
+endif ()
 add_subdirectory(src/apu)
 add_subdirectory(src/hid)
 add_subdirectory(src/ui)

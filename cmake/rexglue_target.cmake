@@ -353,6 +353,7 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
       rexxbdm
       rexgpu-xenos-null
       rexgpu-xenos-vulkan
+      rexgpu-xenos-metal
       rexgpu-xenos-d3d12
       rexapu-sdl3
       rexhid-sdl3
@@ -370,6 +371,7 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
       rex::xbdm
       rex::gpu-xenos-null
       rex::gpu-xenos-vulkan
+      rex::gpu-xenos-metal
       rex::gpu-xenos-d3d12
       rex::apu-sdl3
       rex::hid-sdl3
