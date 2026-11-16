@@ -5951,10 +5951,9 @@ index 9ae30ab..7d209af 100644
        SCOPE_profile_cpu_i("gpu", "rex::graphics::CommandProcessor::Stall");
        // We've run out of commands to execute.
        // We spin here waiting for new ones, as the overhead of waiting on our
-@@ -240,9 +271,7 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -240,8 +271,6 @@ void CommandProcessor::WorkerThreadMain() {
          rex::thread::MaybeYield();
          loop_count++;
- #endif
 -        write_ptr_index = write_ptr_index_.load();
 -      } while (worker_running_ && pending_fns_.empty() &&
 -               (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
@@ -22815,9 +22814,9 @@ index 8b03d48..622d894 100644
    uint32_t bucket_l2_bits_index_last = bucket_index_last >> 12;
 -  std::lock_guard<std::mutex> cache_lock(cache_mutex_);
 +  auto global_lock = global_critical_region_.Acquire();
-   // The entry being converted is not linked into the buckets yet.
-   if (cache_currently_processing_size_bytes_ &&
-       cache_currently_processing_base_ < physical_address_end &&
+   for (uint32_t bucket_l2_bits_index = bucket_l2_bits_index_first;
+        bucket_l2_bits_index <= bucket_l2_bits_index_last; ++bucket_l2_bits_index) {
+     uint64_t bucket_l2_bits_mask = UINT64_MAX;
 @@ -1498,12 +1700,14 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
        while (bucket_l1_bits_mask) {
          uint32_t bucket_l1_bit_shift;
