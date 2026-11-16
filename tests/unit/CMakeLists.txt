@@ -195,6 +195,7 @@ add_executable(
   xam/language_test.cpp
   xam/user_profile_name_test.cpp
   xam/system_link_test.cpp
+  xam/session_info_test.cpp
   kernel/thread_wait_test.cpp
   kernel/runtime_error_test.cpp
   kernel/runtime_interfaces_test.cpp

@@ -33,6 +33,7 @@
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/object.h>
 #include "xam/socket_object.h"
+#include "xam/session_info.h"
 #include "xam/system_link.h"
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/object/kernel_thread.h>
@@ -635,7 +636,7 @@ static void FillInstanceXnAddr(XNADDR* addr, u32 instance) {
   std::memset(addr->abOnline, 0, 20);
 }
 
-u32 NetDll_XNetGetTitleXnAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> addr_ptr) {
+static u32 FillTitleXnAddr(XNADDR* addr_ptr) {
   if (auto instance = system_link::LocalInstance()) {
     // 127.0.0.1 would mean "this console" to XNet, so each copy reports its own address.
     FillInstanceXnAddr(addr_ptr, *instance);
@@ -651,6 +652,20 @@ u32 NetDll_XNetGetTitleXnAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADD
   std::memset(addr_ptr->abOnline, 0, 20);
 
   return XnAddrStatus::kXNetGetXNAddrStatic;
+}
+
+static_assert(sizeof(XNADDR) == kXnAddrSize);
+
+u32 NetDll_XNetGetTitleXnAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> addr_ptr) {
+  return FillTitleXnAddr(addr_ptr);
+}
+
+void GetTitleXnAddrBytes(uint8_t out[kXnAddrSize]) {
+  XNADDR addr;
+  std::memset(&addr, 0, sizeof(addr));
+  // The title address is the one XNetGetTitleXnAddr reports, so the two always agree.
+  FillTitleXnAddr(&addr);
+  std::memcpy(out, &addr, kXnAddrSize);
 }
 
 u32 NetDll_XNetGetDebugXnAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> addr_ptr) {
@@ -760,10 +775,12 @@ u32 NetDll_XNetQosRelease_entry([[maybe_unused]] u32 caller, GuestPtrT<XNQOS> qo
   return 0;
 }
 
-u32 NetDll_XNetQosListen_entry([[maybe_unused]] u32 caller, [[maybe_unused]] MappedVoid id,
-                               [[maybe_unused]] MappedVoid data, [[maybe_unused]] u32 data_size,
-                               [[maybe_unused]] u32 r7, [[maybe_unused]] u32 flags) {
-  return kernel::X_ERROR_FUNCTION_FAILED;
+u32 NetDll_XNetQosListen_entry([[maybe_unused]] u32 caller, MappedVoid id, MappedVoid data,
+                               u32 data_size, u32 r7, u32 flags) {
+  // Offline there are no probes to answer; listening always succeeds.
+  REXXAM_DEBUG("XNetQosListen(id={:08X}, data={:08X}, size={}, bps={}, flags={:08X})",
+               id.GetGuestAddress(), data.GetGuestAddress(), data_size, r7, flags);
+  return kernel::X_ERROR_SUCCESS;
 }
 
 u32 NetDll_inet_addr_entry(MappedString addr_ptr) {

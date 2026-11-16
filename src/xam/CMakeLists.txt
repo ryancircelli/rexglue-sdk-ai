@@ -6,6 +6,7 @@ set(REXXAM_SOURCES
     achievement_manager.cpp
     app_manager.cpp
     enumerator_object.cpp
+    session_info.cpp
     socket_object.cpp
     system_link.cpp
     content_manager.cpp

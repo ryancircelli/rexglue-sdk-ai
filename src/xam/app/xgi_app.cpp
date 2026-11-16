@@ -17,7 +17,11 @@
 #include <rex/xam/achievement_manager.h>
 #include <rex/xam/app_manager.h>
 #include <rex/xam/title_lifecycle.h>
+#include "xam/session_info.h"
 #include "xam/stub_log.h"
+
+#include <cstring>
+#include <mutex>
 
 namespace rex {
 namespace xam {
@@ -136,6 +140,21 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
           "{:08X})",
           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
           nonce_ptr);
+
+      static std::mutex rng_mutex;
+      std::lock_guard lock(rng_mutex);
+      auto& rng = SessionRng();
+      if ((flags & 1) && session_info_ptr) {
+        // XSESSION_CREATE_HOST: this console hosts, so it names the session and reports itself.
+        u8 host_addr[kXnAddrSize];
+        GetTitleXnAddrBytes(host_addr);
+        u8 info[kSessionInfoSize];
+        FillHostSessionInfo(info, host_addr, rng);
+        std::memcpy(membase_.TranslateVirtual<u8*>(session_info_ptr), info, sizeof(info));
+      }
+      if (nonce_ptr) {
+        *membase_.TranslateVirtual<be_u64*>(nonce_ptr) = NewSessionNonce(rng);
+      }
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0011: {
@@ -176,6 +195,28 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
 
       REXXAM_DEBUG("{}({:08X}, {}, {}, {:08X}, {:08X})",
                    is_local ? "XGISessionJoinLocal" : "XGISessionJoinRemote", session_ptr,
+                   user_count, xuid_array_ptr, user_index_array, private_slots_array);
+      return kernel::X_E_SUCCESS;
+    }
+    case 0x000B0013: {
+      REX_ASSERT(!buffer_length || buffer_length == 20);
+      struct {
+        be_u32 session_ptr;
+        be_u32 user_count;
+        be_u32 xuid_array_ptr;
+        be_u32 user_index_array;
+        be_u32 private_slots_array;
+      }* args = membase_.TranslateVirtual<decltype(args)>(buffer_ptr);
+      REX_STATIC_ASSERT_SIZE(decltype(*args), 20);
+      u32 session_ptr = args->session_ptr;
+      u32 user_count = args->user_count;
+      u32 xuid_array_ptr = args->xuid_array_ptr;
+      u32 user_index_array = args->user_index_array;
+      u32 private_slots_array = args->private_slots_array;
+      bool is_local = xuid_array_ptr == 0;
+
+      REXXAM_DEBUG("{}({:08X}, {}, {}, {:08X}, {:08X})",
+                   is_local ? "XGISessionLeaveLocal" : "XGISessionLeaveRemote", session_ptr,
                    user_count, xuid_array_ptr, user_index_array, private_slots_array);
       return kernel::X_E_SUCCESS;
     }
