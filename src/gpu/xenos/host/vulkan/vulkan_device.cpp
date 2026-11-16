@@ -147,6 +147,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
     REX_VK_STRUCT_PROMOTED_EXTENSION(KHR_maintenance4, 1, 3)
     REX_VK_STRUCT_PROMOTED_EXTENSION(KHR_dynamic_rendering, 1, 3)
+    // #179. Lets the host import page-aligned host allocations as device memory.
+    REX_VK_STRUCT_EXTENSION(EXT_external_memory_host)
   }
 
   if (with_swapchain) {
@@ -160,6 +162,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   bool ext_1_3_EXT_shader_demote_to_helper_invocation = false;
   bool ext_1_3_KHR_dynamic_rendering = false;
   bool ext_EXT_non_seamless_cube_map = false;
+  bool ext_1_3_EXT_pipeline_creation_cache_control = false;
   if (with_gpu_emulation) {
     REX_VK_LOCAL_PROMOTED_EXTENSION(KHR_sampler_mirror_clamp_to_edge, 1, 2)
     // Required by VK_KHR_sampler_ycbcr_conversion.
@@ -174,6 +177,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       REX_VK_LOCAL_PROMOTED_EXTENSION(KHR_dynamic_rendering, 1, 3)
       REX_VK_LOCAL_PROMOTED_EXTENSION(EXT_shader_demote_to_helper_invocation, 1, 3)
       REX_VK_LOCAL_EXTENSION(EXT_non_seamless_cube_map)
+      // #298.
+      REX_VK_LOCAL_PROMOTED_EXTENSION(EXT_pipeline_creation_cache_control, 1, 3)
       // Required for nonblack YCbCr border color parity with D3D12.
       REX_VK_STRUCT_EXTENSION(EXT_custom_border_color)
       // Required for true null descriptors in bindless texture bindings.
@@ -271,6 +276,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES_EXT>
       features_1_3_ext_shader_demote_to_helper_invocation;
+  VulkanFeatures<VkPhysicalDevicePipelineCreationCacheControlFeatures,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES>
+      features_1_3_ext_pipeline_creation_cache_control;
   VulkanFeatures<VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT>
       features_ext_non_seamless_cube_map;
@@ -297,6 +305,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       if (ext_1_3_EXT_shader_demote_to_helper_invocation) {
         features_1_3_ext_shader_demote_to_helper_invocation.Link(supported_features_2,
                                                                  device_create_info);
+      }
+      if (ext_1_3_EXT_pipeline_creation_cache_control) {
+        features_1_3_ext_pipeline_creation_cache_control.Link(supported_features_2,
+                                                              device_create_info);
       }
     }
     if (ext_KHR_portability_subset) {
@@ -571,6 +583,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     REX_VK_FEATURE(samplerAnisotropy)
     REX_VK_FEATURE(occlusionQueryPrecise)
     REX_VK_FEATURE(vertexPipelineStoresAndAtomics)
+    REX_VK_FEATURE(shaderInt64)
+    REX_VK_FEATURE(pipelineStatisticsQuery)
+    REX_VK_FEATURE(shaderSampledImageArrayDynamicIndexing)
     REX_VK_FEATURE(fragmentStoresAndAtomics)
     REX_VK_FEATURE(shaderClipDistance)
     REX_VK_FEATURE(shaderCullDistance)
@@ -583,6 +598,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       REX_VK_FEATURE_2(features_1_2, samplerMirrorClampToEdge);
       REX_VK_FEATURE_2(features_1_2, uniformBufferStandardLayout);
       REX_VK_FEATURE_2(features_1_2, scalarBlockLayout);
+      REX_VK_FEATURE_2(features_1_2, bufferDeviceAddress);
+      REX_VK_FEATURE_2(features_1_2, runtimeDescriptorArray);
+      REX_VK_FEATURE_2(features_1_2, descriptorBindingPartiallyBound);
+      REX_VK_FEATURE_2(features_1_2, descriptorBindingSampledImageUpdateAfterBind);
+      REX_VK_FEATURE_2(features_1_2, descriptorBindingUpdateUnusedWhilePending);
     }
   } else {
     if (ext_1_2_KHR_sampler_mirror_clamp_to_edge) {
@@ -594,6 +614,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (with_gpu_emulation) {
       REX_VK_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
       REX_VK_FEATURE_2(features_1_3, dynamicRendering);
+      REX_VK_FEATURE_2(features_1_3, pipelineCreationCacheControl);
     }
   } else {
     if (ext_1_3_KHR_dynamic_rendering) {
@@ -605,6 +626,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       if (with_gpu_emulation) {
         REX_VK_FEATURE_2(features_1_3_ext_shader_demote_to_helper_invocation,
                          shaderDemoteToHelperInvocation);
+      }
+    }
+    if (ext_1_3_EXT_pipeline_creation_cache_control) {
+      if (with_gpu_emulation) {
+        REX_VK_FEATURE_2(features_1_3_ext_pipeline_creation_cache_control,
+                         pipelineCreationCacheControl);
       }
     }
   }

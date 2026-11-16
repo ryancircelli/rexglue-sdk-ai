@@ -118,6 +118,9 @@ class VulkanDevice : public rex::NonCopyable {
     bool shaderCullDistance = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;
+    bool shaderInt64 = false;
+    bool pipelineStatisticsQuery = false;
+    bool shaderSampledImageArrayDynamicIndexing = false;
 
     // VK_KHR_sampler_mirror_clamp_to_edge (#15, promoted to 1.2)
 
@@ -130,6 +133,21 @@ class VulkanDevice : public rex::NonCopyable {
     // VK_EXT_scalar_block_layout (#222, promoted to 1.2)
 
     bool scalarBlockLayout = false;
+
+    // VK_KHR_buffer_device_address (#258, promoted to 1.2)
+
+    bool bufferDeviceAddress = false;
+
+    // VK_EXT_descriptor_indexing (#162, promoted to 1.2)
+
+    bool runtimeDescriptorArray = false;
+    bool descriptorBindingPartiallyBound = false;
+    bool descriptorBindingSampledImageUpdateAfterBind = false;
+    bool descriptorBindingUpdateUnusedWhilePending = false;
+
+    // VK_EXT_pipeline_creation_cache_control (#298, promoted to 1.3)
+
+    bool pipelineCreationCacheControl = false;
 
     // VK_KHR_portability_subset (#164)
 
@@ -207,6 +225,7 @@ class VulkanDevice : public rex::NonCopyable {
     bool ext_EXT_robustness2 = false;
     bool ext_1_3_KHR_maintenance4 = false;
     bool ext_1_3_KHR_dynamic_rendering = false;
+    bool ext_EXT_external_memory_host = false;  // #179
   };
 
   const Extensions& GetExtensions() const { return extensions_; }
