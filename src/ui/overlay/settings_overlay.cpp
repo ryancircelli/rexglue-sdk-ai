@@ -12,6 +12,7 @@
 #include <rex/string/numeric.h>
 #include <imgui.h>
 
+#include <rex/ui/hidden_settings.h>
 #include <rex/ui/style.h>
 
 #include <algorithm>
@@ -196,6 +197,8 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
 #ifdef NDEBUG
   std::erase_if(vars, [](const rex::SettingBase* var) { return var->GetConstraints().debug_only; });
 #endif
+  std::erase_if(vars,
+                [](const rex::SettingBase* var) { return IsSettingHiddenInMenu(var->GetName()); });
   const std::vector<rex::ConsoleCommand*> commands = settings_.EnumerateCommands();
 
   std::set<std::string> category_set;

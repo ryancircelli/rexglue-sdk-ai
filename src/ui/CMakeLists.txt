@@ -1,5 +1,6 @@
 add_library(
   rexui-objects OBJECT
+  hidden_settings.cpp
   imgui_host.cpp
   overlay/achievement_icon_cache.cpp
   overlay/achievement_toast.cpp

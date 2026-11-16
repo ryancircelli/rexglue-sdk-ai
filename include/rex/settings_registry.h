@@ -157,6 +157,12 @@ class REX_API SettingsRegistry final : public ISettingsRegistry {
 
   [[nodiscard]] bool IsAlias(std::string_view name) const override;
 
+  /**
+   * Returns the setting an old name now means, `name` itself when it is no alias, empty when the
+   * old name was removed.
+   */
+  [[nodiscard]] std::string ResolveAlias(std::string_view name) const;
+
   [[nodiscard]] Result<void> Reset(std::string_view name) override;
 
   [[nodiscard]] Result<void> Run(std::string_view name, std::string_view args) override;

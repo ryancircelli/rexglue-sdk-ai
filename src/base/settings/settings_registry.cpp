@@ -259,6 +259,14 @@ bool SettingsRegistry::IsAlias(std::string_view name) const {
   return state_->aliases.contains(name);
 }
 
+std::string SettingsRegistry::ResolveAlias(std::string_view name) const {
+  std::lock_guard lock(state_->mutex);
+  if (auto alias = state_->aliases.find(name); alias != state_->aliases.end()) {
+    return alias->second;
+  }
+  return std::string(name);
+}
+
 void SettingsRegistry::EndSession() {
   std::lock_guard lock(state_->mutex);
   for (auto& [name, setting] : state_->settings) {
