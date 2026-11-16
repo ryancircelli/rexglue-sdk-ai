@@ -54,6 +54,9 @@ add_library(rex::base ALIAS rexbase)
 rex_target_headers(
   rexbase
   TOP
+  EXCLUDE
+  game_api.h
+  game_info.h
   DIRS
   logging
   memory

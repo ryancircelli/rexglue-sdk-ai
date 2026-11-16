@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: 0BSD
+// Title manifest [defaults]: title-layer defaults, old key names, unknown keys.
+#include "rex_test.h"
+
+#include <string>
+#include <vector>
+
+#include <rex/game_info.h>
+#include <rex/kernel/kernel_settings.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
+
+#include "base/app_harness.h"
+
+namespace {
+
+using rex::SettingLayer;
+using rex::test::RunInInit;
+
+class ManifestOwner final : public rex::SettingOwner {
+ public:
+  ManifestOwner() : SettingOwner("manifest_test") {}
+  REX_SETTING(rex::i32, count, 1, "Count");
+};
+
+}  // namespace
+
+REX_TEST_CASE("game manifest: offline_user_count sets the local profile count",
+              "[app][game_defaults]") {
+  RunInInit([] {
+    // The kernel module registers its settings when the harness loads it; register a copy if not.
+    rex::kernel::KernelSettings kernel;
+    if (!REX_SETTINGS().Find("kernel.local_profile_count")) {
+      REQUIRE(REX_SETTINGS().Register(kernel));
+    }
+    rex::GameInfo info;
+    std::string error;
+    REQUIRE(rex::LoadGameManifest("[defaults]\noffline_user_count = 3\n", info, &error));
+    CHECK(rex::ApplyGameDefaults(info, REX_SETTINGS()) == 1);
+    auto setting = REX_SETTINGS().Find("kernel.local_profile_count");
+    REQUIRE(setting);
+    CHECK((*setting)->GetText() == "3");
+    CHECK((*setting)->GetLayer() == SettingLayer::kTitle);
+    CHECK(rex::UnknownGameDefaults(info, REX_SETTINGS()).empty());
+  });
+}
+
+REX_TEST_CASE("game manifest: unknown default keys are not counted", "[app][game_defaults]") {
+  RunInInit([] {
+    rex::GameInfo info;
+    REQUIRE(rex::LoadGameManifest("[defaults]\nno_such_setting_xyz = 1\n", info));
+    CHECK(rex::ApplyGameDefaults(info, REX_SETTINGS()) == 0);
+    CHECK(rex::UnknownGameDefaults(info, REX_SETTINGS()) ==
+          std::vector<std::string>{"no_such_setting_xyz"});
+  });
+}
+
+REX_TEST_CASE("game manifest: the config file wins over a title default", "[app][game_defaults]") {
+  RunInInit([] {
+    ManifestOwner owner;
+    REQUIRE(REX_SETTINGS().Register(owner));
+    REQUIRE(REX_SETTINGS().SetText(SettingLayer::kFile, "manifest_test.count", "7"));
+    rex::GameInfo info;
+    REQUIRE(rex::LoadGameManifest("[defaults]\n\"manifest_test.count\" = 3\n", info));
+    CHECK(rex::ApplyGameDefaults(info, REX_SETTINGS()) == 1);
+    CHECK(owner.count.Get() == 7);
+  });
+}
+
+REX_TEST_CASE("game manifest: renderer settings become title defaults", "[app][game_defaults]") {
+  rex::GameInfo info;
+  std::string error;
+  REQUIRE(rex::LoadGameManifest(
+      "[game]\nname = \"t\"\nexecutable = \"game:\\\\t.xex\"\ntitle_ids = [\"415608C3\"]\n"
+      "[renderer]\nquirks = [\"q\"]\n[renderer.settings]\nvulkan_x = 1\n",
+      info, &error));
+  CHECK(info.short_name == "t");
+  CHECK(info.executable == "game:\\t.xex");
+  CHECK(info.title_ids == std::vector<uint32_t>{0x415608C3});
+  CHECK(info.renderer.quirks == std::vector<std::string>{"q"});
+  REQUIRE(info.renderer.settings.size() == 1);
+  CHECK_FALSE(rex::LoadGameManifest("[renderer.settings]\nnot_gpu = 1\n", info, &error));
+}

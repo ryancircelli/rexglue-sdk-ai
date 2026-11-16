@@ -17,7 +17,11 @@
 #include <utility>
 #include <vector>
 
+#include <rex/platform.h>
+
 namespace rex {
+
+class SettingsRegistry;
 
 /// Facts about the running title that SDK code needs without naming it.
 /// Defaults are the values the SDK used before titles registered themselves.
@@ -47,8 +51,8 @@ struct GameInfo {
   std::string shader_pack;
   /// Pipeline list read at start-up (beside the executable or in the bundle).
   std::string pipeline_list;
-  /// Settings whose compiled-in default the title replaces. Applied at
-  /// setup only when the user's config and environment left them alone.
+  /// Settings whose compiled-in default the title replaces, as title defaults: the
+  /// player's config, the environment and the command line still win.
   std::vector<std::pair<std::string, std::string>> default_cvars;
   RendererProfile renderer;
   /// First guest port the title's system link uses; the online relay carries
@@ -56,11 +60,9 @@ struct GameInfo {
   uint16_t first_link_port = 1000;
 };
 
-/// The process-wide title facts, set by RegisterGame() before setup.
-inline GameInfo& Game() {
-  static GameInfo info;
-  return info;
-}
+/// The process-wide title facts, set by RegisterGame() before setup. One instance for the
+/// process, owned by rexapp.
+REX_APP_API GameInfo& Game();
 
 /// Reads a title manifest (TOML) into `info`. Keys:
 ///   [game] name, title_ids = ["415608C3"], executable, data_root,
@@ -68,14 +70,28 @@ inline GameInfo& Game() {
 ///   [defaults] cvar = value  (strings, booleans or numbers)
 /// Keys a manifest leaves out keep their current value. Returns false and
 /// fills `error` on a syntax error or a key of the wrong type.
-bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* error = nullptr);
+REX_APP_API bool LoadGameManifest(std::string_view toml_text, GameInfo& info,
+                                  std::string* error = nullptr);
 
-/// Applies `info.default_cvars` to settings still at their compiled-in
-/// default. Returns the number applied.
-int ApplyGameDefaults(const GameInfo& info);
+/// Manifest [defaults] key to setting name, for keys older than the setting's current name
+/// (offline_user_count is local_profile_count).
+REX_APP_API std::string_view CanonicalDefaultName(std::string_view key);
 
-// Makes the renderer profile's quirks and settings the defaults of the backend cvars,
-// including those of a GPU plugin loaded later. Returns false when a value does not parse.
-bool ApplyRendererProfile(const RendererProfile& profile);
+/// Applies `info.default_cvars` as title defaults (SettingLayer::kTitle): the player's config
+/// file, the environment and the command line still win. Old flat names resolve through the
+/// settings aliases. A key naming no setting yet is kept for a setting registered later (a GPU
+/// plugin's) and not counted. Returns the number of keys that named a known setting.
+REX_APP_API int ApplyGameDefaults(const GameInfo& info, SettingsRegistry& settings);
+REX_APP_API int ApplyGameDefaults(const GameInfo& info);
+
+/// The [defaults] keys that still name no setting once every module registered its own.
+REX_APP_API std::vector<std::string> UnknownGameDefaults(const GameInfo& info,
+                                                         SettingsRegistry& settings);
+
+/// Makes the renderer profile's quirks (metal_title_quirks) and settings title defaults of the
+/// backend settings, including those of a GPU plugin registered later. Returns false when a value
+/// does not parse.
+REX_APP_API bool ApplyRendererProfile(const RendererProfile& profile, SettingsRegistry& settings);
+REX_APP_API bool ApplyRendererProfile(const RendererProfile& profile);
 
 }  // namespace rex

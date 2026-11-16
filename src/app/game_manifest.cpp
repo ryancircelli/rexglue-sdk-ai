@@ -6,8 +6,9 @@
  *              See LICENSE file in the project root for full license text.
  */
 
-#include <rex/cvar.h>
 #include <rex/game_info.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 
 #include <charconv>
 #include <limits>
@@ -32,10 +33,20 @@ bool ReadString(const toml::table& table, const char* key, std::string& out, std
   return Fail(error, std::string("game.") + key + " must be a string");
 }
 
+// Whether `name` is a setting or the old name of one.
+bool IsKnownSetting(SettingsRegistry& settings, std::string_view name) {
+  return settings.IsAlias(name) || static_cast<bool>(settings.Find(name));
+}
+
 }  // namespace
 
-// A TOML scalar as cvar text.
-bool ScalarText(const toml::node& node, std::string& out) {
+GameInfo& Game() {
+  static GameInfo info;
+  return info;
+}
+
+// A TOML scalar as setting text.
+static bool ScalarText(const toml::node& node, std::string& out) {
   if (const auto* s = node.as_string()) {
     out = s->get();
   } else if (const auto* b = node.as_boolean()) {
@@ -51,8 +62,9 @@ bool ScalarText(const toml::node& node, std::string& out) {
 }
 
 // Settings a renderer profile may name: the GPU backends' own.
-bool IsRendererSetting(std::string_view name) {
-  for (std::string_view prefix : {"metal_", "vulkan_", "d3d12_", "gpu_", "draw_resolution_scale_"}) {
+static bool IsRendererSetting(std::string_view name) {
+  for (std::string_view prefix :
+       {"metal_", "vulkan_", "d3d12_", "gpu_", "draw_resolution_scale_", "gpu.", "xenos."}) {
     if (name.starts_with(prefix)) return true;
   }
   return name == "half_pixel_offset" || name == "anisotropic_override";
@@ -150,29 +162,53 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
   return true;
 }
 
-int ApplyGameDefaults(const GameInfo& info) {
+std::string_view CanonicalDefaultName(std::string_view key) {
+  if (key == "offline_user_count") return "local_profile_count";
+  return key;
+}
+
+int ApplyGameDefaults(const GameInfo& info, SettingsRegistry& settings) {
   int applied = 0;
-  for (const auto& [name, value] : info.default_cvars) {
-    if (cvar::GetFlagSource(name) == cvar::Source::kDefault && cvar::SetFlagByName(name, value)) {
+  for (const auto& [key, value] : info.default_cvars) {
+    const std::string_view name = CanonicalDefaultName(key);
+    const bool known = IsKnownSetting(settings, name);
+    // A setting registered later (a GPU plugin's) takes the waiting value when it registers.
+    if (settings.SetText(SettingLayer::kTitle, name, value) && known) {
       ++applied;
     }
   }
   return applied;
 }
 
-bool ApplyRendererProfile(const RendererProfile& profile) {
+int ApplyGameDefaults(const GameInfo& info) {
+  return ApplyGameDefaults(info, REX_SETTINGS());
+}
+
+std::vector<std::string> UnknownGameDefaults(const GameInfo& info, SettingsRegistry& settings) {
+  std::vector<std::string> unknown;
+  for (const auto& [key, value] : info.default_cvars) {
+    if (!IsKnownSetting(settings, CanonicalDefaultName(key))) unknown.push_back(key);
+  }
+  return unknown;
+}
+
+bool ApplyRendererProfile(const RendererProfile& profile, SettingsRegistry& settings) {
   bool ok = true;
   if (!profile.quirks.empty()) {
     std::string quirks;
     for (const auto& quirk : profile.quirks) {
       quirks += (quirks.empty() ? "" : ",") + quirk;
     }
-    ok = cvar::SetDefaultValue("metal_title_quirks", quirks) && ok;
+    ok = static_cast<bool>(settings.SetText(SettingLayer::kTitle, "metal_title_quirks", quirks)) && ok;
   }
   for (const auto& [name, value] : profile.settings) {
-    ok = cvar::SetDefaultValue(name, value) && ok;
+    ok = static_cast<bool>(settings.SetText(SettingLayer::kTitle, name, value)) && ok;
   }
   return ok;
+}
+
+bool ApplyRendererProfile(const RendererProfile& profile) {
+  return ApplyRendererProfile(profile, REX_SETTINGS());
 }
 
 }  // namespace rex

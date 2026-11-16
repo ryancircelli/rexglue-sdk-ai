@@ -27,3 +27,10 @@ target_link_libraries(rex-sample-title-main PRIVATE rexapp)
 set_target_properties(
   rex-sample-title-main PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexkernel>
 )
+
+add_executable(rex-sample-game WIN32 game_app.cpp)
+rexglue_link_host_allocator(rex-sample-game)
+target_link_libraries(rex-sample-game PRIVATE rexapp)
+set_target_properties(
+  rex-sample-game PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexkernel>
+)

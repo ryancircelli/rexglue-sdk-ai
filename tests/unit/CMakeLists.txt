@@ -121,6 +121,7 @@ add_executable(
   filesystem/rename_test.cpp
   filesystem/wildcard_test.cpp
   app/app_test.cpp
+  app/game_defaults_test.cpp
   base/fat_timestamp_test.cpp
   base/storage_file_test.cpp
   base/host_paths_test.cpp
