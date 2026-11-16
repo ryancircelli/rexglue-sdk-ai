@@ -443,10 +443,13 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
 }
 
 std::filesystem::path ContentManager::ResolveGameUserContentPath() {
-  auto title_id = std::format("{:08X}", this->GetTitleID());
-  auto user_name = rex::string::to_path(user_profile_.GetName());
+  return ResolveGameUserContentPath(user_profile_.GetName());
+}
 
-  return root_path_ / title_id / kGameUserContentDirName / user_name;
+std::filesystem::path ContentManager::ResolveGameUserContentPath(std::string_view user_name) {
+  auto title_id = std::format("{:08X}", this->GetTitleID());
+
+  return root_path_ / title_id / kGameUserContentDirName / rex::string::to_path(user_name);
 }
 
 std::unique_ptr<ContentPackage> ContentManager::DetachPackage(const std::string_view root_name) {

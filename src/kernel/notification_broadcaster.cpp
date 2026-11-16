@@ -9,7 +9,8 @@
 
 namespace rex::kernel {
 
-NotificationBroadcaster::NotificationBroadcaster(ObjectTable& table) : table_(table) {}
+NotificationBroadcaster::NotificationBroadcaster(ObjectTable& table, u32 signed_in_user_mask)
+    : table_(table), signed_in_user_mask_(signed_in_user_mask) {}
 
 Result<X_HANDLE> NotificationBroadcaster::AddNotifyListener(u64 mask, u32 max_version) {
   ObjectBlock block = table_.AllocateObjectBlock(
@@ -34,8 +35,8 @@ void NotificationBroadcaster::RegisterNotifyListener(u32 address, NotifyListener
     has_notified_startup_ = true;
     listener.Enqueue(0x00000009, 1);
     listener.Enqueue(0x00000009, 0);
-    listener.Enqueue(0x0000000A, 1);
-    listener.Enqueue(0x0000000A, 1);
+    listener.Enqueue(0x0000000A, signed_in_user_mask_);
+    listener.Enqueue(0x0000000A, signed_in_user_mask_);
     listener.Enqueue(0x00000012, 0);
     listener.Enqueue(0x00000012, 0);
     listener.Enqueue(0x00000013, 0);

@@ -36,6 +36,10 @@ struct XAMSettings {
   Setting<u32>* license_mask = nullptr; /**< Content license mask. */
   /** Local profiles get the multiplayer and communications privileges. */
   Setting<bool>* grant_local_privileges = nullptr;
+  /** Local profiles signed in at boot, 1 to 4. */
+  Setting<u32>* local_profile_count = nullptr;
+  /** Gamertags of local profiles 2 to 4. */
+  Setting<std::string>* local_profile_names[3] = {};
 };
 
 /** Returns the settings the XAM exports read. */

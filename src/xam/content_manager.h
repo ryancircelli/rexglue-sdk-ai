@@ -109,6 +109,7 @@ class ContentManager final : public rex::xam::IContentManager {
       std::string_view file_name, u64 xuid, u32 title_id,
       rex::kernel::XContentType content_type) const override;
   std::filesystem::path ResolveGameUserContentPath() override;
+  std::filesystem::path ResolveGameUserContentPath(std::string_view user_name) override;
   bool IsContentOpen(const kernel::XCONTENT_AGGREGATE_DATA& data) const override;
   void CloseOpenedFilesFromContent(std::string_view root_name) override;
   [[nodiscard]] Result<PackageInfo> InspectPackage(

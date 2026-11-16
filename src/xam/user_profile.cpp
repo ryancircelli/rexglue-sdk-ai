@@ -21,10 +21,26 @@
 
 namespace rex::xam {
 
-UserProfile::UserProfile() {
+UserProfile::UserProfile() : UserProfile(0, "User", true) {}
+
+std::string UserProfile::SanitizeName(std::string_view name) {
+  std::string sanitized;
+  for (char c : name) {
+    if (sanitized.size() == 15) {
+      break;
+    }
+    if (c >= 0x20 && c <= 0x7E) {
+      sanitized.push_back(c);
+    }
+  }
+  return sanitized;
+}
+
+UserProfile::UserProfile(u32 user_index, std::string_view name, bool signed_in)
+    : user_index_(user_index), signed_in_(signed_in) {
   // A title rejects any XUID with bits 54 or 55 set (mask 0x00C0000000000000).
-  xuid_ = 0xB13EBABEBABEBABE;
-  name_ = "User";
+  xuid_ = 0xB13EBABEBABEBABE + user_index;
+  name_ = SanitizeName(name);
 
   // XPROFILE_GAMER_YAXIS_INVERSION
   AddSetting(std::make_unique<Int32Setting>(0x10040002, 0));
@@ -124,7 +140,7 @@ UserProfile::Setting* UserProfile::GetSetting(u32 setting_id) {
 
 void UserProfile::LoadSetting(UserProfile::Setting* setting) {
   if (setting->IsTitleSpecific()) {
-    auto content_dir = content_->ResolveGameUserContentPath();
+    auto content_dir = content_->ResolveGameUserContentPath(name_);
     auto setting_id = std::format("{:08X}", setting->setting_id);
     auto file_path = content_dir / setting_id;
     if (auto serialized_data = rex::platform::ReadHostFile(file_path)) {
@@ -141,7 +157,7 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
 void UserProfile::SaveSetting(UserProfile::Setting* setting) {
   if (setting->IsTitleSpecific()) {
     auto serialized_setting = setting->Serialize();
-    auto content_dir = content_->ResolveGameUserContentPath();
+    auto content_dir = content_->ResolveGameUserContentPath(name_);
     std::filesystem::create_directories(content_dir);
     auto setting_id = std::format("{:08X}", setting->setting_id);
     auto file_path = content_dir / setting_id;

@@ -54,11 +54,10 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, MappedU64 xuid_ptr) {
   u32 result = kernel::X_E_NO_SUCH_USER;
   u64 xuid = 0;
   if (user_index < 4) {
-    if (user_index == 0) {
-      auto& user_profile = CurrentXAM().GetUserProfile();
-      auto type = user_profile.GetType() & type_mask;
+    if (auto* user_profile = CurrentXAM().SignedInProfile(user_index)) {
+      auto type = user_profile->GetType() & type_mask;
       if (type & (1 | 2 | 4)) {
-        xuid = user_profile.GetXUID();
+        xuid = user_profile->GetXUID();
         result = kernel::X_E_SUCCESS;
       }
     }
@@ -71,11 +70,8 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, MappedU64 xuid_ptr) {
 
 u32 XamUserGetSigninState_entry(u32 user_index) {
   u32 signin_state = 0;
-  if (user_index < 4) {
-    if (user_index == 0) {
-      auto& user_profile = CurrentXAM().GetUserProfile();
-      signin_state = user_profile.GetSigninState();
-    }
+  if (auto* user_profile = CurrentXAM().GetUserProfile(user_index)) {
+    signin_state = user_profile->GetSigninState();
   }
   return signin_state;
 }
@@ -97,14 +93,14 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, [[maybe_unused]] u32 flags,
   }
 
   std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
-  if (user_index) {
+  auto* user_profile = CurrentXAM().SignedInProfile(user_index);
+  if (!user_profile) {
     return static_cast<i32>(kernel::X_E_NO_SUCH_USER);
   }
 
-  auto& user_profile = CurrentXAM().GetUserProfile();
-  info->xuid = user_profile.GetXUID();
-  info->signin_state = user_profile.GetSigninState();
-  rex::string::CopyTruncating(info->name, user_profile.GetName(), rex::CountOf(info->name));
+  info->xuid = user_profile->GetXUID();
+  info->signin_state = user_profile->GetSigninState();
+  rex::string::CopyTruncating(info->name, user_profile->GetName(), rex::CountOf(info->name));
   return kernel::X_E_SUCCESS;
 }
 
@@ -113,12 +109,12 @@ u32 XamUserGetName_entry(u32 user_index, MappedString buffer, u32 buffer_len) {
     return kernel::X_E_INVALIDARG;
   }
 
-  if (user_index) {
+  auto* user_profile = CurrentXAM().SignedInProfile(user_index);
+  if (!user_profile) {
     return kernel::X_E_NO_SUCH_USER;
   }
 
-  auto& user_profile = CurrentXAM().GetUserProfile();
-  const auto& user_name = user_profile.GetName();
+  const auto& user_name = user_profile->GetName();
   rex::string::CopyTruncating(buffer, user_name, std::min(buffer_len, static_cast<u32>(16)));
   return kernel::X_E_SUCCESS;
 }
@@ -128,7 +124,8 @@ u32 XamUserGetGamerTag_entry(u32 user_index, MappedWString buffer, u32 buffer_le
     return kernel::X_E_INVALIDARG;
   }
 
-  if (user_index) {
+  auto* user_profile = CurrentXAM().SignedInProfile(user_index);
+  if (!user_profile) {
     return kernel::X_E_NO_SUCH_USER;
   }
 
@@ -136,8 +133,7 @@ u32 XamUserGetGamerTag_entry(u32 user_index, MappedWString buffer, u32 buffer_le
     return kernel::X_E_INVALIDARG;
   }
 
-  auto& user_profile = CurrentXAM().GetUserProfile();
-  auto user_name = rex::string::ToUTF16(user_profile.GetName());
+  auto user_name = rex::string::ToUTF16(user_profile->GetName());
   rex::string::CopyAndSwapTruncating(buffer, user_name, std::min(buffer_len, static_cast<u32>(16)));
   return kernel::X_E_SUCCESS;
 }
@@ -517,7 +513,7 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, [[maybe_unused]] u32 unk1,
 
 u32 XamShowSigninUI_entry([[maybe_unused]] u32 unk, [[maybe_unused]] u32 unk_mask) {
   // XN_SYS_SIGNINCHANGED
-  CurrentTitle().notifier.BroadcastNotification(0x0000000A, 1);
+  CurrentTitle().notifier.BroadcastNotification(0x0000000A, CurrentXAM().GetSignedInUserMask());
   // XN_SYS_UI with the UI off.
   CurrentTitle().notifier.BroadcastNotification(0x00000009, 0);
   return kernel::X_ERROR_SUCCESS;

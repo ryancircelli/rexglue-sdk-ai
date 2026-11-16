@@ -21,7 +21,12 @@ namespace rex::kernel {
 
 class NotificationBroadcaster final : public INotificationBroadcaster {
  public:
-  explicit NotificationBroadcaster(ObjectTable& table);
+  /**
+   * @param table The object table holding the listeners.
+   * @param signed_in_user_mask A bit per controller slot signed in at boot, carried by the startup
+   *   sign-in change notifications.
+   */
+  explicit NotificationBroadcaster(ObjectTable& table, u32 signed_in_user_mask = 1);
 
   [[nodiscard]] Result<X_HANDLE> AddNotifyListener(u64 mask, u32 max_version) override;
   void BroadcastNotification(XNotificationID id, u32 data) override;
@@ -40,6 +45,7 @@ class NotificationBroadcaster final : public INotificationBroadcaster {
    */
   std::vector<u32> listeners_;
   bool has_notified_startup_ = false;
+  u32 signed_in_user_mask_ = 1;
 };
 
 }  // namespace rex::kernel

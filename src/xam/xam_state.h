@@ -79,7 +79,22 @@ class XAMState : public rex::NonCopyable {
 
   AchievementManager& GetAchievementManager() { return *achievement_manager_; }
 
-  rex::xam::UserProfile& GetUserProfile() { return *user_profile_; }
+  /** Returns the profile in controller slot 0, which is always signed in. */
+  rex::xam::UserProfile& GetUserProfile() { return *user_profiles_[0]; }
+
+  /** Returns the local profile in a controller slot, null when the slot is out of range. */
+  rex::xam::UserProfile* GetUserProfile(u32 user_index) {
+    return user_index < user_profiles_.size() ? user_profiles_[user_index].get() : nullptr;
+  }
+
+  /** Returns the local profile in a controller slot when it is signed in, else null. */
+  rex::xam::UserProfile* SignedInProfile(u32 user_index) {
+    auto* profile = GetUserProfile(user_index);
+    return profile && profile->GetSigninState() ? profile : nullptr;
+  }
+
+  /** Returns a bit per controller slot whose profile is signed in. */
+  u32 GetSignedInUserMask() const;
 
   rex::xam::AppManager& GetAppManager() { return *app_manager_; }
 
@@ -160,7 +175,7 @@ class XAMState : public rex::NonCopyable {
  private:
   XAMTitle title_;
   std::unique_ptr<rex::xam::AppManager> app_manager_;
-  std::unique_ptr<rex::xam::UserProfile> user_profile_;
+  std::array<std::unique_ptr<rex::xam::UserProfile>, 4> user_profiles_;
   std::unique_ptr<ContentManager> content_manager_;
   std::unique_ptr<AchievementManager> achievement_manager_;
   std::mutex heap_mutex_;

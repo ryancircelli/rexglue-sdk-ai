@@ -1,6 +1,8 @@
 #include "xam/xam_state.h"
 
+#include <algorithm>
 #include <atomic>
+#include <format>
 
 #include <rex/assert.h>
 #include <rex/module.h>
@@ -9,6 +11,7 @@
 #include <rex/kernel/object/notification_broadcaster.h>
 
 #include "xam/app/xam_apps.h"
+#include "xam/xam_module.h"
 
 namespace rex::xam {
 
@@ -51,10 +54,26 @@ XAMTitle::XAMTitle(const XAMKernelInterfaces& title)
 
 XAMState::XAMState(const XAMKernelInterfaces& title) : title_(title) {
   app_manager_ = std::make_unique<rex::xam::AppManager>();
-  user_profile_ = std::make_unique<rex::xam::UserProfile>();
-  content_manager_ = std::make_unique<ContentManager>(title_, *user_profile_);
-  user_profile_->SetContentManager(*content_manager_,
-                                   [this] { return content_manager_->GetTitleID(); });
+  const auto& settings = GetXAMSettings();
+  const u32 signed_in_count =
+      settings.local_profile_count ? std::clamp<u32>(settings.local_profile_count->Get(), 1, 4) : 1;
+  for (u32 i = 0; i < user_profiles_.size(); ++i) {
+    std::string name = "User";
+    if (i > 0) {
+      auto* name_setting = settings.local_profile_names[i - 1];
+      name = rex::xam::UserProfile::SanitizeName(
+          name_setting ? name_setting->Get() : std::format("Player {}", i + 1));
+      if (name.empty()) {
+        name = std::format("Player {}", i + 1);
+      }
+    }
+    user_profiles_[i] = std::make_unique<rex::xam::UserProfile>(i, name, i < signed_in_count);
+  }
+  content_manager_ = std::make_unique<ContentManager>(title_, *user_profiles_[0]);
+  for (auto& profile : user_profiles_) {
+    profile->SetContentManager(*content_manager_,
+                               [this] { return content_manager_->GetTitleID(); });
+  }
   achievement_manager_ = std::make_unique<AchievementManager>();
   app_manager_->RegisterApp(std::make_unique<apps::XMPApp>(title_));
   app_manager_->RegisterApp(std::make_unique<apps::XGIApp>(title_, *achievement_manager_));
@@ -71,6 +90,16 @@ XAMState::~XAMState() {
     title_.heap.SystemHeapFree(block.first);
   }
   heap_blocks_.clear();
+}
+
+u32 XAMState::GetSignedInUserMask() const {
+  u32 mask = 0;
+  for (u32 i = 0; i < user_profiles_.size(); ++i) {
+    if (user_profiles_[i]->GetSigninState()) {
+      mask |= 1u << i;
+    }
+  }
+  return mask;
 }
 
 u32 XAMState::GetTitleID() const {

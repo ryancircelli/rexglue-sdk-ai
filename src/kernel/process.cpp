@@ -59,7 +59,9 @@ Result<void> kernel::TitleState::CreateSubsystems() {
   CreateWorkspace(WorkspaceHeap::ResolveSize(0));
   thread_registry_ = std::make_unique<kernel::ThreadRegistry>(owner_, *object_table_);
   module_registry_ = std::make_unique<kernel::ModuleRegistry>(owner_, *object_table_);
-  notifier_ = std::make_unique<kernel::NotificationBroadcaster>(*object_table_);
+  const u32 local_profiles = std::clamp<u32>(GetKernelSettings().local_profile_count.Get(), 1, 4);
+  notifier_ = std::make_unique<kernel::NotificationBroadcaster>(*object_table_,
+                                                                (1u << local_profiles) - 1);
   dispatcher_ = std::make_unique<kernel::Dispatcher>(owner_);
   BeginServing();
   REX_TRY_VOID(CreateXAM());

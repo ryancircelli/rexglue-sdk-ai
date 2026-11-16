@@ -29,6 +29,14 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
   REX_SETTING(bool, xam_grant_local_privileges, true,
               "Grant local profiles the multiplayer and communications privileges (false denies "
               "all)");
+  REX_SETTING(u32, local_profile_count, 1, "Local profiles signed in at boot (1 to 4)", Range{1, 4},
+              kUntilLaunch);
+  REX_SETTING(std::string, local_profile_2_name, "Player 2", "Gamertag of local profile 2",
+              kUntilLaunch);
+  REX_SETTING(std::string, local_profile_3_name, "Player 3", "Gamertag of local profile 3",
+              kUntilLaunch);
+  REX_SETTING(std::string, local_profile_4_name, "Player 4", "Gamertag of local profile 4",
+              kUntilLaunch);
 
   KernelSettings();
 };

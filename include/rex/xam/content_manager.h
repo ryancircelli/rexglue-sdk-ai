@@ -155,6 +155,10 @@ class IContentManager : public NonCopyable {
   /** Returns the folder of the running title's user content for the signed in profile. */
   [[nodiscard]] virtual std::filesystem::path ResolveGameUserContentPath() = 0;
 
+  /** Returns the folder of the running title's user content for the named local profile. */
+  [[nodiscard]] virtual std::filesystem::path ResolveGameUserContentPath(
+      std::string_view user_name) = 0;
+
   [[nodiscard]] virtual bool IsContentOpen(const kernel::XCONTENT_AGGREGATE_DATA& data) const = 0;
 
   /**

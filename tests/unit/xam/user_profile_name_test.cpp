@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: 0BSD
+// Gamertags of the local offline profiles: printable ASCII, at most 15 characters.
+#include "rex_test.h"
+
+#include <rex/kernel/types/status.h>
+#include <rex/xam/user_profile.h>
+
+#include "kernel/kernel_fixture.h"
+#include "xam/xam_state.h"
+
+using rex::test::Caller;
+using rex::test::KernelFixture;
+using rex::xam::UserProfile;
+
+REX_TEST_CASE("Short printable names are kept", "[xam][user_profile]") {
+  CHECK(UserProfile::SanitizeName("Player 3") == "Player 3");
+}
+
+REX_TEST_CASE("Names are truncated to 15 characters", "[xam][user_profile]") {
+  CHECK(UserProfile::SanitizeName("ABCDEFGHIJKLMNOPQRST") == "ABCDEFGHIJKLMNO");
+}
+
+REX_TEST_CASE("Non-printable characters are dropped", "[xam][user_profile]") {
+  CHECK(UserProfile::SanitizeName("Bob\t\x01\n") == "Bob");
+  CHECK(UserProfile::SanitizeName("Zo\xC3\xAB") == "Zo");
+}
+
+REX_TEST_CASE("Each local profile has its own stable XUID and sign-in state",
+              "[xam][user_profile]") {
+  UserProfile first(0, "User", true);
+  UserProfile second(1, "Player 2", false);
+  CHECK(first.GetXUID() == 0xB13EBABEBABEBABEull);
+  CHECK(second.GetXUID() == 0xB13EBABEBABEBABFull);
+  CHECK(first.GetSigninState() == 1);
+  CHECK(second.GetSigninState() == 0);
+  CHECK(second.GetName() == "Player 2");
+  CHECK(second.GetUserIndex() == 1);
+}
+
+REX_TEST_CASE("By default only player 1 is signed in and the others answer no user",
+              "[xam][user_profile]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto& xam = rex::xam::CurrentXAM();
+    CHECK(xam.GetSignedInUserMask() == 1);
+    REQUIRE(xam.GetUserProfile(1) != nullptr);
+    CHECK(xam.GetUserProfile(1)->GetName() == "Player 2");
+    CHECK(xam.GetUserProfile(4) == nullptr);
+    CHECK(c.XAM("XamUserGetSigninState", {0}) == 1);
+    CHECK(c.XAM("XamUserGetSigninState", {1}) == 0);
+    const u32 xuid = c.Alloc(8);
+    CHECK(c.XAM("XamUserGetXUID", {1, 1, xuid}) == rex::kernel::X_E_NO_SUCH_USER);
+    CHECK(c.XAM("XamUserGetXUID", {0, 1, xuid}) == rex::kernel::X_E_SUCCESS);
+  });
+}

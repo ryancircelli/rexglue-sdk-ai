@@ -92,6 +92,19 @@ Result<void> XAMModule::Init() {
     return Err(grant_local_privileges.error());
   }
   found.grant_local_privileges = *grant_local_privileges;
+  auto local_profile_count = FindSetting<u32>(*settings_, "kernel.local_profile_count");
+  if (!local_profile_count) {
+    return Err(local_profile_count.error());
+  }
+  found.local_profile_count = *local_profile_count;
+  for (u32 i = 0; i < 3; ++i) {
+    auto name = FindSetting<std::string>(*settings_,
+                                         std::format("kernel.local_profile_{}_name", i + 2));
+    if (!name) {
+      return Err(name.error());
+    }
+    found.local_profile_names[i] = *name;
+  }
   g_settings = found;
   return {};
 }

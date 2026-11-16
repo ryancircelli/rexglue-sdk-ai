@@ -250,6 +250,21 @@ class UserProfile {
   REX_XAM_API UserProfile();
 
   /**
+   * Makes the local profile in one controller slot. Profile N has the XUID of profile 0 plus N.
+   *
+   * @param user_index The controller slot, 0 to 3.
+   * @param name The gamertag, sanitized with SanitizeName.
+   * @param signed_in Whether the profile is signed in.
+   */
+  REX_XAM_API UserProfile(u32 user_index, std::string_view name, bool signed_in);
+
+  /**
+   * Returns a name a title accepts as a gamertag: at most 15 characters, printable ASCII only.
+   * Other characters are dropped.
+   */
+  REX_XAM_API static std::string SanitizeName(std::string_view name);
+
+  /**
    * Sets the content manager that locates the title specific settings.
    *
    * @param content The content manager, which outlives the profile.
@@ -264,10 +279,13 @@ class UserProfile {
 
   std::string GetName() const { return name_; }
 
+  /** Returns the controller slot of the profile, 0 to 3. */
+  u32 GetUserIndex() const { return user_index_; }
+
   /**
-   * @return Always 1.
+   * @return 1 when the profile is signed in locally, 0 when it is not.
    */
-  u32 GetSigninState() const { return 1; }
+  u32 GetSigninState() const { return signed_in_ ? 1 : 0; }
 
   /**
    * Returns the profile type bits that the XUID query matches against its type mask. It is always
@@ -291,6 +309,8 @@ class UserProfile {
  private:
   u64 xuid_;
   std::string name_;
+  u32 user_index_ = 0;
+  bool signed_in_ = true;
   std::vector<std::unique_ptr<Setting>> setting_list_;
   std::unordered_map<u32, Setting*> settings_;
   IContentManager* content_ = nullptr;
