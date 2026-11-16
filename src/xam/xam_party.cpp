@@ -20,8 +20,11 @@
 namespace rex {
 namespace xam {
 
-u32 XamPartyGetUserList_entry([[maybe_unused]] u32 player_count,
-                              [[maybe_unused]] MappedU32 party_list) {
+u32 XamPartyGetUserList_entry([[maybe_unused]] u32 player_count, MappedU32 party_list) {
+  // Some titles read the count without checking the result, so report an empty party.
+  if (party_list) {
+    *party_list = 0;
+  }
   // 0x807D0003 makes the title skip loading party data.
   return 0x807D0003;
 }
