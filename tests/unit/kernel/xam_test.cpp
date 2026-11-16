@@ -362,3 +362,48 @@ REX_TEST_CASE("VdQueryVideoMode returns the runtime video mode", "[kernel][video
     CHECK(static_cast<rex::u32>(mode.is_interlaced) == 0);
   });
 }
+
+REX_TEST_CASE("XAM: local profiles get the local play privileges only", "[kernel][xam]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 out = c.Alloc(4);
+    REQUIRE(c.XAM("XamUserCheckPrivilege", {0, 254, out}) == 0);
+    CHECK(c.Load32(out) == 1);
+    REQUIRE(c.XAM("XamUserCheckPrivilege", {0, 252, out}) == 0);
+    CHECK(c.Load32(out) == 1);
+    REQUIRE(c.XAM("XamUserCheckPrivilege", {0, 251, out}) == 0);
+    CHECK(c.Load32(out) == 1);
+    REQUIRE(c.XAM("XamUserCheckPrivilege", {0, 255, out}) == 0);
+    CHECK(c.Load32(out) == 0);
+  });
+}
+
+REX_TEST_CASE("XAM: the membership tier is never an error code", "[kernel][xam]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.XAM("XamUserGetMembershipTier", {0}) == 6);
+    CHECK(c.XAM("XamUserGetMembershipTier", {3}) == 0);
+    CHECK(c.XAM("XamUserGetMembershipTier", {7}) == 0);
+  });
+}
+
+REX_TEST_CASE("XAM: XUID lookups, age group and guest state answer for the local profile",
+              "[kernel][xam]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u64 own = rex::xam::CurrentXAM().GetUserProfile().GetXUID();
+    const u32 index = c.Alloc(4);
+    c.Store32(index, 0xFFFFFFFF);
+    CHECK(c.XAM("XamUserGetIndexFromXUID", {own, 0, index}) == 0);
+    CHECK(c.Load32(index) == 0);
+    CHECK(c.XAM("XamUserGetIndexFromXUID", {own ^ 0xFF00, 0, index}) ==
+          rex::kernel::X_E_NO_SUCH_USER);
+    CHECK(c.XAM("XamUserGetMembershipTierFromXUID", {own}) == 6);
+    CHECK(c.XAM("XamUserGetOnlineCountryFromXUID", {own}) == 103);
+    CHECK(c.XAM("XamUserIsGuest", {0}) == 0);
+    const u32 age = c.Alloc(4);
+    CHECK(c.XAM("XamUserGetAgeGroup", {0, age, 0}) == 0);
+    CHECK(c.Load32(age) == 2);
+    CHECK(c.XAM("XamUserGetAgeGroup", {4, age, 0}) == rex::kernel::X_ERROR_INVALID_PARAMETER);
+  });
+}

@@ -87,6 +87,11 @@ Result<void> XAMModule::Init() {
     return Err(license_mask.error());
   }
   found.license_mask = *license_mask;
+  auto grant_local_privileges = FindSetting<bool>(*settings_, "kernel.xam_grant_local_privileges");
+  if (!grant_local_privileges) {
+    return Err(grant_local_privileges.error());
+  }
+  found.grant_local_privileges = *grant_local_privileges;
   g_settings = found;
   return {};
 }

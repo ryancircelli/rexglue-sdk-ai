@@ -26,6 +26,9 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
   REX_SETTING(u32, license_mask, 0, "Content license mask", kUntilLaunch);
   REX_SETTING(std::string, command_line, "", "Arguments the title sees after default.xex",
               kUntilLaunch);
+  REX_SETTING(bool, xam_grant_local_privileges, true,
+              "Grant local profiles the multiplayer and communications privileges (false denies "
+              "all)");
 
   KernelSettings();
 };

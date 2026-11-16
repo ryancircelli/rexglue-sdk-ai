@@ -11,6 +11,8 @@
 
 #include "xam/xam_state.h"
 #include <cstring>
+#include <mutex>
+#include <set>
 
 #include "xam/xam_ui.h"
 #include <rex/logging/log_category.h>
@@ -36,6 +38,7 @@
 #include "xam/stub_log.h"
 #include <rex/kernel/types/content.h>
 #include "xam/xam_bodies.h"
+#include "xam/xam_module.h"
 
 namespace rex {
 namespace xam {
@@ -281,6 +284,9 @@ u32 XamUserWriteProfileSettings_entry([[maybe_unused]] u32 title_id, u32 user_in
 
   auto& user_profile = CurrentXAM().GetUserProfile();
 
+  REXXAM_INFO("XamUserWriteProfileSettings: user {} ({}), {} setting(s), first {:08X}", user_index,
+              user_profile.GetName(), setting_count, static_cast<u32>(settings[0].setting_id));
+
   for (u32 n = 0; n < setting_count; ++n) {
     const rex::xam::X_USER_PROFILE_SETTING& setting = settings[n];
 
@@ -326,7 +332,7 @@ u32 XamUserWriteProfileSettings_entry([[maybe_unused]] u32 title_id, u32 user_in
   return kernel::X_ERROR_SUCCESS;
 }
 
-u32 XamUserCheckPrivilege_entry(u32 user_index, [[maybe_unused]] u32 mask, MappedU32 out_value) {
+u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, MappedU32 out_value) {
   // 0xFF is XUSER_INDEX_ANY.
   if (user_index != 0xFF) {
     if (user_index >= 4) {
@@ -338,7 +344,24 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, [[maybe_unused]] u32 mask, Mappe
     }
   }
 
-  *out_value = 0;
+  // Offline profiles have no Live account, so Live-only privileges stay denied.
+  // The ones local and split screen play need are granted to every local
+  // profile (Black Ops II asks for 254 when a controller joins the lobby).
+  const auto* grant_setting = GetXAMSettings().grant_local_privileges;
+  const bool granted = (!grant_setting || grant_setting->Get()) &&
+                       (mask == 254 /* XPRIVILEGE_MULTIPLAYER_SESSIONS */ ||
+                        mask == 252 /* XPRIVILEGE_COMMUNICATIONS */ ||
+                        mask == 251 /* XPRIVILEGE_COMMUNICATIONS_FRIENDS_ONLY */);
+  {
+    static std::mutex logged_mutex;
+    static std::set<u32> logged;
+    std::lock_guard lock(logged_mutex);
+    if (logged.insert((user_index << 8) | (mask & 0xFF)).second) {
+      REXXAM_INFO("XamUserCheckPrivilege: user {} privilege {} -> {}", user_index, mask,
+                  granted ? "granted" : "denied");
+    }
+  }
+  *out_value = granted ? 1 : 0;
   return kernel::X_ERROR_SUCCESS;
 }
 
@@ -381,13 +404,74 @@ u32 XamUserIsOnlineEnabled_entry([[maybe_unused]] u32 user_index) {
 }
 
 u32 XamUserGetMembershipTier_entry(u32 user_index) {
+  // The return value is the tier itself, never an error code: an error here
+  // reads as a tier of 0x525 to the game. Profiles 2 to 4 are offline-only,
+  // so they report no tier.
+  if (user_index != 0) {
+    return 0 /* none */;
+  }
+  return 6 /* 6 appears to be Gold */;
+}
+
+// Local profile index for an offline XUID (the only kind this SDK hands out).
+static bool FindUserIndexForXuid(u64 xuid, u32* index_out) {
+  if (!xuid) {
+    return false;
+  }
+  if (CurrentXAM().GetUserProfile().GetXUID() == xuid) {
+    *index_out = 0;
+    return true;
+  }
+  return false;
+}
+
+u32 XamUserGetIndexFromXUID_entry(u64 xuid, [[maybe_unused]] u32 flags, MappedU32 index_ptr) {
+  if (!index_ptr) {
+    return kernel::X_E_INVALIDARG;
+  }
+  u32 index = 0;
+  if (!FindUserIndexForXuid(xuid, &index)) {
+    return kernel::X_E_NO_SUCH_USER;
+  }
+  *index_ptr = index;
+  return kernel::X_E_SUCCESS;
+}
+
+u32 XamUserGetMembershipTierFromXUID_entry(u64 xuid) {
+  u32 index = 0;
+  if (!FindUserIndexForXuid(xuid, &index)) {
+    return 0;
+  }
+  return XamUserGetMembershipTier_entry(index);
+}
+
+u32 XamUserGetOnlineCountryFromXUID_entry([[maybe_unused]] u64 xuid) {
+  // 103 = United States (XONLINE_COUNTRY_UNITED_STATES), the console default.
+  return 103;
+}
+
+u32 XamUserIsGuest_entry([[maybe_unused]] u32 user_index) {
+  // Every local profile here is a full offline profile, never a guest.
+  return 0;
+}
+
+// Black Ops II (sub_825DB540) treats any result other than 0 or ERROR_IO_PENDING
+// as failure. The old stub left r3 untouched, so it "returned" the user index:
+// success for player 1 by accident, failure for players 2 to 4.
+u32 XamUserGetAgeGroup_entry(u32 user_index, MappedU32 age_group_ptr, u32 overlapped_ptr) {
+  kernel::X_RESULT result = kernel::X_ERROR_SUCCESS;
   if (user_index >= 4) {
-    return kernel::X_ERROR_INVALID_PARAMETER;
+    result = kernel::X_ERROR_INVALID_PARAMETER;
+  } else if (user_index != 0) {
+    result = kernel::X_ERROR_NO_SUCH_USER;
+  } else if (age_group_ptr) {
+    *age_group_ptr = 2 /* XUSER_AGE_GROUP_ADULT */;
   }
-  if (user_index) {
-    return kernel::X_ERROR_NO_SUCH_USER;
+  if (overlapped_ptr) {
+    CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr, {.result = result});
+    return kernel::X_ERROR_IO_PENDING;
   }
-  return 6;
+  return result;
 }
 
 u32 XamUserAreUsersFriends_entry(u32 user_index, [[maybe_unused]] u32 unk1,
@@ -799,6 +883,13 @@ REX_XAM_BODY(__imp__XamUserIsOnlineEnabled, rex::xam::XamUserIsOnlineEnabled_ent
 REX_XAM_BODY(__imp__XamUserGetMembershipTier, rex::xam::XamUserGetMembershipTier_entry)
 REX_XAM_BODY(__imp__XamUserAreUsersFriends, rex::xam::XamUserAreUsersFriends_entry)
 REX_XAM_BODY(__imp__XamShowSigninUI, rex::xam::XamShowSigninUI_entry)
+REX_XAM_BODY(__imp__XamUserGetIndexFromXUID, rex::xam::XamUserGetIndexFromXUID_entry)
+REX_XAM_BODY(__imp__XamUserGetMembershipTierFromXUID,
+             rex::xam::XamUserGetMembershipTierFromXUID_entry)
+REX_XAM_BODY(__imp__XamUserGetOnlineCountryFromXUID,
+             rex::xam::XamUserGetOnlineCountryFromXUID_entry)
+REX_XAM_BODY(__imp__XamUserIsGuest, rex::xam::XamUserIsGuest_entry)
+REX_XAM_BODY(__imp__XamUserGetAgeGroup, rex::xam::XamUserGetAgeGroup_entry)
 REX_XAM_BODY(__imp__XamUserCreateAchievementEnumerator,
              rex::xam::XamUserCreateAchievementEnumerator_entry)
 REX_XAM_BODY(__imp__XamUserCreateStatsEnumerator, rex::xam::XamUserCreateStatsEnumerator_entry)

@@ -34,6 +34,8 @@ struct XAMSettings {
   Setting<bool>* headless = nullptr;    /**< System dialogs answer at once without showing. */
   Setting<u32>* user_country = nullptr; /**< Console country code. */
   Setting<u32>* license_mask = nullptr; /**< Content license mask. */
+  /** Local profiles get the multiplayer and communications privileges. */
+  Setting<bool>* grant_local_privileges = nullptr;
 };
 
 /** Returns the settings the XAM exports read. */

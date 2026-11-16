@@ -15,6 +15,7 @@
 
 #include <rex/logging/log_category.h>
 #include <rex/platform/file.h>
+#include <rex/string/text.h>
 #include <rex/xam/content_manager.h>
 #include <rex/xam/user_profile.h>
 
@@ -129,6 +130,8 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
     if (auto serialized_data = rex::platform::ReadHostFile(file_path)) {
       setting->Deserialize(*serialized_data);
       setting->loaded_title_id = title_id_();
+      REXSYS_INFO("[save] profile setting {} of {} ({} bytes) read from {}", setting_id, name_,
+                  serialized_data->size(), rex::string::PathToUTF8(file_path));
     }
   } else {
     REXSYS_WARN("Attempting to load unsupported profile setting from disk");
@@ -144,6 +147,9 @@ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
     auto file_path = content_dir / setting_id;
     if (auto written = rex::platform::WriteHostFile(file_path, serialized_setting); !written) {
       REXSYS_WARN("profile setting is not saved, {}", written.error().message);
+    } else {
+      REXSYS_INFO("[save] profile setting {} of {} ({} bytes) written to {}", setting_id, name_,
+                  serialized_setting.size(), rex::string::PathToUTF8(file_path));
     }
   } else {
     REXSYS_WARN("Attempting to save unsupported profile setting to disk");
