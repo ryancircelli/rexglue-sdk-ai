@@ -69,6 +69,10 @@ Result<void> TitleRuntime::Launch() {
   return state_->Launch();
 }
 
+void TitleRuntime::SetLaunchHold(rex::MoveOnlyFunction<bool(std::function<void()> start)> hold) {
+  state_->SetLaunchHold(std::move(hold));
+}
+
 void TitleRuntime::Unload() {
   state_->Unload();
 }

@@ -691,13 +691,42 @@ Result<void> TitleState::Launch() {
   }
   ReportTitleLaunched();
   running_ = true;
+
+  // `start` may be kept by the launch hold and called later from any thread. It hands the thread
+  // to the UI thread once; Unload, which also runs there, cancels a start that has not run yet.
+  auto held = std::make_shared<HeldLaunch>();
+  held->main_thread = main_thread;
+  held_launch_ = held;
+  auto start = [this, ui, held]() {
+    if (held->started.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    ui->PostTask([this, held] {
+      if (held->cancelled.load(std::memory_order_acquire)) {
+        return;
+      }
+      StartMainThread(held->main_thread);
+    });
+  };
+  if (launch_hold_ && launch_hold_(start)) {
+    REXSYS_INFO("Main guest thread held by the app until it is released");
+  } else if (!held->started.exchange(true, std::memory_order_acq_rel)) {
+    StartMainThread(main_thread);
+  }
+  return Ok();
+}
+
+void TitleState::SetLaunchHold(rex::MoveOnlyFunction<bool(std::function<void()> start)> hold) {
+  launch_hold_ = std::move(hold);
+}
+
+void TitleState::StartMainThread(X_HANDLE main_thread) {
   GetThreadRegistry().FindByHandle(main_thread)->Resume();
   monitor_ = platform::Spawn("Title Monitor", [this, main_thread](const std::stop_token&) {
     GetThreadRegistry().GetObjectWaiter().WaitGuestObject(main_thread, 0, 0, 0, nullptr);
     kernel::CloseOwned(GetObjectTable(), main_thread);
     ReportTitleExit(TitleExitReason::kNormalExit);
   });
-  return Ok();
 }
 
 void TitleState::Unload() {
@@ -712,6 +741,14 @@ void TitleState::Unload() {
   if (attached_ui_) {
     ui_control_->DetachTitle();
     attached_ui_ = nullptr;
+  }
+  if (held_launch_) {
+    held_launch_->cancelled.store(true, std::memory_order_release);
+    if (!held_launch_->started.exchange(true, std::memory_order_acq_rel)) {
+      // Never started: the creation reference is still ours.
+      kernel::CloseOwned(GetObjectTable(), held_launch_->main_thread);
+    }
+    held_launch_.reset();
   }
   if (running_ && setup_complete_) {
     TerminateTitle();

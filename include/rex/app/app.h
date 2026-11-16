@@ -181,6 +181,13 @@ class REX_APP_API App : public SettingOwner {
   [[nodiscard]] virtual Result<void> OnAction(const CLIActionHit& hit);
 
   /**
+   * Init, once, after the config file and the environment are applied and the paths are final,
+   * and before logging opens its file. Settings changed here (log level, log file count, ...) are
+   * in effect when logging starts. The default does nothing.
+   */
+  virtual void OnConfigLoaded();
+
+  /**
    * Init, before any module loads. Edits the module libraries rex::Init loads, in order. The
    * default is rexfilesystem, rexhid, rexapu, rexui, rexgpu, rexxam, rexxbdm and rexkernel.
    *

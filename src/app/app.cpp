@@ -249,6 +249,8 @@ Result<void> App::OnAction(const CLIActionHit&) {
   return Ok();
 }
 
+void App::OnConfigLoaded() {}
+
 void App::OnModules(std::vector<std::string>&) {}
 
 void App::OnRegisterModules(std::vector<IModule*>&) {}
@@ -402,6 +404,7 @@ Result<void> App::Init(const CLIArgList& args) {
       }
     }
     settings_control.ApplyEnvironment();
+    OnConfigLoaded();
 
     logger_control.ApplySettled();
     if (auto opened = logger_control.OpenFile(log_root.Get(), state.name); !opened) {

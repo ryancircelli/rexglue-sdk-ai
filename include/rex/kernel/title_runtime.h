@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include <rex/platform.h>
@@ -108,6 +109,16 @@ class REX_KERNEL_API TitleRuntime final : public rex::NonCopyable {
    * @return Ok, or an error. The runtime is unloaded after an error.
    */
   [[nodiscard]] Result<void> Launch();
+
+  /**
+   * Sets the function Launch calls once, after the main thread is created and before it starts.
+   * When it returns false the main thread starts at once. When it returns true it keeps `start`
+   * and calls it later, from any thread, to start the main thread then. Calls of `start` after the
+   * first, or after Unload began, do nothing.
+   *
+   * @param hold The function, or empty to start the main thread at once. Kept until replaced.
+   */
+  void SetLaunchHold(rex::MoveOnlyFunction<bool(std::function<void()> start)> hold);
 
   /**
    * Ends every guest thread, saves content and frees guest memory. Does nothing when not loaded.

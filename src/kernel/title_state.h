@@ -136,6 +136,9 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
    */
   [[nodiscard]] Result<void> Launch();
 
+  /** See TitleRuntime::SetLaunchHold. */
+  void SetLaunchHold(rex::MoveOnlyFunction<bool(std::function<void()> start)> hold);
+
   /**
    * Ends every guest thread, detaches the title, saves content and frees guest memory. After
    * Launch it must run on the UI thread, because detaching the UI system waits for that thread.
@@ -419,6 +422,17 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   bool has_image_ = false;
   bool running_ = false;
   std::jthread monitor_;
+
+  /** A main thread created by Launch whose start the launch hold may defer. */
+  struct HeldLaunch {
+    std::atomic<bool> started{false};
+    std::atomic<bool> cancelled{false};
+    X_HANDLE main_thread = 0;
+  };
+  /** Resumes the main thread and starts the monitor that waits for it. UI thread. */
+  void StartMainThread(X_HANDLE main_thread);
+  rex::MoveOnlyFunction<bool(std::function<void()> start)> launch_hold_;
+  std::shared_ptr<HeldLaunch> held_launch_;
   rex::ui::IUISystem* attached_ui_ = nullptr;
   std::filesystem::path game_data_root_;
   filesystem::MountFlags game_flags_ = filesystem::MountFlags::kNone;

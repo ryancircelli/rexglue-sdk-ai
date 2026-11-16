@@ -135,6 +135,8 @@ Result<void> TitleApp::LaunchTitle() {
       title.Unload();
       return Fail("OnTitleLaunch", hooked.error());
     }
+    title.SetLaunchHold(
+        [this](std::function<void()> start) { return OnHoldModuleLaunch(std::move(start)); });
     if (auto started = title.Launch(); !started) {
       title.Unload();
       return failure(started.error().message);
@@ -166,6 +168,10 @@ void TitleApp::RestartTitle() {
 
 Result<void> TitleApp::OnTitleLaunch(rex::kernel::TitleRuntime&) {
   return Ok();
+}
+
+bool TitleApp::OnHoldModuleLaunch(std::function<void()>) {
+  return false;
 }
 
 void TitleApp::OnTitleExit(rex::kernel::TitleExitReason reason) {

@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string_view>
 
@@ -70,6 +71,14 @@ class REX_APP_API TitleApp : public App {
    * @return Ok, or an error that stops the launch.
    */
   [[nodiscard]] virtual Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title);
+
+  /**
+   * Runs once in TitleRuntime::Launch, after the main guest thread is created and before it
+   * starts. Return false (the default) to start it now. Return true to hold it: keep `start` and
+   * call it later, from any thread, to start the main guest thread then. Calls after the first,
+   * or after the title began unloading, do nothing.
+   */
+  virtual bool OnHoldModuleLaunch(std::function<void()> start);
 
   /** The title exited on its own. The default asks the player to restart or exit. */
   virtual void OnTitleExit(rex::kernel::TitleExitReason reason);
