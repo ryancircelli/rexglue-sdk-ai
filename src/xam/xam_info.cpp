@@ -240,6 +240,7 @@ u32 XamLoaderSetLaunchData_entry(MappedVoid data, u32 size) {
 }
 
 u32 XamLoaderGetLaunchDataSize_entry(MappedU32 size_ptr) {
+  REXXAM_INFO("XamLoaderGetLaunchDataSize called, present={}", CurrentXAM().GetLoaderState().launch_data_present);
   if (!size_ptr) {
     return kernel::X_ERROR_INVALID_PARAMETER;
   }
@@ -255,6 +256,7 @@ u32 XamLoaderGetLaunchDataSize_entry(MappedU32 size_ptr) {
 }
 
 u32 XamLoaderGetLaunchData_entry(MappedVoid buffer_ptr, u32 buffer_size) {
+  REXXAM_INFO("XamLoaderGetLaunchData called, size {}", buffer_size);
   auto& loader_data = CurrentXAM().GetLoaderState();
   if (!loader_data.launch_data_present) {
     return kernel::X_ERROR_NOT_FOUND;
@@ -283,6 +285,8 @@ void XamLoaderLaunchTitle_entry(MappedString raw_name_ptr, u32 flags) {
         }
         loader_data.launch_path = path;
       }
+      REXXAM_INFO("XamLoaderLaunchTitle: path '{}' flags {:#x}, data {} bytes", loader_data.launch_path, flags,
+                  loader_data.launch_data.size());
     } else {
       REXXAM_INFO("The title exits to the dashboard");
     }

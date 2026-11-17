@@ -55,8 +55,8 @@ solo=(--solo --timing); [ "${GATE_SOLO:-1}" = 1 ] || solo=(--no-solo)
 envs=(--env REX_AUDIO_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true)
 # v0.11 SIGBUSes in the guest main thread when title.update_root holds default_mp.xexp (metal-port REPORT, 01:53):
 # point it at a folder with only common_patch_mp.ff until the lead fixes the xexp path (GATE_BO2_UPDATE_ROOT="" to skip).
-upd="${GATE_BO2_UPDATE_ROOT-$V011_WORK/upd-noxexp}"
-if [ -n "$upd" ]; then envs+=(--env "REX_TITLE_UPDATE_ROOT=$upd"); log "update root $upd (no .xexp)"; fi
+upd="${GATE_BO2_UPDATE_ROOT-$V011_WORK/upd-all}"
+if [ -n "$upd" ]; then envs+=(--env "REX_TITLE_UPDATE_ROOT=$upd"); log "update root $upd (no .xexp; all other update files)"; fi
 rm -rf "$OUT/scene" "$OUT/smoke"
 s1=$("$RQ" submit --app "$APP" --scene "$RUNQ_BIN/scenes/town4_fence_pistol.json" --renderer metal --class proof \
      --owner metal360gate "${solo[@]}" "${envs[@]}" --name gate-bo2-scene --out "$OUT/scene") \

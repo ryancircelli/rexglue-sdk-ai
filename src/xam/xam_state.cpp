@@ -65,6 +65,14 @@ InitialLaunchData g_initial_launch;
 
 void SetInitialLaunchData(std::vector<u8> data, u32 flags, std::string path) {
   g_initial_launch = {true, std::move(data), flags, std::move(path)};
+  // The XAM state may already exist (the host hook can run after title setup): apply to it too.
+  if (XAMState* live = FindCurrentXAM()) {
+    auto& ls = live->GetLoaderState();
+    ls.launch_data_present = !g_initial_launch.data.empty();
+    ls.launch_data = g_initial_launch.data;
+    ls.launch_flags = g_initial_launch.flags;
+    if (!g_initial_launch.path.empty()) ls.launch_path = g_initial_launch.path;
+  }
 }
 
 XAMState::XAMState(const XAMKernelInterfaces& title) : title_(title) {
