@@ -1088,6 +1088,14 @@ void SetDelayObserverForTest(DelayObserver observer) {
 X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
                              u64 interval) const {
   const auto duration = DelayFromTicks(static_cast<i64>(interval));
+  if (std::getenv("REX_TRACE_DELAY")) {
+    static std::atomic<u64> n{0}, total_us{0};
+    total_us += static_cast<u64>(duration.count());
+    if (++n % 200 == 0) {
+      REXLOG_INFO("[delay-trace] {} calls, avg requested {} us, last {} us alertable={}", n.load(),
+                  total_us.load() / n.load(), duration.count(), alertable);
+    }
+  }
   CheckStop();
   WriteKernelTime();
   if (alertable) {
@@ -1103,7 +1111,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
     }
   } else {
     if (duration == std::chrono::microseconds::zero()) {
-      if (priority_ <= rex::platform::ThreadPriority::kBelowNormal) {
+      if (priority_ <= rex::platform::ThreadPriority::kBelowNormal && !std::getenv("REX_DELAY0_YIELD")) {
         rex::platform::SleepFor(std::chrono::microseconds(100));
       } else {
         rex::platform::MaybeYield();

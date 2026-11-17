@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include "rex/graphics/metal/metal_graphics_system.h"
 
 #include <algorithm>
@@ -96,6 +99,24 @@ Result<void> MetalGraphicsSystem::AttachTitle(
     const f64 nanoseconds_per_tick = 1e9 / static_cast<f64>(guest_tick_frequency);
     constexpr std::chrono::milliseconds kLongestSleep{50};
     u64 last_frame_time = Clock::QueryGuestTickCount();
+    // Precise wakes: macOS coalesces plain sleeps (vblanks arrive 13-21 ms apart), which starves a guest that
+    // waits on vblank. Time-constraint policy + mach_wait_until, as the v0.10 phase-locked worker did.
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    {
+      const f64 ns_to_abs = static_cast<f64>(tb.denom) / static_cast<f64>(tb.numer);
+      thread_time_constraint_policy_data_t policy;
+      policy.period = static_cast<u32>(1e9 / refresh_rate_hz * ns_to_abs);
+      policy.computation = static_cast<u32>(500e3 * ns_to_abs);
+      policy.constraint = static_cast<u32>(2e6 * ns_to_abs);
+      policy.preemptible = 1;
+      const kern_return_t kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                                                 reinterpret_cast<thread_policy_t>(&policy),
+                                                 THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+      if (kr != KERN_SUCCESS) REXGPU_WARN("[vsync] time-constraint policy failed ({})", static_cast<int>(kr));
+    }
+    REXGPU_INFO("[vsync] vblank worker: guest {:.2f} Hz, {} ticks per vblank", refresh_rate_hz,
+                vsync_interval_ticks);
     while (vsync_worker_running_) {
       const u64 interval_ticks = IsVSyncEnabled() ? vsync_interval_ticks : no_vsync_interval_ticks;
       DeliverVblanks(
@@ -104,10 +125,12 @@ Result<void> MetalGraphicsSystem::AttachTitle(
       const u64 current_time = Clock::QueryGuestTickCount();
       const u64 next_time = last_frame_time + interval_ticks;
       const u64 remaining_ticks = next_time > current_time ? next_time - current_time : 0;
-      rex::platform::SleepFor(std::min<std::chrono::nanoseconds>(
-          std::chrono::nanoseconds(
-              static_cast<i64>(static_cast<f64>(remaining_ticks) * nanoseconds_per_tick)),
-          kLongestSleep));
+      const f64 wait_ns = std::min(static_cast<f64>(remaining_ticks) * nanoseconds_per_tick,
+                                   static_cast<f64>(kLongestSleep.count()) * 1e6);
+      if (wait_ns > 0) {
+        mach_wait_until(mach_absolute_time() +
+                        static_cast<u64>(wait_ns * static_cast<f64>(tb.denom) / static_cast<f64>(tb.numer)));
+      }
     }
   });
   if (!thread) {
