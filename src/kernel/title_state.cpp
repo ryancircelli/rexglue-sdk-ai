@@ -521,6 +521,14 @@ IThreadRegistry& TitleState::GetThreadRegistry() {
   return *thread_registry_;
 }
 
+Result<u32> TitleState::WorkspaceProxy::Allocate(u32 size, bool zero) {
+  return owner_.workspace_->Allocate(size, zero);
+}
+
+void TitleState::WorkspaceProxy::Free(u32 address) {
+  owner_.workspace_->Free(address);
+}
+
 WorkspaceHeap& TitleState::GetWorkspace() {
   return *workspace_;
 }
@@ -829,7 +837,7 @@ Result<void> TitleState::CreateXAM() {
           .exit = *this,
           .debug = *this,
           .heap = *memory_,
-          .workspace = *workspace_,
+          .workspace = workspace_proxy_,
           .file_system = *file_system_,
           .file_system_factory = *GetKernelServices()->file_system,
           .membase = memory_->GetMembase(),

@@ -465,6 +465,17 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   std::unique_ptr<TitleContext> title_context_;
   std::unique_ptr<kernel::Dispatcher> dispatcher_;
   std::unique_ptr<kernel::WorkspaceHeap> workspace_;
+  /** Stable face of workspace_ for XAM: CreateWorkspace replaces the heap when the XEX asks for another size. */
+  class WorkspaceProxy final : public kernel::ITitleWorkspace {
+   public:
+    explicit WorkspaceProxy(TitleState& owner) : owner_(owner) {}
+    Result<u32> Allocate(u32 size, bool zero) override;
+    void Free(u32 address) override;
+
+   private:
+    TitleState& owner_;
+  };
+  WorkspaceProxy workspace_proxy_{*this};
   u32 kernel_guest_globals_ = 0;
   std::atomic<bool> terminating_title_{false};
   std::atomic<bool> terminate_claimed_{false};
