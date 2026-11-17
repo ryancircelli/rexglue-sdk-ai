@@ -5,6 +5,7 @@
 #include "rex/graphics/metal/metal_graphics_system.h"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 
 #include <rex/chrono.h>
@@ -15,6 +16,7 @@
 #include "rex/graphics/metal/metal_command_processor.h"
 #include "rex/graphics/metal/metal_frame_dump.h"
 #include "rex/graphics/metal/metal_frame_log.h"
+#include "rex/graphics/metal/metal_vsync_lock.h"
 #include "rex/ui/metal/metal_provider.h"
 
 namespace rex::gpu::v10::metal {
@@ -118,10 +120,22 @@ Result<void> MetalGraphicsSystem::AttachTitle(
     REXGPU_INFO("[vsync] vblank worker: guest {:.2f} Hz, {} ticks per vblank", refresh_rate_hz,
                 vsync_interval_ticks);
     while (vsync_worker_running_) {
-      const u64 interval_ticks = IsVSyncEnabled() ? vsync_interval_ticks : no_vsync_interval_ticks;
+      const bool vsync = IsVSyncEnabled();
+      vsync_lock::SetSuspended(!vsync);
+      const i64 correction_ns = vsync_lock::TakeCorrectionNs();
+      if (correction_ns && vsync) {
+        last_frame_time += static_cast<u64>(static_cast<i64>(
+            std::llround(static_cast<f64>(correction_ns) / nanoseconds_per_tick)));
+      }
+      const u64 interval_ticks = vsync ? vsync_interval_ticks : no_vsync_interval_ticks;
       DeliverVblanks(
           Clock::QueryGuestTickCount(), last_frame_time, interval_ticks, kMaxVblankCatchUp,
-          [this] { MarkVblank(); }, [this] { return vsync_worker_running_.load(); });
+          [this] {
+            const f64 before = vsync_lock::NowSeconds();
+            MarkVblank();
+            vsync_lock::NoteVblank(before);
+          },
+          [this] { return vsync_worker_running_.load(); });
       const u64 current_time = Clock::QueryGuestTickCount();
       const u64 next_time = last_frame_time + interval_ticks;
       const u64 remaining_ticks = next_time > current_time ? next_time - current_time : 0;
