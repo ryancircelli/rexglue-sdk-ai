@@ -7,6 +7,7 @@
 #include <rex/assert.h>
 #include <rex/module.h>
 #include <rex/logging/log_category.h>
+#include <rex/xam/launch_data.h>
 #include <rex/xam/title_lifecycle.h>
 #include <rex/kernel/object/notification_broadcaster.h>
 
@@ -52,7 +53,27 @@ XAMTitle::XAMTitle(const XAMKernelInterfaces& title)
       notifier(Require<kernel::INotificationBroadcaster>()),
       overlapped_dispatcher(Require<kernel::IOverlappedDispatcher>()) {}
 
+namespace {
+struct InitialLaunchData {
+  bool set = false;
+  std::vector<u8> data;
+  u32 flags = 0;
+  std::string path;
+};
+InitialLaunchData g_initial_launch;
+}  // namespace
+
+void SetInitialLaunchData(std::vector<u8> data, u32 flags, std::string path) {
+  g_initial_launch = {true, std::move(data), flags, std::move(path)};
+}
+
 XAMState::XAMState(const XAMKernelInterfaces& title) : title_(title) {
+  if (g_initial_launch.set) {
+    loader_state_.launch_data_present = !g_initial_launch.data.empty();
+    loader_state_.launch_data = g_initial_launch.data;
+    loader_state_.launch_flags = g_initial_launch.flags;
+    if (!g_initial_launch.path.empty()) loader_state_.launch_path = g_initial_launch.path;
+  }
   app_manager_ = std::make_unique<rex::xam::AppManager>();
   const auto& settings = GetXAMSettings();
   const u32 signed_in_count =
