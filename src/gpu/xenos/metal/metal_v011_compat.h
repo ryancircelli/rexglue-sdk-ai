@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -50,6 +53,32 @@ constexpr auto countof(const T& value) {
 }  // namespace rex
 
 namespace rex::memory {
+class Memory;
+// The write-watch lock (leaf) runs invalidation callbacks, while the GPU thread holds the plugin's global
+// recursive lock and then takes the watch lock: taking the global lock inside the callback inverts the order.
+// So the callback only try-locks it and otherwise defers the range to the next global-lock acquisition.
+inline std::recursive_mutex& MetalGlobalMutex() {
+  static std::recursive_mutex mutex;
+  return mutex;
+}
+struct MetalDeferredInvalidation {
+  Memory* memory;
+  uint32_t address;
+  uint32_t length;
+  bool exact;
+};
+inline std::mutex& MetalDeferredMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+inline std::vector<MetalDeferredInvalidation>& MetalDeferredList() {
+  static std::vector<MetalDeferredInvalidation> list;
+  return list;
+}
+inline std::atomic<bool>& MetalDeferredPending() {
+  static std::atomic<bool> pending{false};
+  return pending;
+}
 class Memory final : public IPhysicalWriteListener {
  public:
   explicit Memory(IPhysicalMemory& memory) : memory_(memory) {}
@@ -93,7 +122,23 @@ class Memory final : public IPhysicalWriteListener {
     if (write_watch_) write_watch_->WatchPhysicalWrites({start, length});
   }
 
+  ~Memory() {
+    std::lock_guard<std::mutex> lock(MetalDeferredMutex());
+    std::erase_if(MetalDeferredList(), [this](const auto& d) { return d.memory == this; });
+  }
+
   PhysicalRange OnPhysicalWrite(PhysicalRange range, bool exact) override {
+    std::unique_lock<std::recursive_mutex> global(MetalGlobalMutex(), std::try_to_lock);
+    if (!global.owns_lock()) {
+      std::lock_guard<std::mutex> lock(MetalDeferredMutex());
+      MetalDeferredList().push_back({this, range.address, range.length, exact});
+      MetalDeferredPending().store(true, std::memory_order_release);
+      return range;
+    }
+    return RunCallbacks(range, exact);
+  }
+
+  PhysicalRange RunCallbacks(PhysicalRange range, bool exact) {
     uint32_t first = range.address;
     uint32_t end = range.address + range.length;
     for (const auto& entry : callbacks_) {
@@ -122,8 +167,19 @@ using global_unique_lock_type = std::unique_lock<std::recursive_mutex>;
 class global_critical_region {
  protected:
   global_unique_lock_type AcquireDirect() const {
-    static std::recursive_mutex mutex;
-    return global_unique_lock_type(mutex);
+    global_unique_lock_type lock(rex::memory::MetalGlobalMutex());
+    if (rex::memory::MetalDeferredPending().load(std::memory_order_acquire)) {
+      std::vector<rex::memory::MetalDeferredInvalidation> list;
+      {
+        std::lock_guard<std::mutex> deferred(rex::memory::MetalDeferredMutex());
+        list.swap(rex::memory::MetalDeferredList());
+        rex::memory::MetalDeferredPending().store(false, std::memory_order_release);
+      }
+      for (const auto& d : list) {
+        d.memory->RunCallbacks({d.address, d.length}, d.exact);
+      }
+    }
+    return lock;
   }
 };
 template <typename Rep, typename Period>
