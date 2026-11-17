@@ -18,6 +18,9 @@
 
 #include "rex/ui/metal/metal_presenter.h"
 #include "rex/graphics/metal_runtime.h"
+#include <chrono>
+#include <fstream>
+#include <thread>
 #include "rex/ui/metal/metal_flash_detect.h"
 #include "rex/ui/metal/metal_frame_interp.h"
 
@@ -143,6 +146,28 @@ bool CaptureGuestOutputRgba(uint32_t& width, uint32_t& height, uint32_t& stride,
   return true;
 }
 
+// Diagnostic: REX_METAL_DUMP_DIR=<dir> writes a guest-output ppm every 5 s (max 12).
+static void StartDumpThread() {
+  const char* dir = std::getenv("REX_METAL_DUMP_DIR");
+  if (!dir || !*dir) return;
+  static bool started = false;
+  if (started) return;
+  started = true;
+  std::string d = dir;
+  std::thread([d] {
+    for (int n = 0; n < 12; ++n) {
+      std::this_thread::sleep_for(std::chrono::seconds(5));
+      uint32_t w, h, st;
+      std::vector<uint8_t> data;
+      if (!CaptureGuestOutputRgba(w, h, st, data)) continue;
+      std::ofstream o(d + "/dump" + std::to_string(n) + ".ppm", std::ios::binary);
+      o << "P6\n" << w << " " << h << "\n255\n";
+      for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) o.write(reinterpret_cast<const char*>(data.data() + y * st + x * 4), 3);
+    }
+  }).detach();
+}
+
 MetalPresenter::MetalPresenter(MetalProvider* provider,
                                HostGPULossCallback host_gpu_loss_callback,
                                const PresenterDriver& driver)
@@ -153,6 +178,7 @@ MetalPresenter::MetalPresenter(MetalProvider* provider,
   guest_output_waited_submission_ = 0;
   std::lock_guard<std::mutex> lock(g_live_presenter_mutex);
   g_live_presenter = this;
+  StartDumpThread();
 }
 
 MetalPresenter::~MetalPresenter() {
