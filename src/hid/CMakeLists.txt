@@ -34,6 +34,7 @@ rex_target_pch(rexhid-objects)
 rexglue_add_version_resource(rexhid DESCRIPTION "ReXGlue input")
 
 add_subdirectory(sdl3)
+add_subdirectory(script)
 if (WIN32)
   add_subdirectory(xinput)
 endif ()

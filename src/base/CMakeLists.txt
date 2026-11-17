@@ -27,6 +27,7 @@ target_sources(
           path.cpp
           path_settings.cpp
           process_control.cpp
+          script_events.cpp
           driver_context.cpp
           driver_select.cpp
           platform/file.cpp
