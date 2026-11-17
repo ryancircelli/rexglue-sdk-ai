@@ -4,7 +4,7 @@
 
 #include "rex_game_manifest.h"
 
-#if REX_GAME_API_VERSION != 1
+#if REX_GAME_API_VERSION != 2
 #error "this sample follows game API version 1"
 #endif
 

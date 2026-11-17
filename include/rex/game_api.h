@@ -12,7 +12,7 @@
 
 /// Version of the title-pack interface (GameApi hooks, RegisterGame, GameApp).
 /// Bump it on any change a title pack must follow; metal360 pins it per SDK.
-#define REX_GAME_API_VERSION 1
+#define REX_GAME_API_VERSION 2
 
 #include <cstdint>
 #include <cstdlib>
