@@ -6,6 +6,10 @@
 #include <rex/graphics/swap_hook.h>
 #include "metal_flags.h"
 
+REXCVAR_DECLARE(bool, metal_type0_register_batching);
+REXCVAR_DECLARE(bool, metal_reg_early_out);
+REXCVAR_DECLARE(bool, metal_bindless_cache);
+REXCVAR_DECLARE(bool, metal_draw_consts_dirty);
 namespace rex::gpu::v10 {
 namespace {
 std::atomic<SwapHook> g_hook{nullptr};
@@ -35,10 +39,6 @@ void NotifyGuestWrite() {
 
 namespace rex::gpu::v10::metal {
 namespace {
-REXCVAR_DECLARE(bool, metal_type0_register_batching);
-REXCVAR_DECLARE(bool, metal_reg_early_out);
-REXCVAR_DECLARE(bool, metal_bindless_cache);
-REXCVAR_DECLARE(bool, metal_draw_consts_dirty);
 std::atomic<bool>& EncodeThreadSwitch() {
   static std::atomic<bool> requested{REXCVAR_GET(metal_encode_thread)};
   return requested;

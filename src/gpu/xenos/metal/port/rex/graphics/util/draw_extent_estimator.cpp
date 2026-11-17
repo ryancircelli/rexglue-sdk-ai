@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include "gpu/xenos/host/fixed_point.h"
 #include "rex/graphics/util/draw_extent_estimator.h"
 
 #include <cfloat>
@@ -135,7 +136,7 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
             index_buffer_base, sizeof(uint32_t) * index_buffer_read_count);
       }
     }
-    index_buffer = memory_.TranslatePhysical(index_buffer_base);
+    index_buffer = memory_.TranslatePhysical<uint8_t*>(index_buffer_base);
   }
   auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
   uint32_t reset_index =
@@ -246,7 +247,7 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
   }
   shader_interpreter_.SetExportSink(nullptr);
 
-  int32_t max_y_24p8 = ui::FloatToD3D11Fixed16p8(max_y);
+  int32_t max_y_24p8 = rex::gpu::FloatToD3D11Fixed16p8(max_y);
   // 16p8 range is -32768 to 32767+255/256, but it's stored as uint32_t here,
   // as 24p8, so overflowing up to -8388608 to 8388608+255/256 is safe. The
   // range of the window offset plus the half-pixel offset is -16384 to 16384.5,

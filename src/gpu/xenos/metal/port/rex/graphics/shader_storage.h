@@ -373,7 +373,7 @@ class ShaderStorageWriter {
     storage_write_thread_shutdown_ = false;
     storage_write_thread_ =
         rex::thread::Thread::Create({}, [this]() { WriteThread(); });
-    storage_write_thread_->set_name("Shader Storage Writer");
+    storage_write_thread_->SetName("Shader Storage Writer");
 
     return true;
   }

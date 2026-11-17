@@ -66,7 +66,7 @@ using namespace ucode;
 //   within its space.
 
 DxbcShaderTranslator::DxbcShaderTranslator(
-    ui::GraphicsProvider::GpuVendorID vendor_id, bool bindless_resources_used,
+    ui::GraphicsProvider::GPUVendorID vendor_id, bool bindless_resources_used,
     bool edram_rov_used, bool gamma_render_target_as_unorm8,
     bool msaa_2x_supported, uint32_t draw_resolution_scale_x,
     uint32_t draw_resolution_scale_y, bool force_emit_source_map)
@@ -194,7 +194,7 @@ uint32_t DxbcShaderTranslator::GetModificationRegisterCount() const {
 bool DxbcShaderTranslator::UseSwitchForControlFlow() const {
   // Xenia crashes on Intel HD Graphics 4000 with switch.
   return REXCVAR_GET(dxbc_switch) &&
-         vendor_id_ != ui::GraphicsProvider::GpuVendorID::kIntel;
+         vendor_id_ != ui::GraphicsProvider::GPUVendorID::kIntel;
 }
 
 uint32_t DxbcShaderTranslator::PushSystemTemp(uint32_t zero_mask,
@@ -1450,8 +1450,8 @@ void DxbcShaderTranslator::EmitInstructionDisassembly() {
   if (!emit_source_map_) {
     return;
   }
-  const char* source = instruction_disassembly_buffer_.buffer();
-  uint32_t length = uint32_t(instruction_disassembly_buffer_.length());
+  const char* source = instruction_disassembly_buffer_.GetBuffer();
+  uint32_t length = uint32_t(instruction_disassembly_buffer_.GetLength());
   // Trim leading spaces and trailing new line.
   while (length != 0 && source[0] == ' ') {
     ++source;

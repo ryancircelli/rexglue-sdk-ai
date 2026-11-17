@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include "gpu/xenos/host/fixed_point.h"
 #include "rex/graphics/util/draw.h"
 
 #include "rex/cvar.h"
@@ -1021,7 +1022,7 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
   trace_writer.WriteMemoryRead(fetch.address * sizeof(uint32_t),
                                fetch.size * sizeof(uint32_t));
   const float* vertices_guest = reinterpret_cast<const float*>(
-      memory.TranslatePhysical(fetch.address * sizeof(uint32_t)));
+      memory.TranslatePhysical<uint8_t*>(fetch.address * sizeof(uint32_t)));
   // Most vertices have a negative half-pixel offset applied, which we reverse.
   float half_pixel_offset =
       regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero
@@ -1032,7 +1033,7 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
   for (size_t i = 0; i < rex::countof(vertices_fixed); ++i) {
     vertices_swapped[i] = xenos::GpuSwap(vertices_guest[i], fetch.endian);
     vertices_fixed[i] =
-        ui::FloatToD3D11Fixed16p8(vertices_swapped[i] + half_pixel_offset);
+        rex::gpu::FloatToD3D11Fixed16p8(vertices_swapped[i] + half_pixel_offset);
   }
 
   // Inclusive.

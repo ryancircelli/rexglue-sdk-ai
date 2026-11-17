@@ -320,7 +320,7 @@ void CommandProcessor::Pause() {
   if (paused_) return;
   paused_ = true;
   thread::Fence fence;
-  CallInThread([&fence]() {
+  CallInThread([&fence, this]() {
     fence.Signal();
     if (auto* thread = worker_thread_raw_.load(std::memory_order_acquire)) {
       thread->Suspend();

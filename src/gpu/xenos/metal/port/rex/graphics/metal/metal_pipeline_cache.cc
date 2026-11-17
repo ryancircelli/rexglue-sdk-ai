@@ -1435,7 +1435,7 @@ bool MetalPipelineCache::InitializeShaderTranslation(
       draw_resolution_scale_y);
 
   shader_translator_ = std::make_unique<DxbcShaderTranslator>(
-      ui::GraphicsProvider::GpuVendorID::kApple, true, edram_rov_used,
+      ui::GraphicsProvider::GPUVendorID::kApple, true, edram_rov_used,
       gamma_render_target_as_unorm8, msaa_2x_supported, draw_resolution_scale_x,
       draw_resolution_scale_y,
       false);  // force_emit_source_map

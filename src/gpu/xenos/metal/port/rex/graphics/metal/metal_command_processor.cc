@@ -22,7 +22,6 @@
 #include "rex/graphics/metal/metal_emu_draw_stats.h"
 #include "rex/graphics/metal/metal_ref_tessellator.h"
 #include "rex/graphics/shaders/bytecode/metal/resolve_downscale_cs.h"
-#include <rex/kernel/xboxkrnl/video.h>
 #include <fstream>
 
 // Fable II diagnostic: opt-in, native-resolution morph texture readback.
@@ -92,9 +91,6 @@ DEFINE_int32(metal_probe_capture_interval, 0,
 #include "rex/graphics/registers.h"
 #include "rex/graphics/pipeline/texture/util.h"
 #include "rex/graphics/xenos.h"
-#include "rex/system/kernel_state.h"
-#include "rex/system/xthread.h"
-#include "rex/system/user_module.h"
 #include "rex/ui/metal/metal_presenter.h"
 
 // Metal IR Converter Runtime - defines IRDescriptorTableEntry and bind points.
@@ -3051,11 +3047,10 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       bool force_swap_rb_copy = force_swap_rb;
       bool use_pwl_gamma_ramp_copy = use_pwl_gamma_ramp;
       // Match ReXGlue's presenter aspect ratio to the guest video mode.
-      system::X_VIDEO_MODE video_mode;
-      kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+      const auto& video_mode = static_cast<MetalGraphicsSystem*>(graphics_system_)->title_info().video_mode;
       const std::pair<uint32_t, uint32_t> aspect{
-          std::max(1u, uint32_t(video_mode.display_width)),
-          std::max(1u, uint32_t(video_mode.display_height))};
+          std::max(1u, uint32_t(video_mode.width)),
+          std::max(1u, uint32_t(video_mode.height))};
       hitch::Scope hitch_present_scope(hitch::kPresent);
       presenter->RefreshGuestOutput(
           output_width, output_height, aspect.first, aspect.second,
@@ -3085,7 +3080,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         diagnostic_swap_count_ / interval <= 6) {
       RawImage image;
       if (auto* presenter = graphics_system_->presenter();
-          presenter && presenter->CaptureGuestOutput(image)) {
+          presenter && false /*v0.11 Presenter has no CaptureGuestOutput*/ && (void(image), false)) {
         std::vector<uint8_t> rgb(size_t(image.width) * image.height * 3);
         for (uint32_t y = 0; y < image.height; ++y) {
           for (uint32_t x = 0; x < image.width; ++x) {
@@ -10983,7 +10978,7 @@ void MetalCommandProcessor::WriteRegistersFromMem(uint32_t start_index,
   CommandProcessor::WriteRegistersFromMem(start_index, base, num_registers);
 }
 
-void MetalCommandProcessor::WriteRegisterRangeFromRing(rex::ringv10::RingBuffer* ring,
+void MetalCommandProcessor::WriteRegisterRangeFromRing(rex::gpu::v10::ringv10::RingBuffer* ring,
                                                        uint32_t base,
                                                        uint32_t num_registers) {
   if (!num_registers) {
@@ -11080,8 +11075,8 @@ bool MetalCommandProcessor::TryWriteKnownRegisterRangeFromMem(
 }
 
 void MetalCommandProcessor::WriteFastRegisterRangeFromRing(
-    rex::ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers) {
-  rex::ringv10::RingBuffer::ReadRange range =
+    rex::gpu::v10::ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers) {
+  rex::gpu::v10::ringv10::RingBuffer::ReadRange range =
       ring->BeginRead(num_registers * sizeof(uint32_t));
   if (!range.second) {
     TryWriteKnownRegisterRangeFromMem(

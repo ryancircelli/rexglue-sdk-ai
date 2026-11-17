@@ -39,7 +39,7 @@ MetalUploadBufferPool::MetalPage::~MetalPage() {
   }
 }
 
-ui::GraphicsUploadBufferPool::Page*
+std::unique_ptr<ui::GraphicsUploadBufferPool::Page>
 MetalUploadBufferPool::CreatePageImplementation() {
   MTL::Buffer* buffer = device_->newBuffer(
       page_size_,
@@ -53,7 +53,7 @@ MetalUploadBufferPool::CreatePageImplementation() {
   if (page_created_callback_) {
     page_created_callback_(buffer);
   }
-  return new MetalPage(buffer, mapping);
+  return std::make_unique<MetalPage>(buffer, mapping);
 }
 
 uint8_t* MetalUploadBufferPool::Request(uint64_t submission_index, size_t size,

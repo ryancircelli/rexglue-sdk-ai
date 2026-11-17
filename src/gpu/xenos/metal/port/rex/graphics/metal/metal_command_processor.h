@@ -515,14 +515,14 @@ class MetalCommandProcessor final : public CommandProcessor {
   void OnRegistersRestoredExternally() override { ++draw_consts_input_epoch_; }
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                              uint32_t num_registers) override;
-  void WriteRegisterRangeFromRing(rex::ringv10::RingBuffer* ring, uint32_t base,
+  void WriteRegisterRangeFromRing(rex::gpu::v10::ringv10::RingBuffer* ring, uint32_t base,
                                   uint32_t num_registers) override;
 
   bool CanFastWriteRegisterRange(uint32_t start_index,
                                  uint32_t num_registers) const;
   bool TryWriteKnownRegisterRangeFromMem(uint32_t start_index, uint32_t* base,
                                          uint32_t num_registers);
-  void WriteFastRegisterRangeFromRing(rex::ringv10::RingBuffer* ring, uint32_t base,
+  void WriteFastRegisterRangeFromRing(rex::gpu::v10::ringv10::RingBuffer* ring, uint32_t base,
                                       uint32_t num_registers);
   void WriteShaderConstantsFromMem(uint32_t start_index, uint32_t* base,
                                    uint32_t num_registers);

@@ -812,10 +812,9 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
     GuestOutputPaintFlow guest_output_flow =
         GetGuestOutputPaintFlow(guest_output_properties, drawable_width, drawable_height,
                                 drawable_width, drawable_height, guest_output_paint_config);
-    if (guest_output_flow.effect_count &&
+    if (guest_output_flow.has_effect &&
         EnsureGuestOutputPaintResources(uint32_t(drawable_texture.pixelFormat))) {
-      size_t effect_index = guest_output_flow.effect_count - 1;
-      GuestOutputPaintEffect effect = guest_output_flow.effects[effect_index];
+      GuestOutputPaintEffect effect = guest_output_flow.effect;
       use_dither = effect == GuestOutputPaintEffect::kBilinearDither;
       if (effect != GuestOutputPaintEffect::kBilinear &&
           effect != GuestOutputPaintEffect::kBilinearDither) {
@@ -827,14 +826,14 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
                  static_cast<int>(effect));
         }
         use_dither = false;
-        effect_index = guest_output_flow.effect_count - 1;
       }
 
       int32_t output_x = 0;
       int32_t output_y = 0;
-      guest_output_flow.GetEffectOutputOffset(effect_index, output_x, output_y);
+      output_x = guest_output_flow.output_x;
+      output_y = guest_output_flow.output_y;
       const std::pair<uint32_t, uint32_t>& output_size =
-          guest_output_flow.effect_output_sizes[effect_index];
+          guest_output_flow.effect_output_size;
 
       float x_to_ndc = 2.0f / float(drawable_width);
       float y_to_ndc = 2.0f / float(drawable_height);
@@ -844,7 +843,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
       constants.rect_size[1] = -float(output_size.second) * y_to_ndc;
 
       BilinearConstants bilinear_constants;
-      bilinear_constants.Initialize(guest_output_flow, effect_index);
+      bilinear_constants.Initialize(guest_output_flow);
       constants.output_offset[0] = bilinear_constants.output_offset[0];
       constants.output_offset[1] = bilinear_constants.output_offset[1];
       constants.output_size_inv[0] = bilinear_constants.output_size_inv[0];
@@ -1040,7 +1039,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
     MetalUIDrawContext metal_ui_draw_context(*this, static_cast<uint32_t>(drawable_texture.width),
                                              static_cast<uint32_t>(drawable_texture.height),
                                              command_buffer, render_encoder);
-    ExecuteUIDrawersFromUIThread(metal_ui_draw_context);
+    ExecuteOverlayLayersFromUIThread(metal_ui_draw_context);
 
     if (REXCVAR_GET(metal_presenter_debug_markers)) {
       [render_encoder popDebugGroup];

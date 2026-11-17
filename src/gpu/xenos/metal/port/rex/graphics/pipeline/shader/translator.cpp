@@ -183,7 +183,7 @@ void Shader::AnalyzeUcode(rex::string::StringBuffer& ucode_disasm_buffer) {
       }
     }
   }
-  ucode_disassembly_ = ucode_disasm_buffer.to_string();
+  ucode_disassembly_ = ucode_disasm_buffer.ToString();
 
   if (constant_register_map_.float_dynamic_addressing) {
     // All potentially can be referenced.

@@ -29,7 +29,7 @@
 #include "rex/filesystem.h"
 #include "rex/logging.h"
 #include "rex/math.h"
-#include "rex/string.h"
+#include <rex/string/text.h>
 #include "rex/graphics/pipeline/shader/dxbc.h"
 #include "rex/graphics/flags.h"
 #include "rex/graphics/metal/dxbc_to_dxil_converter.h"

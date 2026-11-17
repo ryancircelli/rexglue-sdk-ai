@@ -45,7 +45,7 @@ class MetalUploadBufferPool : public ui::GraphicsUploadBufferPool {
                           size_t& size_out);
 
  protected:
-  Page* CreatePageImplementation() override;
+  std::unique_ptr<Page> CreatePageImplementation() override;
 
  private:
   struct MetalPage : public Page {

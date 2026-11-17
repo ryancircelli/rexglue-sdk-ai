@@ -17,7 +17,7 @@
 #include "rex/filesystem.h"
 #include "rex/math.h"
 #include "rex/memory/utils.h"
-#include "rex/string.h"
+#include <rex/string/text.h>
 #include "rex/graphics/format/ucode.h"
 
 namespace rex {

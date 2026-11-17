@@ -8,6 +8,7 @@
 
 #include <rex/driver_context.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/gpu/xenos_graphics_driver.h>
 #include <rex/path_settings.h>
 #include <rex/settings_registry.h>
 
@@ -59,6 +60,7 @@ class MetalGraphicsSystem final : public IXenosGraphicsDriver,
   }
   CommandProcessor* command_processor() const { return command_processor_.get(); }
   void PrepareForHardExit();
+  const TitleInfo& title_info() const { return title_info_; }
 
  private:
   void CreateProvider(bool with_presentation);

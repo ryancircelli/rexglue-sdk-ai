@@ -62,7 +62,7 @@ class Memory final : public IPhysicalWriteListener {
   }
 
   template <typename T = uint8_t*>
-  T TranslatePhysical(uint32_t address) {
+  T TranslatePhysical(uint32_t address) const {
     using Value = std::remove_pointer_t<T>;
     if constexpr (std::is_const_v<Value>) {
       return reinterpret_cast<T>(rex::gpu::GetPhysicalToEndForRead<Value>(memory_, address));
@@ -74,7 +74,8 @@ class Memory final : public IPhysicalWriteListener {
     }
   }
 
-  uint8_t* physical_membase() { return TranslatePhysical<uint8_t*>(0); }
+  uint8_t* physical_membase() const { return TranslatePhysical<uint8_t*>(0); }
+  uint8_t* TranslatePhysical(uint32_t a) const { return TranslatePhysical<uint8_t*>(a); }
 
   using InvalidationCallback = std::pair<uint32_t, uint32_t> (*)(void*, uint32_t, uint32_t, bool);
   void* RegisterPhysicalMemoryInvalidationCallback(InvalidationCallback callback, void* context) {
@@ -176,3 +177,12 @@ namespace rex {
 inline std::string path_to_utf8(const std::filesystem::path& p) { return string::PathToUTF8(p); }
 inline std::u16string path_to_utf16(const std::filesystem::path& p) { return string::PathToUTF16(p); }
 }  // namespace rex
+
+#define XXH_STATIC_LINKING_ONLY
+#include <xxhash.h>
+#include <rex/logging/logger.h>
+#include <spdlog/fmt/fmt.h>
+#define assert_null(value) REX_ASSERT((value) == nullptr)
+namespace rex::gpu::v10 {
+namespace ui = ::rex::gpu;
+}

@@ -129,6 +129,7 @@ target_link_libraries(rexgpu-xenos-metal PRIVATE
   rexgpu-xenos-base
   rexgpu
   xxHash::xxhash
+  SDL3::SDL3
   z
   "-framework Metal"
   "-framework Foundation"

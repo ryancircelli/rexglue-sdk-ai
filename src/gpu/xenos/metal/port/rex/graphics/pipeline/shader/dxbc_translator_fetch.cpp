@@ -14,7 +14,7 @@
 #include "fmt/format.h"
 #include "rex/assert.h"
 #include "rex/math.h"
-#include "rex/string.h"
+#include <rex/string/text.h>
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 #include "rex/graphics/flags.h"
 #include "rex/graphics/pipeline/render_target/cache.h"

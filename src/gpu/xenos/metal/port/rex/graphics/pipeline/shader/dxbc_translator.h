@@ -50,7 +50,7 @@ namespace gpu::v10 {
 // SEE THE NOTES DXBC.H BEFORE WRITING ANYTHING RELATED TO DXBC!
 class DxbcShaderTranslator : public ShaderTranslator {
  public:
-  DxbcShaderTranslator(ui::GraphicsProvider::GpuVendorID vendor_id,
+  DxbcShaderTranslator(ui::GraphicsProvider::GPUVendorID vendor_id,
                        bool bindless_resources_used, bool edram_rov_used,
                        bool gamma_render_target_as_unorm8 = false,
                        bool msaa_2x_supported = true,
@@ -1040,7 +1040,7 @@ class DxbcShaderTranslator : public ShaderTranslator {
   bool emit_source_map_;
 
   // Vendor ID of the GPU manufacturer, for toggling unsupported features.
-  ui::GraphicsProvider::GpuVendorID vendor_id_;
+  ui::GraphicsProvider::GPUVendorID vendor_id_;
 
   // Whether textures and samplers should be bindless.
   bool bindless_resources_used_;
