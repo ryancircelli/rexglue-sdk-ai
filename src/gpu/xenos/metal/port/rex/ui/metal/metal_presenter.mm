@@ -17,6 +17,7 @@
  */
 
 #include "rex/ui/metal/metal_presenter.h"
+#include "rex/graphics/metal_runtime.h"
 #include "rex/ui/metal/metal_flash_detect.h"
 #include "rex/ui/metal/metal_frame_interp.h"
 
@@ -121,6 +122,27 @@ namespace rex {
 namespace gpu::v10 {
 namespace metal {
 
+namespace {
+std::mutex g_live_presenter_mutex;
+MetalPresenter* g_live_presenter = nullptr;
+}  // namespace
+
+bool CaptureGuestOutputRgba(uint32_t& width, uint32_t& height, uint32_t& stride, std::vector<uint8_t>& data) {
+  std::lock_guard<std::mutex> lock(g_live_presenter_mutex);
+  if (!g_live_presenter) {
+    return false;
+  }
+  RawImage image;
+  if (!g_live_presenter->CaptureGuestOutput(image) || !image.width || !image.height) {
+    return false;
+  }
+  width = image.width;
+  height = image.height;
+  stride = static_cast<uint32_t>(image.stride);
+  data = std::move(image.data);
+  return true;
+}
+
 MetalPresenter::MetalPresenter(MetalProvider* provider,
                                HostGPULossCallback host_gpu_loss_callback,
                                const PresenterDriver& driver)
@@ -129,9 +151,19 @@ MetalPresenter::MetalPresenter(MetalProvider* provider,
   guest_output_textures_.fill(nil);
   guest_output_submissions_.fill(0);
   guest_output_waited_submission_ = 0;
+  std::lock_guard<std::mutex> lock(g_live_presenter_mutex);
+  g_live_presenter = this;
 }
 
-MetalPresenter::~MetalPresenter() { Shutdown(); }
+MetalPresenter::~MetalPresenter() {
+  {
+    std::lock_guard<std::mutex> lock(g_live_presenter_mutex);
+    if (g_live_presenter == this) {
+      g_live_presenter = nullptr;
+    }
+  }
+  Shutdown();
+}
 
 bool MetalPresenter::Initialize() {
   if (!InitializeCommonSurfaceIndependent()) {
