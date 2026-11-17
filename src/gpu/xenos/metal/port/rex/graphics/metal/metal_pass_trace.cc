@@ -22,7 +22,7 @@
 
 REXCVAR_DECLARE(std::string, log_file);
 
-namespace rex::gpu::metal::pass_trace {
+namespace rex::gpu::v10::metal::pass_trace {
 namespace {
 
 constexpr uint32_t kSamplesPerBuffer = 4096;  // 32 KB, the Metal maximum
@@ -481,4 +481,4 @@ MTL::BlitCommandEncoder* Blit(MTL::CommandBuffer* cmd, const char* site) {
   return cmd->blitCommandEncoder(d);
 }
 
-}  // namespace rex::gpu::metal::pass_trace
+}  // namespace rex::gpu::v10::metal::pass_trace

@@ -62,7 +62,7 @@ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
 //     "always FB because the FSI path is much slower now).",
 //     "GPU");
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -6152,4 +6152,4 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
   return all_pipelines_available;
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

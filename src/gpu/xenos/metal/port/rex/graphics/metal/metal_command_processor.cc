@@ -275,7 +275,7 @@ extern "C" __attribute__((visibility("default"))) bool fable2_ring_progress_wait
 }
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 // [gpu-time-trace] Trace-only (FABLE2_GPU_TIME_TRACE=1, off by default, no behaviour
@@ -2813,7 +2813,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     // Perf log: command processor thread CPU time since the previous swap, and the submissions so far.
     static thread_local uint64_t perf_last_cpu_ns = 0;
     const uint64_t cpu_now = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-    auto& perf = rex::gpu::GetPerfStats();
+    auto& perf = rex::gpu::v10::GetPerfStats();
     if (perf_last_cpu_ns) {
       perf.ns_working.fetch_add(cpu_now - perf_last_cpu_ns, std::memory_order_relaxed);
     }
@@ -2826,7 +2826,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     }
     seed_last_draws = draws_now;
   }
-  rex::gpu::NotifySwap(frontbuffer_width, frontbuffer_height);
+  rex::gpu::v10::NotifySwap(frontbuffer_width, frontbuffer_height);
   ZpdMaybeLogStats();
   if (hle_census::Enabled()) {
     hle_census::EndFrame(frame_log::CurrentFrame());
@@ -3152,7 +3152,7 @@ bool MetalCommandProcessor::CanEndSubmissionImmediately() {
 // [zpd-stats] FABLE2_ZPD_STATS=1: count the game's query begins/ends and log a
 // summary every 600 calls, so the audit can tell whether Fable II uses them.
 bool MetalCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(
-    memory::RingBuffer* reader, uint32_t packet, uint32_t count) {
+    ringv10::RingBuffer* reader, uint32_t packet, uint32_t count) {
   static const bool stats = [] {
     const char* v = MetalDebugEnv("ZPD_STATS");
     return v && v[0] == '1';
@@ -4183,7 +4183,7 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                                       uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
-  rex::gpu::GetPerfStats().draws.fetch_add(1, std::memory_order_relaxed);
+  rex::gpu::v10::GetPerfStats().draws.fetch_add(1, std::memory_order_relaxed);
   if (hle_census::Enabled()) {
     census_draw_site_ = hle_census::CurrentSite();
     if (hle_census::TilingTraceActive(frame_log::CurrentFrame())) {
@@ -10983,7 +10983,7 @@ void MetalCommandProcessor::WriteRegistersFromMem(uint32_t start_index,
   CommandProcessor::WriteRegistersFromMem(start_index, base, num_registers);
 }
 
-void MetalCommandProcessor::WriteRegisterRangeFromRing(rex::memory::RingBuffer* ring,
+void MetalCommandProcessor::WriteRegisterRangeFromRing(rex::ringv10::RingBuffer* ring,
                                                        uint32_t base,
                                                        uint32_t num_registers) {
   if (!num_registers) {
@@ -11080,8 +11080,8 @@ bool MetalCommandProcessor::TryWriteKnownRegisterRangeFromMem(
 }
 
 void MetalCommandProcessor::WriteFastRegisterRangeFromRing(
-    rex::memory::RingBuffer* ring, uint32_t base, uint32_t num_registers) {
-  rex::memory::RingBuffer::ReadRange range =
+    rex::ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers) {
+  rex::ringv10::RingBuffer::ReadRange range =
       ring->BeginRead(num_registers * sizeof(uint32_t));
   if (!range.second) {
     TryWriteKnownRegisterRangeFromMem(
@@ -11389,7 +11389,7 @@ MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
         {
           const double gpu_start = completed_cmd->GPUStartTime(), gpu_end = completed_cmd->GPUEndTime();
           const bool ok = gpu_start > 0 && gpu_end >= gpu_start;
-          rex::gpu::NotifyGpuJob(zpd_submission, ok ? uint64_t((gpu_end - gpu_start) * 1e9) : 0, ok);
+          rex::gpu::v10::NotifyGpuJob(zpd_submission, ok ? uint64_t((gpu_end - gpu_start) * 1e9) : 0, ok);
         }
         if (zpd_real_) {
           // [occlusion-real] write the results of queries that finished here.
@@ -11494,7 +11494,7 @@ void MetalCommandProcessor::WaitForFrameSlotSubmission(
     });
   }
   gpu_time_trace::RecordWait("tr_slot_wait_us", trace_wait_start);
-  rex::gpu::GetPerfStats().ns_present_wait.fetch_add(
+  rex::gpu::v10::GetPerfStats().ns_present_wait.fetch_add(
       clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_slot_wait_t0, std::memory_order_relaxed);
 }
 
@@ -14355,7 +14355,7 @@ void MetalCommandProcessor::UpdateSystemConstantValues(
 }  // namespace gpu
 }  // namespace xe
 
-bool rex::gpu::metal::MetalCommandProcessor::DrainForCheckpoint() {
+bool rex::gpu::v10::metal::MetalCommandProcessor::DrainForCheckpoint() {
   EndCommandBuffer();
   const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
   while (completed_command_buffers_.load(std::memory_order_acquire)<submission_current_ ||
@@ -14366,7 +14366,7 @@ bool rex::gpu::metal::MetalCommandProcessor::DrainForCheckpoint() {
   return true;
 }
 
-bool rex::gpu::metal::MetalCommandProcessor::PauseForCheckpoint() {
+bool rex::gpu::v10::metal::MetalCommandProcessor::PauseForCheckpoint() {
   if (paused_ || checkpoint_barrier_) return false;
   auto barrier=std::make_shared<CheckpointBarrier>();
   checkpoint_barrier_=barrier;
@@ -14390,7 +14390,7 @@ bool rex::gpu::metal::MetalCommandProcessor::PauseForCheckpoint() {
   return true;
 }
 
-void rex::gpu::metal::MetalCommandProcessor::ResumeFromCheckpoint() {
+void rex::gpu::v10::metal::MetalCommandProcessor::ResumeFromCheckpoint() {
   auto barrier=std::move(checkpoint_barrier_);
   if (!barrier) return;
   std::lock_guard guard(barrier->mutex);
@@ -14399,7 +14399,7 @@ void rex::gpu::metal::MetalCommandProcessor::ResumeFromCheckpoint() {
   barrier->changed.notify_all();
 }
 
-bool rex::gpu::metal::MetalCommandProcessor::ParkRingForReinit(uint32_t timeout_us,
+bool rex::gpu::v10::metal::MetalCommandProcessor::ParkRingForReinit(uint32_t timeout_us,
                                                                     uint32_t* old_write,
                                                                     uint32_t* read_at_start,
                                                                     uint32_t* waited_us) {
@@ -14438,7 +14438,7 @@ bool rex::gpu::metal::MetalCommandProcessor::ParkRingForReinit(uint32_t timeout_
   return parked;
 }
 
-void rex::gpu::metal::MetalCommandProcessor::FinishRingReinit() {
+void rex::gpu::v10::metal::MetalCommandProcessor::FinishRingReinit() {
   // Same effect as the guest writing CP_RB_WPTR = 0 (GraphicsSystem::WriteRegister).
   register_file_->values[0x01C5] = 0;  // CP_RB_WPTR
   UpdateWritePointer(0);

@@ -39,7 +39,7 @@
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/api.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanCommandProcessor;
 
@@ -499,4 +499,4 @@ class VulkanPipelineCache {
   std::vector<std::unique_ptr<rex::thread::Thread>> creation_threads_;
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

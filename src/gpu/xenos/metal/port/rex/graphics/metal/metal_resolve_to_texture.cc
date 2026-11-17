@@ -116,7 +116,7 @@
 #include "rex/graphics/shaders/bytecode/metal/resolve_host_depth_32bpp_4xmsaa_rtt_cs.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {
@@ -1413,7 +1413,7 @@ void MetalTextureCache::MarkRangeAsResolvedRttFused(
 }  // namespace rex
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 void MetalTextureCache::MipLodNoteSample(const void* texture,

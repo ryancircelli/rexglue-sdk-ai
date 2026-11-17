@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 // Texture cache load probe for the GPU trace replayer (tools/gputest). The
 // texture caches call NotifyTextureLoadWindow once a load has read its guest
@@ -73,4 +73,4 @@ inline void NotifyTextureLoadWindow(const TextureT& texture, bool load_base, boo
   probe->OnTextureLoadWindow(event);
 }
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

@@ -16,16 +16,16 @@
 #include "rex/graphics/pipeline/shader/dxbc_geometry_shader.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 // The geometry-shader key, key derivation, and DXBC generation are shared
 // across the D3D12 and Metal backends (xenia/gpu/dxbc_geometry_shader.h);
 // re-exported here so existing Metal call sites keep their unqualified names.
-using rex::gpu::CreateDxbcGeometryShader;
-using rex::gpu::GeometryShaderKey;
-using rex::gpu::GetGeometryShaderKey;
-using rex::gpu::PipelineGeometryShader;
+using rex::gpu::v10::CreateDxbcGeometryShader;
+using rex::gpu::v10::GeometryShaderKey;
+using rex::gpu::v10::GetGeometryShaderKey;
+using rex::gpu::v10::PipelineGeometryShader;
 
 // Returns the cached DXBC geometry shader for the key. The Metal backend then
 // converts the returned DXBC through the Metal Shader Converter.

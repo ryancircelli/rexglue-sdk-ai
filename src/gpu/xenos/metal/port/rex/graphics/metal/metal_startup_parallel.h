@@ -15,7 +15,7 @@
 #include "rex/logging.h"
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
-namespace rex::gpu::metal::startup {
+namespace rex::gpu::v10::metal::startup {
 
 inline bool ParallelEnabled() {
   static const bool on = [] {
@@ -50,4 +50,4 @@ inline double MsSince(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-}  // namespace rex::gpu::metal::startup
+}  // namespace rex::gpu::v10::metal::startup

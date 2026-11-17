@@ -1,7 +1,7 @@
 #pragma once
 
 #if defined(__APPLE__)
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 // Requested encode-thread state, initialized from metal_encode_thread (default false).
 // CP latches requests after ending/draining the frame's encoders and committing its command buffer.
 __attribute__((visibility("default"))) bool EncodeThreadRequested();
@@ -25,5 +25,5 @@ __attribute__((visibility("default"))) bool BindlessCacheRequested();
 __attribute__((visibility("default"))) void RequestBindlessCache(bool on);
 __attribute__((visibility("default"))) bool DrawConstsDirtyRequested();
 __attribute__((visibility("default"))) void RequestDrawConstsDirty(bool on);
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal
 #endif

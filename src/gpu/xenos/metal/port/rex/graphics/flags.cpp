@@ -30,7 +30,7 @@ bool IsGpuDebugMarkersEnabled() {
       result = true;
       REXLOG_INFO("GPU debug markers enabled via CVar");
     } else {
-      auto renderdoc_api = rex::gpu::RenderDocAPI::CreateIfConnected();
+      auto renderdoc_api = rex::gpu::v10::RenderDocAPI::CreateIfConnected();
       if (renderdoc_api) {
         result = true;
         REXLOG_INFO("GPU debug markers auto-enabled (RenderDoc detected)");

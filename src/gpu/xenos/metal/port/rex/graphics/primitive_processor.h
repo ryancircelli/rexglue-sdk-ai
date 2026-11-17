@@ -56,7 +56,7 @@
 DECLARE_bool(ignore_32bit_vertex_index_support);
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // Normalizes primitive data in various ways for use with Direct3D 12 and Vulkan
 // (down to its minimum requirements plus the portability subset).

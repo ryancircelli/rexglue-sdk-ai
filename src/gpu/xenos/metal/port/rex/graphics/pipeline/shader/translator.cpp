@@ -17,7 +17,7 @@
 #include "rex/graphics/flags.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 using namespace ucode;
 

@@ -16,7 +16,7 @@
 #include <rex/graphics/xenos.h>
 #include <rex/math.h>
 
-namespace rex::gpu::texture_util {
+namespace rex::gpu::v10::texture_util {
 
 // This namespace replaces texture_extent and most of texture_info for
 // simplicity.
@@ -329,4 +329,4 @@ void GetClampModesForDimension(const xenos::xe_gpu_texture_fetch_t& fetch,
                                xenos::ClampMode& clamp_x_out, xenos::ClampMode& clamp_y_out,
                                xenos::ClampMode& clamp_z_out);
 
-}  // namespace rex::gpu::texture_util
+}  // namespace rex::gpu::v10::texture_util

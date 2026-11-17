@@ -22,7 +22,7 @@
 #include "rex/graphics/format/dxbc.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 bool GetGeometryShaderKey(
     PipelineGeometryShader geometry_shader_type,

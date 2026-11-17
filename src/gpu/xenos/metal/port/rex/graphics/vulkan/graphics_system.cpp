@@ -14,7 +14,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/ui/vulkan/provider.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 VulkanGraphicsSystem::VulkanGraphicsSystem() {}
 
@@ -25,11 +25,11 @@ std::string VulkanGraphicsSystem::name() const {
 }
 
 void VulkanGraphicsSystem::CreateProvider(bool with_presentation) {
-  provider_ = rex::gpu::vulkan::VulkanProvider::Create(true, with_presentation);
+  provider_ = rex::gpu::v10::vulkan::VulkanProvider::Create(true, with_presentation);
 }
 
 std::unique_ptr<CommandProcessor> VulkanGraphicsSystem::CreateCommandProcessor() {
   return std::make_unique<VulkanCommandProcessor>(this, kernel_state_);
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

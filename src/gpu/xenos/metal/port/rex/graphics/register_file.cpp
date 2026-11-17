@@ -14,7 +14,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/math.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 RegisterFile::RegisterFile() {
   std::memset(values, 0, sizeof(values));

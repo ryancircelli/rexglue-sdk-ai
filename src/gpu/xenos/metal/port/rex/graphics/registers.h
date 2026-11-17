@@ -49,7 +49,7 @@
 // restarts packing when a field requires different alignment than the previous
 // one.
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 enum Register {
 #define XE_GPU_REGISTER(index, type, name) XE_GPU_REG_##name = index,

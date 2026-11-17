@@ -47,7 +47,7 @@ REXCVAR_DEFINE_STRING(render_target_path_d3d12, "", "GPU/D3D12",
 
 REXCVAR_DEFINE_BOOL(native_stencil_value_output, true, "GPU", "Enable native stencil value output");
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -5796,4 +5796,4 @@ bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump
   return all_pipelines_available;
 }
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

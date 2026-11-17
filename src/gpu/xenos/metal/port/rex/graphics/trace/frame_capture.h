@@ -33,7 +33,7 @@ namespace rex::memory {
 class Memory;
 }  // namespace rex::memory
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 // Guest physical address where synthetic packets (state at trace start) are
 // placed. Near the top of physical memory, which titles rarely use.
@@ -99,4 +99,4 @@ class FrameCapture : public TraceHooks {
   std::map<uint32_t, uint32_t> resolved_ranges_;
 };
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

@@ -125,3 +125,8 @@ class MetalCvarRef final : public rex::cvar::EntryBase {
  private:
   T value;
 };
+
+template <typename T>
+MetalCvarRef<T>& MetalCvarMake(std::string_view name, const T& value) {
+  return *new MetalCvarRef<T>(name, value);
+}

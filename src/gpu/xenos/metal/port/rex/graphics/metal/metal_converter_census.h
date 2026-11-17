@@ -28,7 +28,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::gpu::metal::converter_census {
+namespace rex::gpu::v10::metal::converter_census {
 
 enum Purpose : uint32_t {
   kGuestVS,     // guest vertex shader, standard pipelines
@@ -213,6 +213,6 @@ inline void MaybeLog(bool force = false) {
   last_draws = d;
 }
 
-}  // namespace rex::gpu::metal::converter_census
+}  // namespace rex::gpu::v10::metal::converter_census
 
 #endif  // REX_GRAPHICS_METAL_METAL_CONVERTER_CENSUS_H_

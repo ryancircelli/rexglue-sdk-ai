@@ -24,7 +24,7 @@ class SamplerState;
 }  // namespace MTL
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 class MetalProvider;

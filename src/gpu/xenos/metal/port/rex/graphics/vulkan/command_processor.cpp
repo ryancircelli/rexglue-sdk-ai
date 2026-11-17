@@ -70,7 +70,7 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
                     "device (falls back to render passes otherwise)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 namespace {
 
@@ -647,7 +647,7 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
 }
 
-bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* reader,
                                                                 uint32_t packet, uint32_t count) {
   if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_) {
     return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
@@ -2273,7 +2273,7 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
-  rex::gpu::NotifySwap(frontbuffer_width, frontbuffer_height);
+  rex::gpu::v10::NotifySwap(frontbuffer_width, frontbuffer_height);
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
@@ -6831,4 +6831,4 @@ uint32_t VulkanCommandProcessor::WriteTransientTextureBindings(
   return descriptor_set_write_count;
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

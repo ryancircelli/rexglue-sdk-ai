@@ -42,7 +42,7 @@ DECLARE_bool(native_stencil_value_output);
 DECLARE_bool(snorm16_render_target_full_range);
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 class RenderTargetCache {
  public:

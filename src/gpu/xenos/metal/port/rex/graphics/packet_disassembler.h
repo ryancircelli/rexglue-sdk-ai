@@ -15,7 +15,7 @@
 #include <rex/graphics/register_file.h>
 #include <rex/memory.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 enum class PacketCategory {
   kGeneric,

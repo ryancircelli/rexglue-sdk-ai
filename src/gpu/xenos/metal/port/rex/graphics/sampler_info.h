@@ -14,7 +14,7 @@
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/xenos.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 struct SamplerInfo {
   xenos::TextureFilter min_filter;

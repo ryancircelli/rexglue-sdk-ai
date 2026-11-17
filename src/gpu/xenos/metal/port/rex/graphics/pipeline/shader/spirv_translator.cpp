@@ -26,7 +26,7 @@
 #include <rex/math.h>
 #include <rex/string/buffer.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 SpirvShaderTranslator::Features::Features(bool all)
     : spirv_version(all ? spv::Spv_1_5 : spv::Spv_1_0),

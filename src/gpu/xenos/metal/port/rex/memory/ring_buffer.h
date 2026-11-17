@@ -19,7 +19,7 @@
 #include <rex/assert.h>
 #include <rex/types.h>
 
-namespace rex::memory {
+namespace rex::gpu::v10::ringv10 {
 
 // Use uint32_t instead of size_t to eliminate REX prefix on x86-64
 // instructions in this hot class.
@@ -141,4 +141,4 @@ inline uint32_t RingBuffer::ReadAndSwap<uint32_t>() {
   return rex::byte_swap(ring_value);
 }
 
-}  // namespace rex::memory
+}  // namespace rex::gpu::v10::ringv10

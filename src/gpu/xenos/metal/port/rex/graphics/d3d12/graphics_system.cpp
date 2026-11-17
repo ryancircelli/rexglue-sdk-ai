@@ -19,14 +19,14 @@
 #include <rex/system/kernel_state.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 D3D12GraphicsSystem::D3D12GraphicsSystem() {}
 
 D3D12GraphicsSystem::~D3D12GraphicsSystem() {}
 
 bool D3D12GraphicsSystem::IsAvailable() {
-  return rex::gpu::d3d12::D3D12Provider::IsD3D12APIAvailable();
+  return rex::gpu::v10::d3d12::D3D12Provider::IsD3D12APIAvailable();
 }
 
 std::string D3D12GraphicsSystem::name() const {
@@ -40,11 +40,11 @@ std::string D3D12GraphicsSystem::name() const {
 void D3D12GraphicsSystem::CreateProvider(bool /*with_presentation*/) {
   // D3D12 doesn't differentiate headless vs. swapchain-capable providers;
   // swapchains are created lazily per-window by the presenter.
-  provider_ = rex::gpu::d3d12::D3D12Provider::Create();
+  provider_ = rex::gpu::v10::d3d12::D3D12Provider::Create();
 }
 
 std::unique_ptr<CommandProcessor> D3D12GraphicsSystem::CreateCommandProcessor() {
   return std::unique_ptr<CommandProcessor>(new D3D12CommandProcessor(this, kernel_state_));
 }
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

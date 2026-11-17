@@ -15,9 +15,9 @@
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/math.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
-using namespace rex::gpu::xenos;
+using namespace rex::gpu::v10::xenos;
 
 static TextureExtent CalculateExtent(const FormatInfo* format_info, uint32_t pitch, uint32_t height,
                                      uint32_t depth, bool is_tiled, bool is_guest) {

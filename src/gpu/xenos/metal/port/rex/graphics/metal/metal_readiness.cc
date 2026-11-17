@@ -14,7 +14,7 @@
 #include "rex/graphics/metal/metal_trace.h"
 #include "rex/logging.h"
 
-namespace rex::gpu::metal::readiness {
+namespace rex::gpu::v10::metal::readiness {
 
 uint32_t g_frame_draws = 0;
 
@@ -226,4 +226,4 @@ std::string StateJson() {
   return buf;
 }
 
-}  // namespace rex::gpu::metal::readiness
+}  // namespace rex::gpu::v10::metal::readiness

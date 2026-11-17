@@ -19,7 +19,7 @@
 #include <rex/platform.h>
 #include <rex/types.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 namespace xenos {
 
 // enum types used in the GPU registers or the microcode must be : uint32_t or
@@ -1000,10 +1000,10 @@ constexpr bool IsSingleCopySampleSelected(CopySampleSelect copy_sample_select) {
 }
 
 #define XE_GPU_MAKE_TEXTURE_SWIZZLE(x, y, z, w)                \
-  (((rex::gpu::xenos::XE_GPU_TEXTURE_SWIZZLE_##x) << 0) | \
-   ((rex::gpu::xenos::XE_GPU_TEXTURE_SWIZZLE_##y) << 3) | \
-   ((rex::gpu::xenos::XE_GPU_TEXTURE_SWIZZLE_##z) << 6) | \
-   ((rex::gpu::xenos::XE_GPU_TEXTURE_SWIZZLE_##w) << 9))
+  (((rex::gpu::v10::xenos::XE_GPU_TEXTURE_SWIZZLE_##x) << 0) | \
+   ((rex::gpu::v10::xenos::XE_GPU_TEXTURE_SWIZZLE_##y) << 3) | \
+   ((rex::gpu::v10::xenos::XE_GPU_TEXTURE_SWIZZLE_##z) << 6) | \
+   ((rex::gpu::v10::xenos::XE_GPU_TEXTURE_SWIZZLE_##w) << 9))
 typedef enum {
   XE_GPU_TEXTURE_SWIZZLE_X = 0,
   XE_GPU_TEXTURE_SWIZZLE_R = 0,
@@ -1647,7 +1647,7 @@ inline uint32_t MakePacketType3(Type3Opcode opcode, uint16_t count, bool predica
 }  // namespace xenos
 }  // namespace rex::gpu
 
-namespace rex::gpu::xenos {
+namespace rex::gpu::v10::xenos {
 static uint32_t GpuSwapInline(uint32_t value, Endian endianness) {
   switch (endianness) {
     default:
@@ -1668,7 +1668,7 @@ static uint32_t GpuSwapInline(uint32_t value, Endian endianness) {
 }
 }
 
-namespace rex::gpu::xenos {
+namespace rex::gpu::v10::xenos {
 static const char* const g_primtype_human_names[] = {"none",
                                                      "point list",
                                                      "line list",

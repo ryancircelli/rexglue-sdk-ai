@@ -16,7 +16,7 @@
 
 #include <rex/graphics/trace/trace_protocol.h>
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 class TraceWriter {
  public:
@@ -62,4 +62,4 @@ class TraceWriter {
   std::vector<uint8_t> compress_buffer_;
 };
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

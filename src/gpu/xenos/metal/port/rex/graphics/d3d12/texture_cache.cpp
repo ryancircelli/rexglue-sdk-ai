@@ -32,7 +32,7 @@
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -870,7 +870,7 @@ void D3D12TextureCache::WriteActiveTextureBindfulSRV(
   {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
     SCOPE_profile_cpu_i("gpu",
-                        "rex::gpu::d3d12::D3D12TextureCache::WriteActiveTextureBindfulSRV->"
+                        "rex::gpu::v10::d3d12::D3D12TextureCache::WriteActiveTextureBindfulSRV->"
                         "CopyDescriptorsSimple");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
     device->CopyDescriptorsSimple(1, handle, source_handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2204,4 +2204,4 @@ xenos::ClampMode D3D12TextureCache::NormalizeClampMode(xenos::ClampMode clamp_mo
   return clamp_mode;
 }
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

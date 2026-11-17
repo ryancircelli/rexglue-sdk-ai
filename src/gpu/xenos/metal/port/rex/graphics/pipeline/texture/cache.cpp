@@ -69,7 +69,7 @@ DEFINE_bool(tiled_shared_memory, true,
             "GPU");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 const TextureCache::LoadShaderInfo
     TextureCache::load_shader_info_[kLoadShaderCount] = {

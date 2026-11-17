@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace rex::gpu::metal::bank {
+namespace rex::gpu::v10::metal::bank {
 
 struct BankShader {
   bool pixel = false;
@@ -129,4 +129,4 @@ inline bool ReadBank(const std::filesystem::path& path, std::vector<BankShader>*
   return false;
 }
 
-}  // namespace rex::gpu::metal::bank
+}  // namespace rex::gpu::v10::metal::bank

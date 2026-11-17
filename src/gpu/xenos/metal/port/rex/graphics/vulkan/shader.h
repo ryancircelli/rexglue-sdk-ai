@@ -16,7 +16,7 @@
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/device.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanShader : public SpirvShader {
  public:
@@ -62,4 +62,4 @@ class VulkanShader : public SpirvShader {
   size_t sampler_binding_layout_user_uid_ = 0;
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

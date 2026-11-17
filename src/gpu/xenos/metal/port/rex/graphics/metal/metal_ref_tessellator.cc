@@ -14,7 +14,7 @@ namespace d3d11_ref_tessellator {
 #undef min
 #undef max
 
-namespace rex::gpu::metal::ref_tess {
+namespace rex::gpu::v10::metal::ref_tess {
 
 void TessellateQuadFractionalEven(const float factors[6],
                                   std::vector<Vertex>& vertices_out,
@@ -45,4 +45,4 @@ void TessellateQuadFractionalEven(const float factors[6],
   }
 }
 
-}  // namespace rex::gpu::metal::ref_tess
+}  // namespace rex::gpu::v10::metal::ref_tess

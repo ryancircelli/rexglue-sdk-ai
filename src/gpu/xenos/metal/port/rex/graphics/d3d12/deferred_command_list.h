@@ -21,7 +21,7 @@
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_api.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 using namespace ::rex::literals;
 
@@ -646,4 +646,4 @@ class DeferredCommandList {
   std::vector<uintmax_t> command_stream_;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

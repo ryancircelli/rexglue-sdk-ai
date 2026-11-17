@@ -20,7 +20,7 @@
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 struct RegisterInfo {
   enum class Type {

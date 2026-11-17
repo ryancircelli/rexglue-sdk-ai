@@ -21,7 +21,7 @@
 #include <rex/ui/d3d12/d3d12_api.h>
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 class D3D12CommandProcessor;
 
@@ -112,4 +112,4 @@ class D3D12SharedMemory : public SharedMemory {
   std::unique_ptr<ui::d3d12::D3D12UploadBufferPool> upload_buffer_pool_;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

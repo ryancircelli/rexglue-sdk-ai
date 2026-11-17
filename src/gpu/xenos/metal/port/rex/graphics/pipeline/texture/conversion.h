@@ -18,7 +18,7 @@
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/xenos.h>
 
-namespace rex::gpu::texture_conversion {
+namespace rex::gpu::v10::texture_conversion {
 
 typedef std::function<void(xenos::Endian, void*, const void*, size_t)> CopyBlockCallback;
 
@@ -42,4 +42,4 @@ typedef struct UntileInfo {
 
 void Untile(uint8_t* output_buffer, const uint8_t* input_buffer, const UntileInfo* untile_info);
 
-}  // namespace rex::gpu::texture_conversion
+}  // namespace rex::gpu::v10::texture_conversion

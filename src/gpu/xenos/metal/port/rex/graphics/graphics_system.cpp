@@ -41,7 +41,7 @@ REXCVAR_DEFINE_BOOL(store_shaders, true, "GPU",
 
 namespace {
 
-rex::gpu::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
+rex::gpu::v10::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
     const std::string& effect_name) {
   std::string lowered = effect_name;
   std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
@@ -49,16 +49,16 @@ rex::gpu::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
     return c == '-' ? '_' : char(c);
   });
   if (lowered == "fxaa") {
-    return rex::gpu::CommandProcessor::SwapPostEffect::kFxaa;
+    return rex::gpu::v10::CommandProcessor::SwapPostEffect::kFxaa;
   }
   if (lowered == "fxaa_extreme" || lowered == "extreme") {
-    return rex::gpu::CommandProcessor::SwapPostEffect::kFxaaExtreme;
+    return rex::gpu::v10::CommandProcessor::SwapPostEffect::kFxaaExtreme;
   }
-  return rex::gpu::CommandProcessor::SwapPostEffect::kNone;
+  return rex::gpu::v10::CommandProcessor::SwapPostEffect::kNone;
 }
 }  // namespace
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 // Nvidia Optimus/AMD PowerXpress support.
 // These exports force the process to trigger the discrete GPU in multi-GPU

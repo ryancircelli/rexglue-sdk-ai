@@ -25,7 +25,7 @@
 #import <simd/simd.h>
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 MetalImmediateDrawer::MetalImmediateDrawer(MetalProvider* provider) : provider_(provider) {
@@ -319,13 +319,13 @@ void MetalImmediateDrawer::BeginBatch(const ImmediateDrawBatch& batch) {
   batch_open_ = true;
 
   id<MTLDevice> mtl_device = (__bridge id<MTLDevice>)device_;
-  size_t vertex_buffer_size = batch.vertices.data().size() * sizeof(OverlayVertex);
+  size_t vertex_buffer_size = batch.vertices.size() * sizeof(OverlayVertex);
   id<MTLBuffer> vertex_buffer = [mtl_device newBufferWithBytes:batch.vertices.data()
                                                         length:vertex_buffer_size
                                                        options:MTLResourceStorageModeShared];
   if (!vertex_buffer) {
     REXLOG_ERROR("Metal immediate drawer failed to create vertex buffer for {} vertices",
-           batch.vertices.data().size());
+           batch.vertices.size());
     return;
   }
 

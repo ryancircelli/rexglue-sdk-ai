@@ -18,7 +18,7 @@
 #include "rex/graphics/primitive_processor.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 class MetalCommandProcessor;

@@ -44,7 +44,7 @@ DEFINE_CROSS_PLATFORM_UUIDOF(IUnknown)
 #endif
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {

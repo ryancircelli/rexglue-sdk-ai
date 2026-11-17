@@ -16,7 +16,7 @@
 #include <rex/graphics/pipeline/shader/dxbc.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 class D3D12Shader : public DxbcShader {
  public:
@@ -56,4 +56,4 @@ class D3D12Shader : public DxbcShader {
   size_t sampler_binding_layout_user_uid_ = 0;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

@@ -12,14 +12,14 @@
 
 #include <rex/graphics/trace/replay_api.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 class GraphicsSystem;
 }  // namespace rex::gpu
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 // Must be called from a thread other than the command processor thread; the
 // replay itself runs on the command processor thread.
 int ReplayTrace(GraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& options);
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

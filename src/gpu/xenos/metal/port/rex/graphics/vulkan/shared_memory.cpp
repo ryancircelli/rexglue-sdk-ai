@@ -34,7 +34,7 @@ REXCVAR_DEFINE_BOOL(vulkan_hoist_shared_memory_uploads, true, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 VulkanSharedMemory::VulkanSharedMemory(VulkanCommandProcessor& command_processor,
                                        memory::Memory& memory,
@@ -440,4 +440,4 @@ void VulkanSharedMemory::GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_
   }
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

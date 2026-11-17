@@ -22,7 +22,7 @@
 #include <rex/hash.h>
 #include <rex/ui/vulkan/mem_alloc.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanCommandProcessor;
 
@@ -391,4 +391,4 @@ class VulkanTextureCache final : public TextureCache {
   std::pair<uint64_t, uint64_t> scaled_resolve_last_written_range_{0, 0};
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

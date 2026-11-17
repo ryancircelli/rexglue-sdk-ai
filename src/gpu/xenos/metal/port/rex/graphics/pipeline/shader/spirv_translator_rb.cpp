@@ -21,7 +21,7 @@
 #include <rex/graphics/util/draw.h>
 #include <rex/math.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 spv::Id SpirvShaderTranslator::PreClampedFloat32To7e3(SpirvBuilder& builder, spv::Id f32_scalar,
                                                       spv::Id ext_inst_glsl_std_450) {

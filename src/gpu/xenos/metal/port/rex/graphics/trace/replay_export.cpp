@@ -25,6 +25,6 @@ extern "C" REX_GPU_PLUGIN_EXPORT int rex_gpu_trace_replay(
   std::memcpy(&copy, options, std::min<size_t>(options->struct_size, sizeof(copy)));
   copy.struct_size = sizeof(copy);
   // Objects returned by rex_gpu_create in this plugin are GraphicsSystems.
-  auto* gs = static_cast<rex::gpu::GraphicsSystem*>(graphics_system);
-  return rex::gpu::trace::ReplayTrace(gs, copy);
+  auto* gs = static_cast<rex::gpu::v10::GraphicsSystem*>(graphics_system);
+  return rex::gpu::v10::trace::ReplayTrace(gs, copy);
 }

@@ -38,7 +38,7 @@ DEFINE_bool(dxbc_source_map, false,
             "GPU");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 using namespace ucode;
 
 // Notes about operands:

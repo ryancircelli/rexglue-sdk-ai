@@ -102,7 +102,7 @@ DEFINE_int32(metal_heap_min_bytes, 33554432,
              "Minimum heap size (bytes) for Metal heap allocations.", "Metal");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {

@@ -16,7 +16,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/math.h>
 
-namespace rex::gpu::texture_util {
+namespace rex::gpu::v10::texture_util {
 
 void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
                                       uint32_t* width_minus_1_out, uint32_t* height_minus_1_out,
@@ -578,4 +578,4 @@ void GetClampModesForDimension(const xenos::xe_gpu_texture_fetch_t& fetch,
   }
 }
 
-}  // namespace rex::gpu::texture_util
+}  // namespace rex::gpu::v10::texture_util

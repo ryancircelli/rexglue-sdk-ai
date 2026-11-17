@@ -20,7 +20,7 @@
 #include <rex/ui/d3d12/d3d12_api.h>
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 class D3D12CommandProcessor;
 
@@ -77,4 +77,4 @@ class D3D12PrimitiveProcessor final : public PrimitiveProcessor {
   std::deque<D3D12_GPU_VIRTUAL_ADDRESS> frame_index_buffers_;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

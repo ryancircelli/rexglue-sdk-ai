@@ -31,7 +31,7 @@
 #include "xxhash.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 namespace ns_spec {
 

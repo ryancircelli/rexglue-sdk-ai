@@ -19,7 +19,7 @@
 #include <rex/math.h>
 #include <rex/ui/vulkan/api.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanCommandProcessor;
 
@@ -616,4 +616,4 @@ class DeferredCommandBuffer {
   std::vector<Splice> splices_;
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

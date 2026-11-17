@@ -62,7 +62,7 @@ REXCVAR_DEFINE_INT32(d3d12_pipeline_creation_threads, -1, "GPU/D3D12",
 REXCVAR_DEFINE_BOOL(d3d12_tessellation_wireframe, false, "GPU/D3D12",
                     "Render tessellation as wireframe");
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -3265,4 +3265,4 @@ void PipelineCache::CreateQueuedPipelinesOnProcessorThread() {
   }
 }
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

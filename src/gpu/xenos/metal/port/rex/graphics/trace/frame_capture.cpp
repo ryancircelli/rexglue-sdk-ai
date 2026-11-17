@@ -35,7 +35,7 @@
 
 #include "trace_access.h"
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 namespace {
 
@@ -397,4 +397,4 @@ void FrameCapture::CaptureRangeUnfiltered(uint32_t address, uint32_t length) {
   writer_.WriteMemoryRead(address, data, length);
 }
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

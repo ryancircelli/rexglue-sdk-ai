@@ -29,7 +29,7 @@
 #include "rex/graphics/xenos.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // Manages host copies of guest textures, performing untiling, format and endian
 // conversion of textures stored in the shared memory, and also handling

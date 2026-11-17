@@ -19,7 +19,7 @@
 
 #include <cstdint>
 
-namespace rex::gpu::metal::frame_interp {
+namespace rex::gpu::v10::metal::frame_interp {
 
 // On: the game enabled it and the device supports it. Cheap (one atomic load); false until the game decides.
 bool Enabled();
@@ -48,4 +48,4 @@ void StopPresentThread();
 // hands presenting back to the UI thread without two threads presenting at once.
 void Drain(double timeout_s);
 
-}  // namespace rex::gpu::metal::frame_interp
+}  // namespace rex::gpu::v10::metal::frame_interp

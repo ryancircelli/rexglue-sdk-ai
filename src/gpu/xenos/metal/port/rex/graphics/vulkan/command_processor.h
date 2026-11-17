@@ -43,7 +43,7 @@
 #include <rex/ui/vulkan/provider.h>
 #include <rex/ui/vulkan/upload_buffer_pool.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanCommandProcessor : public CommandProcessor {
  public:
@@ -255,7 +255,7 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void WriteRegister(uint32_t index, uint32_t value) override;
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers) override;
-  bool ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* reader, uint32_t packet,
                                           uint32_t count) override;
 
   void OnGammaRamp256EntryTableValueWritten() override;
@@ -847,4 +847,4 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<draw_util::MemExportRange> memexport_ranges_;
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

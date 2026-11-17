@@ -28,7 +28,7 @@
 #include <rex/ui/d3d12/d3d12_api.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 class D3D12CommandProcessor;
 
@@ -541,4 +541,4 @@ class D3D12TextureCache final : public TextureCache {
   uint64_t scaled_resolve_current_range_length_scaled_;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

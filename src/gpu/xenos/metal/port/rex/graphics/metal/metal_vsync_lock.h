@@ -17,7 +17,7 @@
 // not a whole number of display refreshes.
 #include <cstdint>
 
-namespace rex::gpu::metal::vsync_lock {
+namespace rex::gpu::v10::metal::vsync_lock {
 // FABLE2_VSYNC_PHASE_LOCK (default on; =0 turns it off). Read once.
 bool Enabled();
 // FABLE2_VSYNC_LOCK_TRACE=1: per-frame lock rows in the frame CSV (vlock_*).
@@ -59,4 +59,4 @@ double Lead();
 // first call on, the lock targets this cliff instead of the UI paint loop's wake: vblank + p95(vblank -> handled) +
 // margin lands on the deadline phase. The next OnPaint (the UI thread presenting again) ends external mode.
 void OnExternalSchedule(uint64_t frame, double handled_seconds, double deadline_seconds, bool slipped);
-}  // namespace rex::gpu::metal::vsync_lock
+}  // namespace rex::gpu::v10::metal::vsync_lock

@@ -16,7 +16,7 @@
 #include "rex/logging.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 std::unique_ptr<MetalGPUCompletionTimeline> MetalGPUCompletionTimeline::Create(

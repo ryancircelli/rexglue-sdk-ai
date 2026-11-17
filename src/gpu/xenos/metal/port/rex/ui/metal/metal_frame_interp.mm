@@ -32,7 +32,7 @@
 #define FI_AVAILABLE 0
 #endif
 
-namespace rex::gpu::metal::frame_interp {
+namespace rex::gpu::v10::metal::frame_interp {
 
 namespace {
 
@@ -678,7 +678,7 @@ void StopPresentThread() {
   if (g_thread.joinable()) g_thread.join();
 }
 
-}  // namespace rex::gpu::metal::frame_interp
+}  // namespace rex::gpu::v10::metal::frame_interp
 
 // The game (src/core/fable2_frame_gen.h, via dlsym) turns frame generation on or off once, after its frame-rate
 // decision, and from F10 / the controller toggle (UI thread). op: 1 = on, 0 = off, 2 = query support only.
@@ -686,7 +686,7 @@ void StopPresentThread() {
 // interpolation. The interpolator is created on the first new frame after turning on; turning off goes back to the
 // UI thread's own presents after the queued ones (metal_presenter.mm).
 extern "C" __attribute__((visibility("default"), used)) int fable2_frame_interp_enable(int op) {
-  using namespace rex::gpu::metal::frame_interp;
+  using namespace rex::gpu::v10::metal::frame_interp;
   if (op == 0) {
     g_on.store(false, std::memory_order_relaxed);
     return 0;

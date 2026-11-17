@@ -19,7 +19,7 @@
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 class MetalHeapPool {

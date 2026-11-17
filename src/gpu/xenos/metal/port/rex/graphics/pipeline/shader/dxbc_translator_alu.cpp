@@ -18,7 +18,7 @@
 #include "rex/math.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 using namespace ucode;
 
 void DxbcShaderTranslator::KillPixel(

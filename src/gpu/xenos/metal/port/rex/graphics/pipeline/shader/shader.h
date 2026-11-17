@@ -29,7 +29,7 @@
 #include "rex/graphics/format/ucode.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // The structures here are used for both translation and disassembly.
 //

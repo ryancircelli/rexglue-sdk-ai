@@ -29,7 +29,7 @@
 #endif
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 class TraceWriter {
  public:

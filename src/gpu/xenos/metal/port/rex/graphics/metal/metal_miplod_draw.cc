@@ -14,7 +14,7 @@
 #include "rex/logging.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {

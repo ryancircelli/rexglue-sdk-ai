@@ -25,12 +25,12 @@ namespace rex::memory {
 class Memory;
 }  // namespace rex::memory
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 class RegisterFile;
 class Shader;
 }  // namespace rex::gpu
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 // Records what every texture load read (through the texture cache load probe)
 // and checks, for every draw, that each bound texture the cache considers
@@ -143,4 +143,4 @@ class TextureCheck : public TextureLoadProbe {
   std::map<std::pair<uint64_t, uint64_t>, uint64_t> stale_distinct_;
 };
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

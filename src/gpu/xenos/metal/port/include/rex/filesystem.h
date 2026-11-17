@@ -19,14 +19,10 @@
 #include <vector>
 
 #include <rex/platform.h>
-#include <rex/string.h>
+#include <rex/string/text.h>
 
 namespace rex {
 
-std::string path_to_utf8(const std::filesystem::path& path);
-std::u16string path_to_utf16(const std::filesystem::path& path);
-std::filesystem::path to_path(const std::string_view source);
-std::filesystem::path to_path(const std::u16string_view source);
 
 namespace filesystem {
 

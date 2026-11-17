@@ -27,7 +27,7 @@
 #include "rex/memory.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace draw_util {
 
 constexpr bool IsPrimitiveLine(bool vgt_output_path_is_tessellation_enable,

@@ -21,7 +21,7 @@ struct RENDERDOC_API_1_0_0;
 #endif
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 class RenderDocAPI {
  public:

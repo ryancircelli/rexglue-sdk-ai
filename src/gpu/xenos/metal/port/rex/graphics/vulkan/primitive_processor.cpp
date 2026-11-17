@@ -35,7 +35,7 @@ REXCVAR_DEFINE_BOOL(vulkan_force_convert_quad_lists_to_triangle_lists, false, "G
                     "even when geometry shaders are available")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 VulkanPrimitiveProcessor::~VulkanPrimitiveProcessor() {
   Shutdown(true);
@@ -231,4 +231,4 @@ void* VulkanPrimitiveProcessor::RequestHostConvertedIndexBufferForCurrentFrame(
   return mapping;
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

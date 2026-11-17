@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 // Default when FABLE2_NATIVE_SHADERS is unset (docs/native-shaders.md,

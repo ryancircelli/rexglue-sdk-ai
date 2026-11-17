@@ -21,7 +21,7 @@ class Device;
 }  // namespace MTL
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 // Small virtual query pool over one Metal visibility result buffer. Each

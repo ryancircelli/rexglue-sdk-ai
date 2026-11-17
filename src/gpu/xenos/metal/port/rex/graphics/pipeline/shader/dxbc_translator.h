@@ -27,7 +27,7 @@
 #include "rex/ui/graphics_provider.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // Generates shader model 5_1 byte code (for Direct3D 12).
 //

@@ -45,7 +45,7 @@
 #include "rex/ui/ios/game/surface_ios.h"
 #else
 #import <Cocoa/Cocoa.h>
-#include "rex/ui/surface_mac.h"
+#include "gpu/xenos/host/surface.h"
 #endif
 
 #import <Foundation/Foundation.h>
@@ -81,9 +81,9 @@ DEFINE_bool(metal_allow_tearing, false,
             "Disable for consistent presentation pacing; enabling may cause "
             "tearing and redundant/skipped presentations.", "Metal");
 
-namespace rex::gpu::metal::gpu_time_trace {
+namespace rex::gpu::v10::metal::gpu_time_trace {
 bool Enabled();  // metal_command_processor.cc (FABLE2_GPU_TIME_TRACE=1)
-}  // namespace rex::gpu::metal::gpu_time_trace
+}  // namespace rex::gpu::v10::metal::gpu_time_trace
 
 namespace {
 // Test sessions only (FABLE2_TEST_CONTROL_DIR set): FABLE2_TEST_DRAWABLE=WxH renders the
@@ -118,7 +118,7 @@ std::atomic<int> g_present_filter{0};
 }  // namespace
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 MetalPresenter::MetalPresenter(MetalProvider* provider,
@@ -335,7 +335,7 @@ Surface::TypeFlags MetalPresenter::GetSupportedSurfaceTypes() const {
 #if XE_PLATFORM_IOS
   return Surface::kTypeFlag_iOSUIView;
 #else
-  return Surface::kTypeFlag_CAMetalLayer;
+  return Surface::kTypeFlagCAMetalLayer;
 #endif
 }
 
@@ -704,7 +704,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
       log_drawable_wait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const uint64_t perf_drawable_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   id<CAMetalDrawable> drawable = fi_async ? nil : [metal_layer_ nextDrawable];
-  rex::gpu::GetPerfStats().ns_present_wait.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_drawable_t0,
+  rex::gpu::v10::GetPerfStats().ns_present_wait.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_drawable_t0,
                                                           std::memory_order_relaxed);
   const double vsync_lock_drawable_wait =
       vsync_lock_on ? metal::vsync_lock::NowSeconds() - vsync_lock_paint_start : 0.0;
@@ -1198,13 +1198,13 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   // UIView frame handle screen placement, Fit/Stretch/Zoom, and device scaling.
   surface_scale = 1.0;
 #else
-  if (surface_type != Surface::kTypeIndex_CAMetalLayer) {
+  if (surface_type != Surface::kTypeIndexCAMetalLayer) {
     REXLOG_ERROR("Metal presenter requires MacNSView surface, got: {}", static_cast<int>(surface_type));
     return SurfacePaintConnectResult::kFailure;
   }
   // ReXGlue's SDL surface already supplies a Metal layer and physical pixels.
-  auto& surface = static_cast<CAMetalLayerSurface&>(new_surface);
-  metal_layer = (__bridge CAMetalLayer*)surface.layer();
+  auto& surface = static_cast<NativeSurface&>(new_surface);
+  metal_layer = (__bridge CAMetalLayer*)surface.GetLayer();
   surface_scale = 1.0;
 #endif
 
@@ -1403,7 +1403,7 @@ bool MetalPresenter::DriverRefreshGuestOutput(
 
 // Flash kit window (src/core/fable2_benchmark.h, via dlsym): 1 = open, 2 = close and write the results.
 extern "C" __attribute__((visibility("default"), used)) int fable2_flash_control(int op) {
-  return rex::gpu::metal::flash::Detector::Get().Control(op);
+  return rex::gpu::v10::metal::flash::Detector::Get().Control(op);
 }
 
 // Upscaling filter of the last presented frame (src/core/fable2_fps_counter.h, via dlsym):

@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 // Metal-local cache of generated DXBC geometry shaders (the shared generator in

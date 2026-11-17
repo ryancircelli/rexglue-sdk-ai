@@ -4,7 +4,7 @@
 
 #include "rex/ui/metal/metal_startup_wait.h"
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 MetalStartupWaitResult WaitForMetalStartup(const std::function<bool()>& complete) {
   MetalStartupWaitResult result;
   @autoreleasepool {
@@ -98,4 +98,4 @@ void HideAppForBackgroundWork() {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
   }
 }
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal

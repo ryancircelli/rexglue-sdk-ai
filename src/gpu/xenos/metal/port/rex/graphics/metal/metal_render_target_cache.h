@@ -36,13 +36,13 @@
 struct IRDescriptorTableEntry;
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 class MetalCommandProcessor;
 class MetalHeapPool;
 
-class MetalRenderTargetCache final : public graphics::RenderTargetCache {
+class MetalRenderTargetCache final : public RenderTargetCache {
  public:
   // Metal-specific render target - defined inside cache class to access
   // protected RenderTarget

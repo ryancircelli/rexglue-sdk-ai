@@ -30,8 +30,8 @@ bool TexTraceEnabled() {
 }
 void TexTrace(const char* name) {
   if (TexTraceEnabled()) {
-    rex::gpu::metal::frame_log::Record(
-        name, rex::gpu::metal::frame_log::CurrentFrame());
+    rex::gpu::v10::metal::frame_log::Record(
+        name, rex::gpu::v10::metal::frame_log::CurrentFrame());
   }
 }
 }  // namespace
@@ -171,7 +171,7 @@ REXCVAR_DEFINE_UINT32(metal_texture_dump_limit, 128, "Metal",
                      "Diagnostic: maximum selected texture uploads to inspect.");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {
@@ -3220,7 +3220,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       return v ? std::strtoull(v, nullptr, 10) : 0ull;
     }();
     if (diag_frame) {
-      const uint64_t f = rex::gpu::metal::frame_log::CurrentFrame();
+      const uint64_t f = rex::gpu::v10::metal::frame_log::CurrentFrame();
       if (f >= diag_frame && f <= diag_frame + 1) {
         REXLOG_INFO(
             "[texres-diag] f{} load fmt {} {}x{} base {:08X} mips {:08X} "

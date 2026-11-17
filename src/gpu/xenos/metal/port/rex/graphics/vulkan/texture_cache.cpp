@@ -35,7 +35,7 @@
 
 REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -3258,4 +3258,4 @@ xenos::ClampMode VulkanTextureCache::NormalizeClampMode(xenos::ClampMode clamp_m
   return clamp_mode;
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

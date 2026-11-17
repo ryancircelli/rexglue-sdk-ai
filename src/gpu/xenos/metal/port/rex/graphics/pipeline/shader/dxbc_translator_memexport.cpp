@@ -16,7 +16,7 @@
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 using namespace ucode;
 
 void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {

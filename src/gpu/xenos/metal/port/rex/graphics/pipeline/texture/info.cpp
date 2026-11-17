@@ -19,9 +19,9 @@
 #include <rex/math.h>
 #include <rex/memory.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
-using namespace rex::gpu::xenos;
+using namespace rex::gpu::v10::xenos;
 
 bool TextureInfo::Prepare(const xe_gpu_texture_fetch_t& fetch, TextureInfo* out_info) {
   // https://msdn.microsoft.com/en-us/library/windows/desktop/cc308051(v=vs.85).aspx

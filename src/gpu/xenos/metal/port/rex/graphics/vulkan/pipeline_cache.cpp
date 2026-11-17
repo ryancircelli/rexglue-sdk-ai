@@ -60,7 +60,7 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 namespace {
 
@@ -3774,4 +3774,4 @@ void VulkanPipelineCache::StorageWriteThread() {
   }
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

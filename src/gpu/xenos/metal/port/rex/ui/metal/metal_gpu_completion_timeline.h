@@ -21,7 +21,7 @@
 #include "rex/ui/gpu_completion_timeline.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 class MetalGPUCompletionTimeline : public GPUCompletionTimeline {

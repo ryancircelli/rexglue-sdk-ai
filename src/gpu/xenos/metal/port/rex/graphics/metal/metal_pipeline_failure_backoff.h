@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <unordered_map>
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 
 // Used only on the GPU command thread. A failed pipeline may recover, so retry
 // it periodically rather than permanently caching a failure or rebuilding on
@@ -40,6 +40,6 @@ class PipelineFailureBackoff {
   std::unordered_map<uint64_t, Failure> failures_;
 };
 
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal
 
 #endif  // REX_GRAPHICS_METAL_PIPELINE_FAILURE_BACKOFF_H_

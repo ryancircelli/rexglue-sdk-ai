@@ -17,7 +17,7 @@
 #include <rex/graphics/primitive_processor.h>
 #include <rex/ui/vulkan/upload_buffer_pool.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanCommandProcessor;
 
@@ -77,4 +77,4 @@ class VulkanPrimitiveProcessor final : public PrimitiveProcessor {
   std::deque<std::pair<VkBuffer, VkDeviceSize>> frame_index_buffers_;
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

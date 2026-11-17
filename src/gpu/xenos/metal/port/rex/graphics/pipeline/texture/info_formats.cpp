@@ -13,9 +13,9 @@
 
 #include <rex/graphics/pipeline/texture/info.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
-using namespace rex::gpu::xenos;
+using namespace rex::gpu::v10::xenos;
 
 #define FORMAT_INFO(texture_format, format, block_width, block_height, bits_per_pixel) \
     {xenos::TextureFormat::texture_format, #texture_format, FormatType::format, block_width, block_height, bits_per_pixel}

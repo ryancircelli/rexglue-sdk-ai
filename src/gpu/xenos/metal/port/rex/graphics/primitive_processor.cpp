@@ -74,7 +74,7 @@ DEFINE_int32(
     "GPU");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // SIMD processing here assumes that alignment is not required (neither AVX nor
 // Neon requires it) and there's no punishment for using an unaligned access

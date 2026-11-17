@@ -201,7 +201,7 @@ DEFINE_bool(
     "GPU");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 void RenderTargetCache::GetPSIColorFormatInfo(
     xenos::ColorRenderTargetFormat format, uint32_t write_mask,

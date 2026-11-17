@@ -21,7 +21,7 @@
 #include "rex/graphics/format/ucode.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 using namespace ucode;
 
 Shader::Shader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,

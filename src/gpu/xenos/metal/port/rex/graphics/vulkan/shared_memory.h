@@ -19,7 +19,7 @@
 #include <rex/memory.h>
 #include <rex/ui/vulkan/upload_buffer_pool.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanCommandProcessor;
 
@@ -87,4 +87,4 @@ class VulkanSharedMemory : public SharedMemory {
   std::vector<std::pair<uint32_t, uint32_t>> pass_reads_;
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

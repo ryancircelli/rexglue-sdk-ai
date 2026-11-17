@@ -25,7 +25,7 @@
 #include "rex/graphics/metal/metal_stage_compile_cache.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 struct MetalDxilBytecodeKey {

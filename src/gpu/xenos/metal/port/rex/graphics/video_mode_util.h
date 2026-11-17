@@ -18,7 +18,7 @@
 #include <rex/cvar.h>
 #include <rex/ui/flags.h>
 
-namespace rex::gpu::video_mode_util {
+namespace rex::gpu::v10::video_mode_util {
 
 inline bool TryParsePositiveInt32(std::string_view value, int32_t& value_out) {
   if (value.empty()) {
@@ -119,4 +119,4 @@ inline bool TryGetResolutionPresetFromCVar(int32_t& width_out, int32_t& height_o
   return TryParseResolutionPreset(resolution_value, width_out, height_out);
 }
 
-}  // namespace rex::gpu::video_mode_util
+}  // namespace rex::gpu::v10::video_mode_util

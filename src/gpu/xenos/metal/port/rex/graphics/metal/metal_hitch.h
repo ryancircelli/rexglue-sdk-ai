@@ -33,7 +33,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::gpu::metal::hitch {
+namespace rex::gpu::v10::metal::hitch {
 
 enum Cat : int {
   kIdle = 0,
@@ -266,4 +266,4 @@ inline void OnSwap(uint64_t frame) {
   }
 }
 
-}  // namespace rex::gpu::metal::hitch
+}  // namespace rex::gpu::v10::metal::hitch

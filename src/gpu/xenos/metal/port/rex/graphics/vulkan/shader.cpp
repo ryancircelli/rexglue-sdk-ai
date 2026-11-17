@@ -16,7 +16,7 @@
 #include <rex/logging.h>
 #include <rex/ui/vulkan/provider.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 VulkanShader::VulkanTranslation::~VulkanTranslation() {
   if (shader_module_) {
@@ -69,4 +69,4 @@ Shader::Translation* VulkanShader::CreateTranslationInstance(uint64_t modificati
   return new VulkanTranslation(*this, modification);
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

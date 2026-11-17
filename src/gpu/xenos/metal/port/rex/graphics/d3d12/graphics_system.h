@@ -17,7 +17,7 @@
 #include <rex/graphics/d3d12/deferred_command_list.h>
 #include <rex/graphics/graphics_system.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 class D3D12GraphicsSystem : public GraphicsSystem {
  public:
@@ -33,4 +33,4 @@ class D3D12GraphicsSystem : public GraphicsSystem {
   std::unique_ptr<CommandProcessor> CreateCommandProcessor() override;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

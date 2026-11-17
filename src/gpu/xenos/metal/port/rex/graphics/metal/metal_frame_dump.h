@@ -12,11 +12,10 @@
 
 #include <cstdint>
 
-namespace rex::gpu {
-class Presenter;
+namespace rex::gpu::v10 {
 }
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 
 // Starts the dump thread when the metal_frame_dump cvar lists frames.
 // Call once the presenter exists. title_id goes into summary.json.
@@ -26,4 +25,4 @@ void StartFrameDump(Presenter* presenter, uint32_t title_id);
 // still exists (graphics system shutdown); a game that quits before the last frame keeps what it reached.
 void StopFrameDump(Presenter* presenter);
 
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal

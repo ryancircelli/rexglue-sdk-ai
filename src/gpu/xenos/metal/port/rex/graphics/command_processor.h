@@ -34,7 +34,7 @@ namespace rex::stream {
 class ByteStream;
 }  // namespace rex::stream
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 class GraphicsSystem;
 class Shader;
@@ -167,13 +167,13 @@ class CommandProcessor {
   virtual void OnRegistersRestoredExternally() {}
   uint32_t ReadRegisterValue(uint32_t index) const;
   virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers);
-  virtual void WriteRegisterRangeFromRing(memory::RingBuffer* ring, uint32_t base,
+  virtual void WriteRegisterRangeFromRing(ringv10::RingBuffer* ring, uint32_t base,
                                           uint32_t num_registers);
-  void WriteALURangeFromRing(memory::RingBuffer* ring, uint32_t base, uint32_t num_registers);
-  void WriteFetchRangeFromRing(memory::RingBuffer* ring, uint32_t base, uint32_t num_registers);
-  void WriteBoolRangeFromRing(memory::RingBuffer* ring, uint32_t base, uint32_t num_registers);
-  void WriteLoopRangeFromRing(memory::RingBuffer* ring, uint32_t base, uint32_t num_registers);
-  void WriteREGISTERSRangeFromRing(memory::RingBuffer* ring, uint32_t base, uint32_t num_registers);
+  void WriteALURangeFromRing(ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers);
+  void WriteFetchRangeFromRing(ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers);
+  void WriteBoolRangeFromRing(ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers);
+  void WriteLoopRangeFromRing(ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers);
+  void WriteREGISTERSRangeFromRing(ringv10::RingBuffer* ring, uint32_t base, uint32_t num_registers);
   void WriteALURangeFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers);
   void WriteFetchRangeFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers);
   void WriteBoolRangeFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers);
@@ -204,48 +204,48 @@ class CommandProcessor {
   virtual void OnType3PacketForCensus(uint32_t packet, const void* header, bool skipped) {}
   bool hle_census_hooks_ = false;
   void ExecuteIndirectBuffer(uint32_t ptr, uint32_t length);
-  bool ExecutePacket(memory::RingBuffer* reader);
-  bool ExecutePacketUntraced(memory::RingBuffer* reader);
-  bool ExecutePacketType0(memory::RingBuffer* reader, uint32_t packet);
-  bool ExecutePacketType1(memory::RingBuffer* reader, uint32_t packet);
-  bool ExecutePacketType2(memory::RingBuffer* reader, uint32_t packet);
-  bool ExecutePacketType3(memory::RingBuffer* reader, uint32_t packet);
-  bool ExecutePacketType3_ME_INIT(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_NOP(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacket(ringv10::RingBuffer* reader);
+  bool ExecutePacketUntraced(ringv10::RingBuffer* reader);
+  bool ExecutePacketType0(ringv10::RingBuffer* reader, uint32_t packet);
+  bool ExecutePacketType1(ringv10::RingBuffer* reader, uint32_t packet);
+  bool ExecutePacketType2(ringv10::RingBuffer* reader, uint32_t packet);
+  bool ExecutePacketType3(ringv10::RingBuffer* reader, uint32_t packet);
+  bool ExecutePacketType3_ME_INIT(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_NOP(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_INTERRUPT(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_XE_SWAP(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_INDIRECT_BUFFER(ringv10::RingBuffer* reader, uint32_t packet,
                                           uint32_t count);
-  bool ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_REG_RMW(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_WAIT_REG_MEM(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_REG_RMW(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_REG_TO_MEM(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_MEM_WRITE(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_COND_WRITE(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_EVENT_WRITE(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_EVENT_WRITE_SHD(ringv10::RingBuffer* reader, uint32_t packet,
                                           uint32_t count);
-  bool ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_EVENT_WRITE_EXT(ringv10::RingBuffer* reader, uint32_t packet,
                                           uint32_t count);
-  virtual bool ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader, uint32_t packet,
+  virtual bool ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* reader, uint32_t packet,
                                                   uint32_t count);
-  bool ExecutePacketType3Draw(memory::RingBuffer* reader, uint32_t packet, const char* opcode_name,
+  bool ExecutePacketType3Draw(ringv10::RingBuffer* reader, uint32_t packet, const char* opcode_name,
                               uint32_t viz_query_condition, uint32_t count_remaining);
-  bool ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_SET_CONSTANT(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_DRAW_INDX(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_DRAW_INDX_2(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_SET_CONSTANT(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_SET_CONSTANT2(ringv10::RingBuffer* reader, uint32_t packet,
                                         uint32_t count);
-  bool ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_LOAD_ALU_CONSTANT(ringv10::RingBuffer* reader, uint32_t packet,
                                             uint32_t count);
-  bool ExecutePacketType3_SET_SHADER_CONSTANTS(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_SET_SHADER_CONSTANTS(ringv10::RingBuffer* reader, uint32_t packet,
                                                uint32_t count);
-  bool ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* reader,
+  bool ExecutePacketType3_IM_LOAD(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_IM_LOAD_IMMEDIATE(ringv10::RingBuffer* reader,
 
                                             uint32_t packet, uint32_t count);
-  bool ExecutePacketType3_INVALIDATE_STATE(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_INVALIDATE_STATE(ringv10::RingBuffer* reader, uint32_t packet,
                                            uint32_t count);
-  bool ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ExecutePacketType3_VIZ_QUERY(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
 
   virtual Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                              const uint32_t* host_address, uint32_t dword_count) = 0;

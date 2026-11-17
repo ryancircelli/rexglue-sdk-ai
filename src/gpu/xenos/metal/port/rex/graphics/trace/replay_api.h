@@ -6,7 +6,7 @@
  * the graphics system through the normal plugin entry point, sets up a
  * headless Runtime with it, then calls rex_gpu_trace_replay with the object
  * returned by rex_gpu_create. Any plugin that drives the shared
- * rex::gpu::CommandProcessor can implement this entry point with
+ * rex::gpu::v10::CommandProcessor can implement this entry point with
  * src/graphics/trace/frame_replay.cpp.
  */
 

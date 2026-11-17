@@ -17,7 +17,7 @@
 #include "rex/memory.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // Manages memory for unconverted textures, resolve targets, vertex and index
 // buffers that can be accessed from shaders with Xenon physical addresses, with

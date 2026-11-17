@@ -19,7 +19,7 @@
 #include "rex/profiling.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 SharedMemory::SharedMemory(rex::memory::Memory& memory) : memory_(memory) {
   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));

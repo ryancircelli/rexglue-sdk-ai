@@ -19,7 +19,7 @@
 
 #include <rex/assert.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 // SpvBuilder with extra helpers.
 

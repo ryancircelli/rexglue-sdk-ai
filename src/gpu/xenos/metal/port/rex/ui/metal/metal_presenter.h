@@ -34,7 +34,7 @@ typedef struct objc_object* id;
 #endif
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 class MetalProvider;

@@ -35,7 +35,7 @@ DEFINE_bool(
     "Metal");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {

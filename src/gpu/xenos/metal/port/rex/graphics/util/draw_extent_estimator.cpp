@@ -50,7 +50,7 @@ DEFINE_bool(
     "GPU");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 void DrawExtentEstimator::PositionYExportSink::Export(
     ucode::ExportRegister export_register, const float* value,

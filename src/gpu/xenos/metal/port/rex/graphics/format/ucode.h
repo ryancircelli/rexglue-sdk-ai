@@ -85,7 +85,7 @@
 // underlying type) are allowed in the bit fields here, as Visual C++ restarts
 // packing when a field requires different alignment than the previous one.
 
-namespace rex::gpu::ucode {
+namespace rex::gpu::v10::ucode {
 
 // Defines control flow opcodes used to schedule instructions.
 enum class ControlFlowOpcode : uint32_t {
@@ -2061,4 +2061,4 @@ struct alignas(uint32_t) AluInstruction {
 };
 REX_STATIC_ASSERT_SIZE(AluInstruction, sizeof(uint32_t) * 3);
 
-}  // namespace rex::gpu::ucode
+}  // namespace rex::gpu::v10::ucode

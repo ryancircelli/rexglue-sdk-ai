@@ -91,6 +91,11 @@ endforeach()
 
 target_include_directories(rexgpu-xenos-metal BEFORE PRIVATE
   ${_metal_dir}/port
+  ${_metal_dir}/port/include
+  ${REXGLUE_ROOT}/thirdparty/dxbc
+  ${REXGLUE_ROOT}/thirdparty/spdlog/include
+  ${REXGLUE_ROOT}/thirdparty/sdl3/include
+  ${REXGLUE_ROOT}/thirdparty/xxHash
   ${_metal_gen}
   ${_metal_gen}/include
   ${_metal_dir}

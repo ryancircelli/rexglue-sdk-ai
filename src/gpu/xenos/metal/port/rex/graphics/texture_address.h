@@ -16,7 +16,7 @@
 #include "rex/assert.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace texture_address {
 
 // Cases for regression testing of specific details of texture addressing:

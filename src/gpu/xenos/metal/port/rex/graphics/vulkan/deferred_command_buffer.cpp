@@ -20,7 +20,7 @@
 #include <rex/graphics/vulkan/deferred_command_buffer.h>
 #include <rex/math.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                                              size_t initial_size)
@@ -438,4 +438,4 @@ void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size
   return command_stream_.data() + (offset + kCommandHeaderSizeElements);
 }
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

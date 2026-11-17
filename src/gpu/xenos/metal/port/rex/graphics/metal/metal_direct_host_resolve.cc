@@ -127,7 +127,7 @@
 #include "rex/graphics/xenos.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {
@@ -1152,7 +1152,7 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
     const char* v = MetalDebugEnv("TEXRES_DIAG");
     return v ? std::strtoull(v, nullptr, 10) : 0ull;
   }();
-  if (rex::gpu::metal::pass_trace::Enabled() || texres_diag_frame) {
+  if (rex::gpu::v10::metal::pass_trace::Enabled() || texres_diag_frame) {
     const char* shader_kind = "other";
     switch (copy_shader) {
       case draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA:
@@ -1193,12 +1193,12 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
         shader_kind, rtt_fused ? rtt_plan.params.count : 0u, sources.size());
   }
   MTL::ComputeCommandEncoder* encoder =
-      rex::gpu::metal::pass_trace::Compute(cmd, "direct_host_resolve",
+      rex::gpu::v10::metal::pass_trace::Compute(cmd, "direct_host_resolve",
                                                 trace_key.c_str());
   {
     const uint64_t diag_frame = texres_diag_frame;
     if (diag_frame) {
-      const uint64_t f = rex::gpu::metal::frame_log::CurrentFrame();
+      const uint64_t f = rex::gpu::v10::metal::frame_log::CurrentFrame();
       if (f >= diag_frame && f <= diag_frame + 1) {
         REXLOG_INFO(
             "[texres-diag] f{} resolve {} dest {:08X} extent {:08X}+{} "

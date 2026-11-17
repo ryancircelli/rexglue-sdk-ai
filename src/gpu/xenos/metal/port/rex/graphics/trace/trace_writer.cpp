@@ -8,7 +8,7 @@
 
 #include <zlib.h>
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 bool TraceWriter::Open(const std::filesystem::path& path, uint32_t title_id) {
   Close();
@@ -147,4 +147,4 @@ void TraceWriter::WriteGammaRamp(const void* data, uint32_t length, uint8_t rw_c
   Write(data, length);
 }
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

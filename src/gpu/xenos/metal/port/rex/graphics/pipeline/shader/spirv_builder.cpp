@@ -16,7 +16,7 @@
 #include <rex/assert.h>
 #include <rex/graphics/pipeline/shader/spirv_builder.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 spv::Id SpirvBuilder::createQuadOp(spv::Op op_code, spv::Id type_id, spv::Id operand1,
                                    spv::Id operand2, spv::Id operand3, spv::Id operand4) {

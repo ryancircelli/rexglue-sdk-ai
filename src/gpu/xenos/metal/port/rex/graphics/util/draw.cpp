@@ -40,7 +40,7 @@ DEFINE_bool(
     "GPU");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace draw_util {
 
 bool IsRasterizationPotentiallyDone(const RegisterFile& regs,

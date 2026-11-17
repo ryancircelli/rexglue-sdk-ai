@@ -37,7 +37,7 @@
 #include "rex/ui/metal/metal_api.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {

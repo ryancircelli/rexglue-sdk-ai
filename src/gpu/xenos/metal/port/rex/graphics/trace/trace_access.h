@@ -14,7 +14,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 class TraceAccess {
  public:
@@ -55,4 +55,4 @@ class TraceAccess {
 
 static_assert(TraceAccess::kGammaRampBytes == sizeof(uint32_t) * (256 + 3 * 128));
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

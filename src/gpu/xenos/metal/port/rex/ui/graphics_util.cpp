@@ -14,7 +14,7 @@
 #include <rex/ui/graphics_util.h>
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 int32_t FloatToD3D11Fixed16p8(float f32) {
   // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#3.2.4.1%20FLOAT%20-%3E%20Fixed%20Point%20Integer

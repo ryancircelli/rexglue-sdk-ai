@@ -23,7 +23,7 @@
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/device.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 class SpirvShaderTranslator : public ShaderTranslator {
  public:

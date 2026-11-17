@@ -112,7 +112,7 @@ REXCVAR_DECLARE(bool, use_fuzzy_alpha_epsilon);
 REXCVAR_DECLARE(bool, draw_resolution_scaled_texture_offsets);
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {
@@ -6768,12 +6768,12 @@ MetalPipelineCache::GetOrCreateTessellationPipelineState(
 // save the binary archives before the SDK hard-exits (FABLE2_NS2_ARCHIVE).
 extern "C" __attribute__((visibility("default"))) void
 fable2_pipeline_archive_flush() {
-  using rex::gpu::metal::MetalPipelineCache;
-  if (!rex::gpu::metal::Ns2ArchiveEnabled()) {
+  using rex::gpu::v10::metal::MetalPipelineCache;
+  if (!rex::gpu::v10::metal::Ns2ArchiveEnabled()) {
     return;
   }
   MetalPipelineCache* cache =
-      rex::gpu::metal::g_archive_flush_cache.load(
+      rex::gpu::v10::metal::g_archive_flush_cache.load(
           std::memory_order_acquire);
   if (cache) {
     cache->FlushPipelineBinaryArchiveForQuit();

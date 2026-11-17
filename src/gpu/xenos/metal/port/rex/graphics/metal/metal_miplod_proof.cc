@@ -10,7 +10,7 @@
 #include "rex/graphics/pipeline/shader/translator.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 namespace miplod {
 

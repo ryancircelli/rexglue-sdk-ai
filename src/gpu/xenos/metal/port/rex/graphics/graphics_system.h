@@ -4,7 +4,7 @@
 #include "gpu/xenos/host/graphics_provider.h"
 #include "gpu/xenos/host/presenter.h"
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 class RegisterFile;
 
 class GraphicsSystem {

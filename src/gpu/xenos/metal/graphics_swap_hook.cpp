@@ -6,7 +6,7 @@
 #include <rex/graphics/swap_hook.h>
 #include "metal_flags.h"
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 namespace {
 std::atomic<SwapHook> g_hook{nullptr};
 std::atomic<GpuJobHook> g_job_hook{nullptr};
@@ -33,7 +33,7 @@ void NotifyGuestWrite() {
 }
 }  // namespace rex::gpu
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 namespace {
 REXCVAR_DECLARE(bool, metal_type0_register_batching);
 REXCVAR_DECLARE(bool, metal_reg_early_out);
@@ -102,4 +102,4 @@ bool BindlessCacheRequested() { return BindlessCacheSwitch().load(std::memory_or
 void RequestBindlessCache(bool on) { BindlessCacheSwitch().store(on, std::memory_order_relaxed); }
 bool DrawConstsDirtyRequested() { return DrawConstsDirtySwitch().load(std::memory_order_relaxed); }
 void RequestDrawConstsDirty(bool on) { DrawConstsDirtySwitch().store(on, std::memory_order_relaxed); }
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal

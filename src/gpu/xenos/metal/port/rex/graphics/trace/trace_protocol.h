@@ -16,7 +16,7 @@
 
 #include <cstdint>
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 // Trace file extension.
 static const char kTraceExtension[] = "xtr";
 
@@ -174,4 +174,4 @@ struct GammaRampCommand {
   uint32_t encoded_length;
 };
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

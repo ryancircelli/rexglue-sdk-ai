@@ -19,7 +19,7 @@
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // Geometry-shader emulation modes shared by the host backends. The Xbox 360
 // expands point/rectangle/quad lists that desktop APIs render via a geometry

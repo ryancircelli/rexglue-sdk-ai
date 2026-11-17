@@ -42,7 +42,7 @@
 #include <rex/ui/d3d12/d3d12_upload_buffer_pool.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 class D3D12CommandProcessor : public CommandProcessor {
  public:
@@ -201,7 +201,7 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   void WriteRegister(uint32_t index, uint32_t value) override;
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers) override;
-  bool ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* reader, uint32_t packet,
                                           uint32_t count) override;
 
   void OnGammaRamp256EntryTableValueWritten() override;
@@ -762,4 +762,4 @@ class D3D12CommandProcessor : public CommandProcessor {
   std::vector<draw_util::MemExportRange> memexport_ranges_;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

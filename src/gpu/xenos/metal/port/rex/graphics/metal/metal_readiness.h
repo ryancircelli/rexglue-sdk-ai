@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <string>
 
-namespace rex::gpu::metal::readiness {
+namespace rex::gpu::v10::metal::readiness {
 
 bool Enabled();
 
@@ -52,4 +52,4 @@ void OnSwap(uint64_t frame, double pso_us);
 // Detailed JSON object for the test-control `state` reply ("{...}").
 std::string StateJson();
 
-}  // namespace rex::gpu::metal::readiness
+}  // namespace rex::gpu::v10::metal::readiness

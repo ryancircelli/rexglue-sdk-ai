@@ -34,7 +34,7 @@
 #include "rex/memory.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 namespace {
@@ -198,7 +198,7 @@ void MetalCommandProcessor::ZpdFinalizeLocked(uint32_t report_id,
   }
 }
 
-bool MetalCommandProcessor::ZpdExecuteEvent(memory::RingBuffer* reader,
+bool MetalCommandProcessor::ZpdExecuteEvent(ringv10::RingBuffer* reader,
                                             uint32_t packet, uint32_t count) {
   (void)packet;
   (void)count;

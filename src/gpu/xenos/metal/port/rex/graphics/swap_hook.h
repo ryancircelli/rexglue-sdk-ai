@@ -6,7 +6,7 @@
 #include <atomic>
 #include <cstdint>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 using SwapHook = void (*)(uint32_t width, uint32_t height);
 

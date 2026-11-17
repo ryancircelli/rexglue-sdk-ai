@@ -22,7 +22,7 @@
 #include "rex/memory/utils.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace dxbc {
 
 // Utilities for generating shader model 5_1 byte code (for Direct3D 12).

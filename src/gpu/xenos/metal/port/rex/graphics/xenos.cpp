@@ -15,7 +15,7 @@
 #include <rex/math.h>
 #include <rex/memory.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 namespace xenos {
 
 // Based on X360GammaToLinear and X360LinearToGamma from the Source Engine, with

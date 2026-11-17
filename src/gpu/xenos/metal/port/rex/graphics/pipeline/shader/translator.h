@@ -16,7 +16,7 @@
 #include "rex/graphics/pipeline/shader/shader.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 class ShaderTranslator {
  public:

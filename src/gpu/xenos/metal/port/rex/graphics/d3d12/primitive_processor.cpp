@@ -22,7 +22,7 @@
 #include <rex/ui/d3d12/d3d12_provider.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 D3D12PrimitiveProcessor::~D3D12PrimitiveProcessor() {
   Shutdown(true);
@@ -158,4 +158,4 @@ void* D3D12PrimitiveProcessor::RequestHostConvertedIndexBufferForCurrentFrame(
   return mapping;
 }
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

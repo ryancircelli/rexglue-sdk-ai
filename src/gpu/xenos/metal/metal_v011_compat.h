@@ -138,24 +138,41 @@ using Clock = rex::Clock;
 #include "metal_cvar_compat.h"
 
 #ifndef REXCVAR_DECLARE
-#define REXCVAR_DECLARE(type, name) extern MetalCvarRef<type> metal_cvar_##name
+#define REXCVAR_DECLARE(type, name) extern MetalCvarRef<type>& metal_cvar_##name
 #endif
 #ifndef REXCVAR_GET
 #define REXCVAR_GET(name) metal_cvar_##name.Get()
 #endif
 #ifndef REXCVAR_DEFINE_BOOL
 #define REXCVAR_DEFINE_BOOL(name, value, category, description) \
-  MetalCvarRef<bool> metal_cvar_##name(#name, value)
+  MetalCvarRef<bool>& metal_cvar_##name = MetalCvarMake<bool>(#name, value)
 #define REXCVAR_DEFINE_INT32(name, value, category, description) \
-  MetalCvarRef<int32_t> metal_cvar_##name(#name, value)
+  MetalCvarRef<int32_t>& metal_cvar_##name = MetalCvarMake<int32_t>(#name, value)
 #define REXCVAR_DEFINE_UINT32(name, value, category, description) \
-  MetalCvarRef<uint32_t> metal_cvar_##name(#name, value)
+  MetalCvarRef<uint32_t>& metal_cvar_##name = MetalCvarMake<uint32_t>(#name, value)
 #define REXCVAR_DEFINE_INT64(name, value, category, description) \
-  MetalCvarRef<int64_t> metal_cvar_##name(#name, value)
+  MetalCvarRef<int64_t>& metal_cvar_##name = MetalCvarMake<int64_t>(#name, value)
 #define REXCVAR_DEFINE_UINT64(name, value, category, description) \
-  MetalCvarRef<uint64_t> metal_cvar_##name(#name, value)
+  MetalCvarRef<uint64_t>& metal_cvar_##name = MetalCvarMake<uint64_t>(#name, value)
 #define REXCVAR_DEFINE_DOUBLE(name, value, category, description) \
-  MetalCvarRef<double> metal_cvar_##name(#name, value)
+  MetalCvarRef<double>& metal_cvar_##name = MetalCvarMake<double>(#name, value)
 #define REXCVAR_DEFINE_STRING(name, value, category, description) \
-  MetalCvarRef<std::string> metal_cvar_##name(#name, value)
+  MetalCvarRef<std::string>& metal_cvar_##name = MetalCvarMake<std::string>(#name, value)
 #endif
+
+#include <cstdlib>
+namespace rex {
+template <typename... Args>
+[[noreturn]] inline void FatalError(const char* message, Args&&...) {
+  REXLOG_ERROR("FATAL: {}", message);
+  std::abort();
+}
+inline void FatalError(const std::string& message) { FatalError(message.c_str()); }
+}  // namespace rex
+
+#include <rex/string/text.h>
+#define REXPACKEDSTRUCT(name, value) struct __attribute__((packed)) name value
+namespace rex {
+inline std::string path_to_utf8(const std::filesystem::path& p) { return string::PathToUTF8(p); }
+inline std::u16string path_to_utf16(const std::filesystem::path& p) { return string::PathToUTF16(p); }
+}  // namespace rex

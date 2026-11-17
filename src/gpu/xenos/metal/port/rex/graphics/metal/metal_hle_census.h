@@ -27,7 +27,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::gpu::metal::hle_census {
+namespace rex::gpu::v10::metal::hle_census {
 
 inline bool Enabled() {
   static const bool on = [] {
@@ -191,4 +191,4 @@ inline void EndFrame(uint64_t frame) {
   s.per_site.clear();
 }
 
-}  // namespace rex::gpu::metal::hle_census
+}  // namespace rex::gpu::v10::metal::hle_census

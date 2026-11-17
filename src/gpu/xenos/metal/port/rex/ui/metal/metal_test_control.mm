@@ -23,7 +23,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 namespace {
 int64_t MonotonicUs() {
   timespec t{};
@@ -495,4 +495,4 @@ void StartMetalTestControl(WindowedAppContext* context, Presenter* presenter) {
     }).detach();
   });
 }
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal

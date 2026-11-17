@@ -21,9 +21,9 @@
 #include <rex/math.h>
 #include <rex/memory.h>
 
-namespace rex::gpu::texture_conversion {
+namespace rex::gpu::v10::texture_conversion {
 
-using namespace rex::gpu::xenos;
+using namespace rex::gpu::v10::xenos;
 
 void CopySwapBlock(xenos::Endian endian, void* output, const void* input, size_t length) {
   switch (endian) {
@@ -140,4 +140,4 @@ void Untile(uint8_t* output_buffer, const uint8_t* input_buffer, const UntileInf
   }
 }
 
-}  // namespace rex::gpu::texture_conversion
+}  // namespace rex::gpu::v10::texture_conversion

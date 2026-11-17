@@ -12,9 +12,9 @@
 #include <rex/graphics/packet_disassembler.h>
 #include <rex/graphics/xenos.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
-using namespace rex::gpu::xenos;
+using namespace rex::gpu::v10::xenos;
 
 PacketCategory PacketDisassembler::GetPacketCategory(const uint8_t* base_ptr) {
   const uint32_t packet = memory::load_and_swap<uint32_t>(base_ptr);

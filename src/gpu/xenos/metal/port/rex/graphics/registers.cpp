@@ -11,7 +11,7 @@
 
 #include <rex/graphics/registers.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 namespace reg {
 
 const Register RB_COLOR_INFO::rt_register_indices[4] = {

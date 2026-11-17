@@ -14,7 +14,7 @@
 #include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/ui/metal/metal_provider.h"
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 
 MetalGraphicsSystem::MetalGraphicsSystem() : XenosSettings() {}
 MetalGraphicsSystem::~MetalGraphicsSystem() { Shutdown(); }
@@ -234,4 +234,4 @@ void MetalGraphicsSystem::WriteRegister(u32 r, u32 value) {
   register_file_.values[r] = value;
 }
 
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal

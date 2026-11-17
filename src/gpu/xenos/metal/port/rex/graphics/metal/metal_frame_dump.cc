@@ -35,7 +35,7 @@ DEFINE_int32(metal_frame_dump_timeout_s, 3600,
              "seconds.",
              "Metal");
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 namespace {
 
 std::vector<uint64_t> ParseFrames(const std::string& spec) {
@@ -189,4 +189,4 @@ void StopFrameDump(Presenter* presenter) {
   dump_thread.join();
 }
 
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal

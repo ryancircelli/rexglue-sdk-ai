@@ -23,7 +23,7 @@
 #include <rex/logging.h>
 #include <rex/system/xmemory.h>
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 TextureCheck::TextureCheck(memory::Memory* memory, const std::filesystem::path& out_dir, bool race)
     : memory_(memory), race_(race) {
@@ -352,4 +352,4 @@ std::string TextureCheck::SummaryJson() const {
       gpu_skipped_, race_injections_, race_misses_, mixed_);
 }
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

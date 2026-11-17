@@ -16,7 +16,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/math.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_processor,
                                          size_t initial_size)
@@ -288,4 +288,4 @@ void* DeferredCommandList::WriteCommand(Command command, size_t arguments_size_b
   return command_stream_.data() + (offset + kCommandHeaderSizeElements);
 }
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

@@ -15,7 +15,7 @@
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
 
-namespace rex::gpu::vulkan {
+namespace rex::gpu::v10::vulkan {
 
 class VulkanGraphicsSystem : public GraphicsSystem {
  public:
@@ -33,4 +33,4 @@ class VulkanGraphicsSystem : public GraphicsSystem {
   std::unique_ptr<CommandProcessor> CreateCommandProcessor() override;
 };
 
-}  // namespace rex::gpu::vulkan
+}  // namespace rex::gpu::v10::vulkan

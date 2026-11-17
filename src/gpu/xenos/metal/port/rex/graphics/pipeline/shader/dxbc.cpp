@@ -14,7 +14,7 @@
 #include <cstring>
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 DxbcShader::DxbcShader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,
                        const uint32_t* ucode_dwords, size_t ucode_dword_count,

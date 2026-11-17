@@ -26,7 +26,7 @@ DEFINE_bool(use_fuzzy_alpha_epsilon, false,
             "GPU");
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 using namespace ucode;
 
 void DxbcShaderTranslator::StartPixelShader_LoadROVParameters() {

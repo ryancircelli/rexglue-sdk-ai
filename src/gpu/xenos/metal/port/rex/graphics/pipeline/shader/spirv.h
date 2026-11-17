@@ -17,7 +17,7 @@
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/xenos.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 class SpirvShader : public Shader {
  public:

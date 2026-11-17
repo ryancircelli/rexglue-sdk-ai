@@ -59,7 +59,7 @@
 #include "texture_check.h"
 #include "trace_access.h"
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 namespace {
 
@@ -1864,4 +1864,4 @@ int ReplayTrace(GraphicsSystem* graphics_system, const RexGpuTraceReplayOptions&
   return result.get();
 }
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

@@ -34,7 +34,7 @@
 #include "rex/graphics/xenos.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 // Shader storage file format (.xsh) - shared between D3D12 and Vulkan backends.
 // Stores guest shader microcode (Xbox 360 bytecode) for persistent caching.

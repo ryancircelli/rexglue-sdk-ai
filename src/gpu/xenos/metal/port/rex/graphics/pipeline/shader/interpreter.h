@@ -23,7 +23,7 @@
 #include "rex/memory.h"
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 class ShaderInterpreter {
  public:

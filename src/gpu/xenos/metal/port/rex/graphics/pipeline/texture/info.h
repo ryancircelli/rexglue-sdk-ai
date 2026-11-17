@@ -17,7 +17,7 @@
 #include <rex/assert.h>
 #include <rex/graphics/xenos.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 inline xenos::TextureFormat GetBaseFormat(xenos::TextureFormat texture_format) {
   // These formats are used for resampling textures / gamma control.

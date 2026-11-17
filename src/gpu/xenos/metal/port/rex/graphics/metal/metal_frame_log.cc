@@ -22,7 +22,7 @@ DEFINE_bool(metal_frame_logging, true,
             "Changes apply on the next launch.", "Metal");
 REXCVAR_DECLARE(std::string, log_file);
 
-namespace rex::gpu::metal::frame_log {
+namespace rex::gpu::v10::metal::frame_log {
 namespace {
 struct Event { const char* name; uint64_t frame, time, duration; bool warmup; };
 struct State {
@@ -177,4 +177,4 @@ void RecordUptime(const char* event, uint64_t frame, double uptime_seconds, uint
   const double origin = double(Get().origin_us);
   Append(event, frame, us >= origin ? uint64_t(us - origin) : 0, duration_us);
 }
-}  // namespace rex::gpu::metal::frame_log
+}  // namespace rex::gpu::v10::metal::frame_log

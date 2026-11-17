@@ -40,12 +40,12 @@ extern "C" REX_GPU_PLUGIN_EXPORT rex::system::IGraphicsSystem* rex_gpu_create(
   std::string_view backend = info->backend ? info->backend : "any";
 #if REX_HAS_D3D12
   if (backend == "any" || backend == "d3d12") {
-    return new rex::gpu::d3d12::D3D12GraphicsSystem();
+    return new rex::gpu::v10::d3d12::D3D12GraphicsSystem();
   }
 #endif
 #if REX_HAS_VULKAN
   if (backend == "any" || backend == "vulkan") {
-    return new rex::gpu::vulkan::VulkanGraphicsSystem();
+    return new rex::gpu::v10::vulkan::VulkanGraphicsSystem();
   }
 #endif
   REXLOG_ERROR("rexgpu-xenos: requested backend '{}' is not compiled into this plugin", backend);

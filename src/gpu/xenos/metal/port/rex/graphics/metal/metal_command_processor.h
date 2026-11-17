@@ -64,7 +64,7 @@ class Event;
 }  // namespace MTL
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 namespace metal {
 
 class MetalGraphicsSystem;
@@ -467,7 +467,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   void OnPrimaryBufferEnd() override;
   // [zpd-stats] counts occlusion-query packets (begin/end) before the SDK's fake
   // result path; FABLE2_ZPD_STATS=1 logs them (workaround audit, 2026-10-14).
-  bool ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader, uint32_t packet,
+  bool ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* reader, uint32_t packet,
                                           uint32_t count) override;
   // [hle-census] trace only (FABLE2_HLE_CENSUS=1, metal_hle_census.h).
   void OnDrawPacketForCensus(const void* header, bool skipped) override;
@@ -515,14 +515,14 @@ class MetalCommandProcessor final : public CommandProcessor {
   void OnRegistersRestoredExternally() override { ++draw_consts_input_epoch_; }
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                              uint32_t num_registers) override;
-  void WriteRegisterRangeFromRing(rex::memory::RingBuffer* ring, uint32_t base,
+  void WriteRegisterRangeFromRing(rex::ringv10::RingBuffer* ring, uint32_t base,
                                   uint32_t num_registers) override;
 
   bool CanFastWriteRegisterRange(uint32_t start_index,
                                  uint32_t num_registers) const;
   bool TryWriteKnownRegisterRangeFromMem(uint32_t start_index, uint32_t* base,
                                          uint32_t num_registers);
-  void WriteFastRegisterRangeFromRing(rex::memory::RingBuffer* ring, uint32_t base,
+  void WriteFastRegisterRangeFromRing(rex::ringv10::RingBuffer* ring, uint32_t base,
                                       uint32_t num_registers);
   void WriteShaderConstantsFromMem(uint32_t start_index, uint32_t* base,
                                    uint32_t num_registers);
@@ -1417,7 +1417,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool ZpdRealEnabled() const { return zpd_real_; }
   void ZpdInitialize();
   void ZpdShutdown();
-  bool ZpdExecuteEvent(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
+  bool ZpdExecuteEvent(ringv10::RingBuffer* reader, uint32_t packet, uint32_t count);
   void ZpdBeginDrawSpan();
   void ZpdEndDrawSpan(bool dispatched);
   void ZpdNoteIssueDraw(bool dispatched_before_valid, uint32_t dispatched_before);

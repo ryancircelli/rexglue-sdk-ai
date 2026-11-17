@@ -14,11 +14,11 @@
 
 #include <rex/graphics/xenos.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 class CommandProcessor;
 }  // namespace rex::gpu
 
-namespace rex::gpu::trace {
+namespace rex::gpu::v10::trace {
 
 struct DrawEvent {
   xenos::PrimitiveType prim_type = xenos::PrimitiveType::kNone;
@@ -66,4 +66,4 @@ class TraceHooks {
                       uint32_t /*height*/) {}
 };
 
-}  // namespace rex::gpu::trace
+}  // namespace rex::gpu::v10::trace

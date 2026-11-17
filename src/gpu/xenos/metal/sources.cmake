@@ -72,7 +72,6 @@ set(REXGPU_METAL_SOURCES
   port/rex/ui/metal/metal_frame_interp.mm
   port/rex/ui/metal/metal_immediate_drawer.mm
   port/rex/ui/metal/metal_gpu_completion_timeline.cc
-  port/rex/ui/metal/metal_test_control.mm
   port/rex/ui/metal/metal_startup_wait.mm
   port/rex/graphics/pipeline/shader/dxbc_geometry_shader.cc
   port/rex/graphics/metal/metal_converter_stubs.cc

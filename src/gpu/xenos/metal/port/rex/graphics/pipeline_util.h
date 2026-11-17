@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace rex::gpu::pipeline_util {
+namespace rex::gpu::v10::pipeline_util {
 
 // Priority levels for async pipeline compilation.
 // Higher values are compiled sooner.
@@ -41,4 +41,4 @@ inline uint8_t CalculatePipelinePriority(uint32_t bound_rts, uint32_t shader_wri
   return kPriorityLowest;
 }
 
-}  // namespace rex::gpu::pipeline_util
+}  // namespace rex::gpu::v10::pipeline_util

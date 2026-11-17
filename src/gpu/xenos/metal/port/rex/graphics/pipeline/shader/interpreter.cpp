@@ -16,7 +16,7 @@
 #include <cstring>
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 void ShaderInterpreter::Execute() {
   // For more consistency between invocations in case of a malformed shader.

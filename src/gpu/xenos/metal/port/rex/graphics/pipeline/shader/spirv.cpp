@@ -13,7 +13,7 @@
 
 #include <rex/graphics/pipeline/shader/spirv.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 SpirvShader::SpirvShader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,
                          const uint32_t* ucode_dwords, size_t ucode_dword_count,

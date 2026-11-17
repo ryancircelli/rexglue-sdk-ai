@@ -17,7 +17,7 @@
 #include "rex/graphics/graphics_system.h"
 #include "rex/graphics/register_file.h"
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 class MetalGraphicsSystem final : public IXenosGraphicsDriver,
                                   public XenosSettings,
                                   public PresenterDriver,
@@ -84,4 +84,4 @@ class MetalGraphicsSystem final : public IXenosGraphicsDriver,
   u64 swap_count_ = 0;
   u64 swap_seen_ = 0;
 };
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal

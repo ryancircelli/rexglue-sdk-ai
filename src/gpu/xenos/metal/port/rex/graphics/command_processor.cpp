@@ -104,9 +104,9 @@ REXCVAR_DEFINE_BOOL(shader_precompile_background, true, "GPU",
 // read-pointer writeback store.
 extern "C" void fable2_ring_writeback_stored();
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
-using namespace rex::gpu::xenos;
+using namespace rex::gpu::v10::xenos;
 
 namespace {
 
@@ -269,7 +269,7 @@ void CommandProcessor::WorkerThreadMain() {
 
     uint32_t write_ptr_index = 0;
     if (ring_idle(write_ptr_index)) {
-      SCOPE_profile_cpu_i("gpu", "rex::gpu::CommandProcessor::Stall");
+      SCOPE_profile_cpu_i("gpu", "rex::gpu::v10::CommandProcessor::Stall");
       // We've run out of commands to execute.
       // We spin here waiting for new ones, as the overhead of waiting on our
       // event is too high.
@@ -599,12 +599,12 @@ void CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* bas
   }
 }
 
-void CommandProcessor::WriteRegisterRangeFromRing(memory::RingBuffer* ring, uint32_t base,
+void CommandProcessor::WriteRegisterRangeFromRing(ringv10::RingBuffer* ring, uint32_t base,
                                                   uint32_t num_registers) {
   if (!num_registers) {
     return;
   }
-  memory::RingBuffer::ReadRange range = ring->BeginRead(size_t(num_registers) * sizeof(uint32_t));
+  ringv10::RingBuffer::ReadRange range = ring->BeginRead(size_t(num_registers) * sizeof(uint32_t));
   if (range.first_length != 0) {
     uint32_t first_count = uint32_t(range.first_length / sizeof(uint32_t));
     WriteRegistersFromMem(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.first)),
@@ -618,27 +618,27 @@ void CommandProcessor::WriteRegisterRangeFromRing(memory::RingBuffer* ring, uint
   ring->EndRead(range);
 }
 
-void CommandProcessor::WriteALURangeFromRing(memory::RingBuffer* ring, uint32_t base,
+void CommandProcessor::WriteALURangeFromRing(ringv10::RingBuffer* ring, uint32_t base,
                                              uint32_t num_registers) {
   WriteRegisterRangeFromRing(ring, base + 0x4000, num_registers);
 }
 
-void CommandProcessor::WriteFetchRangeFromRing(memory::RingBuffer* ring, uint32_t base,
+void CommandProcessor::WriteFetchRangeFromRing(ringv10::RingBuffer* ring, uint32_t base,
                                                uint32_t num_registers) {
   WriteRegisterRangeFromRing(ring, base + 0x4800, num_registers);
 }
 
-void CommandProcessor::WriteBoolRangeFromRing(memory::RingBuffer* ring, uint32_t base,
+void CommandProcessor::WriteBoolRangeFromRing(ringv10::RingBuffer* ring, uint32_t base,
                                               uint32_t num_registers) {
   WriteRegisterRangeFromRing(ring, base + 0x4900, num_registers);
 }
 
-void CommandProcessor::WriteLoopRangeFromRing(memory::RingBuffer* ring, uint32_t base,
+void CommandProcessor::WriteLoopRangeFromRing(ringv10::RingBuffer* ring, uint32_t base,
                                               uint32_t num_registers) {
   WriteRegisterRangeFromRing(ring, base + 0x4908, num_registers);
 }
 
-void CommandProcessor::WriteREGISTERSRangeFromRing(memory::RingBuffer* ring, uint32_t base,
+void CommandProcessor::WriteREGISTERSRangeFromRing(ringv10::RingBuffer* ring, uint32_t base,
                                                    uint32_t num_registers) {
   WriteRegisterRangeFromRing(ring, base + 0x2000, num_registers);
 }
@@ -716,7 +716,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   SCOPE_profile_cpu_f("gpu");
 
   // Execute commands!
-  memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
+  ringv10::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
   if (trace_hooks_) { trace_hooks_->OnPrimaryBufferStart(primary_buffer_ptr_ + read_index * sizeof(uint32_t), 0); }
@@ -742,7 +742,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   }
 
   // Execute commands!
-  memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
+  ringv10::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
   if (trace_hooks_) [[unlikely]] {
     trace_hooks_->OnIndirectBufferStart(ptr, count);
@@ -762,7 +762,7 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
 
 void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
   // Execute commands!
-  memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
+  ringv10::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
@@ -773,7 +773,7 @@ void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
   } while (reader.read_count());
 }
 
-bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
+bool CommandProcessor::ExecutePacket(ringv10::RingBuffer* reader) {
   if (trace_hooks_ && trace_hooks_->is_recording()) [[unlikely]] {
     // Report the whole packet (header + payload) before it executes.
     uint32_t header =
@@ -802,7 +802,7 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
   return ExecutePacketUntraced(reader);
 }
 
-bool CommandProcessor::ExecutePacketUntraced(memory::RingBuffer* reader) {
+bool CommandProcessor::ExecutePacketUntraced(ringv10::RingBuffer* reader) {
   const uint32_t packet = reader->ReadAndSwap<uint32_t>();
   const uint32_t packet_type = packet >> 30;
   if (packet == 0) {
@@ -828,7 +828,7 @@ bool CommandProcessor::ExecutePacketUntraced(memory::RingBuffer* reader) {
   }
 }
 
-bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t packet) {
+bool CommandProcessor::ExecutePacketType0(ringv10::RingBuffer* reader, uint32_t packet) {
   // Type-0 packet.
   // Write count registers in sequence to the registers starting at
   // (base_index << 2).
@@ -857,7 +857,7 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType1(memory::RingBuffer* reader, uint32_t packet) {
+bool CommandProcessor::ExecutePacketType1(ringv10::RingBuffer* reader, uint32_t packet) {
   // Type-1 packet.
   // Contains two registers of data. Type-0 should be more common.
   uint32_t reg_index_1 = packet & 0x7FF;
@@ -869,13 +869,13 @@ bool CommandProcessor::ExecutePacketType1(memory::RingBuffer* reader, uint32_t p
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType2(memory::RingBuffer* reader, uint32_t packet) {
+bool CommandProcessor::ExecutePacketType2(ringv10::RingBuffer* reader, uint32_t packet) {
   // Type-2 packet.
   // No-op. Do nothing.
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t packet) {
+bool CommandProcessor::ExecutePacketType3(ringv10::RingBuffer* reader, uint32_t packet) {
   // Type-3 packet.
   uint32_t opcode = (packet >> 8) & 0x7F;
   uint32_t count = ((packet >> 16) & 0x3FFF) + 1;
@@ -1047,7 +1047,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
   return result;
 }
 
-bool CommandProcessor::ExecutePacketType3_ME_INIT(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_ME_INIT(ringv10::RingBuffer* reader, uint32_t packet,
                                                   uint32_t count) {
   // initialize CP's micro-engine
   me_bin_.clear();
@@ -1058,7 +1058,7 @@ bool CommandProcessor::ExecutePacketType3_ME_INIT(memory::RingBuffer* reader, ui
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_NOP(ringv10::RingBuffer* reader, uint32_t packet,
                                               uint32_t count) {
   // skip N 32-bit words to get to the next packet
   // No-op, ignore some data.
@@ -1066,7 +1066,7 @@ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader, uint32
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_INTERRUPT(ringv10::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
@@ -1082,7 +1082,7 @@ bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader, 
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_XE_SWAP(ringv10::RingBuffer* reader, uint32_t packet,
                                                   uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
@@ -1121,7 +1121,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(ringv10::RingBuffer* reader,
                                                           uint32_t packet, uint32_t count) {
   // indirect buffer dispatch
   uint32_t list_ptr = CpuToGpu(reader->ReadAndSwap<uint32_t>());
@@ -1132,7 +1132,7 @@ bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* re
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(ringv10::RingBuffer* reader, uint32_t packet,
                                                        uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
@@ -1223,7 +1223,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_DRAW_INDX(ringv10::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
   // "initiate fetch of index buffer and draw"
   // Generally used by Xbox 360 Direct3D 9 for kDMA and kAutoIndex sources.
@@ -1240,7 +1240,7 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, 
                                 count_remaining);
 }
 
-bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(ringv10::RingBuffer* reader, uint32_t packet,
                                                       uint32_t count) {
   // "draw using supplied indices in packet"
   // Generally used by Xbox 360 Direct3D 9 for kAutoIndex source.
@@ -1248,7 +1248,7 @@ bool CommandProcessor::ExecutePacketType3_DRAW_INDX_2(memory::RingBuffer* reader
   return ExecutePacketType3Draw(reader, packet, "PM4_DRAW_INDX_2", 0, count);
 }
 
-bool CommandProcessor::ExecutePacketType3_REG_RMW(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_REG_RMW(ringv10::RingBuffer* reader, uint32_t packet,
                                                   uint32_t count) {
   // register read/modify/write
   // ? (used during shader upload and edram setup)
@@ -1274,7 +1274,7 @@ bool CommandProcessor::ExecutePacketType3_REG_RMW(memory::RingBuffer* reader, ui
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(ringv10::RingBuffer* reader, uint32_t packet,
                                                      uint32_t count) {
   // Copy Register to Memory (?)
   // Count is 2, assuming a Register Addr and a Memory Addr.
@@ -1292,7 +1292,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_MEM_WRITE(ringv10::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
   uint32_t write_addr = reader->ReadAndSwap<uint32_t>();
   for (uint32_t i = 0; i < count - 1; i++) {
@@ -1308,7 +1308,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, 
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_COND_WRITE(ringv10::RingBuffer* reader, uint32_t packet,
                                                      uint32_t count) {
   // conditional write to memory or register
   uint32_t wait_info = reader->ReadAndSwap<uint32_t>();
@@ -1371,7 +1371,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(ringv10::RingBuffer* reader, uint32_t packet,
                                                       uint32_t count) {
   // generate an event that creates a write to memory when completed
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
@@ -1387,7 +1387,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(ringv10::RingBuffer* reader,
                                                           uint32_t packet, uint32_t count) {
   // generate a VS|PS_done event
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
@@ -1413,7 +1413,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(ringv10::RingBuffer* reader,
                                                           uint32_t packet, uint32_t count) {
   // generate a screen extent event
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
@@ -1441,7 +1441,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* re
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* reader,
                                                           uint32_t packet, uint32_t count) {
   // Set by D3D as BE but struct ABI is LE
   const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEED);
@@ -1477,7 +1477,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* re
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3Draw(ringv10::RingBuffer* reader, uint32_t packet,
                                               const char* opcode_name, uint32_t viz_query_condition,
                                               uint32_t count_remaining) {
   // if viz_query_condition != 0, this is a conditional draw based on viz query.
@@ -1613,7 +1613,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_SET_CONSTANT(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_SET_CONSTANT(ringv10::RingBuffer* reader, uint32_t packet,
                                                        uint32_t count) {
   // load constant into chip and to memory
   // PM4_REG(reg) ((0x4 << 16) | (GSL_HAL_SUBBLOCK_OFFSET(reg)))
@@ -1646,7 +1646,7 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT(memory::RingBuffer* reade
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(ringv10::RingBuffer* reader, uint32_t packet,
                                                         uint32_t count) {
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
@@ -1654,7 +1654,7 @@ bool CommandProcessor::ExecutePacketType3_SET_CONSTANT2(memory::RingBuffer* read
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(ringv10::RingBuffer* reader,
                                                             uint32_t packet, uint32_t count) {
   // load constants from memory
   uint32_t address = reader->ReadAndSwap<uint32_t>();
@@ -1688,7 +1688,7 @@ bool CommandProcessor::ExecutePacketType3_LOAD_ALU_CONSTANT(memory::RingBuffer* 
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_SET_SHADER_CONSTANTS(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_SET_SHADER_CONSTANTS(ringv10::RingBuffer* reader,
                                                                uint32_t packet, uint32_t count) {
   uint32_t offset_type = reader->ReadAndSwap<uint32_t>();
   uint32_t index = offset_type & 0xFFFF;
@@ -1696,7 +1696,7 @@ bool CommandProcessor::ExecutePacketType3_SET_SHADER_CONSTANTS(memory::RingBuffe
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_IM_LOAD(ringv10::RingBuffer* reader, uint32_t packet,
                                                   uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
@@ -1730,7 +1730,7 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, ui
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(ringv10::RingBuffer* reader,
                                                             uint32_t packet, uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
@@ -1761,7 +1761,7 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* 
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_INVALIDATE_STATE(memory::RingBuffer* reader,
+bool CommandProcessor::ExecutePacketType3_INVALIDATE_STATE(ringv10::RingBuffer* reader,
                                                            uint32_t packet, uint32_t count) {
   // selective invalidation of state pointers
   /*uint32_t mask =*/reader->ReadAndSwap<uint32_t>();
@@ -1769,7 +1769,7 @@ bool CommandProcessor::ExecutePacketType3_INVALIDATE_STATE(memory::RingBuffer* r
   return true;
 }
 
-bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader, uint32_t packet,
+bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(ringv10::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
   // begin/end initiator for viz query extent processing
   // https://www.google.com/patents/US20050195186

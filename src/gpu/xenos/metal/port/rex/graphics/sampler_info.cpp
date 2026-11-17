@@ -15,7 +15,7 @@
 #include <rex/graphics/sampler_info.h>
 #include <rex/hash.h>
 
-namespace rex::gpu {
+namespace rex::gpu::v10 {
 
 bool SamplerInfo::Prepare(const xenos::xe_gpu_texture_fetch_t& fetch,
                           const ParsedTextureFetchInstruction& fetch_instr, SamplerInfo* out_info) {

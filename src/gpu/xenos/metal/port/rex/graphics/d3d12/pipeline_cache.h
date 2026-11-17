@@ -40,7 +40,7 @@
 #include <rex/thread.h>
 #include <rex/ui/d3d12/d3d12_api.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 class D3D12CommandProcessor;
 
@@ -421,4 +421,4 @@ class PipelineCache {
   std::vector<std::unique_ptr<rex::thread::Thread>> creation_threads_;
 };
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

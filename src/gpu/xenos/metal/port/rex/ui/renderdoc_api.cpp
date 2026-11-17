@@ -13,7 +13,7 @@
 #include <rex/ui/renderdoc_api.h>
 
 namespace rex {
-namespace gpu {
+namespace gpu::v10 {
 
 std::unique_ptr<RenderDocAPI> RenderDocAPI::CreateIfConnected() {
 #if REX_PLATFORM_MAC

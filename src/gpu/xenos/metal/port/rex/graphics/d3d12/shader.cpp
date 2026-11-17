@@ -19,7 +19,7 @@
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_api.h>
 
-namespace rex::gpu::d3d12 {
+namespace rex::gpu::v10::d3d12 {
 
 D3D12Shader::D3D12Shader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,
                          const uint32_t* ucode_dwords, size_t ucode_dword_count,
@@ -97,4 +97,4 @@ Shader::Translation* D3D12Shader::CreateTranslationInstance(uint64_t modificatio
   return new D3D12Translation(*this, modification);
 }
 
-}  // namespace rex::gpu::d3d12
+}  // namespace rex::gpu::v10::d3d12

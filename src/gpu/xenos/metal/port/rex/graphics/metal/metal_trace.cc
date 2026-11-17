@@ -9,7 +9,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::gpu::metal::trace {
+namespace rex::gpu::v10::metal::trace {
 namespace {
 const Fable2FrApi* Resolve() {
   using Fn = const Fable2FrApi* (*)();
@@ -84,4 +84,4 @@ uint64_t UptimeSecondsToTicks(double seconds) {
   }();
   return seconds > 0 ? uint64_t(seconds * 1e9 * tb.denom / tb.numer) : 0;
 }
-}  // namespace rex::gpu::metal::trace
+}  // namespace rex::gpu::v10::metal::trace

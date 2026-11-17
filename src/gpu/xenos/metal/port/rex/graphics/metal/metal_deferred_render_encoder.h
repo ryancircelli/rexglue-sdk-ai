@@ -44,7 +44,7 @@
 
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
-namespace rex::gpu::metal {
+namespace rex::gpu::v10::metal {
 
 class DeferredRenderEncoder {
  public:
@@ -332,4 +332,4 @@ class RenderEncoderRef {
   DeferredRenderEncoder* deferred_ = nullptr;
 };
 
-}  // namespace rex::gpu::metal
+}  // namespace rex::gpu::v10::metal
