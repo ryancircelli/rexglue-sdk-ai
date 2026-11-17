@@ -90,6 +90,7 @@ class MetalPresenter : public Presenter {
   void Shutdown();
 
   Surface::TypeFlags GetSupportedSurfaceTypes() const override;
+  bool PrefersGuestOutputThreadPaint() const override { return true; }
   struct CaptureTiming {
     int64_t frame_submitted_monotonic_us = 0;
     uint64_t frame_id = 0;

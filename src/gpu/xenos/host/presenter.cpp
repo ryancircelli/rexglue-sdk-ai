@@ -611,6 +611,11 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
   if (!is_paintable) {
     return PaintMode::kNone;
   }
+  if (PrefersGuestOutputThreadPaint()) {
+    // The Metal presenter paces itself (vsync phase lock) and presents from the guest output
+    // thread; the UI thread tick would cap it well below the guest frame rate.
+    return PaintMode::kGuestOutputThreadImmediately;
+  }
   if (surface_paint_connection_has_implicit_vsync_) {
     // Avoids host vertical sync CPU waits in the thread generating the guest output.
     return PaintMode::kUIThreadOnRequest;

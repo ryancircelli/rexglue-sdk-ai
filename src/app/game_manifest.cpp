@@ -202,7 +202,12 @@ bool ApplyRendererProfile(const RendererProfile& profile, SettingsRegistry& sett
     ok = static_cast<bool>(settings.SetText(SettingLayer::kTitle, "metal_title_quirks", quirks)) && ok;
   }
   for (const auto& [name, value] : profile.settings) {
-    ok = static_cast<bool>(settings.SetText(SettingLayer::kTitle, name, value)) && ok;
+    // A flat metal_x option is the plugin's gpu.metal.x setting; name it so it waits under the
+    // right name until the plugin registers.
+    const std::string full =
+        name.starts_with("metal_") && name != "metal_title_quirks" ? "gpu.metal." + name.substr(6)
+                                                                    : name;
+    ok = static_cast<bool>(settings.SetText(SettingLayer::kTitle, full, value)) && ok;
   }
   return ok;
 }

@@ -439,6 +439,9 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   /** Returns the paint mode for the UI drawing and implicit vertical sync state. */
   PaintMode GetDesiredPaintModeFromUIThread(bool is_paintable) const;
 
+  /** A presenter that paces its own presents paints from the guest output thread. */
+  virtual bool PrefersGuestOutputThreadPaint() const { return false; }
+
   /**
    * Connects to a surface after being unconnected, or handles surface changes such as resizing.
    *
