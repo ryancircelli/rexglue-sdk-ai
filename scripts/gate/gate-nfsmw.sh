@@ -46,7 +46,7 @@ T2=$(date +%s); log "build done in $((T2 - T1)) s"
 solo=(--no-solo); [ "${GATE_SOLO:-0}" = 1 ] && solo=(--solo --timing)
 rm -rf "$OUT/run"
 s1=$("$RQ" submit --class proof --owner metal360gate "${solo[@]}" --name gate-nfsmw-drive --out "$OUT/run" \
-     --timeout $((SECS + 240)) --env REX_AUDIO_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true \
+     --timeout $((SECS + 240)) --env REX_AUDIO_MUTE=true --env REX_APU_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true \
      --env "NFSMW_EXTRA_ARGS=--gpu.driver=metal --hid.drivers=sdl3,script --hid.script.file=$INPUTS/nfsmw-driving.route" \
      -- "$GATE_DIR/nfsmw-run.sh" "$B/nfsmw" "{OUT}" "$SECS") \
   || verdict nfsmw FAIL "runq submit failed"

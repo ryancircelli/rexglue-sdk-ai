@@ -12,12 +12,28 @@
 #include <rex/apu/audio_driver.h>
 #include <rex/logging/log_category.h>
 #include <rex/utility.h>
+#include <rex/platform/process.h>
 
 #include "apu/mix.h"
 
 namespace rex::apu {
 
 namespace {
+
+/** REX_AUDIO_MUTE (the old name) or REX_APU_MUTE set to a true value forces silence, whatever the setting says. */
+bool EnvMute() {
+  static const bool forced = [] {
+    for (const char* name : {"REX_AUDIO_MUTE", "REX_APU_MUTE"}) {
+      if (auto v = rex::platform::GetEnvironmentValue(name)) {
+        if (*v == "1" || *v == "true" || *v == "TRUE" || *v == "True" || *v == "yes" || *v == "on") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }();
+  return forced;
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -237,7 +253,7 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
     }
 
     const bool muted =
-        settings_.mute.Get() || (settings_.mute_unfocused.Get() && !s.focused.load());
+        EnvMute() || settings_.mute.Get() || (settings_.mute_unfocused.Get() && !s.focused.load());
     const f32 master_target = muted ? 0.0f : static_cast<f32>(settings_.gain.Get());
     f32 constant_gain = master_target;
     if (s.master_applied != master_target) {
@@ -276,6 +292,9 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
         done += count;
         s.out_pos += static_cast<u32>(count);
       }
+      if (EnvMute() || settings_.mute.Get()) {
+        std::fill(samples.begin(), samples.end(), 0.0f);  // belt and braces: the device gets only zeros
+      }
     });
   };
 
@@ -283,6 +302,9 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
     if (auto opened = s.driver->OpenDevice(rex::apu::kAudioFrameChannels, make_fill())) {
       s.channels = *opened;
       s.device_open = true;
+      if (EnvMute() || settings_.mute.Get()) {
+        REXAPU_INFO("audio muted");
+      }
     } else {
       REXAPU_WARN("the audio device did not open, {}", opened.error().message);
       s.reopen_failed = true;
@@ -327,6 +349,9 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
             s.device_open = true;
             if (s.reopen_failed) {
               REXAPU_INFO("the audio device opened");
+            }
+            if (EnvMute() || settings_.mute.Get()) {
+              REXAPU_INFO("audio muted");
             }
             s.reopen_failed = false;
           } else {

@@ -52,7 +52,7 @@ python3 -I "$OUT/src/tools/mac/pack_app.py" --build "$B" --lib-dir "$B/sdk-out" 
 log "app $APP"
 
 solo=(--solo --timing); [ "${GATE_SOLO:-1}" = 1 ] || solo=(--no-solo)
-envs=(--env REX_AUDIO_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true)
+envs=(--env REX_AUDIO_MUTE=true --env REX_APU_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true)
 # v0.11 SIGBUSes in the guest main thread when title.update_root holds default_mp.xexp (metal-port REPORT, 01:53):
 # point it at a folder with only common_patch_mp.ff until the lead fixes the xexp path (GATE_BO2_UPDATE_ROOT="" to skip).
 upd="${GATE_BO2_UPDATE_ROOT-$V011_WORK/upd-all}"
@@ -66,8 +66,32 @@ s2=$("$RQ" submit --app "$APP" --route "$RUNQ_BIN/routes/smoke.route" --class pr
   || verdict bo2 FAIL "runq submit (smoke) failed"
 id1=$(echo "$s1" | awk '{print $2}'); id2=$(echo "$s2" | awk '{print $2}')
 log "runq jobs: scene $id1, smoke $id2"
+# MUTE GUARD: each game run must log "audio muted" within 10 s of its first log line, or it is killed and the gate fails.
+mute_guard() {  # <runq id> <out dir>
+  local id="$1" dir="$2" first="" t=0
+  while [ $t -lt 1800 ]; do
+    sleep 1; t=$((t + 1))
+    [ -e "$dir/result.json" ] && return 0
+    local logs; logs=$(find "$dir" -name '*.log' -size +0 -not -name runq.log 2>/dev/null | head -20)
+    [ -n "$logs" ] || continue
+    [ -n "$first" ] || first=$t
+    if grep -qs "audio muted" $logs "$dir"/run/stdout.txt 2>/dev/null; then return 0; fi
+    if [ $((t - first)) -ge 10 ]; then
+      echo "NOT MUTED: no 'audio muted' line within 10 s ($dir), killing" | tee "$dir/NOT_MUTED" >> "$OUT/gate.log"
+      "$RQ" cancel "$id" >> "$OUT/gate.log" 2>&1
+      pkill -9 -f "$dir" 2>/dev/null
+      return 1
+    fi
+  done
+}
+mute_guard "$id1" "$OUT/scene" & g1=$!
+mute_guard "$id2" "$OUT/smoke" & g2=$!
 "$RQ" wait "$id1" "$id2" >> "$OUT/gate.log" 2>&1
 T3=$(date +%s)
+kill $g1 $g2 2>/dev/null
+for d in scene smoke; do
+  if [ -e "$OUT/$d/NOT_MUTED" ] || ! grep -rqs "audio muted" "$OUT/$d" 2>/dev/null; then verdict bo2 FAIL "NOT MUTED: no 'audio muted' line in the $d run"; fi
+done
 
 python3 -I - "$OUT" "$id1" "$id2" "$((T2 - T1))" "$((T3 - T2))" "$((T3 - T0))" <<'EOF' > "$OUT/verdict.json"
 import json, sys, os
