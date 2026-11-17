@@ -1,0 +1,14 @@
+# NFS: Most Wanted (Xbox 360, USA, title 454107D9)
+# First recompile attempt.
+# default.xex sha256 aebdf3c14d1e4e4ed2c130d94bc1a0e97bd6d5bf39bdfdef33c3909c9cc4ba4c (matches SpeedBreaker's USA hash).
+
+[project]
+name = "nfsmw"
+sdk_version = "0.11.0"
+game_root = "."
+
+[entrypoint]
+file_path = "default.xex"
+out_directory_path = "generated/default"
+# Manual entries (with the reason for each) live in overrides.toml; gaps.toml is tool output.
+includes = ["overrides.toml", "gaps.toml"]
