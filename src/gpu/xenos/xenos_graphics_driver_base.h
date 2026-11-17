@@ -49,7 +49,8 @@ class GraphicsSettings;
  * AttachTitle starts the command processor and the vblank thread. DetachTitle stops them.
  */
 class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
-                                                  public XenosSettings {
+                                                  public XenosSettings,
+                                                  public PresenterDriver {
  public:
   ~XenosGraphicsDriverBase() override;
 
@@ -110,7 +111,8 @@ class REX_GPU_XENOS_API XenosGraphicsDriverBase : public IXenosGraphicsDriver,
    *
    * @return True when presents and the vblank wait for the display refresh.
    */
-  bool IsVSyncEnabled() const;
+  bool IsVSyncEnabled() const override;
+  const XenosSettings& GetXenosSettings() const override { return *this; }
 
   /**
    * Reads gpu.resolution_scale_x.

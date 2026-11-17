@@ -50,7 +50,7 @@ class D3D12Presenter final : public Presenter {
 
  public:
   explicit D3D12Presenter(Key, HostGPULossCallback host_gpu_loss_callback,
-                          const XenosGraphicsDriverBase& driver, const D3D12Provider& provider)
+                          const PresenterDriver& driver, const D3D12Provider& provider)
       : Presenter(std::move(host_gpu_loss_callback), driver), provider_(provider) {}
 
   static constexpr DXGI_FORMAT kGuestOutputFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -79,7 +79,7 @@ class D3D12Presenter final : public Presenter {
   };
 
   static std::unique_ptr<D3D12Presenter> Create(HostGPULossCallback host_gpu_loss_callback,
-                                                const XenosGraphicsDriverBase& driver,
+                                                const PresenterDriver& driver,
                                                 const D3D12Provider& provider) {
     auto presenter = std::make_unique<D3D12Presenter>(Key{}, std::move(host_gpu_loss_callback),
                                                       driver, provider);

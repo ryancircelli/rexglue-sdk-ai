@@ -11,7 +11,7 @@ namespace rex::gpu {
 XenosPresentation::XenosPresentation(const NativeWindow& window) : surface_(window) {}
 
 std::unique_ptr<XenosPresentation> XenosPresentation::Create(
-    const NativeWindow& window, GraphicsProvider& provider, const XenosGraphicsDriverBase& driver,
+    const NativeWindow& window, GraphicsProvider& provider, const PresenterDriver& driver,
     Presenter::HostGPULossCallback loss_callback) {
   std::unique_ptr<XenosPresentation> presentation(new XenosPresentation(window));
   presentation->presenter_ = provider.CreatePresenter(driver, std::move(loss_callback));

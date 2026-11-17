@@ -57,7 +57,14 @@ namespace rex {
 namespace gpu {
 
 class Presenter;
-class XenosGraphicsDriverBase;
+class XenosSettings;
+
+class PresenterDriver {
+ public:
+  virtual ~PresenterDriver() = default;
+  virtual bool IsVSyncEnabled() const = 0;
+  virtual const XenosSettings& GetXenosSettings() const = 0;
+};
 
 /**
  * Displays the guest output image and the UI overlays on a host surface.
@@ -272,7 +279,7 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   };
 
   explicit Presenter(HostGPULossCallback host_gpu_loss_callback,
-                     const XenosGraphicsDriverBase& driver)
+                     const PresenterDriver& driver)
       : host_gpu_loss_callback_(std::move(host_gpu_loss_callback)), driver_(driver) {}
 
   /** Finishes the initialization shared by all drivers. */
@@ -506,7 +513,7 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
    */
   HostGPULossCallback host_gpu_loss_callback_;
 
-  const XenosGraphicsDriverBase& driver_;
+  const PresenterDriver& driver_;
 
   /**
    * Used by the guest output thread when the paint mode is not kNone, to request painting

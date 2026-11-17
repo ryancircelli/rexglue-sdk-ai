@@ -138,7 +138,7 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(const bool with_gpu_emula
 }
 
 std::unique_ptr<Presenter> VulkanProvider::CreatePresenter(
-    const XenosGraphicsDriverBase& driver, Presenter::HostGPULossCallback host_gpu_loss_callback) {
+    const PresenterDriver& driver, Presenter::HostGPULossCallback host_gpu_loss_callback) {
   return VulkanPresenter::Create(std::move(host_gpu_loss_callback), driver, *settings_,
                                  GetVulkanDevice(), GetUISamplers());
 }

@@ -66,7 +66,7 @@ class VulkanPresenter final : public Presenter {
 
  public:
   explicit VulkanPresenter(Key, HostGPULossCallback host_gpu_loss_callback,
-                           const XenosGraphicsDriverBase& driver, const VulkanSettings& settings,
+                           const PresenterDriver& driver, const VulkanSettings& settings,
                            const VulkanDevice* vulkan_device, const UISamplerSet* ui_samplers)
       : Presenter(std::move(host_gpu_loss_callback), driver),
         settings_(settings),
@@ -119,7 +119,7 @@ class VulkanPresenter final : public Presenter {
   };
 
   static std::unique_ptr<VulkanPresenter> Create(HostGPULossCallback host_gpu_loss_callback,
-                                                 const XenosGraphicsDriverBase& driver,
+                                                 const PresenterDriver& driver,
                                                  const VulkanSettings& settings,
                                                  const VulkanDevice* vulkan_device,
                                                  const UISamplerSet* ui_samplers) {

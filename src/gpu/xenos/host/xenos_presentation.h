@@ -44,7 +44,7 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
    */
   static std::unique_ptr<XenosPresentation> Create(const NativeWindow& window,
                                                    GraphicsProvider& provider,
-                                                   const XenosGraphicsDriverBase& driver,
+                                                   const PresenterDriver& driver,
                                                    Presenter::HostGPULossCallback loss_callback);
   ~XenosPresentation() override;
 

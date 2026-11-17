@@ -424,7 +424,7 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
 }
 
 std::unique_ptr<Presenter> D3D12Provider::CreatePresenter(
-    const XenosGraphicsDriverBase& driver, Presenter::HostGPULossCallback host_gpu_loss_callback) {
+    const PresenterDriver& driver, Presenter::HostGPULossCallback host_gpu_loss_callback) {
   return D3D12Presenter::Create(std::move(host_gpu_loss_callback), driver, *this);
 }
 

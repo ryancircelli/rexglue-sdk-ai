@@ -40,7 +40,7 @@ class D3D12Provider : public GraphicsProvider {
 
   const D3D12Settings& GetSettings() const { return *settings_; }
 
-  std::unique_ptr<Presenter> CreatePresenter(const XenosGraphicsDriverBase& driver,
+  std::unique_ptr<Presenter> CreatePresenter(const PresenterDriver& driver,
                                              Presenter::HostGPULossCallback host_gpu_loss_callback =
                                                  Presenter::FatalErrorHostGPULossCallback) override;
 

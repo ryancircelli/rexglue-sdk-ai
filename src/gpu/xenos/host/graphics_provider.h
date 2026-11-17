@@ -54,8 +54,8 @@ class REX_GPU_XENOS_API GraphicsProvider : public rex::NonCopyable {
    * @param host_gpu_loss_callback Callback invoked on host GPU loss.
    */
   virtual std::unique_ptr<Presenter> CreatePresenter(
-      const XenosGraphicsDriverBase& driver, Presenter::HostGPULossCallback host_gpu_loss_callback =
-                                                 Presenter::FatalErrorHostGPULossCallback) = 0;
+      const PresenterDriver& driver, Presenter::HostGPULossCallback host_gpu_loss_callback =
+                                         Presenter::FatalErrorHostGPULossCallback) = 0;
 
   virtual std::unique_ptr<OverlayDrawer> CreateImmediateDrawer() = 0;
 

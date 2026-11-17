@@ -352,7 +352,7 @@ void Presenter::RequestOverlayPaint() {
 bool Presenter::InitializeCommonSurfaceIndependent() {
   {
     std::lock_guard<std::mutex> config_lock(guest_output_paint_config_mutex_);
-    guest_output_paint_config_ = BuildGuestOutputPaintConfig(driver_);
+    guest_output_paint_config_ = BuildGuestOutputPaintConfig(driver_.GetXenosSettings());
   }
 
 #if REX_PLATFORM_WIN32
@@ -425,9 +425,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
   if (static_cast<u64>(surface_width_in_paint_connection_) * properties.display_aspect_ratio_y >
       static_cast<u64>(surface_height_in_paint_connection_) * properties.display_aspect_ratio_x) {
     u32 present_safe_area;
-    if (config.GetAllowOverscanCutoff() && driver_.present_safe_area_y.Get() > 0 &&
-        driver_.present_safe_area_y.Get() < 100) {
-      present_safe_area = static_cast<u32>(driver_.present_safe_area_y.Get());
+    if (config.GetAllowOverscanCutoff() && driver_.GetXenosSettings().present_safe_area_y.Get() > 0 &&
+        driver_.GetXenosSettings().present_safe_area_y.Get() < 100) {
+      present_safe_area = static_cast<u32>(driver_.GetXenosSettings().present_safe_area_y.Get());
     } else {
       present_safe_area = 100;
     }
@@ -439,7 +439,7 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
       output_height = rescale_unsigned(surface_height_in_paint_connection_, 100, present_safe_area);
       letterbox = true;
     }
-    if (letterbox && driver_.present_letterbox.Get()) {
+    if (letterbox && driver_.GetXenosSettings().present_letterbox.Get()) {
       output_width = rescale_unsigned(surface_height_in_paint_connection_ * 100,
                                       properties.display_aspect_ratio_x,
                                       properties.display_aspect_ratio_y * present_safe_area);
@@ -455,9 +455,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
         2;
   } else {
     u32 present_safe_area;
-    if (config.GetAllowOverscanCutoff() && driver_.present_safe_area_x.Get() > 0 &&
-        driver_.present_safe_area_x.Get() < 100) {
-      present_safe_area = static_cast<u32>(driver_.present_safe_area_x.Get());
+    if (config.GetAllowOverscanCutoff() && driver_.GetXenosSettings().present_safe_area_x.Get() > 0 &&
+        driver_.GetXenosSettings().present_safe_area_x.Get() < 100) {
+      present_safe_area = static_cast<u32>(driver_.GetXenosSettings().present_safe_area_x.Get());
     } else {
       present_safe_area = 100;
     }
@@ -469,7 +469,7 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
       output_width = rescale_unsigned(surface_width_in_paint_connection_, 100, present_safe_area);
       letterbox = true;
     }
-    if (letterbox && driver_.present_letterbox.Get()) {
+    if (letterbox && driver_.GetXenosSettings().present_letterbox.Get()) {
       output_height = rescale_unsigned(surface_width_in_paint_connection_ * 100,
                                        properties.display_aspect_ratio_y,
                                        properties.display_aspect_ratio_x * present_safe_area);

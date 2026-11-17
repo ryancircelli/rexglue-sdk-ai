@@ -49,7 +49,7 @@ class VulkanProvider : public GraphicsProvider {
   /** Returns the UI samplers, or null when created without presentation support. */
   const UISamplerSet* GetUISamplers() const { return ui_samplers_.get(); }
 
-  std::unique_ptr<Presenter> CreatePresenter(const XenosGraphicsDriverBase& driver,
+  std::unique_ptr<Presenter> CreatePresenter(const PresenterDriver& driver,
                                              Presenter::HostGPULossCallback host_gpu_loss_callback =
                                                  Presenter::FatalErrorHostGPULossCallback) override;
 
