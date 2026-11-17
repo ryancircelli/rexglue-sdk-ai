@@ -31,7 +31,7 @@ else
   "$BQ" -- cmake -S "$OUT/src/games/nfsmw" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_OSX_ARCHITECTURES=arm64 \
       -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 "-DREXSDK_DIR=$SDK" -DREXGLUE_BUILD_HOST_TOOLS=OFF \
-      -DREXGLUE_USE_METAL=ON -DREXGLUE_ENABLE_TRACY=ON -DREXGLUE_ENABLE_PERF_COUNTERS=ON -DREXGLUE_BUILD_TESTS=OFF "-DCMAKE_MAKE_PROGRAM=$NINJA" \
+      "-DREXGLUE_VMA_INCLUDE_DIR=${GATE_VMA_INCLUDE_DIR:-$HOME/dev/metal360-deps/rexglue-sdk/thirdparty/vulkan-memory-allocator/include}" -DREXGLUE_USE_METAL=ON -DREXGLUE_ENABLE_TRACY=ON -DREXGLUE_ENABLE_PERF_COUNTERS=ON -DREXGLUE_BUILD_TESTS=OFF "-DCMAKE_MAKE_PROGRAM=$NINJA" \
       > "$OUT/configure.log" 2>&1 \
     || verdict nfsmw FAIL "configure failed: $(grep -m1 -E 'CMake Error|FATAL' "$OUT/configure.log" | cut -c1-160) ($OUT/configure.log)"
   # Generated code is frozen in inputs/: make the codegen custom command a no-op so the build never reruns it.
