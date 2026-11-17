@@ -138,6 +138,8 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       worker_running_(true),
       write_ptr_index_event_(rex::thread::Event::CreateAutoResetEvent(false)),
       write_ptr_index_(0) {
+  // Physical writes must reach the cache invalidation callbacks registered on the memory shim.
+  memory_compat_->SetWriteWatch(watch);
   REX_ASSERT(write_ptr_index_event_ != nullptr);
 }
 
