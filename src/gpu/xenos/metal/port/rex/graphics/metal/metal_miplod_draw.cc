@@ -14,7 +14,7 @@
 #include "rex/logging.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -329,5 +329,5 @@ void MetalTextureCache::MipLodDraw(const MipLodDrawInputs& in) {
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

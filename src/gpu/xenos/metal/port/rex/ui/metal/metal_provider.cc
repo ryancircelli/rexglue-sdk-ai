@@ -17,7 +17,7 @@
 #include "rex/ui/metal/metal_presenter.h"
 
 namespace rex {
-namespace ui {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -87,9 +87,10 @@ bool MetalProvider::Initialize() {
 }
 
 std::unique_ptr<Presenter> MetalProvider::CreatePresenter(
-    Presenter::HostGpuLossCallback host_gpu_loss_callback) {
-  auto presenter =
-      std::make_unique<MetalPresenter>(this, host_gpu_loss_callback);
+    const PresenterDriver& driver,
+    Presenter::HostGPULossCallback host_gpu_loss_callback) {
+  auto presenter = std::make_unique<MetalPresenter>(
+      this, std::move(host_gpu_loss_callback), driver);
   if (!presenter->Initialize()) {
     REXLOG_ERROR("Metal presenter failed to initialize");
     return nullptr;
@@ -107,5 +108,5 @@ std::unique_ptr<ImmediateDrawer> MetalProvider::CreateImmediateDrawer() {
 }
 
 }  // namespace metal
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe

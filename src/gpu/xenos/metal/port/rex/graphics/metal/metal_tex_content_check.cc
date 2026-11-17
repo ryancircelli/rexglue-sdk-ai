@@ -22,7 +22,7 @@
 #include "xxhash.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 uint32_t MetalTextureCache::TexContentCheckInterval() {
@@ -201,5 +201,5 @@ void MetalTextureCache::TexContentCheck(uint32_t used_texture_mask) {
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

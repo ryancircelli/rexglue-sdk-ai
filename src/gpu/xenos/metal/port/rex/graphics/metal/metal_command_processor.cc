@@ -275,7 +275,7 @@ extern "C" __attribute__((visibility("default"))) bool fable2_ring_progress_wait
 }
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 // [gpu-time-trace] Trace-only (FABLE2_GPU_TIME_TRACE=1, off by default, no behaviour
@@ -1342,8 +1342,10 @@ void MergeFetchConstantDwordMask(
 }  // namespace
 
 MetalCommandProcessor::MetalCommandProcessor(
-    MetalGraphicsSystem* graphics_system, system::KernelState* kernel_state)
-    : CommandProcessor(graphics_system, kernel_state) {
+    MetalGraphicsSystem* graphics_system, const TitleInfo& info,
+    IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
+    IGuestInterrupts& interrupts)
+    : CommandProcessor(graphics_system, info, memory, watch, interrupts) {
   cmdcost_all_active_ = CmdcostAllRequested();
   encode_thread_active_ = EncodeThreadRequested() || cmdcost_all_active_;
   std::fprintf(stderr, "[warn] [cmdcost] all=%s\n",
@@ -1500,8 +1502,8 @@ void MetalCommandProcessor::ClearReadbackBuffers() {
   // is added. See D3D12's readback_buffers_ and memexport_readback_buffers_.
 }
 
-ui::metal::MetalProvider& MetalCommandProcessor::GetMetalProvider() const {
-  return *static_cast<ui::metal::MetalProvider*>(graphics_system_->provider());
+metal::MetalProvider& MetalCommandProcessor::GetMetalProvider() const {
+  return *static_cast<metal::MetalProvider*>(graphics_system_->provider());
 }
 
 uint64_t MetalCommandProcessor::GetCurrentSubmission() const {
@@ -2010,7 +2012,7 @@ bool MetalCommandProcessor::SetupContext() {
     return false;
   }
 
-  const ui::metal::MetalProvider& provider = GetMetalProvider();
+  const metal::MetalProvider& provider = GetMetalProvider();
   device_ = provider.GetDevice();
   command_queue_ = provider.GetCommandQueue();
   pass_trace::Initialize(device_);  // [pass-trace] no-op unless FABLE2_GPU_TIME_TRACE=1
@@ -2811,7 +2813,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     // Perf log: command processor thread CPU time since the previous swap, and the submissions so far.
     static thread_local uint64_t perf_last_cpu_ns = 0;
     const uint64_t cpu_now = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-    auto& perf = rex::graphics::GetPerfStats();
+    auto& perf = rex::gpu::GetPerfStats();
     if (perf_last_cpu_ns) {
       perf.ns_working.fetch_add(cpu_now - perf_last_cpu_ns, std::memory_order_relaxed);
     }
@@ -2824,7 +2826,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     }
     seed_last_draws = draws_now;
   }
-  rex::graphics::NotifySwap(frontbuffer_width, frontbuffer_height);
+  rex::gpu::NotifySwap(frontbuffer_width, frontbuffer_height);
   ZpdMaybeLogStats();
   if (hle_census::Enabled()) {
     hle_census::EndFrame(frame_log::CurrentFrame());
@@ -2982,7 +2984,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   // This is required for trace dumps to capture the output via the
   // MetalRenderTargetCache color target (like D3D12).
   auto* presenter =
-      static_cast<ui::metal::MetalPresenter*>(graphics_system_->presenter());
+      static_cast<metal::MetalPresenter*>(graphics_system_->presenter());
   if (presenter && render_target_cache_) {
     uint32_t output_width = frontbuffer_width ? frontbuffer_width : 1280;
     uint32_t output_height = frontbuffer_height ? frontbuffer_height : 720;
@@ -3035,7 +3037,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             "presenting inactive (black) output");
       }
       presenter->RefreshGuestOutput(
-          0, 0, 0, 0, [](ui::Presenter::GuestOutputRefreshContext&) -> bool {
+          0, 0, 0, 0, [](Presenter::GuestOutputRefreshContext&) -> bool {
             return false;
           });
       MaybeDumpBackendTelemetry("swap");
@@ -3043,7 +3045,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     }
 
     if (source_texture) {
-      ui::metal::MetalPresenter* metal_presenter = presenter;
+      metal::MetalPresenter* metal_presenter = presenter;
       uint32_t source_width = output_width;
       uint32_t source_height = output_height;
       bool force_swap_rb_copy = force_swap_rb;
@@ -3059,9 +3061,9 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
           output_width, output_height, aspect.first, aspect.second,
           [source_texture, metal_presenter, source_width, source_height,
            force_swap_rb_copy, use_pwl_gamma_ramp_copy](
-              ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+              Presenter::GuestOutputRefreshContext& context) -> bool {
             auto& metal_context =
-                static_cast<ui::metal::MetalGuestOutputRefreshContext&>(
+                static_cast<metal::MetalGuestOutputRefreshContext&>(
                     context);
             context.SetIs8bpc(!use_pwl_gamma_ramp_copy);
             uint64_t submission_id = 0;
@@ -3081,7 +3083,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     auto interval = uint32_t(REXCVAR_GET(metal_probe_capture_interval));
     if (diagnostic_swap_count_ % interval == 0 &&
         diagnostic_swap_count_ / interval <= 6) {
-      ui::RawImage image;
+      RawImage image;
       if (auto* presenter = graphics_system_->presenter();
           presenter && presenter->CaptureGuestOutput(image)) {
         std::vector<uint8_t> rgb(size_t(image.width) * image.height * 3);
@@ -3824,9 +3826,9 @@ bool MetalCommandProcessor::TryAliasClearDraw(
   } trace_on_exit{trace_fail};
 
   const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
-  const xenos::MsaaSamples msaa = surface_info.msaa_samples;
+  const xenos::MSAASamples msaa = surface_info.msaa_samples;
   const uint32_t pitch_pixels = surface_info.surface_pitch;
-  if (msaa == xenos::MsaaSamples::k1X || msaa > xenos::MsaaSamples::k4X ||
+  if (msaa == xenos::MSAASamples::k1X || msaa > xenos::MSAASamples::k4X ||
       !pitch_pixels) {
     // An ordinary (not aliased) clear, or nothing to alias from.
     return fail("not an MSAA alias", u.ac_fb_state);
@@ -3933,7 +3935,7 @@ bool MetalCommandProcessor::TryAliasClearDraw(
   MetalRenderTargetCache::AliasClearRequest req;
   req.msaa_samples = msaa;
   req.pitch_tiles_at_32bpp =
-      ((pitch_pixels << uint32_t(msaa >= xenos::MsaaSamples::k4X)) +
+      ((pitch_pixels << uint32_t(msaa >= xenos::MSAASamples::k4X)) +
        (xenos::kEdramTileWidthSamples - 1)) /
       xenos::kEdramTileWidthSamples;
   req.x0 = x0;
@@ -4181,7 +4183,7 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                                       uint32_t index_count,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
-  rex::graphics::GetPerfStats().draws.fetch_add(1, std::memory_order_relaxed);
+  rex::gpu::GetPerfStats().draws.fetch_add(1, std::memory_order_relaxed);
   if (hle_census::Enabled()) {
     census_draw_site_ = hle_census::CurrentSite();
     if (hle_census::TilingTraceActive(frame_log::CurrentFrame())) {
@@ -11387,7 +11389,7 @@ MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
         {
           const double gpu_start = completed_cmd->GPUStartTime(), gpu_end = completed_cmd->GPUEndTime();
           const bool ok = gpu_start > 0 && gpu_end >= gpu_start;
-          rex::graphics::NotifyGpuJob(zpd_submission, ok ? uint64_t((gpu_end - gpu_start) * 1e9) : 0, ok);
+          rex::gpu::NotifyGpuJob(zpd_submission, ok ? uint64_t((gpu_end - gpu_start) * 1e9) : 0, ok);
         }
         if (zpd_real_) {
           // [occlusion-real] write the results of queries that finished here.
@@ -11492,7 +11494,7 @@ void MetalCommandProcessor::WaitForFrameSlotSubmission(
     });
   }
   gpu_time_trace::RecordWait("tr_slot_wait_us", trace_wait_start);
-  rex::graphics::GetPerfStats().ns_present_wait.fetch_add(
+  rex::gpu::GetPerfStats().ns_present_wait.fetch_add(
       clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_slot_wait_t0, std::memory_order_relaxed);
 }
 
@@ -14280,9 +14282,9 @@ void MetalCommandProcessor::UpdateSystemConstantValues(
 
   // Sample count log2 for alpha to mask
   uint32_t sample_count_log2_x =
-      rb_surface_info.msaa_samples >= xenos::MsaaSamples::k4X ? 1 : 0;
+      rb_surface_info.msaa_samples >= xenos::MSAASamples::k4X ? 1 : 0;
   uint32_t sample_count_log2_y =
-      rb_surface_info.msaa_samples >= xenos::MsaaSamples::k2X ? 1 : 0;
+      rb_surface_info.msaa_samples >= xenos::MSAASamples::k2X ? 1 : 0;
   update_dirty_uint32_cmp(system_constants_.sample_count_log2[0],
                           sample_count_log2_x);
   update_dirty_uint32_cmp(system_constants_.sample_count_log2[1],
@@ -14353,7 +14355,7 @@ void MetalCommandProcessor::UpdateSystemConstantValues(
 }  // namespace gpu
 }  // namespace xe
 
-bool rex::graphics::metal::MetalCommandProcessor::DrainForCheckpoint() {
+bool rex::gpu::metal::MetalCommandProcessor::DrainForCheckpoint() {
   EndCommandBuffer();
   const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
   while (completed_command_buffers_.load(std::memory_order_acquire)<submission_current_ ||
@@ -14364,7 +14366,7 @@ bool rex::graphics::metal::MetalCommandProcessor::DrainForCheckpoint() {
   return true;
 }
 
-bool rex::graphics::metal::MetalCommandProcessor::PauseForCheckpoint() {
+bool rex::gpu::metal::MetalCommandProcessor::PauseForCheckpoint() {
   if (paused_ || checkpoint_barrier_) return false;
   auto barrier=std::make_shared<CheckpointBarrier>();
   checkpoint_barrier_=barrier;
@@ -14388,7 +14390,7 @@ bool rex::graphics::metal::MetalCommandProcessor::PauseForCheckpoint() {
   return true;
 }
 
-void rex::graphics::metal::MetalCommandProcessor::ResumeFromCheckpoint() {
+void rex::gpu::metal::MetalCommandProcessor::ResumeFromCheckpoint() {
   auto barrier=std::move(checkpoint_barrier_);
   if (!barrier) return;
   std::lock_guard guard(barrier->mutex);
@@ -14397,7 +14399,7 @@ void rex::graphics::metal::MetalCommandProcessor::ResumeFromCheckpoint() {
   barrier->changed.notify_all();
 }
 
-bool rex::graphics::metal::MetalCommandProcessor::ParkRingForReinit(uint32_t timeout_us,
+bool rex::gpu::metal::MetalCommandProcessor::ParkRingForReinit(uint32_t timeout_us,
                                                                     uint32_t* old_write,
                                                                     uint32_t* read_at_start,
                                                                     uint32_t* waited_us) {
@@ -14436,7 +14438,7 @@ bool rex::graphics::metal::MetalCommandProcessor::ParkRingForReinit(uint32_t tim
   return parked;
 }
 
-void rex::graphics::metal::MetalCommandProcessor::FinishRingReinit() {
+void rex::gpu::metal::MetalCommandProcessor::FinishRingReinit() {
   // Same effect as the guest writing CP_RB_WPTR = 0 (GraphicsSystem::WriteRegister).
   register_file_->values[0x01C5] = 0;  // CP_RB_WPTR
   UpdateWritePointer(0);

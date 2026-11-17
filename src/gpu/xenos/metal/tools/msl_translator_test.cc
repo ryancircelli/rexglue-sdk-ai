@@ -11,7 +11,7 @@
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 #include "rex/string/buffer.h"
 
-using namespace rex::graphics;
+using namespace rex::gpu;
 
 namespace {
 
@@ -49,7 +49,7 @@ std::string Translate(const std::vector<uint32_t>& ucode) {
                     std::endian::little);
   rex::string::StringBuffer disassembly;
   shader.AnalyzeUcode(disassembly);
-  DxbcShaderTranslator dxbc(rex::ui::GraphicsProvider::GpuVendorID::kApple,
+  DxbcShaderTranslator dxbc(rex::gpu::GraphicsProvider::GpuVendorID::kApple,
                             true, false, true, true, 1, 1, false);
   if (!dxbc.TranslateAnalyzedShader(*shader.GetOrCreateTranslation(0))) {
     std::fprintf(stderr, "DXBC translation failed\n%s\n",

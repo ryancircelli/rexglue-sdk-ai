@@ -22,7 +22,7 @@
 #include "rex/graphics/format/dxbc.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 
 bool GetGeometryShaderKey(
     PipelineGeometryShader geometry_shader_type,
@@ -159,7 +159,7 @@ void CreateDxbcGeometryShader(GeometryShaderKey key,
           "DxbcShaderTranslator point_constant_diameter system constant size "
           "differs between the shader translator and geometry shader "
           "generation");
-      static_assert_size(
+      REX_STATIC_ASSERT_SIZE(
           DxbcShaderTranslator::SystemConstants::point_constant_diameter,
           sizeof(float) * 2);
       dxbc::RdefVariable& rdef_constant_point_constant_diameter =

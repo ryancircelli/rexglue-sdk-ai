@@ -29,7 +29,7 @@
 extern char** environ;
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -771,5 +771,5 @@ bool SpecializeMetallibAir(
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

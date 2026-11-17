@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-namespace rex::graphics::metal::frame_log {
+namespace rex::gpu::metal::frame_log {
 // Initialized once before launching the guest. Callbacks never perform disk I/O.
 void Initialize();
 bool Enabled();
@@ -21,4 +21,4 @@ void RecordUptime(const char* event, uint64_t frame, double uptime_seconds, uint
 uint64_t FlushedFrame();
 uint64_t FlushedUs();
 bool RequestFlush(int timeout_ms);
-}  // namespace rex::graphics::metal::frame_log
+}  // namespace rex::gpu::metal::frame_log

@@ -14,44 +14,15 @@
 #include <rex/platform/sync.h>
 #include <rex/platform/thread.h>
 #include <rex/settings_registry.h>
-#include <rex/xenos/format.h>
-#include <rex/xenos/packet.h>
-#include <rex/xenos/register.h>
-#include <rex/xenos/state.h>
-#include <rex/xenos/texture.h>
-#include <rex/xenos/ucode.h>
 
-#include "gpu/xenos/command_processor.h"
-#include "gpu/xenos/draw_extent_estimator.h"
-#include "gpu/xenos/draw_state.h"
 #include "gpu/xenos/host/graphics_provider.h"
 #include "gpu/xenos/host/immediate_drawer.h"
 #include "gpu/xenos/host/presenter.h"
 #include "gpu/xenos/host/surface.h"
 #include "gpu/xenos/physical_memory.h"
-#include "gpu/xenos/pipeline/render_target/cache.h"
-#include "gpu/xenos/pipeline/shader/dxbc.h"
-#include "gpu/xenos/pipeline/shader/dxbc_translator.h"
-#include "gpu/xenos/pipeline/shader/interpreter.h"
-#include "gpu/xenos/pipeline/shader/shader.h"
-#include "gpu/xenos/pipeline/shader/translator.h"
-#include "gpu/xenos/pipeline/texture/cache.h"
-#include "gpu/xenos/primitive_processor.h"
-#include "gpu/xenos/sampler_info.h"
-#include "gpu/xenos/shared_memory.h"
-#include "gpu/xenos/xenos_graphics_driver_base.h"
 #include "gpu/xenos/xenos_settings.h"
 
-namespace rex::graphics {
-using namespace rex::gpu;
-using GraphicsSystem = rex::gpu::XenosGraphicsDriverBase;
-using RegisterFile = rex::xenos::RegisterFile;
-using IndexBufferInfo = rex::gpu::CommandProcessor::IndexBufferInfo;
-namespace reg = rex::xenos::reg;
-}  // namespace rex::graphics
-
-namespace rex::ui {
-using namespace rex::gpu;
+namespace rex::gpu {
 using UIDrawContext = rex::gpu::OverlayDrawContext;
 using ImmediateDrawer = rex::gpu::OverlayDrawer;
 using ImmediateTexture = rex::gpu::OverlayTexture;
@@ -65,16 +36,32 @@ struct RawImage {
   size_t stride = 0;
   std::vector<uint8_t> data;
 };
-}  // namespace rex::ui
+}  // namespace rex::gpu
+
+namespace rex {
+template <typename T>
+using le = LE<T>;
+template <typename T>
+using be = BE<T>;
+template <typename T>
+constexpr auto countof(const T& value) {
+  return CountOf(value);
+}
+}  // namespace rex
 
 namespace rex::memory {
-class Memory {
+class Memory final : public IPhysicalWriteListener {
  public:
   explicit Memory(IPhysicalMemory& memory) : memory_(memory) {}
 
   IPhysicalMemory& physical() const { return memory_; }
 
-  template <typename T = uint8_t>
+  void SetWriteWatch(IPhysicalWriteWatch& watch) {
+    write_watch_ = &watch;
+    write_listener_ = watch.AddWriteListener(*this);
+  }
+
+  template <typename T = uint8_t*>
   T TranslatePhysical(uint32_t address) {
     using Value = std::remove_pointer_t<T>;
     if constexpr (std::is_const_v<Value>) {
@@ -89,34 +76,86 @@ class Memory {
 
   uint8_t* physical_membase() { return TranslatePhysical<uint8_t*>(0); }
 
+  using InvalidationCallback = std::pair<uint32_t, uint32_t> (*)(void*, uint32_t, uint32_t, bool);
+  void* RegisterPhysicalMemoryInvalidationCallback(InvalidationCallback callback, void* context) {
+    auto entry = std::make_unique<CallbackEntry>();
+    entry->callback = callback;
+    entry->context = context;
+    CallbackEntry* result = entry.get();
+    callbacks_.push_back(std::move(entry));
+    return result;
+  }
+  void UnregisterPhysicalMemoryInvalidationCallback(void* handle) {
+    std::erase_if(callbacks_, [handle](const auto& entry) { return entry.get() == handle; });
+  }
+  void EnablePhysicalMemoryAccessCallbacks(uint32_t start, uint32_t length, bool, bool) {
+    if (write_watch_) write_watch_->WatchPhysicalWrites({start, length});
+  }
+
+  PhysicalRange OnPhysicalWrite(PhysicalRange range, bool exact) override {
+    uint32_t first = range.address;
+    uint32_t end = range.address + range.length;
+    for (const auto& entry : callbacks_) {
+      const auto changed = entry->callback(entry->context, range.address, range.length, exact);
+      first = std::min(first, changed.first);
+      end = std::max(end, changed.first + changed.second);
+    }
+    return {first, end - first};
+  }
+
  private:
+  struct CallbackEntry {
+    InvalidationCallback callback = nullptr;
+    void* context = nullptr;
+  };
   IPhysicalMemory& memory_;
+  IPhysicalWriteWatch* write_watch_ = nullptr;
+  ScopeGuard write_listener_;
+  std::vector<std::unique_ptr<CallbackEntry>> callbacks_;
 };
 }  // namespace rex::memory
+
+namespace rex::thread {
+using namespace rex::platform;
+using global_unique_lock_type = std::unique_lock<std::recursive_mutex>;
+class global_critical_region {
+ protected:
+  global_unique_lock_type AcquireDirect() const {
+    static std::recursive_mutex mutex;
+    return global_unique_lock_type(mutex);
+  }
+};
+template <typename Rep, typename Period>
+void Sleep(std::chrono::duration<Rep, Period> duration) {
+  rex::platform::SleepFor(duration);
+}
+}  // namespace rex::thread
 
 namespace rex::chrono {
 using Clock = rex::Clock;
 }
 
+#include "metal_cvar_compat.h"
+
 #ifndef REXCVAR_DECLARE
-#define REXCVAR_DECLARE(type, name) extern type metal_cvar_##name
+#define REXCVAR_DECLARE(type, name) extern MetalCvarRef<type> metal_cvar_##name
 #endif
 #ifndef REXCVAR_GET
-#define REXCVAR_GET(name) metal_cvar_##name
+#define REXCVAR_GET(name) metal_cvar_##name.Get()
 #endif
 #ifndef REXCVAR_DEFINE_BOOL
 #define REXCVAR_DEFINE_BOOL(name, value, category, description) \
-  bool metal_cvar_##name = value
+  MetalCvarRef<bool> metal_cvar_##name(#name, value)
 #define REXCVAR_DEFINE_INT32(name, value, category, description) \
-  int32_t metal_cvar_##name = value
+  MetalCvarRef<int32_t> metal_cvar_##name(#name, value)
 #define REXCVAR_DEFINE_UINT32(name, value, category, description) \
-  uint32_t metal_cvar_##name = value
+  MetalCvarRef<uint32_t> metal_cvar_##name(#name, value)
 #define REXCVAR_DEFINE_INT64(name, value, category, description) \
-  int64_t metal_cvar_##name = value
+  MetalCvarRef<int64_t> metal_cvar_##name(#name, value)
 #define REXCVAR_DEFINE_UINT64(name, value, category, description) \
-  uint64_t metal_cvar_##name = value
+  MetalCvarRef<uint64_t> metal_cvar_##name(#name, value)
 #define REXCVAR_DEFINE_DOUBLE(name, value, category, description) \
-  double metal_cvar_##name = value
+  MetalCvarRef<double> metal_cvar_##name(#name, value)
 #define REXCVAR_DEFINE_STRING(name, value, category, description) \
-  std::string metal_cvar_##name = value
+  MetalCvarRef<std::string> metal_cvar_##name(#name, value)
 #endif

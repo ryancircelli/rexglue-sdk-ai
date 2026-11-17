@@ -11,7 +11,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::graphics::metal {
+namespace rex::gpu::metal {
 
 inline bool EncoderTrimEnabled() {
   static const bool on = [] {
@@ -32,4 +32,4 @@ inline bool EncoderDebugLabelsEnabled() {
   return on;
 }
 
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::metal

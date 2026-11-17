@@ -35,7 +35,7 @@ DEFINE_int32(metal_frame_dump_timeout_s, 3600,
              "seconds.",
              "Metal");
 
-namespace rex::graphics::metal {
+namespace rex::gpu::metal {
 namespace {
 
 std::vector<uint64_t> ParseFrames(const std::string& spec) {
@@ -92,11 +92,11 @@ struct DumpThreadExitGuard {
   }
 } dump_thread_exit_guard;  // after dump_thread, so destroyed before it
 
-void DumpThread(ui::metal::MetalPresenter* presenter, std::vector<uint64_t> frames,
+void DumpThread(metal::MetalPresenter* presenter, std::vector<uint64_t> frames,
                 std::filesystem::path dir, uint32_t title_id, uint32_t timeout_s) {
   std::error_code ec;
   std::filesystem::create_directories(dir / "draws", ec);
-  std::vector<ui::metal::MetalPresenter::FrameCapture> captures;
+  std::vector<metal::MetalPresenter::FrameCapture> captures;
   uint64_t current = 0;
   const int got = presenter->CaptureGuestOutputAtFrames(frames, timeout_s * 1000u,
                                                         captures, &current);
@@ -104,7 +104,7 @@ void DumpThread(ui::metal::MetalPresenter* presenter, std::vector<uint64_t> fram
   uint32_t written = 0;
   for (size_t i = 0; i < captures.size(); ++i) {
     const auto& capture = captures[i];
-    const ui::RawImage& image = capture.image;
+    const RawImage& image = capture.image;
     if (!capture.ok || !image.width || !image.height) {
       continue;
     }
@@ -157,7 +157,7 @@ void DumpThread(ui::metal::MetalPresenter* presenter, std::vector<uint64_t> fram
 
 }  // namespace
 
-void StartFrameDump(ui::Presenter* presenter, uint32_t title_id) {
+void StartFrameDump(Presenter* presenter, uint32_t title_id) {
   const std::string spec = REXCVAR_GET(metal_frame_dump);
   if (spec.empty() || !presenter) {
     return;
@@ -173,20 +173,20 @@ void StartFrameDump(ui::Presenter* presenter, uint32_t title_id) {
     REXLOG_ERROR("metal_frame_dump: a dump is already running; not starting another");
     return;
   }
-  dump_thread = std::thread(DumpThread, static_cast<ui::metal::MetalPresenter*>(presenter),
+  dump_thread = std::thread(DumpThread, static_cast<metal::MetalPresenter*>(presenter),
                             std::move(frames), std::filesystem::path(REXCVAR_GET(metal_frame_dump_dir)),
                             title_id, uint32_t(std::max(1, REXCVAR_GET(metal_frame_dump_timeout_s))));
 }
 
-void StopFrameDump(ui::Presenter* presenter) {
+void StopFrameDump(Presenter* presenter) {
   if (!dump_thread.joinable()) {
     return;
   }
   if (presenter) {
     // Wakes the dump thread now with what it has, so it writes those frames and exits.
-    static_cast<ui::metal::MetalPresenter*>(presenter)->CloseFrameCaptures();
+    static_cast<metal::MetalPresenter*>(presenter)->CloseFrameCaptures();
   }
   dump_thread.join();
 }
 
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::metal

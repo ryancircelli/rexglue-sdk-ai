@@ -40,7 +40,7 @@ DEFINE_bool(
     "GPU");
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace draw_util {
 
 bool IsRasterizationPotentiallyDone(const RegisterFile& regs,
@@ -899,10 +899,10 @@ XE_NOINLINE
 XE_NOALIAS
 
 xenos::CopySampleSelect SanitizeCopySampleSelect(
-    xenos::CopySampleSelect copy_sample_select, xenos::MsaaSamples msaa_samples,
+    xenos::CopySampleSelect copy_sample_select, xenos::MSAASamples msaa_samples,
     bool is_depth) {
   // Depth can't be averaged.
-  if (msaa_samples >= xenos::MsaaSamples::k4X) {
+  if (msaa_samples >= xenos::MSAASamples::k4X) {
     if (copy_sample_select > xenos::CopySampleSelect::k0123) {
       copy_sample_select = xenos::CopySampleSelect::k0123;
     }
@@ -919,7 +919,7 @@ xenos::CopySampleSelect SanitizeCopySampleSelect(
           break;
       }
     }
-  } else if (msaa_samples >= xenos::MsaaSamples::k2X) {
+  } else if (msaa_samples >= xenos::MSAASamples::k2X) {
     switch (copy_sample_select) {
       case xenos::CopySampleSelect::k2:
         copy_sample_select = xenos::CopySampleSelect::k0;
@@ -950,7 +950,7 @@ void GetResolveEdramTileSpan(ResolveEdramInfo edram_info,
   // limited to (80 - 8, 8 - 8) with 2x MSAA, and (40 - 8, 8 - 8) with 4x MSAA,
   // still taking the offset into account.
   uint32_t x_scale_log2 =
-      3 + uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k4X) +
+      3 + uint32_t(edram_info.msaa_samples >= xenos::MSAASamples::k4X) +
       edram_info.format_is_64bpp;
   uint32_t x0 = (coordinate_info.edram_offset_x_div_8 << x_scale_log2) /
                 xenos::kEdramTileWidthSamples;
@@ -960,7 +960,7 @@ void GetResolveEdramTileSpan(ResolveEdramInfo edram_info,
        (xenos::kEdramTileWidthSamples - 1)) /
       xenos::kEdramTileWidthSamples;
   uint32_t y_scale_log2 =
-      3 + uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k2X);
+      3 + uint32_t(edram_info.msaa_samples >= xenos::MSAASamples::k2X);
   uint32_t y0 = (coordinate_info.edram_offset_y_div_8 << y_scale_log2) /
                 xenos::kEdramTileHeightSamples;
   uint32_t y1 =
@@ -1089,7 +1089,7 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
   y1 = rex::align(y1, int32_t(xenos::kResolveAlignmentPixels));
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
-  if (rb_surface_info.msaa_samples > xenos::MsaaSamples::k4X) {
+  if (rb_surface_info.msaa_samples > xenos::MSAASamples::k4X) {
     // Safety check because a lot of code assumes up to 4x.
     assert_always();
     REXLOG_ERROR(
@@ -1269,9 +1269,9 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
 
   // Offset relative to the beginning of the tile to put it in fewer bits.
   uint32_t sample_count_log2_x =
-      uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k4X);
+      uint32_t(rb_surface_info.msaa_samples >= xenos::MSAASamples::k4X);
   uint32_t sample_count_log2_y =
-      uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k2X);
+      uint32_t(rb_surface_info.msaa_samples >= xenos::MSAASamples::k2X);
   uint32_t x0_samples = uint32_t(x0) << sample_count_log2_x;
   uint32_t y0_samples = uint32_t(y0) << sample_count_log2_y;
   uint32_t base_offset_x_tiles = x0_samples / xenos::kEdramTileWidthSamples;
@@ -1393,7 +1393,7 @@ ResolveCopyShaderIndex ResolveInfo::GetCopyShader(
                    xenos::IsColorResolveFormatBitwiseEquivalent(
                        xenos::ColorRenderTargetFormat(color_edram_info.format),
                        xenos::ColorFormat(copy_dest_info.copy_dest_format)))) {
-    if (edram_info.msaa_samples >= xenos::MsaaSamples::k4X) {
+    if (edram_info.msaa_samples >= xenos::MSAASamples::k4X) {
       shader = source_is_64bpp ? ResolveCopyShaderIndex::kFast64bpp4xMSAA
                                : ResolveCopyShaderIndex::kFast32bpp4xMSAA;
     } else {

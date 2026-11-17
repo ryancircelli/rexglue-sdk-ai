@@ -17,7 +17,7 @@
 #include "rex/assert.h"
 
 namespace rex {
-namespace ui {
+namespace gpu {
 
 class GPUCompletionTimeline {
  public:
@@ -96,7 +96,7 @@ class GPUCompletionTimeline {
   uint64_t completed_submission_ = 0;
 };
 
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe
 
 #endif  // XENIA_UI_GPU_COMPLETION_TIMELINE_H_

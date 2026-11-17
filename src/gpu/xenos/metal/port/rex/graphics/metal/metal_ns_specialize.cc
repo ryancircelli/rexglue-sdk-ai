@@ -31,7 +31,7 @@
 #include "xxhash.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 namespace ns_spec {
 
@@ -1634,5 +1634,5 @@ void LogCounters(bool force) {
 
 }  // namespace ns_spec
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

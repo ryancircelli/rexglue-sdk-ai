@@ -17,7 +17,7 @@
 #endif
 #include "third_party/metal-shader-converter/include/metal_irconverter_runtime.h"
 
-namespace rex::graphics::metal {
+namespace rex::gpu::metal {
 
 enum class DeferredRenderEncoder::Op : uint16_t {
   kSetLabel,
@@ -356,7 +356,7 @@ uint64_t DeferredRenderEncoder::Drain() {
           std::chrono::steady_clock::now() - start)
           .count());
   // [encode-nosync] The perf log's per-frame enc_wait_ms.
-  rex::graphics::GetPerfStats().ns_encode_wait.fetch_add(
+  rex::gpu::GetPerfStats().ns_encode_wait.fetch_add(
       waited_ns, std::memory_order_relaxed);
   const uint64_t waited_us = waited_ns / 1000;
   stats_.drain_wait_us += waited_us;
@@ -1112,4 +1112,4 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
   }
 }
 
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::metal

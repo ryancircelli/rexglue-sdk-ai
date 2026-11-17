@@ -36,7 +36,7 @@
 struct IRDescriptorTableEntry;
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 class MetalCommandProcessor;
@@ -326,7 +326,7 @@ class MetalRenderTargetCache final : public graphics::RenderTargetCache {
   // the stencil byte (bits 0:7) and keep the depth.
   static constexpr uint64_t kClearValueStencilOnly = uint64_t(1) << 63;
   struct AliasClearRequest {
-    xenos::MsaaSamples msaa_samples = xenos::MsaaSamples::k1X;
+    xenos::MSAASamples msaa_samples = xenos::MSAASamples::k1X;
     uint32_t pitch_tiles_at_32bpp = 0;
     // Covered rectangle in pixels of the draw's surface (at its MSAA level).
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -354,7 +354,7 @@ class MetalRenderTargetCache final : public graphics::RenderTargetCache {
   // One surface of an alias clear: the resolve-clear ownership change and
   // the (deferred) clear of base/pitch/msaa/format over width x height.
   bool CommitAliasClearSurface(uint32_t base, uint32_t pitch,
-                               xenos::MsaaSamples msaa, bool is_depth,
+                               xenos::MSAASamples msaa, bool is_depth,
                                uint32_t format, uint32_t value, uint32_t width,
                                uint32_t height,
                                const AliasClearRequest& request);
@@ -475,7 +475,7 @@ class MetalRenderTargetCache final : public graphics::RenderTargetCache {
   // - effects (FABLE2_EFFECTS_NATIVE_TARGETS, experimental): colour-only
   //   1xMSAA passes at most half as wide as the widest depth-tested pass.
   uint32_t NativeScaleRenderTargets(uint32_t pitch_tiles_at_32bpp,
-                                    xenos::MsaaSamples msaa_samples,
+                                    xenos::MSAASamples msaa_samples,
                                     uint32_t used_rts_bits,
                                     const uint32_t* edram_bases) override;
   void RequestPixelShaderInterlockBarrier() override;
@@ -599,9 +599,9 @@ class MetalRenderTargetCache final : public graphics::RenderTargetCache {
 
   struct TransferShaderKey {
     TransferMode mode;
-    xenos::MsaaSamples source_msaa_samples;
-    xenos::MsaaSamples dest_msaa_samples;
-    xenos::MsaaSamples host_depth_source_msaa_samples;
+    xenos::MSAASamples source_msaa_samples;
+    xenos::MSAASamples dest_msaa_samples;
+    xenos::MSAASamples host_depth_source_msaa_samples;
     uint32_t source_resource_format;
     uint32_t dest_resource_format;
     uint32_t dest_sample_id_from_sample;
@@ -1078,13 +1078,13 @@ class MetalRenderTargetCache final : public graphics::RenderTargetCache {
   MTL::ComputePipelineState* GetResolvePipeline(
       draw_util::ResolveCopyShaderIndex copy_shader, bool scaled) const;
   MTL::ComputePipelineState* GetDirectHostResolvePipeline(
-      bool is_64bpp, xenos::MsaaSamples msaa_samples, bool scaled,
+      bool is_64bpp, xenos::MSAASamples msaa_samples, bool scaled,
       bool source_is_uint) const;
   MTL::ComputePipelineState* GetDirectHostColorFullResolvePipeline(
-      xenos::MsaaSamples msaa_samples, bool scaled, bool source_is_uint,
+      xenos::MSAASamples msaa_samples, bool scaled, bool source_is_uint,
       draw_util::ResolveCopyShaderIndex copy_shader) const;
   MTL::ComputePipelineState* GetDirectHostDepthResolvePipeline(
-      xenos::MsaaSamples msaa_samples, bool scaled) const;
+      xenos::MSAASamples msaa_samples, bool scaled) const;
 
   // [edram-transfer] trace (tr_n_xfer_*; FABLE2_XFER_TRACE=1 adds a 10 s log
   // line with the top source -> destination pairs and the reasons transfers

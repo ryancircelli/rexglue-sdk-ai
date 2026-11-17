@@ -81,9 +81,9 @@ DEFINE_bool(metal_allow_tearing, false,
             "Disable for consistent presentation pacing; enabling may cause "
             "tearing and redundant/skipped presentations.", "Metal");
 
-namespace rex::graphics::metal::gpu_time_trace {
+namespace rex::gpu::metal::gpu_time_trace {
 bool Enabled();  // metal_command_processor.cc (FABLE2_GPU_TIME_TRACE=1)
-}  // namespace rex::graphics::metal::gpu_time_trace
+}  // namespace rex::gpu::metal::gpu_time_trace
 
 namespace {
 // Test sessions only (FABLE2_TEST_CONTROL_DIR set): FABLE2_TEST_DRAWABLE=WxH renders the
@@ -118,11 +118,13 @@ std::atomic<int> g_present_filter{0};
 }  // namespace
 
 namespace rex {
-namespace ui {
+namespace gpu {
 namespace metal {
 
-MetalPresenter::MetalPresenter(MetalProvider* provider, HostGpuLossCallback host_gpu_loss_callback)
-    : Presenter(host_gpu_loss_callback), provider_(provider) {
+MetalPresenter::MetalPresenter(MetalProvider* provider,
+                               HostGPULossCallback host_gpu_loss_callback,
+                               const PresenterDriver& driver)
+    : Presenter(std::move(host_gpu_loss_callback), driver), provider_(provider) {
   device_ = provider_->GetDevice();
   guest_output_textures_.fill(nil);
   guest_output_submissions_.fill(0);
@@ -132,6 +134,9 @@ MetalPresenter::MetalPresenter(MetalProvider* provider, HostGpuLossCallback host
 MetalPresenter::~MetalPresenter() { Shutdown(); }
 
 bool MetalPresenter::Initialize() {
+  if (!InitializeCommonSurfaceIndependent()) {
+    return false;
+  }
   // Use the shared MetalProvider command queue so presenter work is serialized
   // after GPU backend rendering and resolves.
   command_queue_ = (__bridge id<MTLCommandQueue>)provider_->GetCommandQueue();
@@ -629,18 +634,18 @@ uint64_t MetalPresenter::VsyncLockFrameId(uint32_t mailbox_index) const {
   return id ? id : (guest_output_submissions_[mailbox_index] | (uint64_t(1) << 63));
 }
 
-Presenter::PaintResult MetalPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
+Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_drawers) {
   if (!metal_layer_) {
-    REXLOG_WARN("Metal PaintAndPresentImpl called without connected surface");
+    REXLOG_WARN("Metal DriverPaintAndPresent called without connected surface");
     return PaintResult::kNotPresented;
   }
 
   if (!command_queue_) {
-    REXLOG_WARN("Metal PaintAndPresentImpl called without command queue");
+    REXLOG_WARN("Metal DriverPaintAndPresent called without command queue");
     return PaintResult::kNotPresented;
   }
 
-  XE_SCOPED_AUTORELEASE_POOL("MetalPresenter::PaintAndPresentImpl");
+  XE_SCOPED_AUTORELEASE_POOL("MetalPresenter::DriverPaintAndPresent");
 
   if (surface_width_in_points_ && surface_height_in_points_) {
     CGFloat drawable_width = CGFloat(surface_width_in_points_) * surface_scale_;
@@ -690,31 +695,31 @@ Presenter::PaintResult MetalPresenter::PaintAndPresentImpl(bool execute_ui_drawe
   fi_layer_on_ = fi_async;
   // Vsync phase lock (metal_vsync_lock.h): drawable acquisition time and the nextDrawable wait of each paint.
   // With frame generation the present thread reports to the lock instead (metal_frame_interp.mm).
-  const bool vsync_lock_on = graphics::metal::vsync_lock::Enabled() && !fi_async;
-  const double vsync_lock_paint_start = vsync_lock_on ? graphics::metal::vsync_lock::NowSeconds() : 0.0;
+  const bool vsync_lock_on = metal::vsync_lock::Enabled() && !fi_async;
+  const double vsync_lock_paint_start = vsync_lock_on ? metal::vsync_lock::NowSeconds() : 0.0;
   // nextDrawable blocks while every drawable is queued for the display; the wait is logged as drawable_wait
   // (frame CSV + recorder) so the UI-thread cost of the smaller queue is visible.
-  const bool log_drawable_wait = graphics::metal::frame_log::Enabled() && !fi_async;
+  const bool log_drawable_wait = metal::frame_log::Enabled() && !fi_async;
   const auto drawable_wait_t0 =
       log_drawable_wait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const uint64_t perf_drawable_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   id<CAMetalDrawable> drawable = fi_async ? nil : [metal_layer_ nextDrawable];
-  rex::graphics::GetPerfStats().ns_present_wait.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_drawable_t0,
+  rex::gpu::GetPerfStats().ns_present_wait.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_drawable_t0,
                                                           std::memory_order_relaxed);
   const double vsync_lock_drawable_wait =
-      vsync_lock_on ? graphics::metal::vsync_lock::NowSeconds() - vsync_lock_paint_start : 0.0;
+      vsync_lock_on ? metal::vsync_lock::NowSeconds() - vsync_lock_paint_start : 0.0;
   if (log_drawable_wait) {
-    graphics::metal::frame_log::Record(
-        "drawable_wait", graphics::metal::frame_log::CurrentFrame(),
+    metal::frame_log::Record(
+        "drawable_wait", metal::frame_log::CurrentFrame(),
         uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
                                                                        drawable_wait_t0)
                      .count()));
   }
   if (!drawable && !fi_async) {
-    REXLOG_WARN("Metal PaintAndPresentImpl failed to get drawable");
+    REXLOG_WARN("Metal DriverPaintAndPresent failed to get drawable");
     return PaintResult::kNotPresented;
   }
-  graphics::metal::trace::Paint();
+  metal::trace::Paint();
 
   id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
   if (REXCVAR_GET(metal_presenter_debug_markers) && command_buffer) {
@@ -780,7 +785,7 @@ Presenter::PaintResult MetalPresenter::PaintAndPresentImpl(bool execute_ui_drawe
                      static_cast<void*>(device_), uint32_t(metal_layer_.drawableSize.width),
                      uint32_t(metal_layer_.drawableSize.height));
   if (!drawable_texture) {
-    REXLOG_WARN("Metal PaintAndPresentImpl failed to get drawable texture");
+    REXLOG_WARN("Metal DriverPaintAndPresent failed to get drawable texture");
     return PaintResult::kNotPresented;
   }
   uint32_t drawable_width = static_cast<uint32_t>(drawable_texture.width);
@@ -983,7 +988,7 @@ Presenter::PaintResult MetalPresenter::PaintAndPresentImpl(bool execute_ui_drawe
   id<MTLRenderCommandEncoder> render_encoder =
       [command_buffer renderCommandEncoderWithDescriptor:render_pass_desc];
   if (!render_encoder) {
-    REXLOG_WARN("Metal PaintAndPresentImpl failed to create render encoder");
+    REXLOG_WARN("Metal DriverPaintAndPresent failed to create render encoder");
     return PaintResult::kNotPresented;
   }
   if (REXCVAR_GET(metal_presenter_debug_markers)) {
@@ -1056,7 +1061,7 @@ Presenter::PaintResult MetalPresenter::PaintAndPresentImpl(bool execute_ui_drawe
     if (request) {
       std::lock_guard<std::mutex> lock(request->mutex);
       claimed = !request->done && request->frame_id == 0;
-      if (claimed) request->frame_id = graphics::metal::frame_log::CurrentFrame() ? graphics::metal::frame_log::CurrentFrame() : 1;
+      if (claimed) request->frame_id = metal::frame_log::CurrentFrame() ? metal::frame_log::CurrentFrame() : 1;
     }
     const NSUInteger w = drawable_texture.width, h = drawable_texture.height;
     id<MTLBuffer> buffer = claimed ? [(__bridge id<MTLDevice>)device_ newBufferWithLength:w * h * 4
@@ -1098,57 +1103,57 @@ Presenter::PaintResult MetalPresenter::PaintAndPresentImpl(bool execute_ui_drawe
 
   if (!drawable) {
     // Frame generation: the present thread copies this target into a drawable and presents it.
-    if (!fi_generated && draw_guest_output && measured_frame_id && graphics::metal::frame_log::Enabled()) {
-      graphics::metal::frame_log::Record("present_submit", measured_frame_id);
+    if (!fi_generated && draw_guest_output && measured_frame_id && metal::frame_log::Enabled()) {
+      metal::frame_log::Record("present_submit", measured_frame_id);
     }
     [command_buffer commit];
     frame_interp::SubmitPresent((__bridge void*)metal_layer_, (__bridge void*)command_queue_,
                                 (__bridge void*)drawable_texture, fi_generated, fi_generated ? 0.0 : fi_ready,
                                 fi_generated ? 0 : measured_frame_id,
                                 // Both presents carry the real frame's lock id: the pair's first one feeds the lock.
-                                guest_output_mailbox_index != UINT32_MAX && graphics::metal::vsync_lock::Enabled()
+                                guest_output_mailbox_index != UINT32_MAX && metal::vsync_lock::Enabled()
                                     ? VsyncLockFrameId(guest_output_mailbox_index)
                                     : 0);
     return PaintResult::kPresented;
   }
   if (vsync_lock_on) {
-    // Frame ids as in RefreshGuestOutputImpl (VsyncLockFrameId). A repaint of the same output (UI) is not a new
+    // Frame ids as in DriverRefreshGuestOutput (VsyncLockFrameId). A repaint of the same output (UI) is not a new
     // frame, but its drawable wait still tells the lock where the UI paint loop wakes.
     static std::atomic<uint64_t> vsync_lock_last_frame{0};
     const bool has_frame = draw_guest_output && guest_output_mailbox_index != UINT32_MAX;
     const uint64_t frame = has_frame ? VsyncLockFrameId(guest_output_mailbox_index) : 0;
     const bool new_frame = frame && frame != vsync_lock_last_frame.exchange(frame, std::memory_order_relaxed);
-    graphics::metal::vsync_lock::OnPaint(frame, new_frame, vsync_lock_paint_start + vsync_lock_drawable_wait,
+    metal::vsync_lock::OnPaint(frame, new_frame, vsync_lock_paint_start + vsync_lock_drawable_wait,
                                          vsync_lock_drawable_wait);
     if (new_frame) {
       [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-        graphics::metal::vsync_lock::OnPresented(frame, shown.presentedTime);
+        metal::vsync_lock::OnPresented(frame, shown.presentedTime);
       }];
-      if (graphics::metal::vsync_lock::TraceEnabled()) {
+      if (metal::vsync_lock::TraceEnabled()) {
         [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
           const double start = done.GPUStartTime, end = done.GPUEndTime;
           if (end > 0 && end >= start) {
-            graphics::metal::frame_log::RecordUptime("vlock_gpu_end", frame, end, uint64_t((end - start) * 1e6));
+            metal::frame_log::RecordUptime("vlock_gpu_end", frame, end, uint64_t((end - start) * 1e6));
           }
         }];
       }
     }
   }
-  if (draw_guest_output && measured_frame_id && graphics::metal::frame_log::Enabled()) {
+  if (draw_guest_output && measured_frame_id && metal::frame_log::Enabled()) {
     const uint64_t frame_id = measured_frame_id;
-    graphics::metal::frame_log::Record("present_submit", frame_id);
+    metal::frame_log::Record("present_submit", frame_id);
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-      graphics::metal::frame_log::Presented(frame_id, shown.presentedTime);
+      metal::frame_log::Presented(frame_id, shown.presentedTime);
     }];
   }
   // Trace-only: the presenter command buffer's GPU time (MetalFX + the output pass + ImGui), as
   // gpu_present rows in the frame CSV (`f2diag gpu` present_ms). Same queue as the guest work.
-  if (graphics::metal::gpu_time_trace::Enabled()) {
+  if (metal::gpu_time_trace::Enabled()) {
     const uint64_t frame = measured_frame_id;  // the guest frame shown (UI thread has no frame tag)
     [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
       const double start = done.GPUStartTime, end = done.GPUEndTime;
       if (start > 0 && end >= start) {
-        graphics::metal::frame_log::RecordUptime("gpu_present", frame, start,
+        metal::frame_log::RecordUptime("gpu_present", frame, start,
                                                  uint64_t((end - start) * 1e6));
       }
     }];
@@ -1235,12 +1240,12 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
     NSWindow* ns_window = [delegate isKindOfClass:[NSView class]] ? [(NSView*)delegate window] : nil;
     if (ns_window) {
       backing_scale = ns_window.backingScaleFactor;
-      if (graphics::metal::vsync_lock::Enabled()) {
+      if (metal::vsync_lock::Enabled()) {
         // Display refresh for the vsync phase lock: now, and whenever the window changes screen or the screen
         // configuration changes (refresh rate). Observers are added once; the game has one window.
         auto update_refresh = [ns_window] {
           NSScreen* screen = ns_window.screen ? ns_window.screen : [NSScreen mainScreen];
-          graphics::metal::vsync_lock::SetDisplayRefreshHz(screen ? double(screen.maximumFramesPerSecond) : 60.0);
+          metal::vsync_lock::SetDisplayRefreshHz(screen ? double(screen.maximumFramesPerSecond) : 60.0);
         };
         update_refresh();
         static bool vsync_lock_observing = false;
@@ -1297,19 +1302,19 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   return SurfacePaintConnectResult::kSuccess;
 }
 
-void MetalPresenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
+void MetalPresenter::DriverDisconnectPaintingFromSurface() {
   if (metal_layer_) {
     metal_layer_ = nullptr;
   }
   REXLOG_INFO("Metal surface disconnected successfully");
 }
 
-bool MetalPresenter::RefreshGuestOutputImpl(
+bool MetalPresenter::DriverRefreshGuestOutput(
     uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
-    std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) {
+    rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) {
   // Validate mailbox index
   if (mailbox_index >= kGuestOutputMailboxSize) {
-    REXLOG_ERROR("Metal RefreshGuestOutputImpl: Invalid mailbox index {}", mailbox_index);
+    REXLOG_ERROR("Metal DriverRefreshGuestOutput: Invalid mailbox index {}", mailbox_index);
     is_8bpc_out_ref = false;
     return false;
   }
@@ -1333,7 +1338,7 @@ bool MetalPresenter::RefreshGuestOutputImpl(
 
     guest_output_texture = [(__bridge id<MTLDevice>)device_ newTextureWithDescriptor:descriptor];
     if (!guest_output_texture) {
-      REXLOG_ERROR("Metal RefreshGuestOutputImpl: Failed to create guest output texture");
+      REXLOG_ERROR("Metal DriverRefreshGuestOutput: Failed to create guest output texture");
       is_8bpc_out_ref = false;
       return false;
     }
@@ -1349,23 +1354,23 @@ bool MetalPresenter::RefreshGuestOutputImpl(
   bool success = refresher(context);
 
   if (!success) {
-    REXLOG_WARN("Metal RefreshGuestOutputImpl: Refresher callback failed");
+    REXLOG_WARN("Metal DriverRefreshGuestOutput: Refresher callback failed");
     return false;
   }
 
   guest_output_textures_[mailbox_index] = guest_output_texture;
   last_guest_output_mailbox_index_.store(mailbox_index, std::memory_order_relaxed);
   guest_output_submissions_[mailbox_index] = context.submission_id();
-  guest_output_frame_ids_[mailbox_index] = graphics::metal::frame_log::CurrentFrame();
+  guest_output_frame_ids_[mailbox_index] = metal::frame_log::CurrentFrame();
   // CPU submission time; GPU completion and physical display time are distinct.
   timespec submitted{};
   clock_gettime(CLOCK_MONOTONIC, &submitted);
   guest_output_submitted_us_[mailbox_index] = int64_t(submitted.tv_sec) * 1000000 + submitted.tv_nsec / 1000;
-  graphics::metal::frame_log::Record("guest_ready", guest_output_frame_ids_[mailbox_index]);
-  if (graphics::metal::vsync_lock::Enabled()) {
+  metal::frame_log::Record("guest_ready", guest_output_frame_ids_[mailbox_index]);
+  if (metal::vsync_lock::Enabled()) {
     const uint64_t frame = VsyncLockFrameId(mailbox_index);
-    graphics::metal::vsync_lock::OnGuestReady(frame, graphics::metal::vsync_lock::NowSeconds(),
-                                              graphics::metal::vsync_lock::LastVblank());
+    metal::vsync_lock::OnGuestReady(frame, metal::vsync_lock::NowSeconds(),
+                                              metal::vsync_lock::LastVblank());
     // The guest GPU work of this output finishes well after its CPU submission (about 10 ms measured): the lock
     // times that completion, so the presenter's pass never waits on it.
     const uint64_t submission = guest_output_submissions_[mailbox_index];
@@ -1377,8 +1382,8 @@ bool MetalPresenter::RefreshGuestOutputImpl(
       [(id<MTLSharedEvent>)shared_event_ notifyListener:listener
                                                 atValue:submission
                                                   block:^(id<MTLSharedEvent>, uint64_t) {
-                                                    graphics::metal::vsync_lock::OnGuestDone(
-                                                        frame, graphics::metal::vsync_lock::NowSeconds());
+                                                    metal::vsync_lock::OnGuestDone(
+                                                        frame, metal::vsync_lock::NowSeconds());
                                                   }];
     }
   }
@@ -1398,7 +1403,7 @@ bool MetalPresenter::RefreshGuestOutputImpl(
 
 // Flash kit window (src/core/fable2_benchmark.h, via dlsym): 1 = open, 2 = close and write the results.
 extern "C" __attribute__((visibility("default"), used)) int fable2_flash_control(int op) {
-  return rex::ui::metal::flash::Detector::Get().Control(op);
+  return rex::gpu::metal::flash::Detector::Get().Control(op);
 }
 
 // Upscaling filter of the last presented frame (src/core/fable2_fps_counter.h, via dlsym):
@@ -2357,5 +2362,5 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
 }
 
 }  // namespace metal
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe

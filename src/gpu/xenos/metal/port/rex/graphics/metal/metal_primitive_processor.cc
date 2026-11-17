@@ -21,7 +21,7 @@
 #include "rex/graphics/metal/metal_upload_buffer_pool.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 MetalPrimitiveProcessor::MetalPrimitiveProcessor(

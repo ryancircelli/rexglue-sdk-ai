@@ -29,7 +29,7 @@
 #include "rex/ui/metal/metal_api.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 namespace ns_spec {
 
@@ -302,7 +302,7 @@ void LogCounters(bool force);
 
 }  // namespace ns_spec
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex
 
 #endif  // REX_GRAPHICS_METAL_METAL_NS_SPECIALIZE_H_

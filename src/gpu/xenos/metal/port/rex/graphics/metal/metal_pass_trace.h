@@ -7,7 +7,7 @@
 
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
-namespace rex::graphics::metal::pass_trace {
+namespace rex::gpu::metal::pass_trace {
 
 struct PassRef {
   void* cb = nullptr;  // internal command-buffer record
@@ -46,4 +46,4 @@ MTL::BlitCommandEncoder* Blit(MTL::CommandBuffer* cmd, const char* site);
 void SetEncodeBarrier(void (*fn)(MTL::CommandBuffer*));
 void EncodeBarrier(MTL::CommandBuffer* cmd);
 
-}  // namespace rex::graphics::metal::pass_trace
+}  // namespace rex::gpu::metal::pass_trace

@@ -112,7 +112,7 @@ REXCVAR_DECLARE(bool, use_fuzzy_alpha_epsilon);
 REXCVAR_DECLARE(bool, draw_resolution_scaled_texture_offsets);
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -2900,7 +2900,7 @@ size_t MetalPipelineCache::StartBankPrecompile(const std::filesystem::path& bank
                           (l.bank->sq_interpolator_cntl & 0xFFFFu);
     input_masks.insert(mask);
     const uint32_t msaa_centroids =
-        mask & ~xenos::GetInterpolatorSamplingPattern(xenos::MsaaSamples::k2X, context_misc.sc_sample_cntl,
+        mask & ~xenos::GetInterpolatorSamplingPattern(xenos::MSAASamples::k2X, context_misc.sc_sample_cntl,
                                                       interpolator_cntl.sampling_pattern);
     const uint32_t centroids[2] = {0, msaa_centroids};
     DepthStencilMode modes[3] = {DepthStencilMode::kNoModifiers, DepthStencilMode::kNoModifiers,
@@ -6768,12 +6768,12 @@ MetalPipelineCache::GetOrCreateTessellationPipelineState(
 // save the binary archives before the SDK hard-exits (FABLE2_NS2_ARCHIVE).
 extern "C" __attribute__((visibility("default"))) void
 fable2_pipeline_archive_flush() {
-  using rex::graphics::metal::MetalPipelineCache;
-  if (!rex::graphics::metal::Ns2ArchiveEnabled()) {
+  using rex::gpu::metal::MetalPipelineCache;
+  if (!rex::gpu::metal::Ns2ArchiveEnabled()) {
     return;
   }
   MetalPipelineCache* cache =
-      rex::graphics::metal::g_archive_flush_cache.load(
+      rex::gpu::metal::g_archive_flush_cache.load(
           std::memory_order_acquire);
   if (cache) {
     cache->FlushPipelineBinaryArchiveForQuit();

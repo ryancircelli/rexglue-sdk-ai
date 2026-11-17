@@ -34,7 +34,7 @@ typedef struct objc_object* id;
 #endif
 
 namespace rex {
-namespace ui {
+namespace gpu {
 namespace metal {
 
 class MetalProvider;
@@ -65,7 +65,7 @@ class MetalUIDrawContext final : public UIDrawContext {
                      uint32_t render_target_height,
                      id command_buffer,  // id<MTLCommandBuffer>
                      id render_encoder)  // id<MTLRenderCommandEncoder>
-      : UIDrawContext(presenter, render_target_width, render_target_height),
+      : UIDrawContext(&presenter, render_target_width, render_target_height),
         command_buffer_(command_buffer),
         render_encoder_(render_encoder) {}
 
@@ -82,7 +82,8 @@ class MetalUIDrawContext final : public UIDrawContext {
 class MetalPresenter : public Presenter {
  public:
   MetalPresenter(MetalProvider* provider,
-                 HostGpuLossCallback host_gpu_loss_callback);
+                 HostGPULossCallback host_gpu_loss_callback,
+                 const PresenterDriver& driver);
   ~MetalPresenter() override;
 
   bool Initialize();
@@ -94,7 +95,7 @@ class MetalPresenter : public Presenter {
     uint64_t frame_id = 0;
     uint64_t submission_id = 0;
   };
-  bool CaptureGuestOutput(RawImage& image_out) override;
+  bool CaptureGuestOutput(RawImage& image_out);
   bool CaptureGuestOutput(RawImage& image_out, CaptureTiming* timing);
   // Test control `capture screen`: the presented drawable after the ImGui overlay (turbo notice,
   // F3 overlay, menus), RGBA8 at window pixel size. Only while a request is pending does the
@@ -129,17 +130,17 @@ class MetalPresenter : public Presenter {
                        const void* pwl_data, size_t pwl_bytes);
 
  protected:
-  PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
+  PaintResult DriverPaintAndPresent(bool execute_ui_drawers) override;
 
   SurfacePaintConnectResult ConnectOrReconnectPaintingToSurfaceFromUIThread(
       Surface& new_surface, uint32_t new_surface_width,
       uint32_t new_surface_height, bool was_paintable,
       bool& is_vsync_implicit_out) override;
-  void DisconnectPaintingFromSurfaceFromUIThreadImpl() override;
-  bool RefreshGuestOutputImpl(
+  void DriverDisconnectPaintingFromSurface() override;
+  bool DriverRefreshGuestOutput(
       uint32_t mailbox_index, uint32_t frontbuffer_width,
       uint32_t frontbuffer_height,
-      std::function<bool(GuestOutputRefreshContext& context)> refresher,
+      rex::MoveOnlyFunction<bool(GuestOutputRefreshContext& context)> refresher,
       bool& is_8bpc_out_ref) override;
 
  private:
@@ -253,7 +254,7 @@ class MetalPresenter : public Presenter {
 };
 
 }  // namespace metal
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe
 
 #endif  // XENIA_UI_METAL_METAL_PRESENTER_H_

@@ -20,7 +20,7 @@
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 #include "rex/string/buffer.h"
 
-using namespace rex::graphics;
+using namespace rex::gpu;
 
 int main(int argc, char** argv) {
   if (argc < 4) {
@@ -57,14 +57,14 @@ int main(int argc, char** argv) {
       std::fputs(shader.ucode_disassembly().c_str(), stderr);
     }
   }
-  DxbcShaderTranslator dxbc(rex::ui::GraphicsProvider::GpuVendorID::kApple, true, false,
+  DxbcShaderTranslator dxbc(rex::gpu::GraphicsProvider::GpuVendorID::kApple, true, false,
                             gamma_unorm8, true, scale, scale, false);
   Shader::Translation* t = shader.GetOrCreateTranslation(modification);
   if (!dxbc.TranslateAnalyzedShader(*t)) {
     std::printf("dxbc translation failed\n");
     return 1;
   }
-  rex::graphics::metal::MslTranslatorConfig config;
+  rex::gpu::metal::MslTranslatorConfig config;
   config.draw_resolution_scale_x = scale;
   config.draw_resolution_scale_y = scale;
   config.gamma_render_target_as_unorm8 = gamma_unorm8;
@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
   config.domain_cpu_pattern = ds_cpu != 0;
   config.snap_domain_uv = snap_uv != 0;
   config.point_coordinates = points == 2 || points == 4 || rects == 2;
-  rex::graphics::metal::MslShaderTranslator msl(config);
+  rex::gpu::metal::MslShaderTranslator msl(config);
   auto result = msl.Translate(shader, modification);
   if (!result.ok) {
     std::printf("fallback: %s\n", result.reason.c_str());

@@ -1,411 +1,237 @@
-#include "rex/ui/metal/metal_test_control.h"
-#include "rex/graphics/metal/metal_frame_dump.h"
-#include "rex/graphics/metal/metal_frame_log.h"
-/**
- ******************************************************************************
- * Xenia : Xbox 360 Emulator Research Project                                 *
- ******************************************************************************
- * Copyright 2026 Ben Vanik. All rights reserved.                             *
- * Released under the BSD license.                                          *
- * See backends/metal/licenses/XeniOS-LICENSE for the full terms.             *
- ******************************************************************************
- */
-
+// SPDX-License-Identifier: BSD-3-Clause
 #include "rex/graphics/metal/metal_graphics_system.h"
 
-#include "rex/logging.h"
+#include <algorithm>
+#include <format>
+
+#include <rex/chrono.h>
+#include <rex/logging/log_category.h>
+#include <rex/string/text.h>
+
+#include "gpu/xenos/vblank_pacing.h"
 #include "rex/graphics/metal/metal_command_processor.h"
-#include "rex/graphics/metal/metal_pipeline_cache.h"
-#include "rex/graphics/metal/metal_render_target_cache.h"
-#include "rex/graphics/metal/metal_texture_cache.h"
-#include "rex/logging/api.h"
-#include "rex/graphics/metal/metal_readiness.h"
-#include <unistd.h>
+#include "rex/graphics/metal/metal_frame_dump.h"
+#include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/ui/metal/metal_provider.h"
-#include "rex/kernel.h"
-#include "rex/ui/metal/metal_startup_wait.h"
-#include "rex/ui/windowed_app_context.h"
-#include "rex/graphics/flags.h"
-#include "rex/graphics/metal/metal_vsync_lock.h"
-#include <rex/chrono/clock.h>
-#include <rex/cvar.h>
-#include <rex/kernel/xboxkrnl/video.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xthread.h>
-#include <rex/thread.h>
-#include <mach/mach_time.h>
-#include <mach/mach.h>
-#include <mach/thread_policy.h>
-#include <cmath>
 
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <exception>
-#include <filesystem>
-#include <string>
+namespace rex::gpu::metal {
 
-REXCVAR_DECLARE(bool, store_shaders);
-REXCVAR_DECLARE(bool, gpu_ring_reinit_sync);  // SDK command_processor.cpp (phase B1)
-DEFINE_bool(metal_background_pipeline_warmup, true,
-            "Compile cached Metal pipelines while opening videos play. "
-            "Disable to finish all compilation on the loading screen.", "Metal");
+MetalGraphicsSystem::MetalGraphicsSystem() : XenosSettings() {}
+MetalGraphicsSystem::~MetalGraphicsSystem() { Shutdown(); }
 
-namespace rex {
-namespace graphics {
-namespace metal {
+bool MetalGraphicsSystem::IsAvailable() { return MetalProvider::IsMetalAPIAvailable(); }
+void MetalGraphicsSystem::SetGraphicsSettings(GraphicsSettings* settings) {
+  provided_settings_ = settings;
+}
 
-MetalGraphicsSystem::MetalGraphicsSystem() {}
-
-MetalGraphicsSystem::~MetalGraphicsSystem() {}
+Result<void> MetalGraphicsSystem::Initialize(IDriverContext& context) {
+  if (settings_) return Ok();
+  if (auto registered = context.GetSettingsRegistry().Register(*this); !registered) {
+    return Err(ErrorCategory::kConfig,
+               std::format("gpu.xenos settings: {}", registered.error().message));
+  }
+  settings_ = &context.GetSettingsRegistry();
+  graphics_settings_ = provided_settings_;
+  return Ok();
+}
 
 void MetalGraphicsSystem::Shutdown() {
-  StopFrameDump(presenter());
-  GraphicsSystem::Shutdown();
+  DetachTitle();
+  presentation_.reset();
+  provider_.reset();
+  if (settings_) {
+    graphics_settings_ = nullptr;
+    settings_->Unregister(*this);
+    settings_ = nullptr;
+  }
 }
-
-void MetalGraphicsSystem::PrepareForHardExit() {
-  StopFrameDump(presenter());
-}
-
-bool MetalGraphicsSystem::IsAvailable() {
-  return rex::ui::metal::MetalProvider::IsMetalAPIAvailable();
-}
-
-std::string MetalGraphicsSystem::name() const { return "Metal"; }
 
 void MetalGraphicsSystem::CreateProvider(bool with_presentation) {
-  provider_ = rex::ui::metal::MetalProvider::Create();
+  provider_ = MetalProvider::Create();
 }
 
-X_STATUS MetalGraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dispatcher,
-                                            system::KernelState* kernel_state) {
-  const X_STATUS status = GraphicsSystem::SetupGuestGpu(function_dispatcher, kernel_state);
-  if (status == X_STATUS_SUCCESS && vsync_lock::Enabled()) {
-    StartPhaseLockedVblankWorker();
+Result<void> MetalGraphicsSystem::SetSurface(const NativeWindow& window) {
+  CreateProvider(true);
+  if (!provider_) return Err(ErrorCategory::kRuntime, "Unable to create Metal provider");
+  presentation_ = XenosPresentation::Create(
+      window, *provider_, *this,
+      [this](bool is_responsible, [[maybe_unused]] bool statically_from_ui_thread) {
+        REXGPU_FATAL("Metal graphics device lost");
+      });
+  if (!presentation_) {
+    provider_.reset();
+    return Err(ErrorCategory::kRuntime, "Unable to create Metal presenter");
   }
+  return Ok();
+}
+
+Result<void> MetalGraphicsSystem::AttachTitle(
+    const TitleInfo& info, IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
+    IGuestInterrupts& interrupts) {
+  if (!settings_) return Err(ErrorCategory::kRuntime, "AttachTitle needs Initialize first");
+  title_info_ = info;
+  physical_memory_ = &memory;
+  write_watch_ = &watch;
+  guest_interrupts_ = &interrupts;
+  if (!provider_) CreateProvider(false);
+
+  command_processor_ = CreateCommandProcessor();
+  if (!command_processor_ || !command_processor_->Initialize()) {
+    return Err(ErrorCategory::kRuntime, "Unable to initialize Metal command processor");
+  }
+  const std::string effect = rex::string::utf8_lower_ascii(swap_post_effect.Get());
+  command_processor_->SetDesiredSwapPostEffect(
+      effect == "fxaa" ? CommandProcessor::SwapPostEffect::kFxaa
+                       : effect == "fxaa_extreme" ? CommandProcessor::SwapPostEffect::kFxaaExtreme
+                                                  : CommandProcessor::SwapPostEffect::kNone);
+
+  vsync_worker_running_ = true;
+  auto thread = guest_interrupts_->StartHostThread("GPU VSync", [this](const std::stop_token&) {
+    const f64 refresh_rate_hz = std::max(1.0, static_cast<f64>(title_info_.video_mode.refresh_rate));
+    const u64 guest_tick_frequency = Clock::GetGuestTickFrequency();
+    const u64 vsync_interval_ticks = std::max(
+        static_cast<u64>(1),
+        static_cast<u64>(static_cast<f64>(guest_tick_frequency) / refresh_rate_hz));
+    const u64 no_vsync_interval_ticks = std::max(static_cast<u64>(1), guest_tick_frequency / 1000);
+    const f64 nanoseconds_per_tick = 1e9 / static_cast<f64>(guest_tick_frequency);
+    constexpr std::chrono::milliseconds kLongestSleep{50};
+    u64 last_frame_time = Clock::QueryGuestTickCount();
+    while (vsync_worker_running_) {
+      const u64 interval_ticks = IsVSyncEnabled() ? vsync_interval_ticks : no_vsync_interval_ticks;
+      DeliverVblanks(
+          Clock::QueryGuestTickCount(), last_frame_time, interval_ticks, kMaxVblankCatchUp,
+          [this] { MarkVblank(); }, [this] { return vsync_worker_running_.load(); });
+      const u64 current_time = Clock::QueryGuestTickCount();
+      const u64 next_time = last_frame_time + interval_ticks;
+      const u64 remaining_ticks = next_time > current_time ? next_time - current_time : 0;
+      rex::platform::SleepFor(std::min<std::chrono::nanoseconds>(
+          std::chrono::nanoseconds(
+              static_cast<i64>(static_cast<f64>(remaining_ticks) * nanoseconds_per_tick)),
+          kLongestSleep));
+    }
+  });
+  if (!thread) {
+    vsync_worker_running_ = false;
+    return Err(ErrorCategory::kRuntime,
+               std::format("Unable to start the vsync thread, {}", thread.error().message));
+  }
+  vsync_worker_thread_ = std::move(*thread);
+
+  frame_log::Initialize();
+  frame_log::Warmup(store_shaders.Get());
+  StartFrameDump(GetHostPresenter(), info.title_id);
+  if (const std::filesystem::path cache_root = REX_PATHS().cache_root.Get();
+      !cache_root.empty() && store_shaders.Get()) {
+    command_processor_->CallInThread(
+        [this, cache_root] { command_processor_->InitializeShaderStorage(cache_root, title_info_.title_id, false); });
+  }
+  return Ok();
+}
+
+void MetalGraphicsSystem::DetachTitle() {
+  StopFrameDump(GetHostPresenter());
+  vsync_worker_running_ = false;
+  vsync_worker_thread_ = ScopeGuard();
+  if (command_processor_) {
+    command_processor_->Shutdown();
+    command_processor_.reset();
+  }
+  physical_memory_ = nullptr;
+  write_watch_ = nullptr;
+  guest_interrupts_ = nullptr;
+}
+
+void MetalGraphicsSystem::PrepareForHardExit() { StopFrameDump(GetHostPresenter()); }
+
+std::unique_ptr<CommandProcessor> MetalGraphicsSystem::CreateCommandProcessor() {
+  return std::make_unique<MetalCommandProcessor>(
+      this, title_info_, *physical_memory_, *write_watch_, *guest_interrupts_);
+}
+
+FrameStatus MetalGraphicsSystem::WaitForFrame(u32 timeout_ms) {
+  std::unique_lock lock(frame_mutex_);
+  frame_signal_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                         [this] { return swap_count_ != swap_seen_; });
+  FrameStatus status;
+  status.new_frame = swap_count_ != swap_seen_;
+  swap_seen_ = swap_count_;
   return status;
 }
 
-// FABLE2_VSYNC_PHASE_LOCK (metal_vsync_lock.h). Same guest-tick schedule as the SDK worker (graphics_system.cpp:
-// one vblank per 1/refresh guest seconds, 1 kHz with vsync off), with two differences: the schedule takes the
-// phase corrections of the lock (fractions of a millisecond per frame, or one refresh to drain a queued frame),
-// and with vsync on it sleeps to the vblank deadline (mach_wait_until) instead of polling every millisecond.
-void MetalGraphicsSystem::StartPhaseLockedVblankWorker() {
-  if (vsync_worker_thread_) {
-    vsync_worker_running_ = false;
-    vsync_worker_thread_->Wait(0, 0, 0, nullptr);
-    vsync_worker_thread_.reset();
+void MetalGraphicsSystem::NotifySwap() {
+  {
+    std::lock_guard lock(frame_mutex_);
+    ++swap_count_;
   }
-  vsync_worker_running_ = true;
-  vsync_worker_thread_ = system::object_ref<system::XHostThread>(
-      new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
-        system::X_VIDEO_MODE video_mode;
-        kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
-        const double refresh_rate_hz = std::max(1.0, double(float(video_mode.refresh_rate)));
-        const uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
-        const int64_t vsync_interval_ticks =
-            std::max(int64_t(1), int64_t(double(guest_tick_frequency) / refresh_rate_hz));
-        const int64_t no_vsync_interval_ticks = std::max(int64_t(1), int64_t(guest_tick_frequency / 1000));
-        mach_timebase_info_data_t tb;
-        mach_timebase_info(&tb);
-        // Precise wakes: a guest-mapped thread priority lets the kernel coalesce timers (vblanks 13-21 ms apart
-        // measured with mach_wait_until). Time-constraint policy, like an audio thread: ~1 ms of work per
-        // vblank period, wakes within its constraint.
-        {
-          const double ns_to_abs = double(tb.denom) / double(tb.numer);
-          thread_time_constraint_policy_data_t policy;
-          policy.period = uint32_t(1e9 / refresh_rate_hz * ns_to_abs);
-          policy.computation = uint32_t(500e3 * ns_to_abs);
-          policy.constraint = uint32_t(2e6 * ns_to_abs);
-          policy.preemptible = 1;
-          const kern_return_t kr =
-              thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
-                                reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-          if (kr != KERN_SUCCESS) REXLOG_WARN("[vsync-lock] time-constraint policy failed ({})", int(kr));
-        }
-        REXLOG_INFO("[vsync-lock] vblank worker: guest {:.2f} Hz, {} ticks per vblank", refresh_rate_hz,
-                    vsync_interval_ticks);
-        int64_t last_frame_time = int64_t(chrono::Clock::QueryGuestTickCount());
-        const char* trace_env = MetalDebugEnv("VSYNC_LOCK_TRACE");  // getenv-ok: once per worker
-        const bool trace = trace_env && *trace_env && std::strcmp(trace_env, "0") != 0;
-        while (vsync_worker_running_) {
-          const bool vsync = REXCVAR_GET(vsync);
-          const double scalar = chrono::Clock::guest_time_scalar();
-          const bool scaled = std::fabs(scalar - 1.0) > 1e-6;
-          vsync_lock::SetSuspended(scaled || !vsync);
-          const double ticks_per_second = double(guest_tick_frequency) * scalar;
-          const int64_t correction_ns = vsync_lock::TakeCorrectionNs();
-          if (correction_ns && vsync && !scaled) {
-            last_frame_time += int64_t(std::llround(double(correction_ns) * 1e-9 * ticks_per_second));
-          }
-          const int64_t interval_ticks = vsync ? vsync_interval_ticks : no_vsync_interval_ticks;
-          int64_t current_time = int64_t(chrono::Clock::QueryGuestTickCount());
-          while (current_time - last_frame_time >= interval_ticks) {
-            const double before = vsync_lock::NowSeconds();
-            MarkVblank();
-            const double after = vsync_lock::NowSeconds();
-            vsync_lock::NoteVblank(before);
-            if (trace) {
-              frame_log::RecordUptime("vlock_tick", uint64_t(current_time - last_frame_time),
-                                      before, uint64_t((after - before) * 1e6));
-            }
-            last_frame_time += interval_ticks;
-          }
-          if (!vsync) {
-            rex::thread::Sleep(std::chrono::milliseconds(1));
-            continue;
-          }
-          current_time = int64_t(chrono::Clock::QueryGuestTickCount());
-          double wait_s = double(last_frame_time + interval_ticks - current_time) / ticks_per_second;
-          wait_s = std::clamp(wait_s, 0.0, 0.020);  // re-check the cvar / scalar at least every 20 ms
-          if (wait_s > 0) {
-            const uint64_t wait_mach = uint64_t(wait_s * 1e9 * double(tb.denom) / double(tb.numer));
-            mach_wait_until(mach_absolute_time() + wait_mach);
-          }
-        }
-        return 0;
-      }));
-  vsync_worker_thread_->set_name("GPU VSync (phase lock)");
-  vsync_worker_thread_->Create();
+  frame_signal_.notify_all();
 }
 
-void MetalGraphicsSystem::InitializeShaderStorage(
-    const std::filesystem::path& cache_root, uint32_t title_id, bool blocking) {
-  frame_log::Initialize();
-  frame_log::Warmup(REXCVAR_GET(store_shaders));
-  if (ShaderPrepRequested() && app_context_ && app_context_->IsInUIThread()) {
-    ui::metal::HideAppForBackgroundWork();  // [shader-prep] no window, no Dock icon
-  }
-  if (!blocking || !app_context_ || !app_context_->IsInUIThread() ||
-      command_processor_->is_paused() || !REXCVAR_GET(store_shaders)) {
-    GraphicsSystem::InitializeShaderStorage(cache_root, title_id, blocking);
-    return;
-  }
+void MetalGraphicsSystem::MarkVblank() {
+  if (command_processor_) command_processor_->CallInThread([this] { command_processor_->increment_counter(); });
+  DispatchInterruptCallback(0, 2);
+}
 
-  // Prepare cached translations before guest execution. Compilation can then
-  // overlap the opening videos; native events remain responsive during setup.
-  std::atomic<bool> complete{false};
-  std::exception_ptr error;
-  auto start = std::chrono::steady_clock::now();
-  command_processor_->CallInThread([this, cache_root, title_id, &complete, &error] {
-    try {
-      command_processor_->InitializeShaderStorage(
-          cache_root, title_id, !REXCVAR_GET(metal_background_pipeline_warmup));
-    } catch (...) {
-      error = std::current_exception();
-    }
-    complete.store(true, std::memory_order_release);
-  });
-  auto result = ui::metal::WaitForMetalStartup(
-      [&complete] { return complete.load(std::memory_order_acquire); });
-  REXLOG_INFO("Metal startup: preparation completed in {:.2f}s; {} UI iterations, "
-              "{} native events, loading screen {}",
-              std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
-              result.iterations, result.events, result.overlay_shown);
-  if (error) {
-    std::rethrow_exception(error);
-  }
-  ui::metal::StartMetalTestControl(app_context_, presenter());
-  StartFrameDump(presenter(), title_id);
-  if (ShaderPrepRequested()) {
-    RunShaderPrep();  // never returns
+void MetalGraphicsSystem::DispatchInterruptCallback(u32 source, u32 cpu) {
+  if (auto raised = guest_interrupts_->RaiseGraphicsInterrupt(source, cpu); !raised) {
+    REXGPU_ERROR("Graphics interrupt refused, {}", raised.error().message);
   }
 }
 
-// [shader-prep] metal_shader_prep=1|<status.json> (docs/offline-shader-seed.md): a headless shader preparation
-// run. The game's normal storage init above has loaded the remembered shader and pipeline lists and queued the
-// startup warm-up (translation, pipeline creation into the binary archives, transfer / fused-resolve / tile
-// prewarms, and the native-shader pool: optimized and native-translated shaders). The guest is never resumed:
-// this waits on the UI thread until every one of those queues is empty, saves the archives and shader storage,
-// writes the status file and exits. Under the app's bundle id this also fills macOS's Metal cache for that app.
-bool MetalGraphicsSystem::ShaderPrepRequested() {
-  const std::string& v = REXCVAR_GET(metal_shader_prep);
-  return !v.empty() && v != "0";
+bool MetalGraphicsSystem::IsVSyncEnabled() const {
+  return graphics_settings_ ? graphics_settings_->vsync.Get() : true;
 }
 
-void MetalGraphicsSystem::RunShaderPrep() {
-  const std::string target = REXCVAR_GET(metal_shader_prep);
-  const std::filesystem::path status_path =
-      target.size() > 5 && target.compare(target.size() - 5, 5, ".json") == 0 ? std::filesystem::path(target)
-                                                                              : std::filesystem::path();
-  const double timeout_s = REXCVAR_GET(metal_shader_prep_timeout_s);  // guard only
-  auto* cp = static_cast<MetalCommandProcessor*>(command_processor_.get());
-  MetalPipelineCache* cache = cp ? cp->pipeline_cache() : nullptr;
-  const auto start = std::chrono::steady_clock::now();
-  auto seconds = [&] {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-  };
-  struct Pending {
-    readiness::Background bg;
-    uint32_t xfer = 0, tile = 0, rtt = 0;
-    uint32_t total() const {
-      return bg.pipelines_pending + bg.ns_pending + bg.ns_spec_pending + xfer + tile + rtt;
-    }
-  };
-  auto sample = [&] {
-    Pending p;
-    if (cache) p.bg = cache->ReadinessBackground();
-    if (cp && cp->render_target_cache()) {
-      p.xfer = cp->render_target_cache()->XferPrewarmPending();
-      p.tile = cp->render_target_cache()->TileResolvePrewarmPending();
-    }
-    if (cp && cp->texture_cache()) p.rtt = cp->texture_cache()->RttPrewarmPending();
-    return p;
-  };
-  auto write_status = [&](const char* phase, const Pending& p, bool done, bool ok) {
-    if (status_path.empty()) return;
-    std::string json = fmt::format(
-        "{{\"phase\":\"{}\",\"done\":{},\"ok\":{},\"seconds\":{:.2f},\"pid\":{},"
-        "\"pending\":{{\"pipelines\":{},\"native_shaders\":{},\"ns_spec\":{},\"xfer\":{},\"tile\":{},"
-        "\"rtt\":{}}},{}}}\n",
-        phase, done, ok, seconds(), int(getpid()), p.bg.pipelines_pending, p.bg.ns_pending, p.bg.ns_spec_pending,
-        p.xfer, p.tile, p.rtt, cache ? cache->ShaderPrepCountsJson() : std::string("\"no_cache\":true"));
-    std::filesystem::path tmp = status_path;
-    tmp += ".tmp";
-    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
-      std::fwrite(json.data(), 1, json.size(), f);
-      std::fclose(f);
-      std::error_code ec;
-      std::filesystem::rename(tmp, status_path, ec);
-    }
-  };
-  REXLOG_INFO("[shader-prep] headless shader preparation: the guest is not started; waiting for the warm-up "
-              "queues (status {})", status_path.empty() ? std::string("log only") : status_path.string());
-  // [bank-prep] FABLE2_SHADER_PREP_BANK (default on; =0 off; =<file.sbk> another bank): also translate and
-  // compile the shaders of the player's own disc shader bank (docs/shader-precompile-20261015.md). The game
-  // sets FABLE2_GAME_DATA_ROOT to the folder holding data/.
-  if (cache && cp) {
-    const char* bank_env = MetalDebugEnv("SHADER_PREP_BANK");  // getenv-ok: once
-    const std::string bank_value = bank_env ? bank_env : "";
-    std::filesystem::path bank_path;
-    if (bank_value.size() > 4 && bank_value.compare(bank_value.size() - 4, 4, ".sbk") == 0) {
-      bank_path = bank_value;
-    } else if (bank_value != "0" && MetalFable2Quirks()) {  // Fable II disc layout
-      if (const char* root = MetalDebugEnv("GAME_DATA_ROOT"); root && *root) {  // getenv-ok: once
-        bank_path = std::filesystem::path(root) / "data/Shaders/ShadersRelease.sbk";
-      }
-    }
-    if (bank_path.empty()) {
-      REXLOG_INFO("[bank-prep] off ({})", bank_value == "0" ? "FABLE2_SHADER_PREP_BANK=0" : "no game data root");
-    } else {
-      std::atomic<bool> queued{false};
-      cp->CallInThread([cache, bank_path, &queued] {
-        cache->StartBankPrecompile(bank_path);
-        queued.store(true, std::memory_order_release);
-      });
-      ui::metal::WaitForMetalStartup([&queued] { return queued.load(std::memory_order_acquire); });
-    }
-  }
-  // Idle = every queue empty. Work hands over between queues (a created pipeline queues its pixel shader for
-  // optimization, an optimized shader queues swaps), so idle must hold across a short settle window before it
-  // counts; the timeout is a guard.
-  constexpr double kSettleS = 0.5;
-  double idle_since = -1.0, last_write = -1.0;
-  bool timed_out = false;
-  Pending last;
-  ui::metal::WaitForMetalStartup([&] {
-    last = sample();
-    const double now = seconds();
-    if (now - last_write >= 0.25) {
-      write_status("warm-up", last, false, true);
-      last_write = now;
-    }
-    if (now > timeout_s) {
-      timed_out = true;
-      return true;
-    }
-    if (last.total() == 0) {
-      if (idle_since < 0) idle_since = now;
-      return now - idle_since >= kSettleS;
-    }
-    idle_since = -1.0;
-    return false;
-  });
-  REXLOG_INFO("[shader-prep] queues {} after {:.2f}s; saving the binary archives and shader storage",
-              timed_out ? "NOT drained (timeout)" : "drained", seconds());
-  write_status("saving", last, false, !timed_out);
-  if (cache && cp) {
-    std::atomic<bool> saved{false};
-    cp->CallInThread([cache, &saved] {
-      cache->ShutdownShaderStorage();
-      saved.store(true, std::memory_order_release);
-    });
-    ui::metal::WaitForMetalStartup([&saved] { return saved.load(std::memory_order_acquire); });
-  }
-  const std::string counts = cache ? cache->ShaderPrepCountsJson() : std::string();
-  REXLOG_INFO("[shader-prep] done in {:.2f}s (ok {}): {}", seconds(), !timed_out, counts);
-  write_status("done", last, true, !timed_out);
-  // The same exit as a window close (SDK ReXApp::OnClosing): the marker line tells tools it was clean.
-  PrepareForHardExit();
-  REXLOG_INFO("Title terminated; hard-exiting process.");
-  rex::FlushLogging();
-  std::_Exit(timed_out ? 3 : 0);
+void MetalGraphicsSystem::ResizeSurface(u32 width, u32 height) {
+  if (presentation_) presentation_->Resize(width, height);
+}
+bool MetalGraphicsSystem::BeginPresent() { return presentation_ && presentation_->ConnectToWindow(); }
+void MetalGraphicsSystem::EndPresent() {
+  if (presentation_) presentation_->Present();
+}
+void MetalGraphicsSystem::RenderOverlays(ImDrawData& draw_data) {
+  if (presentation_) presentation_->SetOverlays(draw_data);
+}
+void MetalGraphicsSystem::InitializeRingBuffer(u32 address, u32 size_log2) {
+  command_processor_->InitializeRingBuffer(address, size_log2);
+}
+void MetalGraphicsSystem::EnableReadPointerWriteBack(u32 address, u32 block_size_log2) {
+  command_processor_->EnableReadPointerWriteBack(address, block_size_log2);
 }
 
-std::unique_ptr<CommandProcessor>
-MetalGraphicsSystem::CreateCommandProcessor() {
-  return std::unique_ptr<CommandProcessor>(
-      new MetalCommandProcessor(this, kernel_state_));
+u32 MetalGraphicsSystem::ReadRegister(u32 r) {
+  if (!physical_memory_) return 0;
+  switch (r) {
+    case 0x0F00:
+      return 0x08100748;
+    case 0x0F01:
+      return 0x0000200E;
+    case 0x194C:
+      return std::min(title_info_.video_mode.height, 0x0FFFu);
+    case 0x1951:
+      return 1;
+    case 0x1961:
+      return (std::min(title_info_.video_mode.width, 0x0FFFu) << 16) |
+             std::min(title_info_.video_mode.height, 0x0FFFu);
+    default:
+      break;
+  }
+  REX_ASSERT(r < RegisterFile::kRegisterCount);
+  return register_file_.values[r];
 }
 
-}  // namespace metal
-}  // namespace gpu
-}  // namespace xe
-
-// Local checkpoint ABI keeps the app independent of plugin RTTI/hidden symbols.
-#include <rex/stream.h>
-extern "C" __attribute__((visibility("default"))) bool Fable2CheckpointGpu(
-    int operation, rex::system::IGraphicsSystem* interface, uint8_t* bytes, size_t* length) {
-  auto* graphics = dynamic_cast<rex::graphics::metal::MetalGraphicsSystem*>(interface);
-  if (!graphics) return false;
-  auto* processor=static_cast<rex::graphics::metal::MetalCommandProcessor*>(graphics->command_processor());
-  if (operation == 0) return processor->PauseForCheckpoint();
-  if (operation == 1) { processor->ResumeFromCheckpoint(); return true; }
-  if (!processor->is_paused() || !bytes || !length) return false;
-  rex::stream::ByteStream stream(bytes,*length);
-  if (operation == 2) {
-    if (*length < 128 + sizeof(graphics->register_file()->values)) return false;
-    if (!graphics->Save(&stream)) return false;
-    stream.Write(graphics->register_file()->values,sizeof(graphics->register_file()->values));
-    *length=stream.offset(); return true;
+void MetalGraphicsSystem::WriteRegister(u32 r, u32 value) {
+  switch (r) {
+    case 0x01C5:
+      if (command_processor_) command_processor_->UpdateWritePointer(value);
+      break;
+    case 0x1844:
+      break;
+    default:
+      REXGPU_WARN("Unknown GPU register {:04X} write: {:08X}", r, value);
+      break;
   }
-  if (operation == 3) {
-    if (*length != 32 + sizeof(graphics->register_file()->values)) return false;
-    if (!graphics->Restore(&stream)) return false;
-    stream.Read(graphics->register_file()->values,sizeof(graphics->register_file()->values));
-    graphics->InvalidateGpuMemory(); return true;
-  }
-  return false;
+  REX_ASSERT(r < RegisterFile::kRegisterCount);
+  register_file_.values[r] = value;
 }
 
-// [ring-reinit] FABLE2_RING_REINIT_FIX: the executable's __imp__VdInitializeRingBuffer override
-// (src/core/hotfunc/gpu/RingReinitFix.cpp) calls op 0 (park; out = {old write, read at start,
-// waited us}) before forwarding to the real init and op 1 (write = 0) after it.
-// Returns 1 = parked / done, 0 = park timed out (nothing changed), -1 = not a Metal system.
-// Op 2 (phase B1, docs/sdk-from-source.md): 1 when the SDK's CommandProcessor::InitializeRingBuffer
-// synchronises the re-init itself (cvar gpu_ring_reinit_sync, default true), 0 when that is turned
-// off. The executable stands down on 1, so the SDK fix and the workaround are never both active;
-// a plugin without op 2 returns -1 and the workaround stays on.
-extern "C" __attribute__((visibility("default"))) int fable2_ring_reinit(
-    int operation, rex::system::IGraphicsSystem* interface, uint32_t timeout_us, uint32_t* out) {
-  auto* graphics = dynamic_cast<rex::graphics::metal::MetalGraphicsSystem*>(interface);
-  if (!graphics || !graphics->command_processor()) return -1;
-  auto* processor =
-      static_cast<rex::graphics::metal::MetalCommandProcessor*>(graphics->command_processor());
-  if (operation == 0) {
-    uint32_t tmp[3] = {};
-    uint32_t* o = out ? out : tmp;
-    return processor->ParkRingForReinit(timeout_us, &o[0], &o[1], &o[2]) ? 1 : 0;
-  }
-  if (operation == 1) {
-    processor->FinishRingReinit();
-    return 1;
-  }
-  if (operation == 2) {
-    return REXCVAR_GET(gpu_ring_reinit_sync) ? 1 : 0;
-  }
-  return -1;
-}
+}  // namespace rex::gpu::metal

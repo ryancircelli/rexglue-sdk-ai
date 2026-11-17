@@ -30,8 +30,8 @@ bool TexTraceEnabled() {
 }
 void TexTrace(const char* name) {
   if (TexTraceEnabled()) {
-    rex::graphics::metal::frame_log::Record(
-        name, rex::graphics::metal::frame_log::CurrentFrame());
+    rex::gpu::metal::frame_log::Record(
+        name, rex::gpu::metal::frame_log::CurrentFrame());
   }
 }
 }  // namespace
@@ -171,7 +171,7 @@ REXCVAR_DEFINE_UINT32(metal_texture_dump_limit, 128, "Metal",
                      "Diagnostic: maximum selected texture uploads to inspect.");
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -392,7 +392,7 @@ class MetalTextureCache::UploadBufferPool
     if (!device_) {
       return nullptr;
     }
-    size = rex::round_up(size, size_t(256));
+    size = rex::RoundUp(size, size_t(256));
     bool can_pool = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -2173,9 +2173,9 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       level_depth = std::max(depth >> level, uint32_t(1));
     }
 
-    uint32_t width_texels_scaled = rex::round_up(
+    uint32_t width_texels_scaled = rex::RoundUp(
         level_width_unscaled * texture_resolution_scale_x, host_block_width);
-    uint32_t height_texels_scaled = rex::round_up(
+    uint32_t height_texels_scaled = rex::RoundUp(
         level_height_unscaled * texture_resolution_scale_y, host_block_height);
     uint32_t width_blocks = width_texels_scaled / host_block_width;
     uint32_t height_blocks = height_texels_scaled / host_block_height;
@@ -2183,7 +2183,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     const uint32_t row_pitch_alignment =
         ShouldUploadViaBlit() ? uint32_t(256) : uint32_t(16);
     uint32_t row_pitch_bytes =
-        rex::align(rex::round_up(width_blocks, host_x_blocks_per_thread) *
+        rex::align(rex::RoundUp(width_blocks, host_x_blocks_per_thread) *
                       load_shader_info.bytes_per_host_block,
                   row_pitch_alignment);
     uint32_t slice_size_bytes = rex::align(
@@ -2745,10 +2745,10 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       }
 
       uint32_t upload_blocks_x =
-          rex::round_up(upload_width_texels, host_block_width) /
+          rex::RoundUp(upload_width_texels, host_block_width) /
           host_block_width;
       uint32_t upload_blocks_y =
-          rex::round_up(upload_height_texels, host_block_height) /
+          rex::RoundUp(upload_height_texels, host_block_height) /
           host_block_height;
       uint32_t upload_row_bytes = upload_blocks_x * bytes_per_host_block;
       uint32_t upload_row_count = upload_blocks_y;
@@ -3220,7 +3220,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       return v ? std::strtoull(v, nullptr, 10) : 0ull;
     }();
     if (diag_frame) {
-      const uint64_t f = rex::graphics::metal::frame_log::CurrentFrame();
+      const uint64_t f = rex::gpu::metal::frame_log::CurrentFrame();
       if (f >= diag_frame && f <= diag_frame + 1) {
         REXLOG_INFO(
             "[texres-diag] f{} load fmt {} {}x{} base {:08X} mips {:08X} "
@@ -3453,8 +3453,8 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       uint32_t upload_width = level_width_scaled;
       uint32_t upload_height = level_height_scaled;
       if (host_block_compressed) {
-        upload_width = rex::round_up(upload_width, host_block_width);
-        upload_height = rex::round_up(upload_height, host_block_height);
+        upload_width = rex::RoundUp(upload_width, host_block_width);
+        upload_height = rex::RoundUp(upload_height, host_block_height);
       }
 
       uint32_t packed_offset_blocks_x = 0;

@@ -29,7 +29,7 @@
 #include "rex/math.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 using namespace ucode;
@@ -3990,5 +3990,5 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

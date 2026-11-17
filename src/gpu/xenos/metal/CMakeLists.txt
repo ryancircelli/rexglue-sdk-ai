@@ -67,6 +67,11 @@ add_custom_command(
 )
 add_custom_target(rexgpu-metal-helpers DEPENDS ${_metal_helpers_stamp})
 
+file(MAKE_DIRECTORY ${_metal_gen}/include/fmt)
+foreach(_h format chrono ostream core)
+  file(WRITE ${_metal_gen}/include/fmt/${_h}.h "#include <spdlog/fmt/bundled/${_h}.h>\n")
+endforeach()
+
 include(${_metal_dir}/sources.cmake)
 rexgpu_xenos_library(rexgpu-xenos-metal gpu-xenos-metal
   "ReXGlue Xenos GPU emulation on Metal" ${REXGPU_METAL_SOURCES} metal_flags.cpp)
@@ -87,9 +92,11 @@ endforeach()
 target_include_directories(rexgpu-xenos-metal BEFORE PRIVATE
   ${_metal_dir}/port
   ${_metal_gen}
+  ${_metal_gen}/include
   ${_metal_dir}
   ${REXGLUE_ROOT}/src
   ${REXGLUE_ROOT}
+  ${REXGLUE_ROOT}/thirdparty/spdlog/include/spdlog/fmt/bundled
   ${_metal_deps}
   ${_msc}/include
   ${_msc}/include/metal_irconverter
@@ -101,6 +108,7 @@ target_compile_definitions(rexgpu-xenos-metal PRIVATE
   METAL_SHADER_CONVERTER_AVAILABLE=1
   IR_RUNTIME_METALCPP=1
   FABLE2_NO_CONVERTER=1
+  FMT_HEADER_ONLY=1
 )
 target_compile_options(rexgpu-xenos-metal PRIVATE
   -include ${_metal_dir}/compat.h
@@ -108,6 +116,7 @@ target_compile_options(rexgpu-xenos-metal PRIVATE
   -ffp-model=strict
   -fno-char8_t
   -fblocks
+  -ferror-limit=0
   -Wno-unused-variable
   -Wno-error
 )

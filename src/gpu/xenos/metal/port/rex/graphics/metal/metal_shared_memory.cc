@@ -35,7 +35,7 @@ DEFINE_bool(
     "Metal");
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -425,7 +425,7 @@ bool MetalSharedMemory::Initialize() {
     return false;
   }
 
-  const ui::metal::MetalProvider& provider =
+  const metal::MetalProvider& provider =
       command_processor_.GetMetalProvider();
   MTL::Device* device = provider.GetDevice();
 

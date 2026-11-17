@@ -28,7 +28,7 @@
 #include "rex/graphics/pipeline/shader/translator.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 struct MslTranslatorConfig {
@@ -285,7 +285,7 @@ class MslShaderTranslator : public ShaderTranslator {
 };
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex
 
 #endif  // REX_GRAPHICS_METAL_METAL_MSL_TRANSLATOR_H_

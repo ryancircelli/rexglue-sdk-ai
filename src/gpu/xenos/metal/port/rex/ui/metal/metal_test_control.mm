@@ -23,7 +23,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-namespace rex::ui::metal {
+namespace rex::gpu::metal {
 namespace {
 int64_t MonotonicUs() {
   timespec t{};
@@ -253,7 +253,7 @@ void StartMetalTestControl(WindowedAppContext* context, Presenter* presenter) {
           const int duration = std::atoi(rest.c_str());
           auto response = folder / (stem + ".reply");
           std::string result = "error unsupported command";
-          const Fable2FrApi* api = graphics::metal::trace::Api();
+          const Fable2FrApi* api = metal::trace::Api();
           if (command == "close") {
             // Flight recorder "exit" dump before quitting (the SDK hard-exits afterwards).
             if (api) { char path[1024] = {}; api->dump_sync("exit", "test-control close", path, sizeof path, 3000); }
@@ -414,16 +414,16 @@ void StartMetalTestControl(WindowedAppContext* context, Presenter* presenter) {
               std::string state(json);
               // [ready] readiness detail (docs/readiness.md) beside the recorder's tags.
               if (const size_t end = state.rfind('}'); end != std::string::npos) {
-                state.insert(end, ",\"ready\":" + graphics::metal::readiness::StateJson());
+                state.insert(end, ",\"ready\":" + metal::readiness::StateJson());
               }
               result = "ok " + state;
             }
           } else if (command == "flush") {
             // flush [timeout_ms]: write the frame CSV now; replies with the flushed frame and CSV time.
             const int timeout = argument.empty() ? 2000 : std::max(1, std::atoi(argument.c_str()));
-            const bool done = graphics::metal::frame_log::RequestFlush(timeout);
-            result = done ? "ok {\"flushed_frame\":" + std::to_string(graphics::metal::frame_log::FlushedFrame()) +
-                                ",\"flushed_us\":" + std::to_string(graphics::metal::frame_log::FlushedUs()) + "}"
+            const bool done = metal::frame_log::RequestFlush(timeout);
+            result = done ? "ok {\"flushed_frame\":" + std::to_string(metal::frame_log::FlushedFrame()) +
+                                ",\"flushed_us\":" + std::to_string(metal::frame_log::FlushedUs()) + "}"
                           : std::string("error frame log flush timed out (frame logging off?)");
           } else if (command == "window") {
             // Test sessions only (display options, docs/resolution-scale.md):
@@ -495,4 +495,4 @@ void StartMetalTestControl(WindowedAppContext* context, Presenter* presenter) {
     }).detach();
   });
 }
-}  // namespace rex::ui::metal
+}  // namespace rex::gpu::metal

@@ -16,7 +16,7 @@
 #include "rex/logging.h"
 
 namespace rex {
-namespace ui {
+namespace gpu {
 namespace metal {
 
 std::unique_ptr<MetalGPUCompletionTimeline> MetalGPUCompletionTimeline::Create(
@@ -116,5 +116,5 @@ void MetalGPUCompletionTimeline::AwaitSubmissionImpl(
 }
 
 }  // namespace metal
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe

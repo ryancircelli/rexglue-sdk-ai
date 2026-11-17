@@ -52,7 +52,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::ui::metal::flash {
+namespace rex::gpu::metal::flash {
 
 constexpr uint32_t kGridW = 480;
 constexpr int kMinLuma = 166;    // 0.65 (gamma-encoded, 0..255)
@@ -516,4 +516,4 @@ kernel void flash_induce(texture2d<float, access::write> dst [[texture(0)]], con
   std::chrono::steady_clock::time_point started_{};
 };
 
-}  // namespace rex::ui::metal::flash
+}  // namespace rex::gpu::metal::flash

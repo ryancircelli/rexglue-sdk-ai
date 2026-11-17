@@ -16,7 +16,7 @@
 #include "rex/math.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 MetalUploadBufferPool::MetalUploadBufferPool(MTL::Device* device,

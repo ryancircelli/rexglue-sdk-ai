@@ -257,6 +257,7 @@ bool MetalTitleQuirk(const char* quirk) {
 }
 
 void ApplyLegacyMetalEnv() {
+  rex::cvar::ApplyEnvironment();
   // How the old variable was parsed, so old launch scripts keep their meaning.
   enum class Kind {
     kRaw,        // passed through unchanged

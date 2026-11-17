@@ -22,7 +22,7 @@ struct IRVersionedInputLayoutDescriptor;
 #include "rex/graphics/xenos.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 class MetalStageCompileCache;

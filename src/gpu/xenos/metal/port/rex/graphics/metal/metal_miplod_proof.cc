@@ -10,7 +10,7 @@
 #include "rex/graphics/pipeline/shader/translator.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 namespace miplod {
 
@@ -332,5 +332,5 @@ const PsInfo* AnalyzePixelShader(Shader& shader) {
 
 }  // namespace miplod
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

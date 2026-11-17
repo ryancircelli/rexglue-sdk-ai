@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <functional>
 
-namespace rex::ui::metal {
+namespace rex::gpu::metal {
 struct MetalStartupWaitResult {
   uint64_t iterations = 0;
   uint64_t events = 0;
@@ -16,4 +16,4 @@ MetalStartupWaitResult WaitForMetalStartup(const std::function<bool()>& complete
 
 // [shader-prep] Main thread only: hide the app's windows and Dock icon (a headless FABLE2_SHADER_PREP run).
 void HideAppForBackgroundWork();
-}  // namespace rex::ui::metal
+}  // namespace rex::gpu::metal

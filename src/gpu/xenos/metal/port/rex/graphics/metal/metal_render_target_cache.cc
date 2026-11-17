@@ -102,7 +102,7 @@ DEFINE_int32(metal_heap_min_bytes, 33554432,
              "Minimum heap size (bytes) for Metal heap allocations.", "Metal");
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -307,10 +307,10 @@ uint32_t DirectHostResolveFullDestBppLog2(
 
 uint32_t DirectHostResolvePixelsPerThread(
     draw_util::ResolveCopyShaderIndex shader, bool source_is_64bpp,
-    xenos::MsaaSamples msaa_samples) {
+    xenos::MSAASamples msaa_samples) {
   switch (shader) {
     case draw_util::ResolveCopyShaderIndex::kFull8bpp:
-      return msaa_samples >= xenos::MsaaSamples::k4X ? 4 : 8;
+      return msaa_samples >= xenos::MSAASamples::k4X ? 4 : 8;
     case draw_util::ResolveCopyShaderIndex::kFull128bpp:
       return 2;
     case draw_util::ResolveCopyShaderIndex::kFull16bpp:
@@ -424,26 +424,26 @@ constexpr uint32_t kMetalEdramDumpFlagHasStencil = 1u << 0;
 constexpr uint32_t kMetalEdramDumpFlagDepthRound = 1u << 1;
 constexpr uint32_t kMetalEdramDumpFlagGammaAsLinear = 1u << 2;
 
-size_t MsaaSamplesToIndex(xenos::MsaaSamples samples) {
+size_t MSAASamplesToIndex(xenos::MSAASamples samples) {
   switch (samples) {
-    case xenos::MsaaSamples::k1X:
+    case xenos::MSAASamples::k1X:
       return 0;
-    case xenos::MsaaSamples::k2X:
+    case xenos::MSAASamples::k2X:
       return 1;
-    case xenos::MsaaSamples::k4X:
+    case xenos::MSAASamples::k4X:
       return 2;
     default:
       return 0;
   }
 }
 
-uint32_t MsaaSamplesToCount(xenos::MsaaSamples samples) {
+uint32_t MSAASamplesToCount(xenos::MSAASamples samples) {
   switch (samples) {
-    case xenos::MsaaSamples::k1X:
+    case xenos::MSAASamples::k1X:
       return 1;
-    case xenos::MsaaSamples::k2X:
+    case xenos::MSAASamples::k2X:
       return 2;
-    case xenos::MsaaSamples::k4X:
+    case xenos::MSAASamples::k4X:
       return 4;
     default:
       return 1;
@@ -1125,15 +1125,15 @@ bool MetalRenderTargetCache::InitializeEdramComputeShaders() {
   }
   const size_t resolve_job_count = compute_jobs.size();
   compute_jobs.push_back(
-      {&host_depth_store_pipelines_[size_t(xenos::MsaaSamples::k1X)],
+      {&host_depth_store_pipelines_[size_t(xenos::MSAASamples::k1X)],
        host_depth_store_1xmsaa_cs_metallib,
        sizeof(host_depth_store_1xmsaa_cs_metallib), "host_depth_store_1xmsaa"});
   compute_jobs.push_back(
-      {&host_depth_store_pipelines_[size_t(xenos::MsaaSamples::k2X)],
+      {&host_depth_store_pipelines_[size_t(xenos::MSAASamples::k2X)],
        host_depth_store_2xmsaa_cs_metallib,
        sizeof(host_depth_store_2xmsaa_cs_metallib), "host_depth_store_2xmsaa"});
   compute_jobs.push_back(
-      {&host_depth_store_pipelines_[size_t(xenos::MsaaSamples::k4X)],
+      {&host_depth_store_pipelines_[size_t(xenos::MSAASamples::k4X)],
        host_depth_store_4xmsaa_cs_metallib,
        sizeof(host_depth_store_4xmsaa_cs_metallib), "host_depth_store_4xmsaa"});
   const auto par_start = std::chrono::steady_clock::now();
@@ -2539,7 +2539,7 @@ bool MetalRenderTargetCache::PreflightPendingDrawPassTransfers(
           }
         }
       }
-      uint32_t sample_count = MsaaSamplesToCount(dest_key.msaa_samples);
+      uint32_t sample_count = MSAASamplesToCount(dest_key.msaa_samples);
       if (!GetOrCreateTransferClearPipeline(
               dest_format, false, true, sample_count, 0,
               &attachment_formats.color_attachment_formats,
@@ -2626,7 +2626,7 @@ bool MetalRenderTargetCache::PreflightPendingDrawPassTransfers(
         return false;
       }
       bool dest_sample_id_from_sample_default =
-          dest_key.msaa_samples != xenos::MsaaSamples::k1X &&
+          dest_key.msaa_samples != xenos::MSAASamples::k1X &&
           REXCVAR_GET(metal_transfer_msaa_sample_id);
       TransferShaderKey shader_key = GetTransferShaderKey(
           source_key, dest_key, host_depth_rt ? &host_depth_key : nullptr,
@@ -2961,7 +2961,7 @@ MetalRenderTargetCache::GetTransferShaderKey(
   shader_key.dest_msaa_samples = dest_key.msaa_samples;
   shader_key.source_resource_format = source_key.resource_format;
   shader_key.dest_resource_format = dest_key.resource_format;
-  shader_key.host_depth_source_msaa_samples = xenos::MsaaSamples::k1X;
+  shader_key.host_depth_source_msaa_samples = xenos::MSAASamples::k1X;
   shader_key.host_depth_source_is_copy = 0;
 
   if (stencil_bit) {
@@ -2974,7 +2974,7 @@ MetalRenderTargetCache::GetTransferShaderKey(
                             : TransferMode::kColorAndHostDepthToDepth;
       shader_key.host_depth_source_is_copy = host_depth_source_is_copy ? 1 : 0;
       shader_key.host_depth_source_msaa_samples =
-          host_depth_source_is_copy ? xenos::MsaaSamples::k1X
+          host_depth_source_is_copy ? xenos::MSAASamples::k1X
                                     : host_depth_source_key->msaa_samples;
     } else {
       shader_key.mode = source_key.is_depth ? TransferMode::kDepthToDepth
@@ -2990,10 +2990,10 @@ MetalRenderTargetCache::GetTransferShaderKey(
   bool transfer_use_sample_id = dest_sample_id_from_sample_default;
   if (transfer_use_sample_id) {
     bool source_is_multisample =
-        source_key.msaa_samples != xenos::MsaaSamples::k1X;
+        source_key.msaa_samples != xenos::MSAASamples::k1X;
     bool host_depth_is_multisample =
         mode_info.uses_host_depth &&
-        shader_key.host_depth_source_msaa_samples != xenos::MsaaSamples::k1X &&
+        shader_key.host_depth_source_msaa_samples != xenos::MSAASamples::k1X &&
         !shader_key.host_depth_source_is_copy;
     if (!source_is_multisample && !host_depth_is_multisample) {
       transfer_use_sample_id = false;
@@ -3261,7 +3261,7 @@ uint32_t MetalRenderTargetCache::RtShrinkFullHeight(RenderTargetKey key) const {
 uint32_t MetalRenderTargetCache::RtShrinkTileRowHeight(
     RenderTargetKey key) const {
   return (xenos::kEdramTileHeightSamples >>
-          uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X)) *
+          uint32_t(key.msaa_samples >= xenos::MSAASamples::k2X)) *
          RenderTargetScaleY(key);
 }
 
@@ -4190,9 +4190,9 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
       dummy_rt_key.is_depth = 0;
       dummy_rt_key.resource_format = uint32_t(fmt);
       dummy_rt_key.msaa_samples =
-          dummy_sample_count >= 4u   ? xenos::MsaaSamples::k4X
-          : dummy_sample_count == 2u ? xenos::MsaaSamples::k2X
-                                     : xenos::MsaaSamples::k1X;
+          dummy_sample_count >= 4u   ? xenos::MSAASamples::k4X
+          : dummy_sample_count == 2u ? xenos::MSAASamples::k2X
+                                     : xenos::MSAASamples::k1X;
       auto dummy = std::make_unique<MetalRenderTarget>(dummy_rt_key);
       MTL::Texture* tex =
           CreateColorTexture(width, height, fmt, dummy_sample_count,
@@ -4549,7 +4549,7 @@ void MetalRenderTargetCache::DumpRenderTargets(
       dump_source_is_uint = ownership_transfer_is_uint;
       if (dump_source_is_uint) {
         tex =
-            (key.msaa_samples != xenos::MsaaSamples::k1X && rt->msaa_texture())
+            (key.msaa_samples != xenos::MSAASamples::k1X && rt->msaa_texture())
                 ? rt->msaa_transfer_texture()
                 : rt->transfer_texture();
       } else {
@@ -4601,7 +4601,7 @@ void MetalRenderTargetCache::DumpRenderTargets(
       dump_flags |= kMetalEdramDumpFlagGammaAsLinear;
     }
 
-    size_t msaa_index = MsaaSamplesToIndex(key.msaa_samples);
+    size_t msaa_index = MSAASamplesToIndex(key.msaa_samples);
     if (msaa_index != SIZE_MAX) {
       if (!key.is_depth) {
         dump_pipeline =
@@ -4733,17 +4733,17 @@ vertex VSOut edram_load_vs(uint vid [[vertex_id]]) {
   return out;
 }
 
-constant uint kXenosMsaaSamples1X = 0u;
-constant uint kXenosMsaaSamples2X = 1u;
-constant uint kXenosMsaaSamples4X = 2u;
+constant uint kXenosMSAASamples1X = 0u;
+constant uint kXenosMSAASamples2X = 1u;
+constant uint kXenosMSAASamples4X = 2u;
 constant uint kEdramTileCount = 2048u;
 
 uint XeEdramOffsetInts(uint2 pixel_index, uint base_tiles, bool wrap,
                        uint pitch_tiles, uint msaa_samples, bool is_depth,
                        uint format_ints_log2, uint pixel_sample_index,
                        uint2 resolution_scale) {
-  uint msaa_samples_x_log2 = (msaa_samples >= kXenosMsaaSamples4X) ? 1u : 0u;
-  uint msaa_samples_y_log2 = (msaa_samples >= kXenosMsaaSamples2X) ? 1u : 0u;
+  uint msaa_samples_x_log2 = (msaa_samples >= kXenosMSAASamples4X) ? 1u : 0u;
+  uint msaa_samples_y_log2 = (msaa_samples >= kXenosMSAASamples2X) ? 1u : 0u;
   uint2 rt_sample_index =
       pixel_index << uint2(msaa_samples_x_log2, msaa_samples_y_log2);
   rt_sample_index +=
@@ -5140,7 +5140,7 @@ bool MetalRenderTargetCache::UnifyResolveSourceScale(
                           ShadowTargetId(key.base_tiles,
                                          key.pitch_tiles_at_32bpp)) !=
                     shadow_targets_.end()
-              : key.msaa_samples == xenos::MsaaSamples::k1X;
+              : key.msaa_samples == xenos::MSAASamples::k1X;
       if (!convertible) {
         full_not_convertible = true;
       }
@@ -5306,7 +5306,7 @@ void MetalRenderTargetCache::LearnShadowTarget(
 }
 
 uint32_t MetalRenderTargetCache::NativeScaleRenderTargets(
-    uint32_t pitch_tiles_at_32bpp, xenos::MsaaSamples msaa_samples,
+    uint32_t pitch_tiles_at_32bpp, xenos::MSAASamples msaa_samples,
     uint32_t used_rts_bits, const uint32_t* edram_bases) {
   if (!IsDrawResolutionScaled()) {
     return 0;
@@ -5355,12 +5355,12 @@ uint32_t MetalRenderTargetCache::NativeScaleRenderTargets(
   // Texture-space draws: one 1xMSAA colour target, no depth. Other draws on
   // the same target (clear quads) stay scaled; the ownership transfer
   // between the two keys carries their result.
-  if (texspace_draw_hint_ && msaa_samples == xenos::MsaaSamples::k1X &&
+  if (texspace_draw_hint_ && msaa_samples == xenos::MSAASamples::k1X &&
       used_rts_bits == 0b10) {
     ++UploadTrace().ts_draw;
     return used_rts_bits;
   }
-  if (EffectsNativeEnabled() && msaa_samples == xenos::MsaaSamples::k1X &&
+  if (EffectsNativeEnabled() && msaa_samples == xenos::MSAASamples::k1X &&
       effects_scene_pitch_tiles_ &&
       pitch_tiles_at_32bpp * 2 <= effects_scene_pitch_tiles_) {
     return used_rts_bits;
@@ -5449,7 +5449,7 @@ bool MetalRenderTargetCache::IsEffectsNativeEligible(
   if (key.native_scale) {
     return true;
   }
-  return !key.is_depth && key.msaa_samples == xenos::MsaaSamples::k1X &&
+  return !key.is_depth && key.msaa_samples == xenos::MSAASamples::k1X &&
          effects_scene_pitch_tiles_ &&
          key.pitch_tiles_at_32bpp * 2 <= effects_scene_pitch_tiles_;
 }
@@ -5564,16 +5564,16 @@ bool MetalRenderTargetCache::TryStencilOnlyAliasClear(
     const AliasClearRequest& req) {
   UploadTraceCounters& u = UploadTrace();
   if (GetPath() != Path::kHostRenderTargets || !req.depth || req.color ||
-      !req.stencil_only || req.msaa_samples > xenos::MsaaSamples::k4X ||
+      !req.stencil_only || req.msaa_samples > xenos::MSAASamples::k4X ||
       !req.pitch_tiles_at_32bpp) {
     ++u.ac_fb_state;
     return false;
   }
-  auto x_log2 = [](xenos::MsaaSamples m) {
-    return uint32_t(m >= xenos::MsaaSamples::k4X);
+  auto x_log2 = [](xenos::MSAASamples m) {
+    return uint32_t(m >= xenos::MSAASamples::k4X);
   };
-  auto y_log2 = [](xenos::MsaaSamples m) {
-    return uint32_t(m >= xenos::MsaaSamples::k2X);
+  auto y_log2 = [](xenos::MSAASamples m) {
+    return uint32_t(m >= xenos::MSAASamples::k2X);
   };
   const uint32_t sx1 = req.x1 << x_log2(req.msaa_samples);
   const uint32_t sy1 = req.y1 << y_log2(req.msaa_samples);
@@ -5604,10 +5604,10 @@ bool MetalRenderTargetCache::TryStencilOnlyAliasClear(
   RenderTargetKey key;
   MetalRenderTarget* rt = nullptr;
   uint32_t n = 0;
-  for (uint32_t m = 0; m <= uint32_t(xenos::MsaaSamples::k4X); ++m) {
+  for (uint32_t m = 0; m <= uint32_t(xenos::MSAASamples::k4X); ++m) {
     if (m == uint32_t(req.msaa_samples)) continue;
     RenderTargetKey k = want;
-    k.msaa_samples = xenos::MsaaSamples(m);
+    k.msaa_samples = xenos::MSAASamples(m);
     auto it = render_target_map_.find(k.key);
     if (it != render_target_map_.end() && it->second) {
       key = k;
@@ -5858,7 +5858,7 @@ void MetalRenderTargetCache::FoldDeadStencilClears(
       if (!src || stencil_const_sources_.count(src)) continue;
       const RenderTargetKey key = src->key();
       MTL::Texture* tex = src->texture();
-      if (!key.is_depth || key.msaa_samples != xenos::MsaaSamples::k1X ||
+      if (!key.is_depth || key.msaa_samples != xenos::MSAASamples::k1X ||
           !tex || tex->sampleCount() > 1) {
         continue;
       }
@@ -5987,7 +5987,7 @@ bool MetalRenderTargetCache::TryClearConstSource(
   }
   if (clear_const_sources_.count(src)) return true;
   const RenderTargetKey key = src->key();
-  if (key.is_depth || key.msaa_samples != xenos::MsaaSamples::k1X) {
+  if (key.is_depth || key.msaa_samples != xenos::MSAASamples::k1X) {
     return false;
   }
   // Formats whose clear is exact as a load action (ApplyClearLoadActions).
@@ -6174,7 +6174,7 @@ void MetalRenderTargetCache::MainDepthDumpEdram(const char* tag) {
 }
 
 bool MetalRenderTargetCache::CommitAliasClearSurface(
-    uint32_t base, uint32_t pitch, xenos::MsaaSamples msaa, bool is_depth,
+    uint32_t base, uint32_t pitch, xenos::MSAASamples msaa, bool is_depth,
     uint32_t format, uint32_t value, uint32_t width, uint32_t height,
     const AliasClearRequest& req) {
   UploadTraceCounters& u = UploadTrace();
@@ -6272,11 +6272,11 @@ bool MetalRenderTargetCache::CommitAliasClearSurface(
 bool MetalRenderTargetCache::TryDepthWordAliasClear(
     const AliasClearRequest& req) {
   UploadTraceCounters& u = UploadTrace();
-  auto x_log2 = [](xenos::MsaaSamples m) {
-    return uint32_t(m >= xenos::MsaaSamples::k4X);
+  auto x_log2 = [](xenos::MSAASamples m) {
+    return uint32_t(m >= xenos::MSAASamples::k4X);
   };
-  auto y_log2 = [](xenos::MsaaSamples m) {
-    return uint32_t(m >= xenos::MsaaSamples::k2X);
+  auto y_log2 = [](xenos::MSAASamples m) {
+    return uint32_t(m >= xenos::MSAASamples::k2X);
   };
   const uint32_t pitch = req.pitch_tiles_at_32bpp;
   const uint32_t sx1 = req.x1 << x_log2(req.msaa_samples);
@@ -6319,7 +6319,7 @@ bool MetalRenderTargetCache::TryDepthWordAliasClear(
     RenderTargetKey k;
     k.key = entry.first;
     if (k.pitch_tiles_at_32bpp != pitch || k.native_scale ||
-        k.msaa_samples > xenos::MsaaSamples::k4X) {
+        k.msaa_samples > xenos::MSAASamples::k4X) {
       continue;
     }
     bool word_exact;
@@ -6409,16 +6409,16 @@ bool MetalRenderTargetCache::TryAliasClear(const AliasClearRequest& req) {
     return TryStencilOnlyAliasClear(req);
   }
   if (GetPath() != Path::kHostRenderTargets ||
-      req.msaa_samples > xenos::MsaaSamples::k4X || !req.pitch_tiles_at_32bpp ||
+      req.msaa_samples > xenos::MSAASamples::k4X || !req.pitch_tiles_at_32bpp ||
       (!req.depth && !req.color)) {
     ++u.ac_fb_state;
     return false;
   }
-  auto x_log2 = [](xenos::MsaaSamples m) {
-    return uint32_t(m >= xenos::MsaaSamples::k4X);
+  auto x_log2 = [](xenos::MSAASamples m) {
+    return uint32_t(m >= xenos::MSAASamples::k4X);
   };
-  auto y_log2 = [](xenos::MsaaSamples m) {
-    return uint32_t(m >= xenos::MsaaSamples::k2X);
+  auto y_log2 = [](xenos::MSAASamples m) {
+    return uint32_t(m >= xenos::MSAASamples::k2X);
   };
   // The covered rectangle in EDRAM samples. Only rectangles at the surface
   // origin (every XDK alias clear seen); within the pitch, no wrap past the
@@ -6461,7 +6461,7 @@ bool MetalRenderTargetCache::TryAliasClear(const AliasClearRequest& req) {
     uint32_t base = 0;
     uint32_t format = 0;
     uint32_t value = 0;
-    xenos::MsaaSamples msaa = xenos::MsaaSamples::k1X;
+    xenos::MSAASamples msaa = xenos::MSAASamples::k1X;
     uint32_t width = 0, height = 0;
   } plans[2];
   plans[0].used = req.depth;
@@ -6505,13 +6505,13 @@ bool MetalRenderTargetCache::TryAliasClear(const AliasClearRequest& req) {
       ++u.ac_cross_format;
     } else {
       uint32_t n = 0;
-      for (uint32_t m = 0; m <= uint32_t(xenos::MsaaSamples::k4X); ++m) {
+      for (uint32_t m = 0; m <= uint32_t(xenos::MSAASamples::k4X); ++m) {
         if (m == uint32_t(req.msaa_samples)) continue;
         RenderTargetKey k = want;
-        k.msaa_samples = xenos::MsaaSamples(m);
+        k.msaa_samples = xenos::MSAASamples(m);
         auto it = render_target_map_.find(k.key);
         if (it != render_target_map_.end() && it->second) {
-          p.msaa = xenos::MsaaSamples(m);
+          p.msaa = xenos::MSAASamples(m);
           ++n;
         }
       }
@@ -6834,7 +6834,7 @@ bool MetalRenderTargetCache::CanDrawDeferredClearInPass(
     const TransferAttachmentFormats& formats) {
   if (!rt || !REXCVAR_GET(metal_transfer_in_draw_pass)) return false;
   RenderTargetKey key = rt->key();
-  uint32_t samples = MsaaSamplesToCount(key.msaa_samples);
+  uint32_t samples = MSAASamplesToCount(key.msaa_samples);
   if (slot == 0) {
     if (!key.is_depth) return false;
     MTL::PixelFormat fmt = GetDepthPixelFormat(key.GetDepthFormat());
@@ -7834,7 +7834,7 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
       }
     }
 
-    uint32_t dest_sample_count = MsaaSamplesToCount(dest_key.msaa_samples);
+    uint32_t dest_sample_count = MSAASamplesToCount(dest_key.msaa_samples);
     bool transfer_use_sample_id_default =
         dest_sample_count > 1 && REXCVAR_GET(metal_transfer_msaa_sample_id);
     uint32_t dest_width = uint32_t(dest_texture->width());
@@ -8657,11 +8657,11 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
           constants.source_is_64bpp = source_key.Is64bpp() ? 1 : 0;
           constants.dest_is_64bpp = dest_key.Is64bpp() ? 1 : 0;
           constants.source_msaa_samples =
-              MsaaSamplesToCount(source_key.msaa_samples);
+              MSAASamplesToCount(source_key.msaa_samples);
           constants.dest_msaa_samples =
-              MsaaSamplesToCount(dest_key.msaa_samples);
+              MSAASamplesToCount(dest_key.msaa_samples);
           constants.host_depth_source_msaa_samples =
-              MsaaSamplesToCount(shader_key.host_depth_source_msaa_samples);
+              MSAASamplesToCount(shader_key.host_depth_source_msaa_samples);
           constants.host_depth_source_is_copy =
               shader_key.host_depth_source_is_copy ? 1 : 0;
           constants.depth_round = depth_round;
@@ -9253,10 +9253,10 @@ MTL::RenderPipelineState* MetalRenderTargetCache::BuildTransferPipeline(
   }
 
   bool source_is_multisample =
-      key.source_msaa_samples != xenos::MsaaSamples::k1X;
-  bool dest_is_multisample = key.dest_msaa_samples != xenos::MsaaSamples::k1X;
+      key.source_msaa_samples != xenos::MSAASamples::k1X;
+  bool dest_is_multisample = key.dest_msaa_samples != xenos::MSAASamples::k1X;
   bool host_depth_is_multisample =
-      key.host_depth_source_msaa_samples != xenos::MsaaSamples::k1X;
+      key.host_depth_source_msaa_samples != xenos::MSAASamples::k1X;
   uint32_t host_depth_texture_index = source_is_color ? 1 : 2;
 
   auto append_define = [](std::string& source, const char* name,
@@ -9299,11 +9299,11 @@ MTL::RenderPipelineState* MetalRenderTargetCache::BuildTransferPipeline(
                 key.source_resource_format);
   append_define(source, "XE_TRANSFER_DEST_FORMAT", key.dest_resource_format);
   append_define(source, "XE_TRANSFER_SOURCE_MSAA_SAMPLES",
-                MsaaSamplesToCount(key.source_msaa_samples));
+                MSAASamplesToCount(key.source_msaa_samples));
   append_define(source, "XE_TRANSFER_DEST_MSAA_SAMPLES",
-                MsaaSamplesToCount(key.dest_msaa_samples));
+                MSAASamplesToCount(key.dest_msaa_samples));
   append_define(source, "XE_TRANSFER_HOST_DEPTH_MSAA_SAMPLES",
-                MsaaSamplesToCount(key.host_depth_source_msaa_samples));
+                MSAASamplesToCount(key.host_depth_source_msaa_samples));
   append_define(source, "XE_TRANSFER_SOURCE_TEXTURE_INDEX", 0);
   append_define(source, "XE_TRANSFER_STENCIL_TEXTURE_INDEX", 1);
   append_define(source, "XE_TRANSFER_HOST_DEPTH_TEXTURE_INDEX",
@@ -11192,9 +11192,9 @@ fragment TransferDepthOut transfer_ps(
   }
 
   uint32_t sample_count = 1;
-  if (key.dest_msaa_samples == xenos::MsaaSamples::k2X) {
+  if (key.dest_msaa_samples == xenos::MSAASamples::k2X) {
     sample_count = 2;
-  } else if (key.dest_msaa_samples == xenos::MsaaSamples::k4X) {
+  } else if (key.dest_msaa_samples == xenos::MSAASamples::k4X) {
     sample_count = 4;
   }
   desc->setSampleCount(sample_count);
@@ -11308,9 +11308,9 @@ void MetalRenderTargetCache::StartTransferPrewarm(
             sizeof(kTransferModeInfos) / sizeof(kTransferModeInfos[0])) {
           continue;
         }
-        k.shader_key.source_msaa_samples = xenos::MsaaSamples(v[1]);
-        k.shader_key.dest_msaa_samples = xenos::MsaaSamples(v[2]);
-        k.shader_key.host_depth_source_msaa_samples = xenos::MsaaSamples(v[3]);
+        k.shader_key.source_msaa_samples = xenos::MSAASamples(v[1]);
+        k.shader_key.dest_msaa_samples = xenos::MSAASamples(v[2]);
+        k.shader_key.host_depth_source_msaa_samples = xenos::MSAASamples(v[3]);
         k.shader_key.source_resource_format = uint32_t(v[4]);
         k.shader_key.dest_resource_format = uint32_t(v[5]);
         k.shader_key.dest_sample_id_from_sample = uint32_t(v[6]);

@@ -24,7 +24,7 @@ class SamplerState;
 }  // namespace MTL
 
 namespace rex {
-namespace ui {
+namespace gpu {
 namespace metal {
 
 class MetalProvider;
@@ -37,19 +37,17 @@ class MetalImmediateDrawer : public ImmediateDrawer {
   bool Initialize();
   void Shutdown();
 
-  std::unique_ptr<ImmediateTexture> CreateTexture(uint32_t width,
-                                                  uint32_t height,
-                                                  ImmediateTextureFilter filter,
-                                                  bool repeat,
-                                                  const uint8_t* data) override;
+  Result<std::unique_ptr<ImmediateTexture>> CreateTexture(
+      uint32_t width, uint32_t height, ImmediateTextureFilter filter,
+      bool repeat, std::span<const uint8_t> data) override;
   std::unique_ptr<ImmediateTexture> CreateTextureFromMetal(
       MTL::Texture* texture, MTL::SamplerState* sampler);
 
   void Begin(UIDrawContext& ui_draw_context, float coordinate_space_width,
              float coordinate_space_height) override;
-  void BeginDrawBatch(const ImmediateDrawBatch& batch) override;
+  void BeginBatch(const ImmediateDrawBatch& batch) override;
   void Draw(const ImmediateDraw& draw) override;
-  void EndDrawBatch() override;
+  void EndBatch() override;
   void End() override;
 
  private:
@@ -81,7 +79,7 @@ class MetalImmediateDrawer : public ImmediateDrawer {
 };
 
 }  // namespace metal
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe
 
 #endif  // XENIA_UI_METAL_METAL_IMMEDIATE_DRAWER_H_

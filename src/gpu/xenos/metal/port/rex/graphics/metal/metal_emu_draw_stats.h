@@ -23,7 +23,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::graphics::metal::emu_stats {
+namespace rex::gpu::metal::emu_stats {
 
 enum Kind : uint32_t {
   kGeomPoint,
@@ -201,6 +201,6 @@ class Stats {
   std::map<uint64_t, VsAcc> vs_;
 };
 
-}  // namespace rex::graphics::metal::emu_stats
+}  // namespace rex::gpu::metal::emu_stats
 
 #endif  // REX_GRAPHICS_METAL_METAL_EMU_DRAW_STATS_H_

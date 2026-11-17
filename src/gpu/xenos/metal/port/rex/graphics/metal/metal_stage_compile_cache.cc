@@ -22,7 +22,7 @@
 #include "rex/graphics/metal/metal_shader_cache.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {

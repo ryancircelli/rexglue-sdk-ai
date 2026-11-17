@@ -6,7 +6,7 @@
 // Regenerate: copy the lines of a cache's 4D5307F1.xfer-keys.txt after sessions at 1x, 2x and 3x (header excluded).
 // 2026-10-13: +33 keys (134) from the union of every recorded key file (dev sessions, benchmark and live caches);
 // on a cold first launch they were still built on the draw path ([xfer-prewarm] draw-path build lines).
-namespace rex::graphics::metal {
+namespace rex::gpu::metal {
 inline constexpr char kXferKeysDefault[] = R"KEYS(
 0 0 2 0 2 2 0 0 0 90 0 0 0 260 260 0
 0 2 0 0 2 2 0 0 0 90 0 0 0 0 0 0
@@ -143,4 +143,4 @@ inline constexpr char kXferKeysDefault[] = R"KEYS(
 7 2 1 0 0 1 1 0 0 0 0 0 0 260 260 0
 0 0 1 0 0 3 0 0 0 115 0 0 0 0 0 0
 )KEYS";
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::metal

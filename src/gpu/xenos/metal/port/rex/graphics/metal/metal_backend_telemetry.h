@@ -17,7 +17,7 @@
 #include <string>
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 using MetalTelemetryNameCallback = const char* (*)(size_t);

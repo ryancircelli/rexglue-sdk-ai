@@ -23,7 +23,7 @@
 #include "rex/hash.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 std::unique_ptr<MetalArtifactStore> g_metal_artifact_store =

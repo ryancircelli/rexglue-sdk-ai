@@ -8,9 +8,10 @@
 #include <rex/gpu/graphics_system.h>
 
 #include "gpu/xenos/metal/metal_v011_compat.h"
+#include "gpu/xenos/xenos_counters.h"
 #include "rex/graphics/metal/metal_graphics_system.h"
 
-namespace rex::graphics::metal {
+namespace rex::gpu::metal {
 namespace {
 std::unique_ptr<IDriver> CreateDriver() {
   return std::make_unique<MetalGraphicsSystem>();
@@ -30,12 +31,12 @@ class MetalXenosProvider final : public IModule, public IDriverModule {
     rex::memory::SetTagName(rex::gpu::kGPU, "GPU");
     rex::gpu::RegisterXenosCounters();
     if (auto* graphics = factory.Get<rex::gpu::IGraphicsSystem>()) {
-      rex::gpu::XenosGraphicsDriverBase::SetGraphicsSettings(&graphics->GetSettings());
+      MetalGraphicsSystem::SetGraphicsSettings(&graphics->GetSettings());
     }
     ApplyLegacyMetalEnv();
     return {};
   }
-  void Disconnect() override { rex::gpu::XenosGraphicsDriverBase::SetGraphicsSettings(nullptr); }
+  void Disconnect() override { MetalGraphicsSystem::SetGraphicsSettings(nullptr); }
   [[nodiscard]] Result<void> Init() override { return {}; }
   void Shutdown() override {}
   IInterface* QueryInterface(std::string_view name, u32 version) override {
@@ -43,6 +44,6 @@ class MetalXenosProvider final : public IModule, public IDriverModule {
   }
   std::span<const DriverRegistration> GetDrivers() const override { return kDrivers; }
 };
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::metal
 
-REX_DECLARE_MODULE(rex::graphics::metal::MetalXenosProvider)
+REX_DECLARE_MODULE(rex::gpu::metal::MetalXenosProvider)

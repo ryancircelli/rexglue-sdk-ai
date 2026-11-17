@@ -1,9 +1,36 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Sources of the native Metal Xenos driver. All paths are relative to this directory.
 set(REXGPU_METAL_SOURCES
+  graphics_swap_hook.cpp
   metal_xenos_provider.cpp
   metal_flag_compat.cpp
+  memory_runtime_compat.cpp
+  port/rex/graphics/flags.cpp
+  port/rex/graphics/register_file.cpp
+  port/rex/graphics/registers.cpp
+  port/rex/graphics/pipeline/shader/shader.cpp
+  port/rex/graphics/format/ucode.cpp
+  port/rex/graphics/sampler_info.cpp
+  port/rex/graphics/command_processor.cpp
+  port/rex/graphics/util/draw_extent_estimator.cpp
+  port/rex/graphics/packet_disassembler.cpp
+  port/rex/graphics/primitive_processor.cpp
+  port/rex/graphics/pipeline/render_target/cache.cpp
+  port/rex/graphics/shared_memory.cpp
+  port/rex/graphics/pipeline/texture/cache.cpp
+  port/rex/graphics/pipeline/shader/interpreter.cpp
+  port/rex/graphics/pipeline/shader/translator.cpp
+  port/rex/graphics/pipeline/shader/translator_disasm.cpp
+  port/rex/graphics/pipeline/shader/dxbc.cpp
+  port/rex/graphics/pipeline/shader/dxbc_translator.cpp
+  port/rex/graphics/pipeline/shader/dxbc_translator_alu.cpp
+  port/rex/graphics/pipeline/shader/dxbc_translator_fetch.cpp
+  port/rex/graphics/pipeline/shader/dxbc_translator_memexport.cpp
+  port/rex/graphics/pipeline/shader/dxbc_translator_om.cpp
+  thirdparty/dxbc/DXBCChecksum.cpp
   port/rex/graphics/util/draw.cpp
+  port/rex/ui/graphics_util.cpp
+  port/rex/ui/renderdoc_api.cpp
   port/rex/graphics/metal/metal_deferred_render_encoder.cc
   port/rex/graphics/metal/metal_frame_dump.cc
   port/rex/graphics/metal/metal_frame_log.cc

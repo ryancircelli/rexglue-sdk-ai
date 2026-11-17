@@ -1,59 +1,87 @@
-/**
- ******************************************************************************
- * Xenia : Xbox 360 Emulator Research Project                                 *
- ******************************************************************************
- * Copyright 2026 Ben Vanik. All rights reserved.                             *
- * Released under the BSD license.                                          *
- * See backends/metal/licenses/XeniOS-LICENSE for the full terms.             *
- ******************************************************************************
- */
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
 
-#ifndef XENIA_GPU_METAL_GRAPHICS_SYSTEM_H
-#define XENIA_GPU_METAL_GRAPHICS_SYSTEM_H
-
+#include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 
+#include <rex/driver_context.h>
+#include <rex/gpu/graphics_system.h>
+#include <rex/path_settings.h>
+#include <rex/settings_registry.h>
+
+#include "gpu/xenos/host/xenos_presentation.h"
+#include "gpu/xenos/xenos_settings.h"
 #include "rex/graphics/command_processor.h"
 #include "rex/graphics/graphics_system.h"
+#include "rex/graphics/register_file.h"
 
-namespace rex {
-namespace graphics {
-namespace metal {
-class MetalGraphicsSystem : public GraphicsSystem {
+namespace rex::gpu::metal {
+class MetalGraphicsSystem final : public IXenosGraphicsDriver,
+                                  public XenosSettings,
+                                  public PresenterDriver,
+                                  public GraphicsSystem {
  public:
   MetalGraphicsSystem();
-  ~MetalGraphicsSystem();
+  ~MetalGraphicsSystem() override;
 
   static bool IsAvailable();
+  static void SetGraphicsSettings(GraphicsSettings* settings);
 
-  std::string name() const override;
-
-  void CreateProvider(bool with_presentation) override;
-
-  void InitializeShaderStorage(const std::filesystem::path& cache_root,
-                               uint32_t title_id, bool blocking) override;
-
-  // FABLE2_VSYNC_PHASE_LOCK (metal_vsync_lock.h): replaces the SDK's guest vblank worker with a phase-locked one.
-  X_STATUS SetupGuestGpu(runtime::FunctionDispatcher* function_dispatcher,
-                         system::KernelState* kernel_state) override;
-
-  // Joins the metal_frame_dump thread (metal_frame_dump.h) before the presenter is destroyed.
+  std::string_view GetName() const override { return "metal"; }
+  [[nodiscard]] Result<void> Initialize(IDriverContext& context) override;
   void Shutdown() override;
-  // Ends and joins the metal_frame_dump thread so it writes what it captured before std::_Exit.
-  void PrepareForHardExit() override;
+  [[nodiscard]] Result<void> SetSurface(const NativeWindow& window) override;
+  [[nodiscard]] Result<void> AttachTitle(const TitleInfo& info, IPhysicalMemory& memory,
+                                         IPhysicalWriteWatch& watch,
+                                         IGuestInterrupts& interrupts) override;
+  void DetachTitle() override;
+  FrameStatus WaitForFrame(u32 timeout_ms) override;
+  void ResizeSurface(u32 width, u32 height) override;
+  [[nodiscard]] bool BeginPresent() override;
+  void EndPresent() override;
+  void RenderOverlays(ImDrawData& draw_data) override;
+  void InitializeRingBuffer(u32 address, u32 size_log2) override;
+  void EnableReadPointerWriteBack(u32 address, u32 block_size_log2) override;
+  u32 ReadRegister(u32 index) override;
+  void WriteRegister(u32 index, u32 value) override;
 
- protected:
-  std::unique_ptr<CommandProcessor> CreateCommandProcessor() override;
+  bool IsVSyncEnabled() const override;
+  const XenosSettings& GetXenosSettings() const override { return *this; }
+  GraphicsProvider* provider() const override { return provider_.get(); }
+  Presenter* presenter() const override { return GetHostPresenter(); }
+  RegisterFile* register_file() override { return &register_file_; }
+  void DispatchInterruptCallback(u32 source, u32 cpu) override;
+
+  Presenter* GetHostPresenter() const {
+    return presentation_ ? presentation_->GetPresenter() : nullptr;
+  }
+  CommandProcessor* command_processor() const { return command_processor_.get(); }
+  void PrepareForHardExit();
 
  private:
-  // [shader-prep] FABLE2_SHADER_PREP: headless shader preparation, then exit.
-  static bool ShaderPrepRequested();
-  [[noreturn]] void RunShaderPrep();
-  void StartPhaseLockedVblankWorker();
+  void CreateProvider(bool with_presentation);
+  std::unique_ptr<CommandProcessor> CreateCommandProcessor();
+  void MarkVblank();
+  void NotifySwap();
+
+  static inline GraphicsSettings* provided_settings_ = nullptr;
+  ISettingsRegistry* settings_ = nullptr;
+  GraphicsSettings* graphics_settings_ = nullptr;
+  TitleInfo title_info_{};
+  IPhysicalMemory* physical_memory_ = nullptr;
+  IPhysicalWriteWatch* write_watch_ = nullptr;
+  IGuestInterrupts* guest_interrupts_ = nullptr;
+  std::unique_ptr<GraphicsProvider> provider_;
+  std::unique_ptr<XenosPresentation> presentation_;
+  std::unique_ptr<CommandProcessor> command_processor_;
+  RegisterFile register_file_;
+  std::atomic<bool> vsync_worker_running_{false};
+  ScopeGuard vsync_worker_thread_;
+  std::mutex frame_mutex_;
+  std::condition_variable frame_signal_;
+  u64 swap_count_ = 0;
+  u64 swap_seen_ = 0;
 };
-
-}  // namespace metal
-}  // namespace gpu
-}  // namespace xe
-
-#endif  // XENIA_GPU_METAL_GRAPHICS_SYSTEM_H
+}  // namespace rex::gpu::metal

@@ -127,7 +127,7 @@
 #include "rex/graphics/xenos.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -258,10 +258,10 @@ bool IsResolveDirectHostRTFullColorSourcePackable(
 
 uint32_t DirectHostResolvePixelsPerThread(
     draw_util::ResolveCopyShaderIndex shader, bool source_is_64bpp,
-    xenos::MsaaSamples msaa_samples) {
+    xenos::MSAASamples msaa_samples) {
   switch (shader) {
     case draw_util::ResolveCopyShaderIndex::kFull8bpp:
-      return msaa_samples >= xenos::MsaaSamples::k4X ? 4 : 8;
+      return msaa_samples >= xenos::MSAASamples::k4X ? 4 : 8;
     case draw_util::ResolveCopyShaderIndex::kFull128bpp:
       return 2;
     case draw_util::ResolveCopyShaderIndex::kFull16bpp:
@@ -280,13 +280,13 @@ constexpr uint32_t kDirectHostResolveDepthFlagRoundDepth = 1u << 1;
 
 size_t DirectHostResolveBppIndex(bool is_64bpp) { return is_64bpp ? 1u : 0u; }
 
-size_t DirectHostResolveMsaaIndex(xenos::MsaaSamples msaa_samples) {
+size_t DirectHostResolveMsaaIndex(xenos::MSAASamples msaa_samples) {
   switch (msaa_samples) {
-    case xenos::MsaaSamples::k1X:
+    case xenos::MSAASamples::k1X:
       return 0;
-    case xenos::MsaaSamples::k2X:
+    case xenos::MSAASamples::k2X:
       return 1;
-    case xenos::MsaaSamples::k4X:
+    case xenos::MSAASamples::k4X:
       return 2;
     default:
       return 3;
@@ -328,7 +328,7 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
     const void* metallib_data;
     size_t metallib_size;
     bool is_64bpp;
-    xenos::MsaaSamples msaa_samples;
+    xenos::MSAASamples msaa_samples;
     bool scaled;
     bool source_is_uint;
     const char* debug_name;
@@ -345,11 +345,11 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
           true, source_uint)
 #define XE_DIRECT_HOST_RESOLVE_BPP(prefix, bpp, is_64bpp, source_uint)   \
   XE_DIRECT_HOST_RESOLVE_MSAA(prefix, bpp, is_64bpp, 1,                  \
-                              xenos::MsaaSamples::k1X, source_uint),     \
+                              xenos::MSAASamples::k1X, source_uint),     \
       XE_DIRECT_HOST_RESOLVE_MSAA(prefix, bpp, is_64bpp, 2,              \
-                                  xenos::MsaaSamples::k2X, source_uint), \
+                                  xenos::MSAASamples::k2X, source_uint), \
       XE_DIRECT_HOST_RESOLVE_MSAA(prefix, bpp, is_64bpp, 4,              \
-                                  xenos::MsaaSamples::k4X, source_uint)
+                                  xenos::MSAASamples::k4X, source_uint)
 #define XE_DIRECT_HOST_RESOLVE_SOURCE(prefix, source_uint)    \
   XE_DIRECT_HOST_RESOLVE_BPP(prefix, 32, false, source_uint), \
       XE_DIRECT_HOST_RESOLVE_BPP(prefix, 64, true, source_uint)
@@ -392,7 +392,7 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
     const void* metallib_data;
     size_t metallib_size;
     draw_util::ResolveCopyShaderIndex copy_shader;
-    xenos::MsaaSamples msaa_samples;
+    xenos::MSAASamples msaa_samples;
     bool scaled;
     bool source_is_uint;
     const char* debug_name;
@@ -411,11 +411,11 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
 #define XE_DIRECT_HOST_COLOR_FULL_RESOLVE_DEST(prefix, bpp, shader,      \
                                                source_uint)              \
   XE_DIRECT_HOST_COLOR_FULL_RESOLVE_MSAA(                                \
-      prefix, bpp, shader, 1, xenos::MsaaSamples::k1X, source_uint),     \
+      prefix, bpp, shader, 1, xenos::MSAASamples::k1X, source_uint),     \
       XE_DIRECT_HOST_COLOR_FULL_RESOLVE_MSAA(                            \
-          prefix, bpp, shader, 2, xenos::MsaaSamples::k2X, source_uint), \
+          prefix, bpp, shader, 2, xenos::MSAASamples::k2X, source_uint), \
       XE_DIRECT_HOST_COLOR_FULL_RESOLVE_MSAA(                            \
-          prefix, bpp, shader, 4, xenos::MsaaSamples::k4X, source_uint)
+          prefix, bpp, shader, 4, xenos::MSAASamples::k4X, source_uint)
 #define XE_DIRECT_HOST_COLOR_FULL_RESOLVE_SOURCE(prefix, source_uint)        \
   XE_DIRECT_HOST_COLOR_FULL_RESOLVE_DEST(                                    \
       prefix, 8, draw_util::ResolveCopyShaderIndex::kFull8bpp, source_uint), \
@@ -473,7 +473,7 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
   struct DirectHostDepthResolvePipelineConfig {
     const void* metallib_data;
     size_t metallib_size;
-    xenos::MsaaSamples msaa_samples;
+    xenos::MSAASamples msaa_samples;
     bool scaled;
     const char* debug_name;
   };
@@ -486,9 +486,9 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
           resolve_host_depth_32bpp_##msaa_token##xmsaa_scaled_cs, msaa, true)
   static constexpr DirectHostDepthResolvePipelineConfig
       kDirectHostDepthResolvePipelineConfigs[] = {
-          XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA(1, xenos::MsaaSamples::k1X),
-          XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA(2, xenos::MsaaSamples::k2X),
-          XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA(4, xenos::MsaaSamples::k4X),
+          XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA(1, xenos::MSAASamples::k1X),
+          XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA(2, xenos::MSAASamples::k2X),
+          XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA(4, xenos::MSAASamples::k4X),
       };
 #undef XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA
 #undef XE_DIRECT_HOST_DEPTH_RESOLVE_CONFIG
@@ -614,7 +614,7 @@ bool MetalRenderTargetCache::PrepareResolveDestinationBuffer(
 }
 
 MTL::ComputePipelineState* MetalRenderTargetCache::GetDirectHostResolvePipeline(
-    bool is_64bpp, xenos::MsaaSamples msaa_samples, bool scaled,
+    bool is_64bpp, xenos::MSAASamples msaa_samples, bool scaled,
     bool source_is_uint) const {
   size_t msaa_index = DirectHostResolveMsaaIndex(msaa_samples);
   if (msaa_index >= kDirectHostResolveMsaaCount) {
@@ -626,7 +626,7 @@ MTL::ComputePipelineState* MetalRenderTargetCache::GetDirectHostResolvePipeline(
 
 MTL::ComputePipelineState*
 MetalRenderTargetCache::GetDirectHostColorFullResolvePipeline(
-    xenos::MsaaSamples msaa_samples, bool scaled, bool source_is_uint,
+    xenos::MSAASamples msaa_samples, bool scaled, bool source_is_uint,
     draw_util::ResolveCopyShaderIndex copy_shader) const {
   size_t msaa_index = DirectHostResolveMsaaIndex(msaa_samples);
   size_t dest_index = DirectHostResolveFullDestIndex(copy_shader);
@@ -641,7 +641,7 @@ MetalRenderTargetCache::GetDirectHostColorFullResolvePipeline(
 
 MTL::ComputePipelineState*
 MetalRenderTargetCache::GetDirectHostDepthResolvePipeline(
-    xenos::MsaaSamples msaa_samples, bool scaled) const {
+    xenos::MSAASamples msaa_samples, bool scaled) const {
   size_t msaa_index = DirectHostResolveMsaaIndex(msaa_samples);
   if (msaa_index >= kDirectHostResolveMsaaCount) {
     return nullptr;
@@ -904,7 +904,7 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
           GetColorOwnershipTransferPixelFormat(key.GetColorFormat(),
                                                &source_is_uint);
       texture = source_is_uint
-                    ? ((key.msaa_samples != xenos::MsaaSamples::k1X &&
+                    ? ((key.msaa_samples != xenos::MSAASamples::k1X &&
                         rt->msaa_texture())
                            ? rt->msaa_transfer_texture()
                            : rt->transfer_texture())
@@ -950,7 +950,7 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
         (source.is_64bpp ? 40u : 80u) * resolve_scale_x_;
     const uint32_t tile_pixel_size_x =
         tile_size_x >>
-        uint32_t(source.key.msaa_samples >= xenos::MsaaSamples::k4X);
+        uint32_t(source.key.msaa_samples >= xenos::MSAASamples::k4X);
     for (uint32_t i = 0; i < source.dispatch_count; ++i) {
       uint32_t dispatch_pixel_width =
           source.dispatches[i].width_tiles * tile_pixel_size_x;
@@ -1104,7 +1104,7 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
         const uint32_t pitch = source.key.GetPitchTiles();
         const uint32_t tile_rows =
             (xenos::kEdramTileHeightSamples >>
-             uint32_t(source.key.msaa_samples >= xenos::MsaaSamples::k2X)) *
+             uint32_t(source.key.msaa_samples >= xenos::MSAASamples::k2X)) *
             resolve_scale_y_;
         request.source_rows_end =
             (rel >= 0 && pitch)
@@ -1152,7 +1152,7 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
     const char* v = MetalDebugEnv("TEXRES_DIAG");
     return v ? std::strtoull(v, nullptr, 10) : 0ull;
   }();
-  if (rex::graphics::metal::pass_trace::Enabled() || texres_diag_frame) {
+  if (rex::gpu::metal::pass_trace::Enabled() || texres_diag_frame) {
     const char* shader_kind = "other";
     switch (copy_shader) {
       case draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA:
@@ -1188,17 +1188,17 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
                          : uint32_t(resolve_color_format),
         uint32_t(resolve_info.coordinate_info.width_div_8) << 3,
         resolve_info.height_div_8 << 3,
-        1u << uint32_t(sources.empty() ? xenos::MsaaSamples::k1X
+        1u << uint32_t(sources.empty() ? xenos::MSAASamples::k1X
                                        : sources[0].key.msaa_samples),
         shader_kind, rtt_fused ? rtt_plan.params.count : 0u, sources.size());
   }
   MTL::ComputeCommandEncoder* encoder =
-      rex::graphics::metal::pass_trace::Compute(cmd, "direct_host_resolve",
+      rex::gpu::metal::pass_trace::Compute(cmd, "direct_host_resolve",
                                                 trace_key.c_str());
   {
     const uint64_t diag_frame = texres_diag_frame;
     if (diag_frame) {
-      const uint64_t f = rex::graphics::metal::frame_log::CurrentFrame();
+      const uint64_t f = rex::gpu::metal::frame_log::CurrentFrame();
       if (f >= diag_frame && f <= diag_frame + 1) {
         REXLOG_INFO(
             "[texres-diag] f{} resolve {} dest {:08X} extent {:08X}+{} "
@@ -1260,10 +1260,10 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
     const uint32_t tile_size_y = 16u * scale_y;
     const uint32_t tile_pixel_size_x =
         tile_size_x >>
-        uint32_t(source.key.msaa_samples >= xenos::MsaaSamples::k4X);
+        uint32_t(source.key.msaa_samples >= xenos::MSAASamples::k4X);
     const uint32_t tile_pixel_size_y =
         tile_size_y >>
-        uint32_t(source.key.msaa_samples >= xenos::MsaaSamples::k2X);
+        uint32_t(source.key.msaa_samples >= xenos::MSAASamples::k2X);
     const uint32_t pixels_per_thread = source.pixels_per_thread;
     for (uint32_t i = 0; i < source.dispatch_count; ++i) {
       const ResolveCopyDumpRectangle::Dispatch& dispatch = source.dispatches[i];

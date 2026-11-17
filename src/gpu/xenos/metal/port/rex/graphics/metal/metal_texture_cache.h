@@ -34,7 +34,7 @@
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 class MetalCommandProcessor;
@@ -170,7 +170,7 @@ class MetalTextureCache : public TextureCache {
       uint32_t mip_base_map : 1;
     };
 
-    SamplerParameters() : value(0) { static_assert_size(*this, sizeof(value)); }
+    SamplerParameters() : value(0) { REX_STATIC_ASSERT_SIZE(*this, sizeof(value)); }
     bool operator==(const SamplerParameters& other) const {
       return value == other.value;
     }

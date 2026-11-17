@@ -48,7 +48,7 @@
 #include "rex/ui/metal/metal_api.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 // Attachment format snapshot used to decouple pipeline creation from render

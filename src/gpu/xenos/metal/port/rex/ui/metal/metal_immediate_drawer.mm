@@ -25,7 +25,7 @@
 #import <simd/simd.h>
 
 namespace rex {
-namespace ui {
+namespace gpu {
 namespace metal {
 
 MetalImmediateDrawer::MetalImmediateDrawer(MetalProvider* provider) : provider_(provider) {
@@ -119,21 +119,21 @@ bool MetalImmediateDrawer::Initialize() {
 
   // Attribute 0: Position
   vertex_descriptor->attributes()->object(0)->setFormat(MTL::VertexFormatFloat2);
-  vertex_descriptor->attributes()->object(0)->setOffset(offsetof(ImmediateVertex, x));
+  vertex_descriptor->attributes()->object(0)->setOffset(offsetof(OverlayVertex, x));
   vertex_descriptor->attributes()->object(0)->setBufferIndex(1);
 
   // Attribute 1: Texcoord
   vertex_descriptor->attributes()->object(1)->setFormat(MTL::VertexFormatFloat2);
-  vertex_descriptor->attributes()->object(1)->setOffset(offsetof(ImmediateVertex, u));
+  vertex_descriptor->attributes()->object(1)->setOffset(offsetof(OverlayVertex, u));
   vertex_descriptor->attributes()->object(1)->setBufferIndex(1);
 
   // Attribute 2: Color
   vertex_descriptor->attributes()->object(2)->setFormat(MTL::VertexFormatUChar4Normalized);
-  vertex_descriptor->attributes()->object(2)->setOffset(offsetof(ImmediateVertex, color));
+  vertex_descriptor->attributes()->object(2)->setOffset(offsetof(OverlayVertex, color));
   vertex_descriptor->attributes()->object(2)->setBufferIndex(1);
 
   // Layout (Buffer 1)
-  vertex_descriptor->layouts()->object(1)->setStride(sizeof(ImmediateVertex));
+  vertex_descriptor->layouts()->object(1)->setStride(sizeof(OverlayVertex));
   vertex_descriptor->layouts()->object(1)->setStepRate(1);
   vertex_descriptor->layouts()->object(1)->setStepFunction(MTL::VertexStepFunctionPerVertex);
 
@@ -190,12 +190,11 @@ void MetalImmediateDrawer::Shutdown() {
   REXLOG_INFO("Metal immediate drawer shut down");
 }
 
-std::unique_ptr<ImmediateTexture> MetalImmediateDrawer::CreateTexture(uint32_t width,
-                                                                      uint32_t height,
-                                                                      ImmediateTextureFilter filter,
-                                                                      bool repeat,
-                                                                      const uint8_t* data) {
-  assert_not_null(data);
+Result<std::unique_ptr<ImmediateTexture>> MetalImmediateDrawer::CreateTexture(
+    uint32_t width, uint32_t height, ImmediateTextureFilter filter, bool repeat,
+    std::span<const uint8_t> rgba8) {
+  const uint8_t* data = rgba8.data();
+  REX_ASSERT(data != nullptr);
 
   MTL::TextureDescriptor* texture_desc = MTL::TextureDescriptor::alloc()->init();
   texture_desc->setTextureType(MTL::TextureType2D);
@@ -298,8 +297,8 @@ void MetalImmediateDrawer::Begin(UIDrawContext& ui_draw_context, float coordinat
   MTLViewport viewport;
   viewport.originX = 0.0;
   viewport.originY = 0.0;
-  viewport.width = metal_ui_draw_context.render_target_width();
-  viewport.height = metal_ui_draw_context.render_target_height();
+  viewport.width = metal_ui_draw_context.GetRenderTargetWidth();
+  viewport.height = metal_ui_draw_context.GetRenderTargetHeight();
   viewport.znear = 0.0;
   viewport.zfar = 1.0;
   [encoder setViewport:viewport];
@@ -307,26 +306,26 @@ void MetalImmediateDrawer::Begin(UIDrawContext& ui_draw_context, float coordinat
   MTLScissorRect scissor_rect;
   scissor_rect.x = 0;
   scissor_rect.y = 0;
-  scissor_rect.width = metal_ui_draw_context.render_target_width();
-  scissor_rect.height = metal_ui_draw_context.render_target_height();
+  scissor_rect.width = metal_ui_draw_context.GetRenderTargetWidth();
+  scissor_rect.height = metal_ui_draw_context.GetRenderTargetHeight();
   [encoder setScissorRect:scissor_rect];
   [encoder setVertexBytes:&coordinate_space_size_inv
                    length:sizeof(coordinate_space_size_inv)
                   atIndex:0];
 }
 
-void MetalImmediateDrawer::BeginDrawBatch(const ImmediateDrawBatch& batch) {
-  assert_false(batch_open_);
+void MetalImmediateDrawer::BeginBatch(const ImmediateDrawBatch& batch) {
+  REX_ASSERT(!batch_open_);
   batch_open_ = true;
 
   id<MTLDevice> mtl_device = (__bridge id<MTLDevice>)device_;
-  size_t vertex_buffer_size = batch.vertex_count * sizeof(ImmediateVertex);
-  id<MTLBuffer> vertex_buffer = [mtl_device newBufferWithBytes:batch.vertices
+  size_t vertex_buffer_size = batch.vertices.data().size() * sizeof(OverlayVertex);
+  id<MTLBuffer> vertex_buffer = [mtl_device newBufferWithBytes:batch.vertices.data()
                                                         length:vertex_buffer_size
                                                        options:MTLResourceStorageModeShared];
   if (!vertex_buffer) {
     REXLOG_ERROR("Metal immediate drawer failed to create vertex buffer for {} vertices",
-           batch.vertex_count);
+           batch.vertices.data().size());
     return;
   }
 
@@ -339,13 +338,13 @@ void MetalImmediateDrawer::BeginDrawBatch(const ImmediateDrawBatch& batch) {
   // draws using the encoder state have been encoded.
   current_vertex_buffer_ = (__bridge void*)vertex_buffer;
 
-  if (batch.indices && batch.index_count > 0) {
-    size_t index_buffer_size = batch.index_count * sizeof(uint16_t);
-    id<MTLBuffer> index_buffer = [mtl_device newBufferWithBytes:batch.indices
+  if (!batch.indices.empty()) {
+    size_t index_buffer_size = batch.indices.size() * sizeof(uint16_t);
+    id<MTLBuffer> index_buffer = [mtl_device newBufferWithBytes:batch.indices.data()
                                                          length:index_buffer_size
                                                         options:MTLResourceStorageModeShared];
     // newBufferWithBytes returns +1; storing through __bridge preserves the
-    // retain. EndDrawBatch() performs the matching release.
+    // retain. EndBatch() performs the matching release.
     current_index_buffer_ = (__bridge void*)index_buffer;
   } else {
     current_index_buffer_ = nullptr;
@@ -384,7 +383,7 @@ void MetalImmediateDrawer::Draw(const ImmediateDraw& draw) {
     [encoder setFragmentSamplerState:(__bridge id<MTLSamplerState>)sampler_to_bind atIndex:0];
   }
 
-  MTLPrimitiveType primitive_type = (draw.primitive_type == ImmediatePrimitiveType::kTriangles)
+  MTLPrimitiveType primitive_type = (draw.primitive == OverlayPrimitive::kTriangles)
                                         ? MTLPrimitiveTypeTriangle
                                         : MTLPrimitiveTypeLine;
 
@@ -403,7 +402,7 @@ void MetalImmediateDrawer::Draw(const ImmediateDraw& draw) {
   }
 }
 
-void MetalImmediateDrawer::EndDrawBatch() {
+void MetalImmediateDrawer::EndBatch() {
   assert_true(batch_open_);
   batch_open_ = false;
   if (current_vertex_buffer_) {
@@ -422,5 +421,5 @@ void MetalImmediateDrawer::End() {
 }
 
 }  // namespace metal
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe

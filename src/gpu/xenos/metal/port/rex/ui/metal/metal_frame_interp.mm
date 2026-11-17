@@ -32,7 +32,7 @@
 #define FI_AVAILABLE 0
 #endif
 
-namespace rex::ui::metal::frame_interp {
+namespace rex::gpu::metal::frame_interp {
 
 namespace {
 
@@ -205,7 +205,7 @@ double g_lead_floor = 0.0;  // lowest lead: two refreshes (or a lower FABLE2_FRA
 
 double Period() {
   double period = 0, unused = 0;
-  graphics::metal::vsync_lock::DisplayGrid(&unused, &period);
+  metal::vsync_lock::DisplayGrid(&unused, &period);
   return period > 0 ? period : 1.0 / 60.0;
 }
 
@@ -385,7 +385,7 @@ void PresentThread() {
         // The lock times the pair's arrival (the UI thread's submit of its first present), against a deadline
         // kSafety early: arrivals jitter by a millisecond or two (a late one costs a generated frame).
         constexpr double kSafety = 0.002;
-        graphics::metal::vsync_lock::OnExternalSchedule(job.lock_frame, job.submitted, deadline - kSafety, slipped);
+        metal::vsync_lock::OnExternalSchedule(job.lock_frame, job.submitted, deadline - kSafety, slipped);
       }
       if (target < 0) {
         g_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -407,9 +407,9 @@ void PresentThread() {
         OnScheduledPresented(target, taken, presented);
         OnPresented(generated, presented, ready);
         LogPresent(generated ? "gen" : "real", lock_frame, taken, target, presented, ready, submitted);
-        if (!generated && lock_frame) graphics::metal::vsync_lock::OnPresented(lock_frame, presented);
-        if (frame_id && graphics::metal::frame_log::Enabled()) {
-          graphics::metal::frame_log::Presented(frame_id, presented);
+        if (!generated && lock_frame) metal::vsync_lock::OnPresented(lock_frame, presented);
+        if (frame_id && metal::frame_log::Enabled()) {
+          metal::frame_log::Presented(frame_id, presented);
         }
       }];
       const int idx = job.idx;
@@ -678,7 +678,7 @@ void StopPresentThread() {
   if (g_thread.joinable()) g_thread.join();
 }
 
-}  // namespace rex::ui::metal::frame_interp
+}  // namespace rex::gpu::metal::frame_interp
 
 // The game (src/core/fable2_frame_gen.h, via dlsym) turns frame generation on or off once, after its frame-rate
 // decision, and from F10 / the controller toggle (UI thread). op: 1 = on, 0 = off, 2 = query support only.
@@ -686,7 +686,7 @@ void StopPresentThread() {
 // interpolation. The interpolator is created on the first new frame after turning on; turning off goes back to the
 // UI thread's own presents after the queued ones (metal_presenter.mm).
 extern "C" __attribute__((visibility("default"), used)) int fable2_frame_interp_enable(int op) {
-  using namespace rex::ui::metal::frame_interp;
+  using namespace rex::gpu::metal::frame_interp;
   if (op == 0) {
     g_on.store(false, std::memory_order_relaxed);
     return 0;

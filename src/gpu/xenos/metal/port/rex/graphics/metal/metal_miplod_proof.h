@@ -35,7 +35,7 @@
 #include "rex/graphics/xenos.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 namespace miplod {
 
@@ -91,5 +91,5 @@ bool TraceEnabled();
 
 }  // namespace miplod
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

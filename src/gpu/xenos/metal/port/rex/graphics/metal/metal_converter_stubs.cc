@@ -12,7 +12,7 @@
 #include "rex/logging.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -111,5 +111,5 @@ void* MetalShaderConverter::CreateXbox360RootSignature(bool) {
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

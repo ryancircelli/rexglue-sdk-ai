@@ -15,7 +15,7 @@
 #include <mutex>
 #include <vector>
 
-namespace rex::graphics::metal::vsync_lock {
+namespace rex::gpu::metal::vsync_lock {
 namespace {
 
 double EnvMs(const char* name, double fallback) {
@@ -379,4 +379,4 @@ double NextVsyncAfter(double t) {
 
 double Lead() { return Get().lead_atomic.load(std::memory_order_relaxed); }
 
-}  // namespace rex::graphics::metal::vsync_lock
+}  // namespace rex::gpu::metal::vsync_lock

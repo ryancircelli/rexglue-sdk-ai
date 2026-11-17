@@ -50,7 +50,7 @@
 #include "rex/logging.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -810,5 +810,5 @@ bool MetalTextureCache::TexRenameAnyPending() const {
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

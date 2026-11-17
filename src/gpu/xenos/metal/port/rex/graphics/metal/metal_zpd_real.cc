@@ -34,7 +34,7 @@
 #include "rex/memory.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -444,5 +444,5 @@ void MetalCommandProcessor::ZpdMaybeLogStats() {
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

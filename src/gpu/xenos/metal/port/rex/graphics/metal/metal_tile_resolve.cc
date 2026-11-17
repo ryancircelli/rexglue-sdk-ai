@@ -89,7 +89,7 @@
 #include "rex/graphics/shaders/bytecode/metal/resolve_host_color_full_64bpp_4xmsaa_scaled_rtt_tile.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -1046,5 +1046,5 @@ void TileResolveVerifyReport() {
 bool TileResolveVerifyBreak() { return VerifyBreakOn(); }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

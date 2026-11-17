@@ -12,5 +12,5 @@ extern "C" REX_GPU_PLUGIN_EXPORT rex::system::IGraphicsSystem* rex_gpu_create(
   if (backend != "any" && backend != "metal") return nullptr;
   REXLOG_INFO("XeniOS Metal renderer, ReXGlue plugin");
   ApplyLegacyMetalEnv();
-  return new rex::graphics::metal::MetalGraphicsSystem();
+  return new rex::gpu::metal::MetalGraphicsSystem();
 }

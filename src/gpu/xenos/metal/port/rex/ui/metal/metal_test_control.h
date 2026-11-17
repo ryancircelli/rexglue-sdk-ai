@@ -1,5 +1,5 @@
 #pragma once
-namespace rex::ui {
+namespace rex::gpu {
 class WindowedAppContext;
 class Presenter;
 namespace metal {

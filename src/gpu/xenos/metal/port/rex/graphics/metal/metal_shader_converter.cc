@@ -18,7 +18,7 @@
 #include "rex/graphics/metal/metal_converter_census.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 constexpr uint32_t kFunctionConstantRegisterSpace = 2147420894u;

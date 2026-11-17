@@ -27,7 +27,7 @@
 #include "rex/memory.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace draw_util {
 
 constexpr bool IsPrimitiveLine(bool vgt_output_path_is_tessellation_enable,
@@ -513,7 +513,7 @@ void AddMemExportRanges(const RegisterFile& regs, const Shader& shader,
 XE_NOINLINE
 XE_NOALIAS
 xenos::CopySampleSelect SanitizeCopySampleSelect(
-    xenos::CopySampleSelect copy_sample_select, xenos::MsaaSamples msaa_samples,
+    xenos::CopySampleSelect copy_sample_select, xenos::MSAASamples msaa_samples,
     bool is_depth);
 
 // Packed structures are small and can be passed to the shaders in root/push
@@ -523,11 +523,11 @@ union ResolveEdramInfo {
   uint32_t packed;
   struct {
     // With 32bpp/64bpp taken into account.
-    uint32_t pitch_tiles : xenos::kEdramPitchTilesBits;
-    xenos::MsaaSamples msaa_samples : xenos::kMsaaSamplesBits;
+    uint32_t pitch_tiles : xenos::kEDRAMPitchTilesBits;
+    xenos::MSAASamples msaa_samples : xenos::kMSAASamplesBits;
     uint32_t is_depth : 1;
     // With offset to the region that edram_offset_x/y_div_8 are relative to.
-    uint32_t base_tiles : xenos::kEdramBaseTilesBits;
+    uint32_t base_tiles : xenos::kEDRAMBaseTilesBits;
     uint32_t format : xenos::kRenderTargetFormatBits;
     uint32_t format_is_64bpp : 1;
     // Whether to fill the half-pixel offset gap on the left and the top sides
@@ -535,7 +535,7 @@ union ResolveEdramInfo {
     // column / row with resolution scaling.
     uint32_t fill_half_pixel_offset : 1;
   };
-  ResolveEdramInfo() : packed(0) { static_assert_size(*this, sizeof(packed)); }
+  ResolveEdramInfo() : packed(0) { REX_STATIC_ASSERT_SIZE(*this, sizeof(packed)); }
 };
 
 union ResolveCoordinateInfo {
@@ -558,7 +558,7 @@ union ResolveCoordinateInfo {
     uint32_t draw_resolution_scale_y : 3;
   };
   ResolveCoordinateInfo() : packed(0) {
-    static_assert_size(*this, sizeof(packed));
+    REX_STATIC_ASSERT_SIZE(*this, sizeof(packed));
   }
 };
 
@@ -586,7 +586,7 @@ union ResolveCopyDestCoordinateInfo {
     xenos::CopySampleSelect copy_sample_select : 3;
   };
   ResolveCopyDestCoordinateInfo() : packed(0) {
-    static_assert_size(*this, sizeof(packed));
+    REX_STATIC_ASSERT_SIZE(*this, sizeof(packed));
   }
 };
 
@@ -741,12 +741,12 @@ struct ResolveInfo {
     // 8 guest MSAA samples per invocation.
     uint32_t width_samples_div_8 = coordinate_info.width_div_8;
     uint32_t height_samples_div_8 = height_div_8;
-    xenos::MsaaSamples samples = IsCopyingDepth()
+    xenos::MSAASamples samples = IsCopyingDepth()
                                      ? depth_edram_info.msaa_samples
                                      : color_edram_info.msaa_samples;
-    if (samples >= xenos::MsaaSamples::k2X) {
+    if (samples >= xenos::MSAASamples::k2X) {
       height_samples_div_8 <<= 1;
-      if (samples >= xenos::MsaaSamples::k4X) {
+      if (samples >= xenos::MSAASamples::k4X) {
         width_samples_div_8 <<= 1;
       }
     }
@@ -773,11 +773,11 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
 static constexpr size_t kDebugMarkerLabelMaxLength = 256;
 
 // Returns the MSAA sample count as a string for debug markers.
-inline const char* GetMsaaSamplesString(xenos::MsaaSamples msaa_samples) {
+inline const char* GetMSAASamplesString(xenos::MSAASamples msaa_samples) {
   switch (msaa_samples) {
-    case xenos::MsaaSamples::k2X:
+    case xenos::MSAASamples::k2X:
       return "2x";
-    case xenos::MsaaSamples::k4X:
+    case xenos::MSAASamples::k4X:
       return "4x";
     default:
       return "1x";
@@ -794,7 +794,7 @@ inline void FormatResolveCopyDebugMarker(char* buffer, size_t buffer_size,
   std::snprintf(buffer, buffer_size,
                 "EDRAM Read: Resolve %s %s to 0x%08X, %u bytes, %ux%u",
                 edram_info.is_depth ? "depth" : "color",
-                GetMsaaSamplesString(edram_info.msaa_samples),
+                GetMSAASamplesString(edram_info.msaa_samples),
                 resolve_info.copy_dest_extent_start,
                 resolve_info.copy_dest_extent_length,
                 resolve_info.coordinate_info.width_div_8 * 8,

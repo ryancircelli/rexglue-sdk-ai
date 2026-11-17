@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace rex::graphics::metal {
+namespace rex::gpu::metal {
 
 bool FlatPtrSetEnabled();  // FABLE2_DRAW_PREP_LITE, read once
 bool FlatPtrSetLite2Enabled();  // FABLE2_DRAW_PREP_LITE2, read once
@@ -91,6 +91,6 @@ class FlatPtrSet {
   std::unordered_set<T> legacy_;
 };
 
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::metal
 
 #endif  // REX_GRAPHICS_METAL_METAL_PTR_SET_H_

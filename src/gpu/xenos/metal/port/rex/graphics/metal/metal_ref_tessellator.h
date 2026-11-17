@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace rex::graphics::metal::ref_tess {
+namespace rex::gpu::metal::ref_tess {
 
 // A domain point (the uv arena of the native domain entry xe_native_ds_cpu).
 struct Vertex {
@@ -21,6 +21,6 @@ void TessellateQuadFractionalEven(const float factors[6],
                                   std::vector<Vertex>& vertices_out,
                                   std::vector<uint32_t>& indices_out);
 
-}  // namespace rex::graphics::metal::ref_tess
+}  // namespace rex::gpu::metal::ref_tess
 
 #endif  // REX_GRAPHICS_METAL_METAL_REF_TESSELLATOR_H_

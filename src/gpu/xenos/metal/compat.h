@@ -9,6 +9,14 @@
 #include <rex/memory.h>
 #include <rex/thread.h>
 #include <rex/string/buffer.h>
+#include <rex/bit.h>
+#include <rex/math.h>
+#include <rex/xenos/format.h>
+namespace rex {
+template <typename T, typename V> constexpr T align(T value, V alignment) { return RoundUp(value, alignment); }
+template <typename T> constexpr uint32_t bit_count(T v) { return BitCount(v); }
+inline float xenos_half_to_float(uint16_t v) { return rex::xenos::HalfToFloat(v); }
+}
 namespace rex {
 template <typename T> constexpr T clear_lowest_bit(T value) { return value & (value - 1); }
 }
@@ -46,6 +54,13 @@ template <typename T> constexpr T clear_lowest_bit(T value) { return value & (va
 #define XE_ARCH_AMD64 0
 #define XE_MAYBE_UNUSED [[maybe_unused]]
 #define XE_HOST_CACHE_LINE_SIZE 128
+#define assert_true(cond, ...) REX_ASSERT(cond)
+#define assert_false(value, ...) REX_ASSERT(!(value))
+#define assert_not_null(value) REX_ASSERT((value) != nullptr)
+#define assert_zero(value) REX_ASSERT((value) == 0)
+#define assert_not_zero(value) REX_ASSERT((value) != 0)
+#define assert_always(...) REX_ASSERT_ALWAYS()
+#define assert_unhandled_case(...) REX_ASSERT_ALWAYS()
 #define xenia_assert assert_true
 #include "xenia_helpers.h"
 #include "metal_flags.h"

@@ -13,7 +13,7 @@
 
 #include "rex/logging.h"
 
-namespace rex::graphics::metal {
+namespace rex::gpu::metal {
 
 inline bool PassMergeEnabled() {
   static const bool on = [] {
@@ -42,4 +42,4 @@ inline bool PassMergeClearDstEnabled() {
   return on;
 }
 
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::metal

@@ -13,7 +13,7 @@
 #include "fmt/format.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 const char* MetalRenderEncoderEndReasonName(size_t reason) {

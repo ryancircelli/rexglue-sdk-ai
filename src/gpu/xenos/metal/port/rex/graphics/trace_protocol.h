@@ -14,7 +14,7 @@
 #include <cstdint>
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 
 // Trace file extension.
 static constexpr char kTraceExtension[] = "xtr";

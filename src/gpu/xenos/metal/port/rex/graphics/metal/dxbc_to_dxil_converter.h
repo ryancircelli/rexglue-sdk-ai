@@ -24,7 +24,7 @@
 struct IDxbcConverter;
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 class DxbcToDxilConverter {

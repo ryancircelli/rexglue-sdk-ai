@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 // Default when FABLE2_NATIVE_SHADERS is unset (docs/native-shaders.md,
@@ -161,7 +161,7 @@ bool SpecializeMetallibAir(
     std::vector<uint8_t>& specialized_out, std::string* error);
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex
 
 #endif  // REX_GRAPHICS_METAL_METAL_AIR_OPTIMIZER_H_

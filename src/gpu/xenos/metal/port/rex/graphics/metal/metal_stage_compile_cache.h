@@ -23,7 +23,7 @@
 #include "rex/graphics/metal/metal_shader_converter.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 struct MetalStageCompileCacheStats {

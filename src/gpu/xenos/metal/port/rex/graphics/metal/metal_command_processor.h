@@ -64,7 +64,7 @@ class Event;
 }  // namespace MTL
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 class MetalGraphicsSystem;
@@ -74,7 +74,9 @@ class MetalCommandProcessor final : public CommandProcessor {
 
  public:
   explicit MetalCommandProcessor(MetalGraphicsSystem* graphics_system,
-                                 system::KernelState* kernel_state);
+                                 const TitleInfo& info, IPhysicalMemory& memory,
+                                 IPhysicalWriteWatch& watch,
+                                 IGuestInterrupts& interrupts);
   ~MetalCommandProcessor();
 
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length);
@@ -95,7 +97,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void ClearReadbackBuffers();
 
-  ui::metal::MetalProvider& GetMetalProvider() const;
+  metal::MetalProvider& GetMetalProvider() const;
 
   // Get the Metal device and command queue
   MTL::Device* GetMetalDevice() const { return device_; }
@@ -1917,6 +1919,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   }
 
   TraceWriter trace_writer_{nullptr};
+  bool type0_register_batching_active_ = false;
   uint64_t diagnostic_swap_count_ = 0;
 
   // Memexport tracking for shared memory invalidation.

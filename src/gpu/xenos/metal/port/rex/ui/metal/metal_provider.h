@@ -17,7 +17,7 @@
 #include "rex/ui/metal/metal_api.h"
 
 namespace rex {
-namespace ui {
+namespace gpu {
 namespace metal {
 
 class MetalProvider : public GraphicsProvider {
@@ -27,8 +27,9 @@ class MetalProvider : public GraphicsProvider {
   ~MetalProvider() override;
 
   std::unique_ptr<Presenter> CreatePresenter(
-      Presenter::HostGpuLossCallback host_gpu_loss_callback =
-          Presenter::FatalErrorHostGpuLossCallback) override;
+      const PresenterDriver& driver,
+      Presenter::HostGPULossCallback host_gpu_loss_callback =
+          Presenter::FatalErrorHostGPULossCallback) override;
 
   std::unique_ptr<ImmediateDrawer> CreateImmediateDrawer() override;
 
@@ -48,7 +49,7 @@ class MetalProvider : public GraphicsProvider {
 };
 
 }  // namespace metal
-}  // namespace ui
+}  // namespace gpu
 }  // namespace xe
 
 #endif  // XENIA_UI_METAL_METAL_PROVIDER_H_

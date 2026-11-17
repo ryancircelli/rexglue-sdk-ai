@@ -17,7 +17,7 @@
 #include "rex/math.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 namespace metal {
 
 namespace {
@@ -98,7 +98,7 @@ MTL::Heap* MetalHeapPool::GetHeapForSize(size_t size, size_t alignment) {
 
   size_t heap_size = std::max(size, min_heap_size_);
   heap_size = rex::next_pow2(heap_size);
-  heap_size = rex::round_up(heap_size, alignment);
+  heap_size = rex::RoundUp(heap_size, alignment);
   if (max_heap_bytes_ && heap_size > max_heap_bytes_) {
     return nullptr;
   }

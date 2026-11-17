@@ -19,7 +19,7 @@
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu {
 
 // Geometry-shader emulation modes shared by the host backends. The Xbox 360
 // expands point/rectangle/quad lists that desktop APIs render via a geometry
@@ -45,7 +45,7 @@ union GeometryShaderKey {
     uint32_t has_point_coordinates : 1;
   };
 
-  GeometryShaderKey() : key(0) { static_assert_size(*this, sizeof(key)); }
+  GeometryShaderKey() : key(0) { REX_STATIC_ASSERT_SIZE(*this, sizeof(key)); }
 
   struct Hasher {
     size_t operator()(const GeometryShaderKey& key) const {
