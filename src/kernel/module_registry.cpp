@@ -392,6 +392,12 @@ Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool 
         rex::string::utf8_find_base_guest_path(executable_module->path), name);
   }
 
+  // Use VFS identity for both duplicate detection and the in-flight marker.
+  // Device paths and title aliases may name the same loaded image.
+  if (auto entry = StateOf(runtime_).GetFileSystem()->Stat(path)) {
+    path = entry->absolute_path;
+  }
+
   if (auto existing = FindUserModule(path)) {
     AcquireReference(*table_.Get<ModuleObject>(*existing));
     return *existing;
