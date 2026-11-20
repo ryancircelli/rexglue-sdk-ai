@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 #include <rex/assert.h>
 #include <rex/math.h>
@@ -274,15 +275,27 @@ u32 FunctionDispatcher::AllocateThunk(::PPCFunc* func, u32 caller_address) {
     }
   }
 
-  if (mod->next_thunk_address >= mod->thunk_limit) {
+  // A procedure lookup may occur every frame. Keep one stub per native
+  // implementation in each caller pool, rather than consuming one per lookup.
+  if (auto it = mod->thunks.find(func); it != mod->thunks.end()) {
+    return it->second;
+  }
+  if (mod->free_thunks.empty() && mod->next_thunk_address >= mod->thunk_limit) {
     REXCPU_FAIL(0, "Thunk address space exhausted for module at {:08X}", mod->code_base);
   }
-  u32 addr = mod->next_thunk_address;
-  mod->next_thunk_address += 4;
+  u32 addr;
+  if (!mod->free_thunks.empty()) {
+    addr = mod->free_thunks.back();
+    mod->free_thunks.pop_back();
+  } else {
+    addr = mod->next_thunk_address;
+    mod->next_thunk_address += 4;
+  }
   if (!SetFunction(addr, func)) {
-    mod->next_thunk_address -= 4;
+    mod->free_thunks.push_back(addr);
     return 0;
   }
+  mod->thunks.emplace(func, addr);
   return addr;
 }
 
@@ -366,6 +379,45 @@ std::optional<std::pair<u32, u32>> FunctionDispatcher::UnregisterModule(
                                [code_base = it->second.code_base](const ModuleTable& mti) {
                                  return mti.code_base == code_base;
                                });
+
+  // Caller-owned stubs can target this module. Remove them before its native
+  // library is released, and recycle their slots without resetting live pools.
+  std::unordered_set<::PPCFunc*> unloaded_functions;
+  for (u32 addr : it->second.addresses) {
+    if (auto fn = function_table_.find(addr); fn != function_table_.end()) {
+      unloaded_functions.insert(fn->second);
+    }
+  }
+  // shortcut: no PPCFunc registry in v0.11, so kernel implementations the module's table also
+  // registered are recognised by being thunk targets of its own pool; revisit if a module table
+  // can register a kernel function without ever thunking it.
+  if (table_it != module_tables_.end()) {
+    for (const auto& [func, addr] : table_it->thunks) {
+      unloaded_functions.erase(func);
+    }
+  }
+  for (const auto& [id, registration] : module_addresses_) {
+    if (id == module_id) continue;
+    for (u32 addr : registration.addresses) {
+      if (auto fn = function_table_.find(addr); fn != function_table_.end()) {
+        unloaded_functions.erase(fn->second);
+      }
+    }
+  }
+  for (auto& table : module_tables_) {
+    if (table.code_base == it->second.code_base) continue;
+    for (auto thunk = table.thunks.begin(); thunk != table.thunks.end();) {
+      if (unloaded_functions.contains(thunk->first)) {
+        u32 addr = thunk->second;
+        function_table_.erase(addr);
+        memory_->SetFunction(addr, nullptr);
+        table.free_thunks.push_back(addr);
+        thunk = table.thunks.erase(thunk);
+      } else {
+        ++thunk;
+      }
+    }
+  }
 
   for (u32 addr : it->second.addresses) {
     function_table_.erase(addr);
