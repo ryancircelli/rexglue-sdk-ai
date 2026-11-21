@@ -650,3 +650,8 @@ catch_discover_tests(
   TIMEOUT
   60
 )
+
+add_executable(metal_constant_overrides_tests gpu/metal_constant_overrides_test.cpp)
+target_include_directories(metal_constant_overrides_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port)
+add_test(NAME metal_constant_overrides_tests COMMAND metal_constant_overrides_tests)
