@@ -47,6 +47,7 @@
 
 #include "kernel/rexkernel_module.h"
 #include "kernel/dispatcher.h"
+#include "base/core_settings.h"
 #include "kernel/title_state.h"
 #include "kernel/module_registry.h"
 #include "kernel/notification_broadcaster.h"
@@ -206,7 +207,7 @@ Result<void> TitleState::LoadKernel() {
 
   Clock::SetGuestTickFrequency(50000000);
   Clock::SetGuestSystemTimeBase(Clock::QueryHostSystemTime());
-  Clock::SetGuestTimeScalar(1.0);
+  Clock::SetGuestTimeScalar(GetClockSettings().guest_time_scale.Get());
 
   platform::WidenProcessAffinity();
 

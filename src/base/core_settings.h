@@ -21,6 +21,11 @@ class ClockSettings final : public SettingOwner {
 
   REX_SETTING(bool, no_scaling, false,
               "Follows host time and ignores the guest time scalar when true");
+  REX_SETTING(f64, guest_time_scale, 1.0,
+              "Test fast-forward: run guest time this many times faster than real time (1.0 = off, "
+              "applied at start-up, clamped to 0.1..16). Games drive their own physics, audio and "
+              "AI from guest time, so values above ~2 can change behaviour; for test routes only.",
+              Range{0.1, 16.0});
 };
 
 class PerfSettings final : public SettingOwner {
