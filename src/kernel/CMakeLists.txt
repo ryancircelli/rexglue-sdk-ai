@@ -113,6 +113,7 @@ set(REXKERNEL_SOURCES
     guest_allocator.cpp
     workspace_heap.cpp
     function_dispatcher.cpp
+    patch_loader.cpp
     # __imp__Xbdm* symbols
     xbdm/forward.cpp
     xbdm/xbdm_forwards.cpp

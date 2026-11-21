@@ -150,6 +150,8 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     {"audio_mute", "apu.mute"},
     {"ffmpeg_verbose", "runtime.ffmpeg_verbose"},
     {"clock_no_scaling", "clock.no_scaling"},
+    {"patch_library", "runtime.patch_library"},
+    {"patch_reload", "runtime.patch_reload"},
     {"guest_time_scale", "clock.guest_time_scale"},
     {"log_level", "log.level"},
     {"log_file", "log.file_name"},

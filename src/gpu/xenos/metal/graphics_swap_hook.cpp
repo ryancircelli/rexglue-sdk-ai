@@ -4,6 +4,8 @@
 
 #include <rex/graphics/metal_runtime.h>
 #include <rex/graphics/swap_hook.h>
+#include <rex/kernel/patch.h>
+#include <rex/logging/log_category.h>
 #include "metal_flags.h"
 
 REXCVAR_DECLARE(bool, metal_type0_register_batching);
@@ -27,6 +29,10 @@ void NotifyGpuJob(uint64_t order, uint64_t ns, bool measured) {
   if (GpuJobHook hook = g_job_hook.load(std::memory_order_acquire)) hook(order, ns, measured);
 }
 void NotifySwap(uint32_t width, uint32_t height) {
+  // Frame boundary: bind a freshly prepared patch library (no-op unless one is pending).
+  if (rex::patch::CommitPendingPatch()) {
+    REXSYS_INFO("[patch-reload] version {} ok", rex::patch::CommittedPatchVersion());
+  }
   if (SwapHook hook = g_hook.load(std::memory_order_acquire)) hook(width, height);
 }
 void SetGuestWriteHook(GuestWriteHook hook) {

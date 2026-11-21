@@ -655,3 +655,14 @@ add_executable(metal_constant_overrides_tests gpu/metal_constant_overrides_test.
 target_include_directories(metal_constant_overrides_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port)
 add_test(NAME metal_constant_overrides_tests COMMAND metal_constant_overrides_tests)
+
+add_executable(patch_loader_tests patch/patch_loader_test.cpp)
+target_include_directories(patch_loader_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(patch_loader_tests PRIVATE rex::kernel)
+add_library(patch_test_lib_v2 SHARED patch/patch_lib_v.cpp)
+target_include_directories(patch_test_lib_v2 PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_definitions(patch_test_lib_v2 PRIVATE PATCH_RET=2)
+add_library(patch_test_lib_v3 SHARED patch/patch_lib_v.cpp)
+target_include_directories(patch_test_lib_v3 PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_compile_definitions(patch_test_lib_v3 PRIVATE PATCH_RET=3)
+add_test(NAME patch_loader_tests COMMAND patch_loader_tests $<TARGET_FILE:patch_test_lib_v2> $<TARGET_FILE:patch_test_lib_v3> ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt)

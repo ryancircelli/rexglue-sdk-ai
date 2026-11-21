@@ -36,6 +36,7 @@
 #include <rex/kernel/object/object.h>
 #include <rex/apu/audio_system.h>
 #include <rex/kernel/thread_registry.h>
+#include <rex/kernel/patch.h>
 #include "base/settings/settings_control.h"
 #include "ui/ui_control.h"
 #include "kernel/thread_wait.h"
@@ -208,6 +209,17 @@ Result<void> TitleState::LoadKernel() {
   Clock::SetGuestTickFrequency(50000000);
   Clock::SetGuestSystemTimeBase(Clock::QueryHostSystemTime());
   Clock::SetGuestTimeScalar(GetClockSettings().guest_time_scale.Get());
+
+  if (const auto& lib = rex::kernel::GetRuntimeSettings().patch_library.Get(); !lib.empty()) {
+    auto r = patch::LoadPatchLibrary(lib);
+    if (r.ok) {
+      REXSYS_INFO("[patch-reload] version {} ok: {} patched, {} unmatched", r.version, r.applied,
+                  r.unmatched.size());
+    } else {
+      REXSYS_ERROR("[patch-reload] load failed, keeping original code: {}", r.error);
+    }
+    if (rex::kernel::GetRuntimeSettings().patch_reload.Get()) patch::StartPatchWatcher(lib);
+  }
 
   platform::WidenProcessAffinity();
 

@@ -40,6 +40,11 @@ class REX_KERNEL_API RuntimeSettings final : public SettingOwner {
               "Guest threads to schedule like the host audio threads (audio_thread_policy): name "
               "prefixes, comma separated, matched against the name the game gives the thread. "
               "Empty = none. A title pack may set it (BO2: Sound Mix, the game's mixing thread)");
+  REX_SETTING(std::string, patch_library, "",
+              "Hot-reloadable patch library (see rex/kernel/patch.h); empty = off", kUntilLaunch);
+  REX_SETTING(bool, patch_reload, false,
+              "Watch patch_library and swap in a rebuilt one at the next frame boundary",
+              kUntilLaunch);
   REX_SETTING(bool, ffmpeg_verbose, false, "Log FFmpeg messages for XMA decoding");
   REX_SETTING(u32, terminate_timeout_ms, 2000, "Time Unload waits for guest threads to exit",
               Range{0, 60000});
