@@ -241,6 +241,22 @@ Result<void> TitleState::LoadKernel() {
         !mounted) {
       return fail(X_STATUS_UNSUCCESSFUL, mounted.error().message);
     }
+    if (!user_data_root_.empty()) {
+      // Named cache files must retain their bytes: replay and streaming users reopen and seek
+      // these files. A raw partition sink cannot serve them.
+      constexpr std::string_view kCacheMount = "\\Device\\Harddisk0\\PartitionCache";
+      const auto cache_root = std::filesystem::absolute(user_data_root_) / "cache" / "files";
+      std::error_code ec;
+      std::filesystem::create_directories(cache_root, ec);
+      auto cache = file_system_->Mount({std::string(kCacheMount), filesystem::ProviderType::kHostDirectory,
+                                        cache_root, filesystem::MountFlags::kWritable, {}});
+      if (!cache) {
+        return fail(X_STATUS_UNSUCCESSFUL, cache.error().message);
+      }
+      if (auto linked = file_system_->Link("cache:", kCacheMount); !linked) {
+        return fail(X_STATUS_UNSUCCESSFUL, linked.error().message);
+      }
+    }
   }
 
   setup_complete_ = true;

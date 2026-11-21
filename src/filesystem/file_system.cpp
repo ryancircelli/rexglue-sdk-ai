@@ -65,9 +65,15 @@ Result<FileSystem::Resolved> FileSystem::ResolveMount(std::string_view path,
     }
     resolved = link->second + resolved.substr(link->first.size());
   }
-  const auto provider = std::ranges::find_if(providers_, [&](const auto& entry) {
-    return StartsWithComponents(resolved, entry->GetMountPath());
-  });
+  // Longest mount wins, so a mount under Harddisk0 is not swallowed by the Harddisk0 null mount.
+  auto provider = providers_.end();
+  for (auto it = providers_.begin(); it != providers_.end(); ++it) {
+    if (StartsWithComponents(resolved, (*it)->GetMountPath()) &&
+        (provider == providers_.end() ||
+         (*it)->GetMountPath().size() > (*provider)->GetMountPath().size())) {
+      provider = it;
+    }
+  }
   if (provider == providers_.end()) {
     if (log_missing) {
       REXFS_ERROR("no mount covers '{}'", path);
