@@ -222,7 +222,16 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
                                            : Exception::AccessViolationOperation::kRead;
         } else {
           bool instruction_is_store;
-          if (IsARM64LoadPrefetchStore(*reinterpret_cast<const u32*>(thread_context.pc),
+          // Only decode the faulting instruction for data aborts at a sane PC.
+          // macOS frameworks (AudioToolbox CSCheckFix, LaunchServices) take
+          // deliberate faults, including instruction aborts at PC ~0; reading
+          // *pc there re-faults inside this handler forever.
+          const u32 mac_ec = (mac_esr >> 26) & 0b111111;
+          const bool pc_readable = (thread_context.pc & 3) == 0 && thread_context.pc >= 0x1000 &&
+                                   thread_context.pc < (UINT64_C(1) << 47) && mac_ec != 0b100000 &&
+                                   mac_ec != 0b100001;
+          if (pc_readable &&
+              IsARM64LoadPrefetchStore(*reinterpret_cast<const u32*>(thread_context.pc),
                                        instruction_is_store)) {
             access_violation_operation = instruction_is_store
                                              ? Exception::AccessViolationOperation::kWrite
