@@ -29,6 +29,7 @@
 #if REX_PLATFORM_MAC
 #include <CoreFoundation/CoreFoundation.h>
 #include <SDL3/SDL_metal.h>
+#include <objc/message.h>
 #endif
 
 namespace rex::ui::sdl3 {
@@ -126,6 +127,20 @@ SDL_SystemCursor ToSystemCursor(CursorShape shape) {
   }
   return SDL_SYSTEM_CURSOR_DEFAULT;
 }
+
+#if REX_PLATFORM_MAC
+void EnableCocoaFullscreenControls(SDL_Window* window) {
+  id ns_window = static_cast<id>(SDL_GetPointerProperty(
+      SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr));
+  if (!ns_window) {
+    return;
+  }
+  constexpr unsigned long kFullScreenPrimary = 1 << 7;
+  using SetCollectionBehaviorFn = void (*)(id, SEL, unsigned long);
+  reinterpret_cast<SetCollectionBehaviorFn>(objc_msgSend)(
+      ns_window, sel_registerName("setCollectionBehavior:"), kFullScreenPrimary);
+}
+#endif
 
 }  // namespace
 
@@ -431,7 +446,8 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
   // windowed size, and the swapchain recreated during it intermittently leaves the CAMetalLayer
   // stretching a single texel over the screen (solid color, the game itself rendering fine).
   // Non-Space fullscreen switches instantly. Default priority: SDL_VIDEO_MAC_FULLSCREEN_SPACES=1
-  // in the environment still restores the Space behavior.
+  // in the environment still restores the Space behavior. The window enables the native controls
+  // separately, without changing this setting-driven path.
   SDL_SetHintWithPriority(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0", SDL_HINT_DEFAULT);
 #endif
   if (!driver.empty()) {
@@ -513,6 +529,11 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
     return Err(ErrorCategory::kPlatform,
                std::format("SDL_CreateWindow failed: {}", SDL_GetError()));
   }
+#if REX_PLATFORM_MAC
+  // SDL's non-Space mode disables the native controls at creation. Opt this
+  // resizable window back in; SDL_SetWindowFullscreen still takes the instant path.
+  EnableCocoaFullscreenControls(s.window);
+#endif
   s.window_id = SDL_GetWindowID(s.window);
   s.fullscreen = config.fullscreen;
   s.exclusive = config.fullscreen_exclusive;
