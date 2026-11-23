@@ -21,7 +21,7 @@ if [ "${GATE_REUSE_BUILD:-0}" = 1 ] && [ -f "$B/build.ninja" ]; then
 else
   prep_src bo2 "$SDK" "${GATE_BO2_GLUE:-$SDK/port-glue/bo2}" \
       "${GATE_BO2_GENERATED:-$V011_WORK/game/trunk/games/bo2/generated}" || verdict bo2 FAIL "source prep failed (see $OUT/gate.log)"
-  mkdir -p "$OUT/src/work/load_tu18" && cp -c "$INPUTS/bo2-default_mp.xex" "$OUT/src/work/load_tu18/default_mp.xex"  # codegen input (manifest file_path)
+  mkdir -p "$OUT/src/work/load_tu18" && cp -c "$INPUTS/bo2-default_mp.xex" "$OUT/src/work/load_tu18/default_mp.xex" && cp -c "$INPUTS/bo2-default_mp.xexp" "$OUT/src/work/load_tu18/default_mp.xexp"  # codegen input (manifest file_path)
   rm -f "$OUT/src/games/bo2/generated/rexglue.cmake"  # a v0.10 frozen tree carries its own rexglue.cmake, which clashes with the v0.11 SDK one
   grep -q GENERATED_PREFIX "$OUT/src/games/bo2/generated/default_mp/sources.cmake" 2>/dev/null || echo 'set(GENERATED_PREFIX "bo2zm")' >> "$OUT/src/games/bo2/generated/default_mp/sources.cmake"  # v0.10 frozen sources.cmake lacks the prefix the v0.11 SDK reads
   # The internet-play layer (join codes, relay, UPnP, text input) is a separate stream (PAS-48). Until the SDK carries
@@ -47,6 +47,11 @@ if [ ! -f "$OUT/src/games/bo2/generated/default_mp/sources.cmake" ] || [ -n "${G
   log "codegen (bo2)"
   "$BQ" -- cmake --build "$B" --target bo2zm_codegen > "$OUT/codegen.log" 2>&1 \
     || verdict bo2 FAIL "codegen failed ($OUT/codegen.log)"
+  # The fork's fix-up passes (tools/codegen.sh steps 2-5), each on this gate copy.
+  for step in "read_before_write.py --strict" "setjmp_locals.py --fix" "direct_calls.py" "localize.py" "guest_barriers.py"; do
+    ( cd "$OUT/src" && set -- $step; script="$1"; shift; python3 -I "tools/$script" "$@" ) >> "$OUT/codegen.log" 2>&1 \
+      || verdict bo2 FAIL "codegen fix-up '$step' failed ($OUT/codegen.log)"
+  done
   ( cd "$OUT/src" && cmake -S games/bo2 -B "$B" ) >> "$OUT/configure.log" 2>&1
 fi
 T1=$(date +%s); log "build"
