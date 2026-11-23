@@ -25,6 +25,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <functional>
@@ -267,7 +268,66 @@ void SyncMemory() {
   __sync_synchronize();
 }
 
+#if REX_PLATFORM_MAC
+/**
+ * Guest timed sleeps and timed waits on macOS. pthread_cond_timedwait and nanosleep are subject to timer
+ * coalescing, so a 1 ms guest sleep can wake several ms late (worse in Low Power Mode or with the window
+ * minimized), and a game thread that sleeps in a loop then paces the whole frame. The waiting thread opts out of
+ * coalescing once (latency QoS tier 0); short waits then end with a yield loop over the last ~150 us.
+ * REX_MAC_PRECISE_SLEEP=0 turns this off.
+ */
+bool MacPreciseSleepEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("REX_MAC_PRECISE_SLEEP");
+    return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N'));
+  }();
+  return enabled;
+}
+
+void MarkThreadLatencyCritical() {
+  thread_local bool latency_set = false;
+  if (latency_set) {
+    return;
+  }
+  latency_set = true;
+  thread_latency_qos_policy_data_t lq = {LATENCY_QOS_TIER_0};
+  thread_policy_set(mach_thread_self(), THREAD_LATENCY_QOS_POLICY, reinterpret_cast<thread_policy_t>(&lq),
+                    THREAD_LATENCY_QOS_POLICY_COUNT);
+  thread_throughput_qos_policy_data_t tq = {THROUGHPUT_QOS_TIER_0};
+  thread_policy_set(mach_thread_self(), THREAD_THROUGHPUT_QOS_POLICY, reinterpret_cast<thread_policy_t>(&tq),
+                    THREAD_THROUGHPUT_QOS_POLICY_COUNT);
+}
+
+constexpr std::chrono::microseconds kPreciseSpan{150};
+constexpr std::chrono::milliseconds kPreciseMax{50};
+
+void PreciseSleepMac(std::chrono::microseconds duration) {
+  MarkThreadLatencyCritical();
+  static const mach_timebase_info_data_t tb = [] {
+    mach_timebase_info_data_t t;
+    mach_timebase_info(&t);
+    return t;
+  }();
+  const uint64_t ns = static_cast<uint64_t>(duration.count()) * 1000ull;
+  const uint64_t ticks = ns * tb.denom / tb.numer;
+  const uint64_t spin_ticks = 150000ull * tb.denom / tb.numer;
+  const uint64_t deadline = mach_absolute_time() + ticks;
+  if (ticks > spin_ticks) {
+    mach_wait_until(deadline - spin_ticks);
+  }
+  while (mach_absolute_time() < deadline) {
+    sched_yield();
+  }
+}
+#endif
+
 void SleepFor(std::chrono::microseconds duration) {
+#if REX_PLATFORM_MAC
+  if (MacPreciseSleepEnabled() && duration.count() > 0 && duration < kPreciseMax) {
+    PreciseSleepMac(duration);
+    return;
+  }
+#endif
   timespec rqtp = DurationToTimeSpec(duration);
   timespec rmtp = {};
   auto p_rqtp = &rqtp;
@@ -337,9 +397,28 @@ class Waiter {
     const auto changed = [&] { return sequence_ != seen; };
     if (deadline == Deadline::max()) {
       changed_.wait(lock, changed);
-    } else {
-      changed_.wait_until(lock, deadline, changed);
+      return;
     }
+#if REX_PLATFORM_MAC
+    if (MacPreciseSleepEnabled()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (deadline - now < kPreciseMax) {
+        MarkThreadLatencyCritical();
+        // Wait on the condition until shortly before the deadline, then yield-spin the rest so the wake is not
+        // delayed by timer coalescing.
+        if (deadline - now > kPreciseSpan) {
+          changed_.wait_until(lock, deadline - kPreciseSpan, changed);
+        }
+        while (!changed() && std::chrono::steady_clock::now() < deadline) {
+          lock.unlock();
+          sched_yield();
+          lock.lock();
+        }
+        return;
+      }
+    }
+#endif
+    changed_.wait_until(lock, deadline, changed);
   }
 
  private:
