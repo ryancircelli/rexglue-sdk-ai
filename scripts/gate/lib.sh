@@ -11,7 +11,7 @@ TRUNK_COMMIT=${GATE_TRUNK_COMMIT:-f5cf20c3a8a78f27e47d22511ec9a73046617c49}
 RUNQ_BIN=$HOME/Games/Xbox360/bo2-build/runq/bin
 BQ=$RUNQ_BIN/buildq
 RQ=$RUNQ_BIN/runq
-INPUTS=$OLD_GATE/inputs
+INPUTS=${GATE_INPUTS:-$OLD_GATE/inputs}
 NINJA=/opt/homebrew/bin/ninja
 V011_WORK=${GATE_V011_WORK:-/tmp/bo2/metal360-v011-metal-port}
 
@@ -37,7 +37,8 @@ prep_src() {
   local game="$1" sdk="$2" glue="$3" gen="$4" src="$OUT/src"
   sdk_tree_ok "$sdk" || { log "$sdk is not a v0.11 rexglue tree"; return 1; }
   [ -d "$glue" ] || { log "no glue at $glue"; return 1; }
-  [ -d "$gen" ] || { log "no generated code at $gen"; return 1; }
+  [ -d "$gen" ] && [ -n "$(ls -A "$gen" 2>/dev/null | head -1)" ] && find "$gen" -name sources.cmake | grep -q . \
+    || { log "no frozen generated code at $gen (the /tmp cleaner removes it): the build will run codegen"; gen=""; }
   if [ -e "$src" ]; then
     [ -f "$src/.gate-src" ] || { log "$src exists and is not a gate copy; refusing to replace it"; return 1; }
     rm -r "$src"
@@ -46,7 +47,7 @@ prep_src() {
   git -C "$TRUNK_REPO" archive "$TRUNK_COMMIT" -- . ':!sdk' | tar -x -C "$src" || { log "git archive failed"; return 1; }
   mkdir -p "$src/games/$game/generated"
   rsync -a --exclude=generated "$glue/" "$src/games/$game/" || { log "glue copy failed"; return 1; }
-  rsync -a "$gen/" "$src/games/$game/generated/" || { log "generated copy failed"; return 1; }
+  [ -z "$gen" ] || rsync -a "$gen/" "$src/games/$game/generated/" || { log "generated copy failed"; return 1; }
   ( cd "$sdk" && { git rev-parse HEAD 2>/dev/null || echo "not a git tree"; git status --short 2>/dev/null | head -20; } ) > "$OUT/sdk-source.txt"
   log "src ready: $game, trunk skeleton $TRUNK_COMMIT, glue $glue, generated $gen, sdk $sdk ($(head -1 "$OUT/sdk-source.txt"))"
 }

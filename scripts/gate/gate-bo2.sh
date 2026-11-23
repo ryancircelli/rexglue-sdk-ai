@@ -37,7 +37,14 @@ else
       "-DCMAKE_MAKE_PROGRAM=$NINJA" ) > "$OUT/configure.log" 2>&1 \
     || verdict bo2 FAIL "configure failed: $(grep -m1 -E 'CMake Error|FATAL' "$OUT/configure.log" | cut -c1-160) ($OUT/configure.log)"
   # Generated code is frozen in inputs/: make the codegen custom command a no-op so the build never reruns it.
-  python3 -I "$GATE_DIR/nocodegen.py" "$B" >> "$OUT/configure.log" 2>&1
+  [ -f "$OUT/src/games/bo2/generated/default_mp/sources.cmake" ] && python3 -I "$GATE_DIR/nocodegen.py" "$B" >> "$OUT/configure.log" 2>&1
+fi
+# No frozen generated code: run codegen first, then reconfigure so the build sees the generated sources.
+if [ ! -f "$OUT/src/games/bo2/generated/default_mp/sources.cmake" ] || [ -n "${GATE_CODEGEN_FORCE:-}" ]; then
+  log "codegen (bo2)"
+  "$BQ" -- cmake --build "$B" --target bo2zm_codegen > "$OUT/codegen.log" 2>&1 \
+    || verdict bo2 FAIL "codegen failed ($OUT/codegen.log)"
+  ( cd "$OUT/src" && cmake -S games/bo2 -B "$B" ) >> "$OUT/configure.log" 2>&1
 fi
 T1=$(date +%s); log "build"
 "$BQ" -- cmake --build "$B" > "$OUT/build.log" 2>&1 \
@@ -52,7 +59,7 @@ python3 -I "$OUT/src/tools/mac/pack_app.py" --build "$B" --lib-dir "$B/sdk-out" 
 log "app $APP"
 
 solo=(--solo --timing); [ "${GATE_SOLO:-1}" = 1 ] || solo=(--no-solo)
-envs=(--env REX_AUDIO_MUTE=true --env REX_APU_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true)
+envs=(--env SDL_HIDAPI_LIBUSB=0 --env SDL_JOYSTICK_HIDAPI=0 --env REX_AUDIO_MUTE=true --env REX_APU_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true)
 # v0.11 SIGBUSes in the guest main thread when title.update_root holds default_mp.xexp (metal-port REPORT, 01:53):
 # point it at a folder with only common_patch_mp.ff until the lead fixes the xexp path (GATE_BO2_UPDATE_ROOT="" to skip).
 upd="${GATE_BO2_UPDATE_ROOT-$V011_WORK/upd-all}"

@@ -35,7 +35,14 @@ else
       > "$OUT/configure.log" 2>&1 \
     || verdict nfsmw FAIL "configure failed: $(grep -m1 -E 'CMake Error|FATAL' "$OUT/configure.log" | cut -c1-160) ($OUT/configure.log)"
   # Generated code is frozen in inputs/: make the codegen custom command a no-op so the build never reruns it.
-  python3 -I "$GATE_DIR/nocodegen.py" "$B" >> "$OUT/configure.log" 2>&1
+  [ -f "$OUT/src/games/nfsmw/generated/default/sources.cmake" ] && python3 -I "$GATE_DIR/nocodegen.py" "$B" >> "$OUT/configure.log" 2>&1
+fi
+# No frozen generated code: run codegen first, then reconfigure so the build sees the generated sources.
+if [ ! -f "$OUT/src/games/nfsmw/generated/default/sources.cmake" ] || [ -n "${GATE_CODEGEN_FORCE:-}" ]; then
+  log "codegen (nfsmw)"
+  "$BQ" -- cmake --build "$B" --target nfsmw_codegen > "$OUT/codegen.log" 2>&1 \
+    || verdict nfsmw FAIL "codegen failed ($OUT/codegen.log)"
+  ( cd "$OUT/src" && cmake -S "$OUT/src/games/nfsmw" -B "$B" ) >> "$OUT/configure.log" 2>&1
 fi
 T1=$(date +%s); log "build"
 "$BQ" -- cmake --build "$B" > "$OUT/build.log" 2>&1 \
@@ -46,7 +53,7 @@ T2=$(date +%s); log "build done in $((T2 - T1)) s"
 solo=(--no-solo); [ "${GATE_SOLO:-0}" = 1 ] && solo=(--solo --timing)
 rm -rf "$OUT/run"
 s1=$("$RQ" submit --class proof --owner metal360gate "${solo[@]}" --name gate-nfsmw-drive --out "$OUT/run" \
-     --timeout $((SECS + 240)) --env REX_AUDIO_MUTE=true --env REX_APU_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true \
+     --timeout $((SECS + 240)) --env REX_AUDIO_MUTE=true --env SDL_HIDAPI_LIBUSB=0 --env SDL_JOYSTICK_HIDAPI=0 --env REX_APU_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true \
      --env "NFSMW_EXTRA_ARGS=--gpu.driver=metal --hid.drivers=sdl3,script --hid.script.file=$INPUTS/nfsmw-driving.route" \
      -- "$GATE_DIR/nfsmw-run.sh" "$B/nfsmw" "{OUT}" "$SECS") \
   || verdict nfsmw FAIL "runq submit failed"
