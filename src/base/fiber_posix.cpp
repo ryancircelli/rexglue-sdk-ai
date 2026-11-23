@@ -64,7 +64,10 @@ void Fiber::SwitchTo(Fiber* target) {
 
 void Fiber::Destroy() {
   if (is_thread_fiber_) {
-    g_current_fiber = nullptr;
+    // Only clear the current fiber if it is this one (rexglue-sdk 6937495).
+    if (g_current_fiber == this) {
+      g_current_fiber = nullptr;
+    }
   } else {
     assert(this != g_current_fiber && "Destroy called on the currently running fiber");
   }
