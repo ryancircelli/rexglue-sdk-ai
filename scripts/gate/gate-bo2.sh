@@ -21,6 +21,7 @@ if [ "${GATE_REUSE_BUILD:-0}" = 1 ] && [ -f "$B/build.ninja" ]; then
 else
   prep_src bo2 "$SDK" "${GATE_BO2_GLUE:-$SDK/port-glue/bo2}" \
       "${GATE_BO2_GENERATED:-$V011_WORK/game/trunk/games/bo2/generated}" || verdict bo2 FAIL "source prep failed (see $OUT/gate.log)"
+  mkdir -p "$OUT/src/work/load_tu18" && cp -c "$INPUTS/bo2-default_mp.xex" "$OUT/src/work/load_tu18/default_mp.xex"  # codegen input (manifest file_path)
   # The internet-play layer (join codes, relay, UPnP, text input) is a separate stream (PAS-48). Until the SDK carries
   # it, port-glue/bo2 builds without it and the verdict says so (online-shim marker written by the glue's CMake probe).
   [ -f "$SDK/include/rex/xam/online_link.h" ] || { touch "$OUT/online-shim"; log "SDK has no internet-play layer: the glue is built with it off"; }
