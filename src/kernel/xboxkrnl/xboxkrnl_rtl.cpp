@@ -373,26 +373,39 @@ u32 RtlImageXexHeaderField_entry(GuestPtrT<XEXHeader> xex_header, u32 field_dwor
 #pragma pack(push, 1)
 struct X_RTL_CRITICAL_SECTION {
   X_DISPATCH_HEADER header;
-  i32 lock_count;         /**< -1 becomes 0 on first lock. */
+  be_i32 lock_count;      /**< -1 becomes 0 on first lock, big endian like the guest reads it. */
   be_i32 recursion_count; /**< 0 becomes 1 on first lock. */
   be_u32 owning_thread;   /**< PKTHREAD or 0 when unlocked. */
 };
 #pragma pack(pop)
 REX_STATIC_ASSERT_SIZE(X_RTL_CRITICAL_SECTION, 28);
 static_assert(offsetof(X_RTL_CRITICAL_SECTION, lock_count) %
-                  std::atomic_ref<i32>::required_alignment ==
+                  std::atomic_ref<u32>::required_alignment ==
               0);
 
 namespace {
 
-std::atomic_ref<i32> LockCount(X_RTL_CRITICAL_SECTION& cs) {
-  return std::atomic_ref<i32>(*reinterpret_cast<i32*>(
+// lock_count lives in guest memory as a big endian word, so the atomics work on the swapped value
+// (rexglue-sdk a04d6fc). -1 and 0 are byte-order symmetric, 1 and up are not.
+std::atomic_ref<u32> LockCountRaw(X_RTL_CRITICAL_SECTION& cs) {
+  return std::atomic_ref<u32>(*reinterpret_cast<u32*>(
       reinterpret_cast<u8*>(&cs) + offsetof(X_RTL_CRITICAL_SECTION, lock_count)));
 }
 
 bool TryAcquireLockCount(X_RTL_CRITICAL_SECTION& cs) {
-  i32 expected = -1;
-  return LockCount(cs).compare_exchange_strong(expected, 0);
+  u32 expected = rex::byte_swap(u32(-1));
+  return LockCountRaw(cs).compare_exchange_strong(expected, 0);
+}
+
+// Adds delta to the big endian lock count and returns the new host-order value.
+i32 AddLockCount(X_RTL_CRITICAL_SECTION& cs, i32 delta) {
+  auto raw = LockCountRaw(cs);
+  u32 current = raw.load(std::memory_order_relaxed);
+  u32 next;
+  do {
+    next = rex::byte_swap(u32(i32(rex::byte_swap(current)) + delta));
+  } while (!raw.compare_exchange_weak(current, next));
+  return i32(rex::byte_swap(next));
 }
 
 }  // namespace
@@ -440,7 +453,7 @@ void RtlEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
   u32 spin_count = cs->header.absolute * 256;
 
   if (cs->owning_thread == cur_thread) {
-    ++LockCount(*cs);
+    AddLockCount(*cs, 1);
     cs->recursion_count++;
     return;
   }
@@ -453,7 +466,7 @@ void RtlEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
     }
   }
 
-  if (++LockCount(*cs) != 0) {
+  if (AddLockCount(*cs, 1) != 0) {
     KeWaitForSingleObject(cs.GetGuestAddress(), 8, 0, 0, nullptr);
   }
 
@@ -470,7 +483,7 @@ u32 RtlTryEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
     cs->recursion_count = 1;
     return 1;
   } else if (cs->owning_thread == thread) {
-    ++LockCount(*cs);
+    AddLockCount(*cs, 1);
     ++cs->recursion_count;
     return 1;
   }
@@ -485,12 +498,12 @@ void RtlLeaveCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
   if (--cs->recursion_count != 0) {
     REX_ASSERT(cs->recursion_count >= 0);
 
-    --LockCount(*cs);
+    AddLockCount(*cs, -1);
     return;
   }
 
   cs->owning_thread = 0;
-  if (--LockCount(*cs) != -1) {
+  if (AddLockCount(*cs, -1) != -1) {
     KeSetEvent(cs.GetGuestAddress(), 1, 0);
   }
 }
