@@ -23,6 +23,7 @@ else
       "${GATE_BO2_GENERATED:-$V011_WORK/game/trunk/games/bo2/generated}" || verdict bo2 FAIL "source prep failed (see $OUT/gate.log)"
   mkdir -p "$OUT/src/work/load_tu18" && cp -c "$INPUTS/bo2-default_mp.xex" "$OUT/src/work/load_tu18/default_mp.xex"  # codegen input (manifest file_path)
   rm -f "$OUT/src/games/bo2/generated/rexglue.cmake"  # a v0.10 frozen tree carries its own rexglue.cmake, which clashes with the v0.11 SDK one
+  grep -q GENERATED_PREFIX "$OUT/src/games/bo2/generated/default_mp/sources.cmake" 2>/dev/null || echo 'set(GENERATED_PREFIX "bo2zm")' >> "$OUT/src/games/bo2/generated/default_mp/sources.cmake"  # v0.10 frozen sources.cmake lacks the prefix the v0.11 SDK reads
   # The internet-play layer (join codes, relay, UPnP, text input) is a separate stream (PAS-48). Until the SDK carries
   # it, port-glue/bo2 builds without it and the verdict says so (online-shim marker written by the glue's CMake probe).
   [ -f "$SDK/include/rex/xam/online_link.h" ] || { touch "$OUT/online-shim"; log "SDK has no internet-play layer: the glue is built with it off"; }
