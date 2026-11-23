@@ -423,6 +423,17 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
           return;
         }
         SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#if REX_PLATFORM_MAC
+        // Test runs set SDL_JOYSTICK_HIDAPI=0 / SDL_HIDAPI_LIBUSB=0 so no real USB device is ever opened. The
+        // driver specific Xbox 360 hints below would switch HIDAPI back on past the master switch, so when either
+        // variable is set by the caller we set none of them.
+        if (!std::getenv("SDL_JOYSTICK_HIDAPI") && !std::getenv("SDL_HIDAPI_LIBUSB")) {
+          SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB, "1");
+          SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB_WHITELIST, "0");
+          SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX_360, "1");
+          SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX_360_WIRELESS, "1");
+        }
+#endif
         if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
           REXHID_ERROR("SDL: failed to init events subsystem: {}", SDL_GetError());
           return;
