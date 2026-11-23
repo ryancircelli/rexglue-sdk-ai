@@ -23,7 +23,7 @@ else
       "${GATE_BO2_GENERATED:-$V011_WORK/game/trunk/games/bo2/generated}" || verdict bo2 FAIL "source prep failed (see $OUT/gate.log)"
   # The internet-play layer (join codes, relay, UPnP, text input) is a separate stream (PAS-48). Until the SDK carries
   # it, port-glue/bo2 builds without it and the verdict says so (online-shim marker written by the glue's CMake probe).
-  [ -f "$SDK/include/rex/online/online_link.h" ] || { touch "$OUT/online-shim"; log "SDK has no internet-play layer: the glue is built with it off"; }
+  [ -f "$SDK/include/rex/xam/online_link.h" ] || { touch "$OUT/online-shim"; log "SDK has no internet-play layer: the glue is built with it off"; }
   rm -rf "$B"
   log "configure"
   ( cd "$OUT/src" && "$BQ" -- cmake -S games/bo2 -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
