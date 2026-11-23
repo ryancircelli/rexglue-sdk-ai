@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-namespace rex::system::relay_wire {
+namespace rex::xam::relay_wire {
 
 inline constexpr uint8_t kMagic = 0x42;
 inline constexpr uint8_t kVersion = 1;
@@ -190,4 +190,4 @@ inline std::optional<Message> Decode(const std::vector<uint8_t>& data,
   return Decode(data.data(), data.size(), plain_code);
 }
 
-}  // namespace rex::system::relay_wire
+}  // namespace rex::xam::relay_wire

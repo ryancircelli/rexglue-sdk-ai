@@ -1,9 +1,25 @@
 // SPDX-License-Identifier: 0BSD
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
 
 #include <rex/instance_env.h>
 #include "xam/categories.h"
 #include "xam/system_link.h"
+#include <rex/xam/online_link.h>
+
+#if REX_PLATFORM_WIN32
+#include <WinSock2.h>
+#include <WS2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 namespace rex::xam::system_link {
 
@@ -13,6 +29,49 @@ namespace {
 // back from the host port, so each slot remembers the last guest port this process mapped to it
 // (the copies run the same title, so they use the same ports).
 std::atomic<uint16_t> privileged_slot_ports[kPortsPerInstance];
+
+// Host-port offset for System Link guest ports below 1024 (REX_NET_SYSTEM_PORT_OFFSET).
+int32_t PortOffset() {
+  const char* v = std::getenv("REX_NET_SYSTEM_PORT_OFFSET");
+  const int32_t value = (v && *v) ? std::atoi(v) : 30000;
+  return std::max(0, std::min(64511, value));
+}
+
+struct LanCache {
+  std::mutex mutex;
+  std::chrono::steady_clock::time_point sampled{};
+  bool valid = false;
+  uint32_t ip = 0;
+  uint32_t mask = 0;
+};
+
+LanCache lan_cache;
+
+bool SampleLanAddress(uint32_t* ip, uint32_t* mask) {
+#if REX_PLATFORM_WIN32
+  return false;
+#else
+  ifaddrs* interfaces = nullptr;
+  if (getifaddrs(&interfaces) != 0) {
+    return false;
+  }
+  bool found = false;
+  for (ifaddrs* it = interfaces; it && !found; it = it->ifa_next) {
+    if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET || !it->ifa_netmask ||
+        !it->ifa_broadaddr || !(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK) ||
+        !(it->ifa_flags & IFF_BROADCAST)) {
+      continue;
+    }
+    const auto* address = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+    const auto* netmask = reinterpret_cast<const sockaddr_in*>(it->ifa_netmask);
+    *ip = ntohl(address->sin_addr.s_addr);
+    *mask = ntohl(netmask->sin_addr.s_addr);
+    found = true;
+  }
+  freeifaddrs(interfaces);
+  return found;
+#endif
+}
 
 }  // namespace
 
@@ -68,6 +127,31 @@ uint16_t HostPort(uint32_t instance, uint16_t guest_port) {
   return guest_port;
 }
 
+uint16_t HostPort(uint16_t guest_port) {
+  if (auto instance = LocalInstance()) {
+    return HostPort(*instance, guest_port);
+  }
+  if (guest_port > 0 && guest_port < 1024) {
+    const int32_t offset = PortOffset();
+    return uint16_t(guest_port + offset);
+  }
+  return guest_port;
+}
+
+uint16_t GuestPort(uint16_t host_port) {
+  if (LocalInstance()) {
+    if (auto endpoint = GuestEndpointOfHostPort(host_port)) {
+      return endpoint->port;
+    }
+    return host_port;
+  }
+  const int32_t offset = PortOffset();
+  if (host_port > offset && host_port <= offset + 1023) {
+    return uint16_t(host_port - offset);
+  }
+  return host_port;
+}
+
 std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
   if (host_port >= kSystemLinkPort &&
       host_port < kSystemLinkPort + kPortsPerInstance * kMaxInstances &&
@@ -80,7 +164,6 @@ std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
     const uint32_t offset = host_port - kPrivilegedPortBase;
     const uint16_t guest_port =
         privileged_slot_ports[offset % kPortsPerInstance].load(std::memory_order_relaxed);
-    // A slot this process never used: the host port itself still reaches that socket.
     return GuestEndpoint{offset / kPortsPerInstance, guest_port ? guest_port : host_port};
   }
   return std::nullopt;
@@ -88,6 +171,58 @@ std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
 
 bool IsBroadcastAddress(uint32_t address) {
   return address == 0xFFFFFFFF || (address & 0xFF) == 0xFF;
+}
+
+bool LanAddress(uint32_t* ip, uint32_t* mask) {
+  std::lock_guard lock(lan_cache.mutex);
+  const auto now = std::chrono::steady_clock::now();
+  if (now - lan_cache.sampled >= std::chrono::seconds(5)) {
+    lan_cache.valid = SampleLanAddress(&lan_cache.ip, &lan_cache.mask);
+    lan_cache.sampled = now;
+  }
+  if (ip) {
+    *ip = lan_cache.ip;
+  }
+  if (mask) {
+    *mask = lan_cache.mask;
+  }
+  return lan_cache.valid;
+}
+
+bool TitleAddress(uint32_t* ip) {
+  if (!ip) {
+    return false;
+  }
+  if (auto instance = LocalInstance()) {
+    *ip = InstanceAddress(*instance);
+    return true;
+  }
+  const uint32_t public_ip = online::PublicAddress();
+  if (public_ip) {
+    *ip = public_ip;
+    return true;
+  }
+  if (LanAddress(ip, nullptr)) {
+    return true;
+  }
+  *ip = kLoopbackAddress;
+  return true;
+}
+
+bool IsSelf(uint32_t ip) {
+  uint32_t own = 0;
+  TitleAddress(&own);
+  if (ip == own || ip == kLoopbackAddress) {
+    return true;
+  }
+  uint32_t lan = 0;
+  return LanAddress(&lan, nullptr) && ip == lan;
+}
+
+bool OnLan(uint32_t ip) {
+  uint32_t lan = 0;
+  uint32_t mask = 0;
+  return LanAddress(&lan, &mask) && (ip & mask) == (lan & mask);
 }
 
 }  // namespace rex::xam::system_link

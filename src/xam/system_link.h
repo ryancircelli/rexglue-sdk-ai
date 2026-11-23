@@ -44,7 +44,16 @@ struct GuestEndpoint {
 // The copy and guest port behind a mapped host port, if it is one.
 REX_XAM_API std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port);
 
+// Host port used when no per-process copy mapping applies, and its reverse.
+REX_XAM_API uint16_t HostPort(uint16_t guest_port);
+REX_XAM_API uint16_t GuestPort(uint16_t host_port);
+
 // 255.255.255.255 or a subnet broadcast address (host byte order).
 REX_XAM_API bool IsBroadcastAddress(uint32_t address);
+
+REX_XAM_API bool LanAddress(uint32_t* ip, uint32_t* mask);
+REX_XAM_API bool TitleAddress(uint32_t* ip);
+REX_XAM_API bool IsSelf(uint32_t ip);
+REX_XAM_API bool OnLan(uint32_t ip);
 
 }  // namespace rex::xam::system_link

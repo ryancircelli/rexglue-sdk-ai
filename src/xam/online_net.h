@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +12,7 @@
 
 #include <rex/xam/relay_wire.h>
 
-namespace rex::system::online::net {
+namespace rex::xam::online::net {
 
 inline constexpr uint32_t kStunCookie = 0x2112A442u;
 inline constexpr size_t kStunHeaderSize = 20;
@@ -187,4 +188,4 @@ inline int MqttParse(const uint8_t* data, size_t size, MqttPacketView* packet) {
   return -1;
 }
 
-}  // namespace rex::system::online::net
+}  // namespace rex::xam::online::net

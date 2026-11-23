@@ -198,6 +198,10 @@ add_executable(
   xam/session_info_test.cpp
   xam/join_code_test.cpp
   xam/relay_wire_test.cpp
+  xam/online_net_test.cpp
+  xam/online_relay_test.cpp
+  xam/online_link_test.cpp
+  xam/text_input_test.cpp
   kernel/thread_wait_test.cpp
   kernel/runtime_error_test.cpp
   kernel/runtime_interfaces_test.cpp

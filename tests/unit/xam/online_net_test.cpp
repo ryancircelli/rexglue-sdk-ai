@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-#include <catch2/catch_test_macros.hpp>
+#include "rex_test.h"
 
 #include <algorithm>
 #include <array>
@@ -7,10 +7,10 @@
 #include <vector>
 
 #include <rex/xam/relay_wire.h>
-#include "system/online_net.h"
+#include "xam/online_net.h"
 
-namespace net = rex::system::online::net;
-namespace wire = rex::system::relay_wire;
+namespace net = rex::xam::online::net;
+namespace wire = rex::xam::relay_wire;
 
 namespace {
 
@@ -28,6 +28,7 @@ void Attribute(std::vector<uint8_t>& packet, uint16_t type, uint32_t ip, uint16_
 
 std::vector<uint8_t> Response() {
   auto packet = net::StunRequest(kTransaction);
+  packet[0] = 0x01;
   packet[1] = 0x01;
   return {packet.begin(), packet.end()};
 }
@@ -40,7 +41,7 @@ void Finish(std::vector<uint8_t>& packet) {
 
 }  // namespace
 
-TEST_CASE("STUN parses XOR and plain mapped addresses", "[online_net]") {
+REX_TEST_CASE("STUN parses XOR and plain mapped addresses", "[online_net]") {
   auto packet = Response();
   Attribute(packet, 0x0020, 0x08080808u ^ net::kStunCookie, 54321 ^ 0x2112);
   Finish(packet);
@@ -58,7 +59,7 @@ TEST_CASE("STUN parses XOR and plain mapped addresses", "[online_net]") {
   CHECK(mapped->port == 40000);
 }
 
-TEST_CASE("STUN prefers XOR regardless of attribute order", "[online_net]") {
+REX_TEST_CASE("STUN prefers XOR regardless of attribute order", "[online_net]") {
   auto packet = Response();
   Attribute(packet, 0x0020, 0x08080808u ^ net::kStunCookie, 1234 ^ 0x2112);
   Attribute(packet, 0x0001, 0x01020304u, 4321);
@@ -69,7 +70,7 @@ TEST_CASE("STUN prefers XOR regardless of attribute order", "[online_net]") {
   CHECK(mapped->port == 1234);
 }
 
-TEST_CASE("STUN rejects wrong transactions, errors, and non-IPv4 attributes", "[online_net]") {
+REX_TEST_CASE("STUN rejects wrong transactions, errors, and non-IPv4 attributes", "[online_net]") {
   auto packet = Response();
   Attribute(packet, 0x0001, 0xC0000201u, 40000, 2);
   Finish(packet);
@@ -81,10 +82,10 @@ TEST_CASE("STUN rejects wrong transactions, errors, and non-IPv4 attributes", "[
   CHECK_FALSE(net::ParseStunResponse(packet.data(), packet.size(), kTransaction));
 }
 
-TEST_CASE("MQTT CONNECT includes a retained empty will only for a host", "[online_net]") {
+REX_TEST_CASE("MQTT CONNECT includes a retained empty will only for a host", "[online_net]") {
   const auto plain = net::MqttConnect("bzn0123456789abcdef");
   const std::vector<uint8_t> expected = {
-      0x10, 0x21, 0x00, 0x04, 'M', 'Q', 'T', 'T', 4, 0x02, 0x00, 0x1E,
+      0x10, 0x1F, 0x00, 0x04, 'M', 'Q', 'T', 'T', 4, 0x02, 0x00, 0x1E,
       0x00, 0x13, 'b', 'z', 'n', '0', '1', '2', '3', '4', '5', '6', '7',
       '8',  '9',  'a',  'b',  'c', 'd', 'e', 'f'};
   CHECK(plain == expected);
@@ -96,7 +97,7 @@ TEST_CASE("MQTT CONNECT includes a retained empty will only for a host", "[onlin
   CHECK(host[host.size() - 2] == 0);
 }
 
-TEST_CASE("MQTT builders encode subscribe and retained publish", "[online_net]") {
+REX_TEST_CASE("MQTT builders encode subscribe and retained publish", "[online_net]") {
   const auto subscribe = net::MqttSubscribe(1, "a/b");
   const std::vector<uint8_t> expected_subscribe = {0x82, 0x08, 0x00, 0x01,
                                                    0x00, 0x03, 'a',  '/',  'b', 0x00};
@@ -110,7 +111,7 @@ TEST_CASE("MQTT builders encode subscribe and retained publish", "[online_net]")
   CHECK(net::MqttDisconnect() == std::vector<uint8_t>{0xE0, 0});
 }
 
-TEST_CASE("MQTT remaining length boundaries and short input", "[online_net]") {
+REX_TEST_CASE("MQTT remaining length boundaries and short input", "[online_net]") {
   for (size_t length : {size_t(0), size_t(127), size_t(128), size_t(16383), size_t(16384)}) {
     std::vector<uint8_t> body(length, 0x55);
     auto packet = net::MqttPacket(0x30, body);
@@ -124,7 +125,7 @@ TEST_CASE("MQTT remaining length boundaries and short input", "[online_net]") {
   }
 }
 
-TEST_CASE("MQTT parser rejects overlong lengths and oversized packets", "[online_net]") {
+REX_TEST_CASE("MQTT parser rejects overlong lengths and oversized packets", "[online_net]") {
   const std::vector<uint8_t> overlong = {0x30, 0x80, 0x80, 0x80, 0x80, 0x00};
   CHECK(net::MqttParse(overlong.data(), overlong.size(), nullptr) == -1);
   std::vector<uint8_t> oversized = {0x30};

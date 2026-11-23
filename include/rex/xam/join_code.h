@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-namespace rex::system::join_code {
+namespace rex::xam::join_code {
 
 inline constexpr uint8_t kVersion = 2;
 inline constexpr size_t kLength = 8;
@@ -116,4 +116,4 @@ inline const char* Describe(Result result) {
   return "Invalid join code";
 }
 
-}  // namespace rex::system::join_code
+}  // namespace rex::xam::join_code

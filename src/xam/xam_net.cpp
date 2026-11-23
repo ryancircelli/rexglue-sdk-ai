@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -35,6 +36,8 @@
 #include "xam/socket_object.h"
 #include "xam/session_info.h"
 #include "xam/system_link.h"
+#include "xam/system_link_socket.h"
+#include <rex/xam/online_link.h>
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/platform/sync.h>
@@ -642,15 +645,12 @@ static u32 FillTitleXnAddr(XNADDR* addr_ptr) {
     FillInstanceXnAddr(addr_ptr, *instance);
     return XnAddrStatus::kXNetGetXNAddrStatic;
   }
-  addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
-  addr_ptr->inaOnline.s_addr = 0;
-  addr_ptr->wPortOnline = 0;
-
-  // A zero abEnet makes titles that derive random numbers from it fail.
-  std::memset(addr_ptr->abEnet, 0xCC, 6);
-
-  std::memset(addr_ptr->abOnline, 0, 20);
-
+  system_link::MakeOwnXnAddr(reinterpret_cast<uint8_t*>(static_cast<XNADDR*>(addr_ptr)));
+  uint32_t lan = 0;
+  if (system_link::LanAddress(&lan, nullptr) || online::PublicAddress()) {
+    return XnAddrStatus::kXNetGetXNAddrEthernet | XnAddrStatus::kXNetGetXNAddrStatic |
+           XnAddrStatus::kXNetGetXNAddrGateway | XnAddrStatus::kXNetGetXNAddrDNS;
+  }
   return XnAddrStatus::kXNetGetXNAddrStatic;
 }
 
@@ -688,25 +688,38 @@ void NetDll_XNetInAddrToString_entry([[maybe_unused]] u32 caller, [[maybe_unused
 
 u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> xn_addr,
                                     [[maybe_unused]] MappedVoid xid, MappedVoid in_addr) {
-  // System Link copies on this host are reached at their title address.
-  if (system_link::LocalInstance() && xn_addr && in_addr &&
-      system_link::InstanceOfAddress(ntohl(xn_addr->ina.s_addr))) {
-    std::memcpy(static_cast<void*>(in_addr), &xn_addr->ina.s_addr, sizeof(xn_addr->ina.s_addr));
-    return 0;
+  if (!xn_addr || !in_addr) {
+    return 1;
   }
-  return 1;
+  const uint32_t address = system_link::XnAddrToTitleIp(
+      reinterpret_cast<const uint8_t*>(static_cast<XNADDR*>(xn_addr)));
+  const uint32_t network_order = htonl(address);
+  std::memcpy(static_cast<void*>(in_addr), &network_order, sizeof(network_order));
+  return 0;
 }
 
 // The IN_ADDR is passed by value.
 u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller, u32 in_addr,
                                     GuestPtrT<XNADDR> xn_addr, [[maybe_unused]] MappedVoid xid) {
-  if (system_link::LocalInstance() && xn_addr) {
+  if (!xn_addr) {
+    return 1;
+  }
+  if (system_link::LocalInstance()) {
     if (auto instance = system_link::InstanceOfAddress(in_addr)) {
       FillInstanceXnAddr(xn_addr, *instance);
       return 0;
     }
   }
-  return 1;
+  uint32_t own = 0;
+  system_link::TitleAddress(&own);
+  auto* out = reinterpret_cast<uint8_t*>(static_cast<XNADDR*>(xn_addr));
+  if (in_addr == 0 || in_addr == 0xFFFFFFFFu || in_addr == own ||
+      in_addr == system_link::kLoopbackAddress) {
+    system_link::MakeOwnXnAddr(out);
+  } else {
+    system_link::MakeTitleXnAddr(in_addr, out);
+  }
+  return 0;
 }
 
 u32 NetDll_XNetSetSystemLinkPort_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 port) {
