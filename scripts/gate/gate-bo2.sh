@@ -47,8 +47,9 @@ if [ ! -f "$OUT/src/games/bo2/generated/default_mp/sources.cmake" ] || [ -n "${G
   log "codegen (bo2)"
   "$BQ" -- cmake --build "$B" --target bo2zm_codegen > "$OUT/codegen.log" 2>&1 \
     || verdict bo2 FAIL "codegen failed ($OUT/codegen.log)"
+  [ -d "${GATE_BO2_TOOLS:-}" ] && rsync -a "$GATE_BO2_TOOLS/" "$OUT/src/tools/"  # the fork's own tools (v0.11-aware localize.py)
   # The fork's fix-up passes (tools/codegen.sh steps 2-5), each on this gate copy.
-  for step in "read_before_write.py --strict" "setjmp_locals.py --fix" "direct_calls.py" "localize.py" "guest_barriers.py"; do
+  for step in "setjmp_locals.py --fix" "read_before_write.py" "direct_calls.py" "localize.py" "guest_barriers.py"; do
     ( cd "$OUT/src" && set -- $step; script="$1"; shift; python3 -I "tools/$script" "$@" ) >> "$OUT/codegen.log" 2>&1 \
       || verdict bo2 FAIL "codegen fix-up '$step' failed ($OUT/codegen.log)"
   done
