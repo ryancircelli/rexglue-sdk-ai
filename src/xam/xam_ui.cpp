@@ -32,7 +32,7 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/logging/log_category.h>
 #include "xam/categories.h"
-#include "xam/text_input.h"
+#include <rex/xam/text_input.h>
 #include <rex/string/text.h>
 
 #include "xam/xam_ui.h"

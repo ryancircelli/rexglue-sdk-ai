@@ -7,7 +7,7 @@
 #include <string>
 #include <thread>
 
-#include "xam/text_input.h"
+#include <rex/xam/text_input.h>
 
 namespace xam = rex::xam;
 

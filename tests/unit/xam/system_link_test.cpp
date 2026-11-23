@@ -2,7 +2,12 @@
 // Address and port rules for System Link between copies on one host.
 #include "rex_test.h"
 
+#include <cstdio>
+#include <cstring>
+#include <string>
+
 #include "xam/system_link.h"
+#include "xam/system_link_socket.h"
 
 namespace sl = rex::xam::system_link;
 
@@ -56,4 +61,22 @@ REX_TEST_CASE("Broadcast addresses", "[xam][system_link]") {
   CHECK(sl::IsBroadcastAddress(0xFFFFFFFFu));
   CHECK(sl::IsBroadcastAddress(0xC0A801FFu));
   CHECK_FALSE(sl::IsBroadcastAddress(0x7F000101u));
+}
+
+REX_TEST_CASE("Tagged XNADDR matches the original-build golden fixture", "[xam][system_link]") {
+  namespace sl = rex::xam::system_link;
+  // Golden: ina 192.0.2.1, relay session 0x1122334455667788, LAN 192.168.1.29.
+  sl::ForgetInternetPeers();
+  sl::NameConsoleLan(0xC0000201u, 0x1122334455667788ull, 0xC0A8011Du);
+  uint8_t out[36];
+  sl::MakeTitleXnAddr(0xC0000201u, out);
+  std::string hex;
+  for (uint8_t b : out) {
+    char buf[3];
+    std::snprintf(buf, sizeof(buf), "%02x", b);
+    hex += buf;
+  }
+  CHECK(hex == "c00002010000000000000242c0000201425a01001122334455667788c0a8011d00000000");
+  CHECK(sl::XnAddrToTitleIp(out) == 0xC0000201u);
+  sl::ForgetInternetPeers();
 }
