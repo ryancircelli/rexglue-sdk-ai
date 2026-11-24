@@ -669,5 +669,7 @@ add_test(NAME patch_loader_tests COMMAND patch_loader_tests $<TARGET_FILE:patch_
 target_link_libraries(metal_constant_overrides_tests PRIVATE rex::base)
 rexglue_link_host_allocator(metal_constant_overrides_tests)
 rexglue_link_host_allocator(patch_loader_tests)
+target_link_libraries(patch_test_lib_v2 PRIVATE rex::base)
 rexglue_link_host_allocator(patch_test_lib_v2)
+target_link_libraries(patch_test_lib_v3 PRIVATE rex::base)
 rexglue_link_host_allocator(patch_test_lib_v3)
