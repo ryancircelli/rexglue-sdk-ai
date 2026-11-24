@@ -21,6 +21,7 @@
 #include <fstream>
 #include <sstream>
 
+#include <rex/chrono.h>
 #include <rex/hid/script_events.h>
 #include <rex/logging/log_category.h>
 #include <rex/settings_registry.h>
@@ -396,6 +397,13 @@ ScriptInputDriver::ScriptInputDriver(std::vector<std::vector<Step>> scripts, int
 }
 
 void ScriptInputDriver::SetScripts(std::vector<std::vector<Step>> scripts) {
+  if (!clock_ && guest_time.Get()) {
+    const u64 start = ::rex::Clock::QueryGuestTickCount();
+    clock_ = [start] {
+      return static_cast<double>(::rex::Clock::QueryGuestTickCount() - start) /
+             static_cast<double>(::rex::Clock::GetGuestTickFrequency());
+    };
+  }
   if (!clock_) {
     const auto start = std::chrono::steady_clock::now();
     clock_ = [start] {

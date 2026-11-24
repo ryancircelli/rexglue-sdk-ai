@@ -116,6 +116,11 @@ class ScriptInputDriver final : public IInputDriver, public SettingOwner {
   REX_SETTING(i32, look_speed, 0, "Right stick tilt in percent, 0 takes it from the file",
               Range{0, 100}, kStartupOnly);
 
+  REX_SETTING(bool, guest_time, false,
+              "Script times (seconds, wait timeouts) follow guest time instead of host time, so a "
+              "route keeps its pace under a guest time scale",
+              kStartupOnly);
+
   ScriptInputDriver();
   /// For tests: scripts without a file.
   ScriptInputDriver(std::vector<std::vector<Step>> scripts, int look_percent, Clock clock = nullptr);
