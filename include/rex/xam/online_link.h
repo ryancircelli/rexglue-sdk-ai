@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include <rex/platform.h>
+
 #include <rex/xam/online_relay.h>
 
 namespace rex::xam::online {
@@ -34,14 +36,14 @@ struct Report {
   uint64_t version = 0;
 };
 
-void Start(Role role, uint32_t target_ip);
-void Stop();
-void Shutdown();
-Report Current();
-uint64_t Version();
-uint32_t PublicAddress();
-uint32_t Target();
-uint16_t FirstPort();
-int PortCount();
+REX_XAM_API void Start(Role role, uint32_t target_ip);
+REX_XAM_API void Stop();
+REX_XAM_API void Shutdown();
+REX_XAM_API Report Current();
+REX_XAM_API uint64_t Version();
+REX_XAM_API uint32_t PublicAddress();
+REX_XAM_API uint32_t Target();
+REX_XAM_API uint16_t FirstPort();
+REX_XAM_API int PortCount();
 
 }  // namespace rex::xam::online

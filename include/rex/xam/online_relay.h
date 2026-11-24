@@ -4,13 +4,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+
+#include <rex/platform.h>
 #include <string>
 
 namespace rex::xam::online {
 
 enum class Datagram { kTitle, kStun, kPunch };
 
-Datagram Classify(uint16_t local_port, uint32_t ip, uint16_t port, const uint8_t* data, int size);
+REX_XAM_API Datagram Classify(uint16_t local_port, uint32_t ip, uint16_t port, const uint8_t* data, int size);
 
 namespace relay {
 
@@ -37,12 +39,12 @@ struct Status {
   bool operator==(const Status&) const = default;
 };
 
-void Start(bool host, uint32_t code_ip, uint32_t public_ip);
-void Stop();
-void Shutdown();
-Status Current();
-uint64_t Version();
-uint64_t TagSession();
+REX_XAM_API void Start(bool host, uint32_t code_ip, uint32_t public_ip);
+REX_XAM_API void Stop();
+REX_XAM_API void Shutdown();
+REX_XAM_API Status Current();
+REX_XAM_API uint64_t Version();
+REX_XAM_API uint64_t TagSession();
 
 }  // namespace relay
 }  // namespace rex::xam::online
