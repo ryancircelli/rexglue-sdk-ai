@@ -227,7 +227,8 @@ Written from behaviour specs by an implementer that never read his code, the old
 
 Specs written but not implemented (only needed if a game shows the gap): System Link across Macs, XMA decode
 continuity across input buffers, real flush of file buffers, input enumeration rate limit and thread safety,
-and internet play (join codes, relay, UPnP), which BO2 uses only for online lobbies.
+and internet play (join codes, relay, UPnP), which BO2 uses only for online lobbies. Internet play was
+implemented later from that spec; see "Since the rebase".
 
 ## Other notes
 - The Metal backend's `sdk-metal.patch` had context lines from his code in two hunks; fab3f318 rewrote that
@@ -301,6 +302,7 @@ their history stays on the branch until each is ported.
 
 ### Not ported
 - Metal backend, frame-dump `PrepareForHardExit`, swap hook, GPU trace/replay and `rex-gputest` (carried).
+  The Metal backend and swap hook were ported later; see "Since the rebase".
 - Split-screen input stack (pad slots, ownership, Steam detection, state log, scripted pads, `rex-padtest`) and
   86cfca2e's input system hunks (carried).
 - Vulkan shared-memory upload hoisting (67fffb83) and background storage pipeline creation (dd91ca68).
@@ -308,3 +310,32 @@ their history stays on the branch until each is ported.
 - `guest_fake_cpu_start`: v0.11 no longer hands round-robin CPU numbers to new guest threads.
 - Audio callback timing and mix level diagnostics (86cfca2e).
 - His `REXGLUE_OUTPUT_DIR` option stays off this branch, as before.
+
+## Since the rebase
+Branch `metal360-v0.11-clean` replays the v0.11 work after the rebase (from 382e374c) without the BO2 glue.
+An earlier branch (`metal360-v0.11-finish-ip`) carried the BO2 and core game glue under `port-glue/bo2` and
+`port-glue/core` for a few commits before deleting it; that glue is fork code and now lives only in the
+bo2-360-nx fork (branch `metal360-v0.11-glue`). None of those commits are on this branch.
+
+- **Metal backend ported.** `src/gpu/xenos/metal` builds and links on v0.11 as the `rexgpu-xenos-metal`
+  plugin, keeping its own patched copy of the old graphics sources under `rex::gpu::v10`. Its sources are
+  the same XeniOS (BSD-3) and Fable II Recomp for macOS (MIT) code listed above, with notices in
+  `src/gpu/xenos/metal/licenses`. The unbuilt duplicate of `sdk-metal.patch` under `port/` now carries the
+  fab3f318 rewrite too, so no copy of the patch keeps his context lines. Swap hook, precise vblank worker,
+  write-watch invalidation, guest-output readback and the frame dump were added by Ryan Circelli.
+- **Internet play implemented** from the clean-room spec: join codes, relay wire format and STUN/MQTT codecs
+  (74ef29cc, written from the spec with unit tests), then the XAM layer (relay/STUN/MQTT workers, UPnP,
+  System Link bridge, text input; c7e6894d, 5d337084, 69564a20). The implementer worked from the spec only.
+  The public names and signatures (`rex::system::join_code`, `relay_wire`, `online_link`, `online_relay`,
+  `rex::kernel::xam::ShowTextInput`) match his because the fork's BO2 glue calls that interface; protocol
+  constants (UPnP service names, splitmix64) are public. Settings are `REX_NET_ONLINE_*` environment
+  variables.
+- **NFSMW glue** (`port-glue/nfsmw`, 3c99e677) is Ryan Circelli's. Comments and a CMake block that had been
+  copied from the BO2 glue were rewritten. Its `gaps.toml` comes from `tools/codegen_gaps.py` in the fork,
+  which is outside this repository.
+- **Other additions** (scripted pad driver, audio mute, launch data, macOS timed waits, gate scripts) are Ryan
+  Circelli's.
+
+A script checks every commit from 382e374c to the branch tip: no commit touches one of his files or the BO2
+glue paths, adds a file identical to one of them, or adds a line of theirs that is not already in v0.11,
+Xenia or XeniOS. 61 generic lines (namespace names, signatures, standard strings) were reviewed and allowed.
