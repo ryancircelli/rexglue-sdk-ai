@@ -72,11 +72,14 @@ def load(p):
     except Exception: return None
 job = load(os.path.expanduser(f'~/Games/Xbox360/bo2-build/runq/done/{jid}.json')) or {}
 status = (open(f'{run}/run-status.txt').read().split() if os.path.exists(f'{run}/run-status.txt') else ['missing'])
-ts = lambda l: datetime.strptime(l[1:24], '%Y-%m-%d %H:%M:%S.%f')
+LINE = re.compile(r'^\[?(20\d\d-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)')
+ts = lambda l: datetime.strptime(LINE.match(l).group(1), '%Y-%m-%d %H:%M:%S.%f')
 t0 = ingame = hud = None; av = 0; rt_after_hud = 0
 try:
     for l in open(f'{run}/game.log', errors='replace'):
-        if t0 is None and l.startswith('[20'):
+        if not LINE.match(l):
+            continue
+        if t0 is None:
             t0 = ts(l)
         if ingame is None and 'InGameA.bun' in l:
             ingame = round((ts(l) - t0).total_seconds(), 1)
