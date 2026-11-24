@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: 0BSD
 # gate-nfsmw.sh <sdk-tree> <out-dir>   (v0.11 engine)
 # Builds Need for Speed Most Wanted (games/nfsmw at trunk f5cf20c3) with <sdk-tree> in place of its sdk/, then
-# boots the bare executable through runq (native Metal, fresh profile, minimized, muted) with the scripted pad
-# route that reaches DRIVING (inputs/nfsmw-driving.route = /tmp/bo2/nfsmw-gameplay/input8.route) for 480 s.
+# boots the bare executable through runq (native Metal, minimized, muted) from the saved career in inputs/nfsmw-seed
+# with the scripted pad route that reaches DRIVING (nfsmw-driving.route here: Safe House to free roam) for 480 s.
+# (The original fresh-profile route, /tmp/bo2/nfsmw-gameplay/input8.route, was lost.)
 # PASS needs all of:
 #   - the game is still running at 480 s (no self-exit, no crash)
 #   - game.log shows the in-game load ('D:\Global\InGameA.bun' probe: career left the front end) and the race
@@ -54,7 +55,7 @@ solo=(--no-solo); [ "${GATE_SOLO:-0}" = 1 ] && solo=(--solo --timing)
 rm -rf "$OUT/run"
 s1=$("$RQ" submit --class proof --owner metal360gate "${solo[@]}" --name gate-nfsmw-drive --out "$OUT/run" \
      --timeout $((SECS + 240)) --env REX_AUDIO_MUTE=true --env SDL_HIDAPI_LIBUSB=0 --env SDL_JOYSTICK_HIDAPI=0 --env REX_APU_MUTE=true --env REX_UI_SDL_START_MINIMIZED=true \
-     --env "NFSMW_EXTRA_ARGS=--gpu.driver=metal --hid.drivers=sdl3,script --hid.script.file=$INPUTS/nfsmw-driving.route" \
+     --env "NFSMW_SEED=$INPUTS/nfsmw-seed" --env "NFSMW_EXTRA_ARGS=--gpu.driver=metal --hid.drivers=sdl3,script --hid.script.file=${GATE_NFS_ROUTE:-$GATE_DIR/nfsmw-driving.route}" \
      -- "$GATE_DIR/nfsmw-run.sh" "$B/nfsmw" "{OUT}" "$SECS") \
   || verdict nfsmw FAIL "runq submit failed"
 id1=$(echo "$s1" | awk '{print $2}')

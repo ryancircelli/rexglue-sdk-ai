@@ -7,6 +7,8 @@
 set -uo pipefail
 exe="$1"; out="$2"; duration="${3:-300}"
 mkdir -p "$out/support" "$out/logs" "$out/shots"
+# NFSMW_SEED: a profile dir (saved career) copied into the run's user data first.
+[ -n "${NFSMW_SEED:-}" ] && cp -R "$NFSMW_SEED/." "$out/support/"
 cd "$out" || exit 2
 env REX_AUDIO_MUTE=true REX_APU_MUTE=true REX_UI_SDL_START_MINIMIZED=true REX_LOG_LEVEL=${NFSMW_LOG_LEVEL:-info} \
     SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0 SDL_WINDOW_ACTIVATE_WHEN_RAISED=0 SDL_HINT_MAC_BACKGROUND_APP=1 \
