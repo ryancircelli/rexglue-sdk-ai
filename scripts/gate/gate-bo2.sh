@@ -74,8 +74,10 @@ envs=(--env SDL_HIDAPI_LIBUSB=0 --env SDL_JOYSTICK_HIDAPI=0 --env REX_AUDIO_MUTE
 upd="${GATE_BO2_UPDATE_ROOT-$V011_WORK/upd-all}"
 if [ -n "$upd" ]; then envs+=(--env "REX_TITLE_UPDATE_ROOT=$upd"); log "update root $upd (no .xexp; all other update files)"; fi
 rm -rf "$OUT/scene" "$OUT/smoke"
+# v0.11: the fork test pad is the SDK script pad driver; it reads the scene route runq writes (4 players need 4 pads).
+padenv=(--env REX_HID_DRIVERS=sdl3,script --env "REX_HID_SCRIPT_FILE=$OUT/scene/scene.route")
 s1=$("$RQ" submit --app "$APP" --scene "$RUNQ_BIN/scenes/town4_fence_pistol.json" --renderer metal --class proof \
-     --owner metal360gate "${solo[@]}" "${envs[@]}" --name gate-bo2-scene --out "$OUT/scene") \
+     --owner metal360gate "${solo[@]}" "${envs[@]}" "${padenv[@]}" --name gate-bo2-scene --out "$OUT/scene") \
   || verdict bo2 FAIL "runq submit (scene) failed"
 s2=$("$RQ" submit --app "$APP" --route "$RUNQ_BIN/routes/smoke.route" --class proof --owner metal360gate \
      "${envs[@]}" --name gate-bo2-smoke --out "$OUT/smoke") \
