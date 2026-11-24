@@ -7,15 +7,11 @@
 #include <cstdlib>
 #include <rex/kernel/patch.h>
 
-struct PPCContext {
-  uint64_t r3;
-};
-
-extern "C" void sub_1000_orig(PPCContext& ctx, uint8_t*) { ctx.r3 = 1; }
-extern "C" void sub_2000_orig(PPCContext& ctx, uint8_t*) { ctx.r3 = 10; }
+extern "C" void sub_1000_orig(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 1; }
+extern "C" void sub_2000_orig(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 10; }
 REX_PATCH_STUB(sub_1000, sub_1000_orig)
 REX_PATCH_STUB(sub_2000, sub_2000_orig)
-extern "C" void __imp__sub_3000(PPCContext& ctx, uint8_t*) { ctx.r3 = 30; }
+extern "C" void __imp__sub_3000(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 30; }
 REX_PATCHABLE(sub_3000)
 
 #define CHECK(c)                                          \
@@ -29,7 +25,7 @@ REX_PATCHABLE(sub_3000)
 static uint64_t call(void (*f)(PPCContext&, uint8_t*)) {
   PPCContext c{};
   f(c, nullptr);
-  return c.r3;
+  return c.r3.u64;
 }
 
 int main(int argc, char** argv) {
