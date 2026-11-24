@@ -292,6 +292,9 @@ class SharedMemory {
       };
       WatchRange* next_free;
     };
+    // [watch-guard] set while linked; a second unlink of the same range
+    // (double free) corrupts the free list, so it is caught here instead.
+    bool linked;
   };
   // Node for faster checking of watches when pages have been written to - all
   // 512 MB are split into smaller equally sized buckets, and then ranges are

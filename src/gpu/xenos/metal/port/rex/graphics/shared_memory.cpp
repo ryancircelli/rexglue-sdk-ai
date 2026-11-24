@@ -278,6 +278,7 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(
     range = &(watch_range_pools_.back()[watch_range_current_pool_allocated_++]);
   }
   range->callback = callback;
+  range->linked = true;
   range->callback_context = callback_context;
   range->callback_data = callback_data;
   range->callback_argument = callback_argument;
@@ -319,7 +320,17 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(
 
 void SharedMemory::UnwatchMemoryRange(WatchHandle handle) {
   auto global_lock = global_critical_region_.Acquire();
-  UnlinkWatchRange(reinterpret_cast<WatchRange*>(handle));
+  // Acquire() runs deferred CPU-write invalidations even when this thread
+  // already holds the lock, so it may have just fired (and freed) this range.
+  auto* range = reinterpret_cast<WatchRange*>(handle);
+  if (!range->linked) {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+      REXLOG_INFO("[watch-guard] range fired while being unwatched, skipped");
+    }
+    return;
+  }
+  UnlinkWatchRange(range);
 }
 
 void SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last,
@@ -445,6 +456,12 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
 }
 
 void SharedMemory::UnlinkWatchRange(WatchRange* range) {
+  if (!range->linked) {
+    REXLOG_ERROR("[watch-guard] watch range {} unlinked twice, skipped",
+                 static_cast<void*>(range));
+    return;
+  }
+  range->linked = false;
   uint32_t bucket =
       range->page_first << page_size_log2_ >> kWatchBucketSizeLog2;
   WatchNode* node = range->node_first;
