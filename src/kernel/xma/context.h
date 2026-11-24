@@ -277,6 +277,9 @@ class XMAContext {
 
   u8 loop_frame_output_limit_ = 0;
   bool loop_start_skip_pending_ = false;
+  /** Read offset this decoder last stored, to tell when the game set a decode position (it writes a
+   * frame bit offset plus a start subframe in output_buffer_padding). */
+  u32 last_stored_read_offset_ = UINT32_MAX;
 
   bool carry_valid_ = false;
   /**

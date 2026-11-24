@@ -92,6 +92,12 @@ bool XMAContext::Work() {
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
 
+  // A read offset this decoder did not store means the game set a decode position, so drop what
+  // is left of the frame it was decoding (xenia-canary a4ef31cdf).
+  if (data.input_buffer_read_offset != last_stored_read_offset_) {
+    current_frame_remaining_subframes_ = 0;
+  }
+
   if (!data.output_buffer_valid) {
     return true;
   }
@@ -109,15 +115,18 @@ bool XMAContext::Work() {
   }
 
   const u32 subframe_decode_count_min = std::max(static_cast<u32>(1), data.subframe_decode_count);
-  const i32 minimum_subframe_decode_count =
-      static_cast<i32>(subframe_decode_count_min) + data.output_buffer_padding;
+  // Re-read each pass: Decode() clears output_buffer_padding once it has skipped a decode
+  // position's leading subframes.
+  const auto minimum_subframe_decode_count = [&]() {
+    return static_cast<i32>(subframe_decode_count_min) + static_cast<i32>(data.output_buffer_padding);
+  };
 
-  if (minimum_subframe_decode_count > remaining_subframe_blocks_in_output_buffer_) {
+  if (minimum_subframe_decode_count() > remaining_subframe_blocks_in_output_buffer_) {
     StoreContextMerged(data, initial_data, context_ptr);
     return true;
   }
 
-  while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
+  while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count()) {
     Decode(&data);
     Consume(&output_rb, &data);
 
@@ -185,6 +194,7 @@ void XMAContext::ResetDecoderState() {
   current_frame_remaining_subframes_ = 0;
   loop_frame_output_limit_ = 0;
   loop_start_skip_pending_ = false;
+  last_stored_read_offset_ = UINT32_MAX;
 }
 
 void XMAContext::Disable() {
@@ -388,6 +398,10 @@ void XMAContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
     fresh.output_buffer_valid = 0;
   }
+  // The decoder clears the decode position's start subframe once it has skipped them.
+  if (initial_data.output_buffer_padding && !data.output_buffer_padding) {
+    fresh.output_buffer_padding = 0;
+  }
 
   fresh.input_buffer_read_offset = data.input_buffer_read_offset;
   fresh.error_status = data.error_status;
@@ -395,6 +409,7 @@ void XMAContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   fresh.output_buffer_read_offset = data.output_buffer_read_offset;
 
   fresh.Store(context_ptr);
+  last_stored_read_offset_ = fresh.input_buffer_read_offset;
 }
 
 void XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
@@ -658,6 +673,16 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
       loop_frame_output_limit_ = pending_output_limit_;
       current_frame_remaining_subframes_ -=
           std::min(pending_start_skip_, current_frame_remaining_subframes_);
+
+      // Decode position start: skip the leading subframes the game asked for, then clear the count.
+      if (data->output_buffer_padding) {
+        const u8 skip = static_cast<u8>(data->output_buffer_padding << data->is_stereo);
+        if (skip < current_frame_remaining_subframes_) {
+          REXAPU_INFO("XMA: decode position, skipping {} leading subframes", skip);
+          current_frame_remaining_subframes_ -= skip;
+        }
+        data->output_buffer_padding = 0;
+      }
     }
 
     std::memcpy(carry_frame_.data(), decoded_frame_.data() + pad_bytes, carry_bytes);
