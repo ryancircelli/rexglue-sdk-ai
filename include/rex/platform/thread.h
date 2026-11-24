@@ -74,8 +74,25 @@ REX_API void SetCurrentThreadName(const std::string_view name);
  */
 REX_API void SetCurrentThreadPriority(i32 priority);
 
-/** Yields the calling thread to the scheduler and issues a full memory barrier. */
+/** Yields the calling thread to the scheduler and issues a full memory barrier. Counted as spin. */
 REX_API void MaybeYield();
+
+/**
+ * Deterministic benchmark (bench.frames): instructions spent inside a SpinScope (yield, sleep and
+ * wait mechanics, spin-wait loops) are counted per thread, so the bench reports them apart from the
+ * work. Free until EnableSpinCount().
+ */
+REX_API void EnableSpinCount();
+REX_API bool SpinCountEnabled();
+struct REX_API SpinScope {
+  SpinScope();
+  ~SpinScope();
+  SpinScope(const SpinScope&) = delete;
+  SpinScope& operator=(const SpinScope&) = delete;
+  u64 start_;
+};
+/** fn(thread id as pthread_threadid_np gives it, spin instructions so far) for every thread that spun. */
+REX_API void ForEachSpinCount(void (*fn)(u64 tid, u64 instr, void* ctx), void* ctx);
 
 /** Issues a full memory barrier. */
 REX_API void SyncMemory();

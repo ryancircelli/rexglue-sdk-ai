@@ -260,6 +260,7 @@ u32 GetCallerSystemThreadID() {
 }
 
 void MaybeYield() {
+  SpinScope spin;
   sched_yield();
   __sync_synchronize();
 }
@@ -322,6 +323,7 @@ void PreciseSleepMac(std::chrono::microseconds duration) {
 #endif
 
 void SleepFor(std::chrono::microseconds duration) {
+  SpinScope spin;  // wait mechanics count as spin in the deterministic bench
 #if REX_PLATFORM_MAC
   if (MacPreciseSleepEnabled() && duration.count() > 0 && duration < kPreciseMax) {
     PreciseSleepMac(duration);
@@ -1732,6 +1734,7 @@ template <>
 PosixConditionHandle<Thread>::PosixConditionHandle(pthread_t thread) : handle_(thread) {}
 
 WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::milliseconds timeout) {
+  SpinScope spin;  // wait mechanics count as spin in the deterministic bench
   auto posix_wait_handle = dynamic_cast<PosixWaitHandle*>(wait_handle);
   if (posix_wait_handle == nullptr) {
     return WaitResult::kFailed;
@@ -1888,6 +1891,7 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_han
 std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
                                            bool wait_all, bool is_alertable,
                                            std::chrono::milliseconds timeout) {
+  SpinScope spin;  // wait mechanics count as spin in the deterministic bench
   std::vector<PosixConditionBase*> conditions;
   conditions.reserve(wait_handle_count);
   for (size_t i = 0u; i < wait_handle_count; ++i) {

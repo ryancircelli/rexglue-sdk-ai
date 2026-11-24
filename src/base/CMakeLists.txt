@@ -10,6 +10,7 @@ target_sources(
           byte_stream.cpp
           byte_swap.cpp
           cli_arg_list.cpp
+          bench.cpp
           clock.cpp
           crash.cpp
           exception_handler.cpp
@@ -33,6 +34,7 @@ target_sources(
           platform/file.cpp
           process_lifecycle.cpp
           ring_buffer.cpp
+          spin_count.cpp
           settings/aliases.cpp
           settings/parse.cpp
           settings/setting.cpp

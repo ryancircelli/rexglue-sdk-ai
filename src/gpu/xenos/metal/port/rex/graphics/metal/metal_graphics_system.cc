@@ -121,7 +121,7 @@ Result<void> MetalGraphicsSystem::AttachTitle(
                 vsync_interval_ticks);
     while (vsync_worker_running_) {
       const bool vsync = IsVSyncEnabled();
-      vsync_lock::SetSuspended(!vsync);
+      vsync_lock::SetSuspended(!vsync || Clock::IsFrameLocked());  // frame lock: no display phase lock
       const i64 correction_ns = vsync_lock::TakeCorrectionNs();
       if (correction_ns && vsync) {
         last_frame_time += static_cast<u64>(static_cast<i64>(

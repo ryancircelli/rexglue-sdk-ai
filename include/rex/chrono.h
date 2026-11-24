@@ -106,6 +106,16 @@ class REX_API Clock {
   static void SetGuestSystemTime(u64 system_time);
 
   /**
+   * Deterministic benchmark (clock.frame_lock_hz): the guest presented a frame, so guest time steps
+   * one frame. A no-op with the lock off. Call from one thread only (the swap).
+   */
+  static void OnGuestFrame();
+  /** True when clock.frame_lock_hz is set. */
+  static bool IsFrameLocked();
+  /** Frames that took longer than clock.frame_lock_stall_ms (guest time ran with wall time). */
+  static u64 GetFrameLockStalls();
+
+  /**
    * Scales a guest duration in milliseconds by the time scalar.
    *
    * @return The scaled duration, clamped to the u32 range.

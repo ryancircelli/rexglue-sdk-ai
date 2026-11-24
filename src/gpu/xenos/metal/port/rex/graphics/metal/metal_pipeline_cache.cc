@@ -2682,7 +2682,7 @@ void MetalPipelineCache::PrewarmStoredPipelines(
   if (blocking && !creation_threads_.empty()) {
     while (IsCreatingPipelines()) {
       creation_request_cond_.notify_one();
-      std::this_thread::yield();
+      rex::platform::MaybeYield();
     }
   }
   REXLOG_INFO("Metal shader storage: queued {} warm pipelines, skipped {}", queued,

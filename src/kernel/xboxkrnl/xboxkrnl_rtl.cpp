@@ -15,6 +15,7 @@
 #include <string>
 
 #include <rex/chrono.h>
+#include <rex/platform/thread.h>
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/logging/log_category.h>
 #include "kernel/categories.h"
@@ -458,11 +459,20 @@ void RtlEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
     return;
   }
 
-  while (spin_count--) {
-    if (TryAcquireLockCount(*cs)) {
-      cs->owning_thread = cur_thread;
-      cs->recursion_count = 1;
-      return;
+  // Spin loop, counted as spin (rex::platform::SpinScope) from the first failed try.
+  if (spin_count && TryAcquireLockCount(*cs)) {
+    cs->owning_thread = cur_thread;
+    cs->recursion_count = 1;
+    return;
+  }
+  if (spin_count) {
+    rex::platform::SpinScope spin;
+    while (--spin_count) {
+      if (TryAcquireLockCount(*cs)) {
+        cs->owning_thread = cur_thread;
+        cs->recursion_count = 1;
+        return;
+      }
     }
   }
 

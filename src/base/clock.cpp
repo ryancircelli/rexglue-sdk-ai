@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <limits>
 #include <mutex>
@@ -51,6 +52,37 @@ u64 g_last_guest_tick_count = 0;
 constinit u64 g_last_host_tick_count = 0;
 std::mutex g_tick_mutex;
 
+// Frame lock (clock.frame_lock_hz): guest = base + min(elapsed since the last frame, step), or after
+// a stall base + step + (elapsed - stall). OnGuestFrame moves base to max(base + step, guest now),
+// so the clock never goes back. All under g_tick_mutex.
+struct FrameLock {
+  u64 step = 0;   // guest ticks per frame, 0 = off
+  u64 stall = 0;  // guest ticks
+  u64 host = 0;   // host tick count of the last frame
+  u64 base = 0;   // guest ticks at the last frame
+  std::atomic<u64> stalls{0};
+  bool init = false;
+};
+FrameLock g_frame_lock;
+
+u64 GuestTickFrequencyLocked();
+
+void InitFrameLockLocked(u64 host_tick_count) {
+  if (g_frame_lock.init) {
+    return;
+  }
+  g_frame_lock.init = true;
+  const f64 hz = GetClockSettings().frame_lock_hz.Get();
+  if (hz > 0.0) {
+    const f64 freq = static_cast<f64>(GuestTickFrequencyLocked());
+    g_frame_lock.step = std::max<u64>(1, static_cast<u64>(freq / hz));
+    g_frame_lock.stall = static_cast<u64>(
+        freq * std::max(1, GetClockSettings().frame_lock_stall_ms.Get()) / 1000.0);
+    g_frame_lock.host = host_tick_count;
+    g_frame_lock.base = g_last_guest_tick_count;
+  }
+}
+
 u64 GuestSystemTimeBaseLocked() {
   if (g_guest_system_time_base == 0) {
     g_guest_system_time_base = Clock::QueryHostSystemTime();
@@ -88,6 +120,16 @@ std::unique_lock<std::mutex> LockAndUpdateGuestClock() {
   const u64 host_tick_delta =
       host_tick_count > g_last_host_tick_count ? host_tick_count - g_last_host_tick_count : 0;
   g_last_host_tick_count = host_tick_count;
+  InitFrameLockLocked(host_tick_count);
+  if (g_frame_lock.step) [[unlikely]] {
+    const u64 since = host_tick_count > g_frame_lock.host ? host_tick_count - g_frame_lock.host : 0;
+    const u64 elapsed = mul_div(since, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
+    const u64 locked = elapsed <= g_frame_lock.stall
+                           ? std::min(elapsed, g_frame_lock.step)
+                           : g_frame_lock.step + (elapsed - g_frame_lock.stall);
+    g_last_guest_tick_count = std::max(g_last_guest_tick_count, g_frame_lock.base + locked);
+    return lock;
+  }
   g_last_guest_tick_count +=
       mul_div(host_tick_delta, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
   return lock;
@@ -185,6 +227,27 @@ void Clock::SetGuestSystemTime(u64 system_time) {
 
   const auto lock = LockAndUpdateGuestClock();
   g_guest_system_time_base = system_time - GuestSystemTimeOffsetLocked();
+}
+
+void Clock::OnGuestFrame() {
+  const auto lock = LockAndUpdateGuestClock();
+  if (!g_frame_lock.step) {
+    return;
+  }
+  const u64 elapsed = g_last_guest_tick_count - g_frame_lock.base;
+  if (elapsed > g_frame_lock.step) {
+    g_frame_lock.stalls.fetch_add(1, std::memory_order_relaxed);
+  }
+  g_frame_lock.base += std::max(g_frame_lock.step, elapsed);
+  g_frame_lock.host = g_last_host_tick_count;
+}
+
+bool Clock::IsFrameLocked() {
+  return GetClockSettings().frame_lock_hz.Get() > 0.0;
+}
+
+u64 Clock::GetFrameLockStalls() {
+  return g_frame_lock.stalls.load(std::memory_order_relaxed);
 }
 
 u32 Clock::ScaleGuestDurationMillis(u32 guest_ms) {

@@ -659,6 +659,12 @@ target_include_directories(metal_constant_overrides_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME metal_constant_overrides_tests COMMAND metal_constant_overrides_tests)
 
+add_executable(bench_clock_tests base/bench_clock_test.cpp)
+target_include_directories(bench_clock_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(bench_clock_tests PRIVATE rex::base)
+rexglue_link_host_allocator(bench_clock_tests)
+add_test(NAME bench_clock_tests COMMAND bench_clock_tests)
+
 add_executable(patch_loader_tests patch/patch_loader_test.cpp)
 target_include_directories(patch_loader_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(patch_loader_tests PRIVATE rex::kernel)

@@ -207,7 +207,10 @@ Result<void> TitleState::LoadKernel() {
   rex::InitializeSEH();
 
   Clock::SetGuestTickFrequency(50000000);
-  Clock::SetGuestSystemTimeBase(Clock::QueryHostSystemTime());
+  // Deterministic benchmark: the same date every run, so a game seeding its RNG from it gets one seed.
+  Clock::SetGuestSystemTimeBase(GetClockSettings().frame_lock_hz.Get() > 0.0
+                                    ? 134116992000000000ull  // 2026-01-01 as a FILETIME
+                                    : Clock::QueryHostSystemTime());
   Clock::SetGuestTimeScalar(GetClockSettings().guest_time_scale.Get());
 
   if (const auto& lib = rex::kernel::GetRuntimeSettings().patch_library.Get(); !lib.empty()) {

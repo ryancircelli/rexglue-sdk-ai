@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdlib>
 
+#include <rex/bench.h>
 #include <rex/graphics/metal_runtime.h>
 #include <rex/graphics/swap_hook.h>
 #include <rex/kernel/patch.h>
@@ -26,9 +27,11 @@ PerfStats& GetPerfStats() {
 }
 void SetGpuJobHook(GpuJobHook hook) { g_job_hook.store(hook, std::memory_order_release); }
 void NotifyGpuJob(uint64_t order, uint64_t ns, bool measured) {
+  if (measured) rex::bench::AddGpuNs(ns);
   if (GpuJobHook hook = g_job_hook.load(std::memory_order_acquire)) hook(order, ns, measured);
 }
 void NotifySwap(uint32_t width, uint32_t height) {
+  rex::bench::OnFrame();  // frame-locked guest clock step + deterministic bench window
   // Frame boundary: bind a freshly prepared patch library (no-op unless one is pending).
   if (rex::patch::CommitPendingPatch()) {
     REXSYS_INFO("[patch-reload] version {} ok", rex::patch::CommittedPatchVersion());

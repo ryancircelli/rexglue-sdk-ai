@@ -1,3 +1,4 @@
+#include <rex/platform/thread.h>
 #include <rex/graphics/swap_hook.h>
 #include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/graphics/metal/metal_readiness.h"
@@ -14470,7 +14471,7 @@ bool rex::gpu::v10::metal::MetalCommandProcessor::ParkRingForReinit(uint32_t tim
     }
     if (std::chrono::steady_clock::now() >= until) break;
     if (++spins < 64) {
-      std::this_thread::yield();
+      rex::platform::MaybeYield();
     } else {
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
