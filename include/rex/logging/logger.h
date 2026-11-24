@@ -228,6 +228,10 @@ class REX_API Logger final : public SettingOwner, public ILogger {
   REX_SETTING(std::string, file_name, "", "File name, the app name when empty", kStartupOnly);
   REX_SETTING(i64, folder_budget, 0, "Bytes of old log files kept, 0 keeps all",
               Range{0, 9007199254740992.0}, kStartupOnly);
+  REX_SETTING(i32, file_max_mb, 32,
+              "Size cap of one run's log file in MB. Past it the middle is cut out and a marker line "
+              "says how much, so the start and the end of the run stay",
+              Range{1, 4096}, kStartupOnly);
   REX_SETTING(std::string, pattern, "%^%Y-%m-%d %H:%M:%S.%e %Q %-10n %j %v%$",
               "Layout of each line, an spdlog pattern with %Q for the level letter and %j for the "
               "thread",

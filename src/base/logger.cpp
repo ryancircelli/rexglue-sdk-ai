@@ -1,5 +1,7 @@
 #include "base/logger.h"
 
+#include "base/collapsing_file_sink.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -15,7 +17,6 @@
 #include <spdlog/logger.h>
 #include <spdlog/pattern_formatter.h>
 #include <spdlog/sinks/base_sink.h>
-#include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
@@ -719,7 +720,8 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
     SetCrashFile({});
     if (const auto path = log::ResolveLogFile(config); !path.empty()) {
       try {
-        auto opened = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), false);
+        auto opened = std::make_shared<CollapsingFileSink>(
+            path.string(), static_cast<size_t>(owner.file_max_mb.Get()) << 20);
         opened->set_formatter(log::MakeFormatter(pattern));
         file = std::move(opened);
         std::error_code ec;
