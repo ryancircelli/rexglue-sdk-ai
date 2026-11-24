@@ -9,6 +9,7 @@
 #include "rex/graphics/metal/metal_readiness.h"
 #include <time.h>
 #include "rex/logging.h"
+#include <rex/kernel/live_control.h>
 #include "rex/cvar.h"
 #include <algorithm>
 #include <cctype>
@@ -487,6 +488,11 @@ void StartMetalTestControl(WindowedAppContext* context, Presenter* presenter) {
               std::filesystem::remove(entry.path()); continue;
             } else result = "error usage: physical key <name> | physical pad share|view|ls|rs | physical close-window|quit";
           } else if (command == "ping") result = "ok ready";
+          else if (std::string live = rex::kernel::LiveControlCommand(
+                       command, rest.empty() ? argument : argument + " " + rest);
+                   !live.empty()) {
+            result = live;  // cvar, cmd, patch, slots, timescale (rex/kernel/live_control.h)
+          }
           Write(response, result);
           std::filesystem::remove(entry.path());
         }

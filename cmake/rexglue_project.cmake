@@ -124,6 +124,9 @@ function (rexglue_apply_recomp_settings target_name pch_header)
   _rexglue_require_project(rexglue_apply_recomp_settings)
   target_precompile_headers(${target_name} PRIVATE "${pch_header}")
   target_compile_options(${target_name} PRIVATE ${REXGLUE_RECOMP_OPTIONS})
+  if (COMMAND rexglue_patchable_all)
+    rexglue_patchable_all(${target_name}) # REXGLUE_PATCHABLE_ALL, test builds only
+  endif ()
 endfunction ()
 
 # Applies the SDK settings, include paths and codegen dependency to a host library.
