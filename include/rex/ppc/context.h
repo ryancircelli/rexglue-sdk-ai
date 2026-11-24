@@ -237,7 +237,9 @@ constexpr u32 kRoundMask = 0x03;
 
 /** Floating point status and control register (FPSCR). */
 struct FPSCRRegister {
-  u32 csr; /**< Host floating point control word as last read or written. */
+  /** Host floating point control word as last read or written. A new register starts with every
+   * host FP exception masked (rexglue-sdk d8a93be). */
+  u32 csr = FPSCRPlatform::kExceptionsMasked;
 
   /** Host access to the floating point control word. */
   using Platform = FPSCRPlatform;
