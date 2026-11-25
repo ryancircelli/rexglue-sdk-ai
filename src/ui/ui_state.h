@@ -107,6 +107,7 @@ struct UISystem::State {
   std::unique_ptr<log::LogCaptureSink> log_capture;
   ScopeGuard log_capture_guard;
   ScopeGuard pointer_guard;
+  ScopeGuard guide_guard;
   std::unique_ptr<ui::ConsoleModel> console;
   std::unique_ptr<ui::ConsoleCommandTable> console_commands;
   std::unique_ptr<ui::ConsoleDockHost> console_host;

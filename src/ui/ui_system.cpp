@@ -21,6 +21,7 @@
 
 #include "ui/overlay/console/model.h"
 #include "ui/overlay/console_host.h"
+#include "ui/overlay/guide_overlay.h"
 #include "ui/overlay/overlay_registry.h"
 #include "ui/prompt.h"
 #include "ui/ui_state.h"
@@ -35,6 +36,7 @@ constexpr rex::ui::OverlayConfig kStandardOverlayEntries[] = {
     {"console", {VirtualKey::kOem3}, nullptr},
     {"settings", {VirtualKey::kF4}, nullptr},
     {"achievements", {VirtualKey::kF7}, nullptr},
+    {"guide", {VirtualKey::kF1}, nullptr},
 };
 
 void LogMessage(MessageType type, std::string_view title, std::string_view body) {
@@ -301,7 +303,7 @@ void UISystem::State::OpenWindow() {
   overlay_context = std::make_unique<ui::ModuleOverlayContext>(ui::ModuleOverlayContext{
       ui::OverlayContext{owner, settings, input ? &input->GetKeyBindings() : nullptr, input,
                          input ? &input->GetSettings() : nullptr},
-      *console, *console_host, *log_capture, achievements, frame_stats});
+      *console, *console_host, *log_capture, achievements, frame_stats, [this] { RequestClose(); }});
   overlays = std::make_unique<ui::OverlayRegistry>(*imgui, binds, *overlay_context);
   overlays->SetChangeCallback([this] { SyncOverlayBlock(); });
   if (auto added = overlays->Add(kStandardOverlayEntries); !added) {
@@ -309,6 +311,16 @@ void UISystem::State::OpenWindow() {
   }
   WatchWindowSettings();
   if (input) {
+    // The Guide button is masked from the title, so it opens the Guide for the pad that pressed it.
+    guide_guard = input->OnGuidePress([this](u32 user) {
+      owner.PostTask([this, user] {
+        auto* guide = overlays ? static_cast<ui::GuideDialog*>(overlays->Get("guide")) : nullptr;
+        if (guide && !overlays->IsExclusiveVisible()) {
+          guide->SetOwner(static_cast<int>(user));
+          overlays->Show("guide", true);
+        }
+      });
+    });
     pointer_guard =
         input->SetPointerModeListener([this] { owner.PostTask([this] { RefreshCapture(); }); });
     InputEvent resized{

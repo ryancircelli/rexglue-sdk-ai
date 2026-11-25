@@ -9,6 +9,7 @@
 #include "ui/overlay/achievement_overlay.h"
 #include "ui/overlay/console_overlay.h"
 #include "ui/overlay/debug_overlay.h"
+#include "ui/overlay/guide_overlay.h"
 #include "ui/overlay/settings_overlay.h"
 #include "ui/overlay/overlay_context.h"
 
@@ -33,6 +34,7 @@ constexpr StandardEntry kStandardFactories[] = {
     {"console", &BuildStandard<ConsoleOverlayDialog>},
     {"settings", &BuildStandard<SettingsOverlayDialog>},
     {"achievements", &BuildStandard<AchievementsOverlayDialog>},
+    {"guide", &BuildStandard<GuideDialog>},
 };
 
 }  // namespace

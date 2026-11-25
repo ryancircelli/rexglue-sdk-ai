@@ -12,6 +12,8 @@ add_library(
   overlay/console_host.cpp
   overlay/console_overlay.cpp
   overlay/debug_overlay.cpp
+  overlay/guide_overlay.cpp
+  overlay/guide_pages.cpp
   overlay/image_decode.cpp
   overlay/overlay_registry.cpp
   overlay/settings_overlay.cpp

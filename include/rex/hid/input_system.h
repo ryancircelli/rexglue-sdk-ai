@@ -51,7 +51,7 @@ class REX_HID_API InputSettings final : public SettingOwner {
  * one when nothing else is present. Without input capture only the keyboard and mouse source reads
  * neutral, and AcquireUIBlock makes every user neutral. Any thread.
  */
-REX_DECLARE_INTERFACE(IInputSystem, 2)
+REX_DECLARE_INTERFACE(IInputSystem, 3)
   static constexpr u32 kMaxUsers = 4;
 
   /** The user value for GetKeystroke that takes a keystroke from any user. */
@@ -114,6 +114,24 @@ REX_DECLARE_INTERFACE(IInputSystem, 2)
    */
   [[nodiscard]] virtual ScopeGuard OnConnectionChange(
       MoveOnlyFunction<void(u32 user, bool connected)> fn) = 0;
+
+  /**
+   * Reads a user's pad for an overlay: the guide button is kept, and a UI block does not make it
+   * neutral.
+   *
+   * @param user Slot 0 to 3.
+   * @return The state after deadzones, or kNotFound when no pad is assigned.
+   */
+  [[nodiscard]] virtual Result<PadState> GetUIState(u32 user) = 0;
+
+  /**
+   * Calls a function when a user presses the guide button while hid.guide_button is off, from the
+   * thread that read the pad with no lock held.
+   *
+   * @param fn Receives the user.
+   * @return The guard, destroyed to stop the calls and wait for one in progress.
+   */
+  [[nodiscard]] virtual ScopeGuard OnGuidePress(MoveOnlyFunction<void(u32 user)> fn) = 0;
 
   /**
    * Hides pads from the title while a dialog or debug window is open. Calls nest.

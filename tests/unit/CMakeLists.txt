@@ -217,6 +217,7 @@ add_executable(
   kernel/recompiled_module_test.cpp
   ui/bind_test.cpp
   ui/settings_hidden_test.cpp
+  ui/guide_pages_test.cpp
   ui/console_model_test.cpp
   ui/imgui_dialog_test.cpp
   ui/prompt_dialog_test.cpp

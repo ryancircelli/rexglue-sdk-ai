@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <rex/gpu/graphics_system.h>
 #include <rex/utility.h>
 #include <rex/ui/ui_system.h>
@@ -42,7 +44,7 @@ struct OverlayContext {
   /** The keyboard bindings the overlays check for conflicts, null without an input system. */
   const hid::IBindingSet* key_bindings = nullptr;
   /** The input system that reads and writes key chords, null without one. */
-  const hid::IInputSystem* input = nullptr;
+  hid::IInputSystem* input = nullptr;
   /** The input settings the overlays read, null without an input system. */
   const rex::hid::InputSettings* input_settings = nullptr;
 };
@@ -54,6 +56,8 @@ struct ModuleOverlayContext {
   log::LogCaptureSink& log_capture;
   IAchievementRegistry*& achievements;
   FrameStatsProvider& frame_stats;
+  /** Asks the app to quit, as closing the window does. */
+  std::function<void()> quit;
 };
 
 }  // namespace rex::ui

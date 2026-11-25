@@ -79,6 +79,9 @@ struct InputSystem::State {
   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
   std::array<u64, detail::kMaxUsers> last_signature{};
   std::atomic<i32> ui_blocks{0};
+  std::array<bool, detail::kMaxUsers> guide_was_down{};
+  std::vector<u32> guide_presses;
+  std::shared_ptr<ListenerList> guide_listeners = std::make_shared<ListenerList>();
 
   std::atomic<bool> focused{true};
   std::atomic<bool> captured{true};
@@ -107,7 +110,8 @@ struct InputSystem::State {
   void RefreshDevicesLocked(std::vector<ConnectionEvent>& events);
   const detail::Device* FindDeviceLocked(const detail::DeviceKey& key) const;
   bool ChooseDeviceLocked(u32 user, detail::DeviceKey& out) const;
-  Result<rex::hid::PadState> ReadRawLocked(u32 user);
+  Result<rex::hid::PadState> ReadRawLocked(u32 user, bool mask_guide = true);
+  void FireGuidePresses();
   Result<InputSystem::PadReading> ReadUserLocked(u32 user);
   void UpdateConnectionsLocked(std::vector<ConnectionEvent>& events);
   void Fire(const std::vector<ConnectionEvent>& events) const;
@@ -207,7 +211,7 @@ bool InputSystem::State::ChooseDeviceLocked(u32 user, detail::DeviceKey& out) co
   return true;
 }
 
-Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
+Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user, bool mask_guide) {
   if (user >= detail::kMaxUsers || users[user].empty()) {
     return std::unexpected(NotFound("no pad is assigned to the user"));
   }
@@ -232,7 +236,13 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
   if (!any) {
     return std::unexpected(NotFound("no device answers for the user"));
   }
-  if (!owner.GetSettings().guide_button.Get()) {
+  const bool guide_down = (merged.buttons & rex::hid::kPadGuide) != 0;
+  const bool title_gets_guide = owner.GetSettings().guide_button.Get();
+  if (!title_gets_guide && guide_down && !guide_was_down[user]) {
+    guide_presses.push_back(user);
+  }
+  guide_was_down[user] = guide_down;
+  if (!title_gets_guide && mask_guide) {
     merged.buttons = static_cast<u16>(merged.buttons & ~rex::hid::kPadGuide);
   }
   detail::ApplyDeadzones(merged, owner.GetSettings().left_stick_deadzone.Get(),
@@ -284,6 +294,30 @@ void InputSystem::State::Fire(const std::vector<ConnectionEvent>& events) const 
       std::lock_guard call(listener->call);
       if (listener->alive) {
         listener->fn(event.user, event.connected);
+      }
+    }
+  }
+}
+
+void InputSystem::State::FireGuidePresses() {
+  std::vector<u32> presses;
+  {
+    std::lock_guard lock(mutex);
+    presses.swap(guide_presses);
+  }
+  if (presses.empty()) {
+    return;
+  }
+  std::vector<std::shared_ptr<Listener>> snapshot;
+  {
+    std::lock_guard lock(guide_listeners->mutex);
+    snapshot = guide_listeners->list;
+  }
+  for (const u32 user : presses) {
+    for (const std::shared_ptr<Listener>& listener : snapshot) {
+      std::lock_guard call(listener->call);
+      if (listener->alive) {
+        listener->fn(user, true);
       }
     }
   }
@@ -382,7 +416,42 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
     }
   }
   state.Fire(events);
+  state.FireGuidePresses();
   return result;
+}
+
+Result<rex::hid::PadState> InputSystem::GetUIState(u32 user) {
+  State& state = *state_;
+  std::vector<ConnectionEvent> events;
+  Result<rex::hid::PadState> result = std::unexpected(NotFound("input is not started"));
+  {
+    std::lock_guard lock(state.mutex);
+    if (state.started) {
+      state.RefreshDevicesLocked(events);
+      result = state.ReadRawLocked(user, false);
+    }
+  }
+  state.Fire(events);
+  state.FireGuidePresses();
+  return result;
+}
+
+ScopeGuard InputSystem::OnGuidePress(MoveOnlyFunction<void(u32 user)> fn) {
+  auto entry = std::make_shared<Listener>();
+  entry->fn = [fn = std::move(fn)](u32 user, bool) mutable { fn(user); };
+  std::shared_ptr<ListenerList> listeners = state_->guide_listeners;
+  {
+    std::lock_guard lock(listeners->mutex);
+    listeners->list.push_back(entry);
+  }
+  return ScopeGuard([listeners, entry] {
+    {
+      std::lock_guard lock(listeners->mutex);
+      std::erase(listeners->list, entry);
+    }
+    std::lock_guard call(entry->call);
+    entry->alive = false;
+  });
 }
 
 Result<rex::hid::PadCapabilities> InputSystem::GetCapabilities(u32 user) {
