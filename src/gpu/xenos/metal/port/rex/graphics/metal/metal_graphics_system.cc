@@ -18,6 +18,7 @@
 #include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/graphics/metal/metal_vsync_lock.h"
 #include "rex/ui/metal/metal_provider.h"
+#include "rex/ui/metal/metal_test_control.h"
 
 namespace rex::gpu::v10::metal {
 
@@ -157,6 +158,7 @@ Result<void> MetalGraphicsSystem::AttachTitle(
   frame_log::Initialize();
   frame_log::Warmup(store_shaders.Get());
   StartFrameDump(GetHostPresenter(), info.title_id);
+  StartMetalTestControl(GetHostPresenter());
   if (const std::filesystem::path cache_root = REX_PATHS().cache_root.Get();
       !cache_root.empty() && store_shaders.Get()) {
     command_processor_->CallInThread(
