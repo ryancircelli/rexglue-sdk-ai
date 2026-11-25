@@ -605,6 +605,11 @@ BlockDiscoveryResult DiscoverBlocks(
 
     while (is_within_function(addr) ||
            (past_declared_end && addr == func_end && addr < containing_region.end)) {
+      // Another queued path may already own this suffix. Keep each instruction
+      // in one block; sorted blocks preserve the fallthrough into that suffix.
+      if (visited.contains(addr)) {
+        break;
+      }
       func_end = std::max(func_end, addr + 4);
       auto* insn = decoded.FindInsn(addr);
       if (!insn) {
@@ -620,6 +625,14 @@ BlockDiscoveryResult DiscoverBlocks(
         auto target = GetBranchTarget(*insn);
 
         auto is_internal_target = [&](u32 t) -> bool {
+          // A jump table may reach a case beyond the PDATA extent. Its branches
+          // can reach further cases and a shared epilogue beyond the current
+          // high-water mark too. Treat that mark as discovered code, not a hard
+          // boundary, while still respecting independently registered entries.
+          if (addr >= declared_end && t >= declared_end &&
+              t < containing_region.end && !known_functions.contains(t)) {
+            func_end = std::max(func_end, t + 4);
+          }
           if (t < entry_point || t >= func_end) {
             return false;
           }
