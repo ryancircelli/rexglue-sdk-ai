@@ -532,7 +532,10 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
 #if REX_PLATFORM_MAC
   // SDL's non-Space mode disables the native controls at creation. Opt this
   // resizable window back in; SDL_SetWindowFullscreen still takes the instant path.
-  EnableCocoaFullscreenControls(s.window);
+  // Not for a minimized (test) start: the flag can make SDL pick the Space path and take the screen.
+  if (!minimized) {
+    EnableCocoaFullscreenControls(s.window);
+  }
 #endif
   s.window_id = SDL_GetWindowID(s.window);
   s.fullscreen = config.fullscreen;
@@ -613,6 +616,10 @@ void SDL3UIDriver::SetFullscreen(bool fullscreen, bool exclusive, i32 monitor, u
   s.mode_width = static_cast<i32>(mode_width);
   s.mode_height = static_cast<i32>(mode_height);
   s.monitor = monitor;
+  // A minimized (test) start never goes fullscreen, whatever the setting says.
+  if (start_minimized.Get()) {
+    return;
+  }
   if (monitor_changed) {
     const bool was_fullscreen = (SDL_GetWindowFlags(s.window) & SDL_WINDOW_FULLSCREEN) != 0;
     if (was_fullscreen) {
