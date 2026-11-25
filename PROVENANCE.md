@@ -339,3 +339,10 @@ bo2-360-nx fork (branch `metal360-v0.11-glue`). None of those commits are on thi
 A script checks every commit from 382e374c to the branch tip: no commit touches one of his files or the BO2
 glue paths, adds a file identical to one of them, or adds a line of theirs that is not already in v0.11,
 Xenia or XeniOS. 61 generic lines (namespace names, signatures, standard strings) were reviewed and allowed.
+
+## Fork fixes ported (2026-11-24)
+
+Commits from the bo2-360-nx fork's SDK (11-13 to 11-23) were hand-ported onto v0.11 on branch
+metal360-v0.11-fork-fixes; each message ends "ported from bo2-360-nx <hash>". All are Ryan Circelli's. Nothing
+first written by Alvaro Pena was copied: the Guide overlay's integration with the input system and UI system was
+written fresh against v0.11.
