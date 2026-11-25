@@ -29,7 +29,7 @@
   __attribute__((weak, noinline)) extern "C" void name(PPCContext& __restrict ctx, uint8_t* base) {   \
     [[clang::musttail]] return __imp__##name(ctx, base);                                             \
   }                                                                                                   \
-  static void rex_body_##name([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
+  static void rex_body_##name([[maybe_unused]] PPCContext& __restrict ctx, [[maybe_unused]] uint8_t* base)
 #else
 #error "REXGLUE_PATCHABLE_ALL is implemented for clang on macOS only"
 #endif
