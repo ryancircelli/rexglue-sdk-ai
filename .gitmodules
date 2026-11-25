@@ -45,3 +45,6 @@
 [submodule "thirdparty/tlsf"]
 	path = thirdparty/tlsf
 	url = https://github.com/mattconte/tlsf.git
+[submodule "thirdparty/vulkan-memory-allocator"]
+	path = thirdparty/vulkan-memory-allocator
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
