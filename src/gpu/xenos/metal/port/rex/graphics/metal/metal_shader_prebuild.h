@@ -39,7 +39,7 @@
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
 namespace rex {
-namespace graphics {
+namespace gpu::v10 {
 namespace metal {
 
 class ShaderPrebuild {
@@ -92,5 +92,5 @@ class ShaderPrebuild {
 };
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex

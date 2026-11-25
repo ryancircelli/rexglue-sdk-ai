@@ -128,6 +128,7 @@ target_compile_options(rexgpu-xenos-metal PRIVATE
 target_link_libraries(rexgpu-xenos-metal PRIVATE
   rexgpu-xenos-base
   rexgpu
+  rex::kernel
   xxHash::xxhash
   SDL3::SDL3
   z

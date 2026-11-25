@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace rex::graphics::metal {
+namespace rex::gpu::v10::metal {
 // One scalar per line: ps|vs HEX_HASH REGISTER COMPONENT FLOAT.
 // Parse transactionally: a bad edit leaves the previous set working.
 struct MetalConstantOverride {
@@ -55,4 +55,4 @@ inline void ApplyMetalConstantOverrides(
     if (offset + sizeof(float) <= size) std::memcpy(data + offset, &item.value, sizeof(float));
   }
 }
-}  // namespace rex::graphics::metal
+}  // namespace rex::gpu::v10::metal

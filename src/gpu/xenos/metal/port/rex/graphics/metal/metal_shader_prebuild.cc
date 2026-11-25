@@ -22,10 +22,9 @@
 #include "rex/filesystem.h"
 #include "rex/logging.h"
 
-#include "metal_flags.h"
 
 namespace rex {
-namespace graphics {
+namespace gpu::v10 {
 namespace metal {
 namespace {
 
@@ -257,5 +256,5 @@ std::filesystem::path ShaderPrebuild::ArchiveForSet(
 }
 
 }  // namespace metal
-}  // namespace graphics
+}  // namespace gpu
 }  // namespace rex
