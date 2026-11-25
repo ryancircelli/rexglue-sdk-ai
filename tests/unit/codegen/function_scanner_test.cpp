@@ -295,3 +295,18 @@ REX_TEST_CASE("Out of line switch cases discover forward branches beyond the tab
   CHECK(found);
   for (const auto& jump : result.unresolved_jumps) CHECK(jump.target != kBase + 32);
 }
+
+REX_TEST_CASE("Linked branches inside declared bounds still discover callees",
+              "[codegen][scanner]") {
+  ScannerFixture fixture({0x48000011, kBlr, kNop, kNop, kBlr});
+  const auto result = fixture.Discover({kBase});
+  REQUIRE(result.external_calls.size() == 1);
+  CHECK(result.external_calls.front() == kBase + 16);
+}
+
+REX_TEST_CASE("Linked branch to next instruction materializes LR without a callee",
+              "[codegen][scanner]") {
+  ScannerFixture fixture({0x48000005, kBlr});
+  const auto result = fixture.Discover({kBase});
+  CHECK(result.external_calls.empty());
+}

@@ -646,7 +646,9 @@ BlockDiscoveryResult DiscoverBlocks(
           if (target) {
             result.unresolved_jumps.push_back({addr, *target, true, false});
 
-            if (!is_internal_target(*target)) {
+            // A linked branch is a call even when a broad PDATA range covers
+            // its callee. Only bl-to-next is the inline LR materialization idiom.
+            if (*target != addr + 4) {
               result.external_calls.push_back(*target);
             }
           }

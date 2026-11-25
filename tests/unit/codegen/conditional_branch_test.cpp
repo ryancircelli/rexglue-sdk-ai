@@ -129,3 +129,23 @@ REX_TEST_CASE("A conditional branch to a target outside every block stays fatal"
   INFO("emitted code:\n" << code);
   CHECK(Has(code, "Unresolved branch from 0x82000004 to 0x82000104"));
 }
+
+REX_TEST_CASE("A linked branch to a callee inside an overlapping extent is a call",
+              "[codegen][branch]") {
+  Fixture fx({0x48000011, 0x4E800020, 0x60000000, 0x60000000, 0x4E800020});
+  auto* outer = fx.Add(kBase, 20, {{kBase, 8}});
+  auto* callee = fx.Add(kBase + 16, 4, {{kBase + 16, 4}});
+  outer->AddCall(kBase, CallTarget::MakeFunction(callee));
+  const auto code = fx.Emit(outer);
+  CHECK(Has(code, "sub_82000010(ctx, base);"));
+  CHECK_FALSE(Has(code, "goto loc_82000010"));
+}
+
+REX_TEST_CASE("A linked branch to next instruction only writes LR",
+              "[codegen][branch]") {
+  Fixture fx({0x48000005, 0x4E800020});
+  const auto code = fx.Emit(fx.Add(kBase, 8, {{kBase, 8}}));
+  CHECK(Has(code, "ctx.lr = 0x82000004;"));
+  CHECK_FALSE(Has(code, "goto loc_"));
+  CHECK_FALSE(Has(code, "FATAL"));
+}
