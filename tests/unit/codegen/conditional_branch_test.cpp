@@ -135,7 +135,8 @@ REX_TEST_CASE("A linked branch to a callee inside an overlapping extent is a cal
   Fixture fx({0x48000011, 0x4E800020, 0x60000000, 0x60000000, 0x4E800020});
   auto* outer = fx.Add(kBase, 20, {{kBase, 8}});
   auto* callee = fx.Add(kBase + 16, 4, {{kBase + 16, 4}});
-  outer->AddCall(kBase, CallTarget::MakeFunction(callee));
+  REQUIRE(callee != nullptr);
+  fx.ctx->graph.AddUnresolvedJumpToFunction(kBase, kBase, kBase + 16, true, false);
   const auto code = fx.Emit(outer);
   CHECK(Has(code, "sub_82000010(ctx, base);"));
   CHECK_FALSE(Has(code, "goto loc_82000010"));
