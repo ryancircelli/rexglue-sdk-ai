@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -681,9 +682,13 @@ u32 NetDll_XNetXnAddrToMachineId_entry([[maybe_unused]] u32 caller,
   return 1;
 }
 
-void NetDll_XNetInAddrToString_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 in_addr,
+void NetDll_XNetInAddrToString_entry([[maybe_unused]] u32 caller, u32 in_addr,
                                      MappedString string_out, u32 string_size) {
-  rex::string::CopyTruncating(string_out, "666.666.666.666", string_size);
+  // The IN_ADDR is the guest's big-endian dotted-quad value (a.b.c.d = 0xAABBCCDD).
+  char text[16];
+  std::snprintf(text, sizeof(text), "%u.%u.%u.%u", (in_addr >> 24) & 0xFF, (in_addr >> 16) & 0xFF,
+                (in_addr >> 8) & 0xFF, in_addr & 0xFF);
+  rex::string::CopyTruncating(string_out, text, string_size);
 }
 
 u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> xn_addr,
