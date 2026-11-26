@@ -467,6 +467,24 @@ u32 XamShowCommunitySessionsUI_entry([[maybe_unused]] u32 r3, [[maybe_unused]] u
   return kernel::X_ERROR_FUNCTION_FAILED;
 }
 
+// Offline: no marketplace. Validate the request, then complete as if the dialog closed.
+u32 XamShowMarketplaceDownloadItemsUI_entry(u32 user_index, [[maybe_unused]] u32 ui_type,
+                                            MappedU64 offers, u32 num_offers,
+                                            MappedU32 hresult_ptr, u32 overlapped_ptr) {
+  if (user_index >= 4 || !offers || !num_offers || num_offers > 6) {
+    return kernel::X_ERROR_INVALID_PARAMETER;
+  }
+  if (hresult_ptr) {
+    *hresult_ptr = 0;
+  }
+  if (overlapped_ptr) {
+    CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr,
+                                                  {.result = kernel::X_ERROR_SUCCESS});
+    return kernel::X_ERROR_IO_PENDING;
+  }
+  return kernel::X_ERROR_SUCCESS;
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -478,3 +496,4 @@ REX_XAM_BODY(__imp__XamShowDirtyDiscErrorUI, rex::xam::XamShowDirtyDiscErrorUI_e
 REX_XAM_BODY(__imp__XamShowPartyUI, rex::xam::XamShowPartyUI_entry)
 REX_XAM_BODY(__imp__XamShowCommunitySessionsUI, rex::xam::XamShowCommunitySessionsUI_entry)
 REX_XAM_BODY(__imp__XamShowMessageBoxUIEx, rex::xam::XamShowMessageBoxUIEx_entry)
+REX_XAM_BODY(__imp__XamShowMarketplaceDownloadItemsUI, rex::xam::XamShowMarketplaceDownloadItemsUI_entry)
