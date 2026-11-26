@@ -1284,6 +1284,17 @@ u32 XeKeysConsoleSignatureVerification_entry([[maybe_unused]] MappedVoid hash,
   return 0;
 }
 
+// Fixed fake console id (same values as xenia-canary); we have no key vault. Forza validates the
+// profile against it.
+u32 XeKeysGetConsoleID_entry(MappedVoid raw_bytes, MappedVoid hex_string) {
+  if (raw_bytes) {
+    static const uint8_t kId[5] = {0x93, 0x01, 0x64, 0xE6, 0x07};
+    std::memcpy(raw_bytes.GetHostPtr(), kId, sizeof(kId));
+  }
+  if (hex_string) std::memcpy(hex_string.GetHostPtr(), "245149100000", 12);
+  return X_STATUS_SUCCESS;
+}
+
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleCertificate);
 REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhEqualBase);
 REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhInvalBase);
@@ -1303,7 +1314,6 @@ REX_EXPORT_STUB(__imp__XeKeysSetKey);
 REX_EXPORT_STUB(__imp__XeKeysGenerateRandomKey);
 REX_EXPORT_STUB(__imp__XeKeysGetKey);
 REX_EXPORT_STUB(__imp__XeKeysGetDigest);
-REX_EXPORT_STUB(__imp__XeKeysGetConsoleID);
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleType);
 REX_EXPORT_STUB(__imp__XeKeysQwNeRsaPrvCrypt);
 REX_EXPORT_STUB(__imp__XeKeysAesCbc);
@@ -1444,6 +1454,7 @@ REX_EXPORT(__imp__XeKeysObscureKey, rex::kernel::xboxkrnl::XeKeysObscureKey_entr
 REX_EXPORT(__imp__XeKeysHmacShaUsingKey, rex::kernel::xboxkrnl::XeKeysHmacShaUsingKey_entry)
 REX_EXPORT(__imp__XeKeysConsolePrivateKeySign,
            rex::kernel::xboxkrnl::XeKeysConsolePrivateKeySign_entry)
+REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
 REX_EXPORT(__imp__XeKeysConsoleSignatureVerification,
            rex::kernel::xboxkrnl::XeKeysConsoleSignatureVerification_entry)
 
