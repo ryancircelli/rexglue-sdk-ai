@@ -208,6 +208,9 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
   u32 pending_base_lo = 0, pending_base_hi = 0;
   bool has_pending_table_lo = false, has_pending_table_hi = false;
   bool has_pending_base_lo = false, has_pending_base_hi = false;
+  // The lis took its own addi/ori (a complete lis+addi pair): a later-scanned (earlier in program
+  // order) addi that merely follows, e.g. the index step `addi r11, r27, -1`, must not be folded in.
+  bool table_lo_consumed = false, base_lo_consumed = false;
   bool pending_table_lo_is_addi = false, pending_base_lo_is_addi = false;
 
   auto combine_hi_lo = [](u32 hi, u32 lo, bool is_addi) -> u32 {
@@ -360,6 +363,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
             table_addr = has_pending_table_lo
                              ? combine_hi_lo(hi, pending_table_lo, pending_table_lo_is_addi)
                              : hi;
+            table_lo_consumed = has_pending_table_lo;
             has_pending_table_lo = false;
             REXCG_TRACE("detectJumpTable: bctr=0x{:08X} set tableAddr=0x{:08X}", bctr_addr,
                         table_addr);
@@ -369,6 +373,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
             base_addr = has_pending_base_lo
                             ? combine_hi_lo(hi, pending_base_lo, pending_base_lo_is_addi)
                             : hi;
+            base_lo_consumed = has_pending_base_lo;
             has_pending_base_lo = false;
             REXCG_TRACE("detectJumpTable: bctr=0x{:08X} set baseAddr=0x{:08X}", bctr_addr,
                         base_addr);
@@ -394,7 +399,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
               has_pending_table_lo = true;
               REXCG_TRACE("detectJumpTable: bctr=0x{:08X} pending tableLo=0x{:04X}", bctr_addr, lo);
             }
-          } else if ((table_addr & 0xFFFF) == 0) {
+          } else if ((table_addr & 0xFFFF) == 0 && !table_lo_consumed) {
             table_addr = combine_hi_lo(table_addr, lo, is_addi);
             REXCG_TRACE("detectJumpTable: bctr=0x{:08X} combined tableAddr=0x{:08X}", bctr_addr,
                         table_addr);
@@ -412,7 +417,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
               has_pending_base_lo = true;
               REXCG_TRACE("detectJumpTable: bctr=0x{:08X} pending baseLo=0x{:04X}", bctr_addr, lo);
             }
-          } else if ((base_addr & 0xFFFF) == 0) {
+          } else if ((base_addr & 0xFFFF) == 0 && !base_lo_consumed) {
             base_addr = combine_hi_lo(base_addr, lo, is_addi);
             REXCG_TRACE("detectJumpTable: bctr=0x{:08X} combined baseAddr=0x{:08X}", bctr_addr,
                         base_addr);
