@@ -80,7 +80,8 @@ std::vector<u8> BuildCodeImage(std::span<const u32> words, std::span<const PData
 std::string ReadGeneratedTree(const std::filesystem::path& root) {
   std::string text;
   for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
-    if (!entry.is_regular_file()) {
+    // image.bin (the loaded image codegen writes beside the sources) is binary, not generated text.
+    if (!entry.is_regular_file() || entry.path().filename() == "image.bin") {
       continue;
     }
     std::ifstream in(entry.path(), std::ios::binary);
