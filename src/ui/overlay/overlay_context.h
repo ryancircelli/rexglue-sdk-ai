@@ -58,6 +58,8 @@ struct ModuleOverlayContext {
   FrameStatsProvider& frame_stats;
   /** Asks the app to quit, as closing the window does. */
   std::function<void()> quit;
+  /** Writes a glitch report (screenshot, GPU frame, logs, input). */
+  std::function<void()> report_glitch;
 };
 
 }  // namespace rex::ui

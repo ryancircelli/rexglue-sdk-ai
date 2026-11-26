@@ -12,6 +12,7 @@
 
 #include "hid/binding_set.h"
 #include "hid/input_internal.h"
+#include "hid/input_record.h"
 #include "hid/key_capture.h"
 
 namespace rex::hid {
@@ -58,6 +59,7 @@ struct InputSystem::State {
   InputSystem& owner;
   std::mutex mutex;
   std::shared_ptr<ListenerList> listeners;
+  InputRing ring;  // what the title read, for Report a Glitch
 
   hid::BindingSet bindings;
   std::unique_ptr<detail::KeyboardMousePad> keyboard_mouse;
@@ -415,9 +417,19 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
       result = state.ReadUserLocked(user);
     }
   }
+  if (result && user < 4) {
+    const rex::hid::PadState& pad = result->state;
+    state.ring.Record({.ms = ProcessMs(), .user = user, .buttons = pad.buttons,
+                       .lt = pad.left_trigger, .rt = pad.right_trigger, .lx = pad.thumb_lx,
+                       .ly = pad.thumb_ly, .rx = pad.thumb_rx, .ry = pad.thumb_ry});
+  }
   state.Fire(events);
   state.FireGuidePresses();
   return result;
+}
+
+std::string InputSystem::RecentInputText(u32 window_ms) {
+  return SamplesToText(state_->ring.Window(ProcessMs(), window_ms));
 }
 
 Result<rex::hid::PadState> InputSystem::GetUIState(u32 user) {

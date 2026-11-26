@@ -478,6 +478,11 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
   leave.description = "Go back to the game or quit.";
   leave.items = {
       Action("Resume Game", [&ui] { ui.ShowOverlay("guide", false); }),
+      Action("Report a Glitch",
+             [&ui, report = context.report_glitch] {
+               ui.ShowOverlay("guide", false);
+               if (report) report();
+             }),
       Action("Quit to Desktop",
              [&ui, quit = context.quit] {
                LogChange("Quit", "requested");

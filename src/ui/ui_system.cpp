@@ -300,10 +300,15 @@ void UISystem::State::OpenWindow() {
   }
   console_host = std::make_unique<ui::ConsoleDockHost>(owner);
   frame_stats = [this] { return graphics ? graphics->GetFrameStats() : rex::gpu::FrameStats{}; };
+  glitch = std::make_unique<ui::GlitchReporter>(settings);
+  auto report_glitch = [this] { glitch->Report(frame_stats().frame_count); };
+  binds.Register("bind_glitch", KeyChord{VirtualKey::kF8},
+                 "Report a glitch (screenshot, GPU frame, logs, input)", report_glitch);
   overlay_context = std::make_unique<ui::ModuleOverlayContext>(ui::ModuleOverlayContext{
       ui::OverlayContext{owner, settings, input ? &input->GetKeyBindings() : nullptr, input,
                          input ? &input->GetSettings() : nullptr},
-      *console, *console_host, *log_capture, achievements, frame_stats, [this] { RequestClose(); }});
+      *console, *console_host, *log_capture, achievements, frame_stats, [this] { RequestClose(); },
+      report_glitch});
   overlays = std::make_unique<ui::OverlayRegistry>(*imgui, binds, *overlay_context);
   overlays->SetChangeCallback([this](std::string_view name, bool visible) {
     SyncOverlayBlock();
@@ -369,6 +374,8 @@ void UISystem::State::CloseWindow() {
   watches.clear();
   ReleaseToast();
   achievements = nullptr;
+  if (glitch) binds.Unregister("bind_glitch");
+  glitch.reset();
   overlays.reset();
   overlay_context.reset();
   console_host.reset();

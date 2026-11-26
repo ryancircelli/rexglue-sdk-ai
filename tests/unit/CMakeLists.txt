@@ -8,6 +8,7 @@ add_executable(
   apu/audio_system_test.cpp
   apu/sdl3_audio_test.cpp
   hid/input_system_test.cpp
+  hid/input_record_test.cpp
   hid/sdl3_input_test.cpp
   hid/bindings_test.cpp
   hid/input_source_test.cpp
@@ -223,6 +224,7 @@ add_executable(
   ui/prompt_dialog_test.cpp
   ui/input_capture_test.cpp
   ui/xam_prompt_test.cpp
+  ui/glitch_report_test.cpp
   ui/imgui_style_test.cpp
   ui/title_app_test.cpp
   ui/ui_event_test.cpp

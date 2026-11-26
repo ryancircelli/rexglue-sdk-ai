@@ -1,5 +1,6 @@
 add_library(
   rexui-objects OBJECT
+  glitch_report.cpp
   hidden_settings.cpp
   imgui_host.cpp
   overlay/achievement_icon_cache.cpp

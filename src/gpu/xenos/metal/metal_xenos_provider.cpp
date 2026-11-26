@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <array>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,7 +15,10 @@
 #include <rex/driver.h>
 #include <rex/driver_module.h>
 #include <rex/driver_registration.h>
+#include <rex/gpu/frame_grab.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/graphics/metal_runtime.h>
+#include <unistd.h>
 
 #include "gpu/xenos/metal/metal_v011_compat.h"
 #include "gpu/xenos/xenos_counters.h"
@@ -63,9 +71,9 @@ class MetalSettingsBridge final : public SettingOwner {
   std::vector<std::pair<rex::cvar::EntryBase*, Setting<std::string>*>> pending_;
 };
 
-class MetalXenosProvider final : public IModule, public IDriverModule {
+class MetalXenosProvider final : public IModule, public IDriverModule, public IFrameGrab {
  public:
-  REX_MODULE_SERVES(::rex::IDriverModule)
+  REX_MODULE_SERVES(::rex::IDriverModule, ::rex::gpu::IFrameGrab)
 
   std::string_view GetName() const override { return "rexgpu-xenos-metal"; }
   std::span<const InterfaceType> GetRequiredInterfaces() const override { return kRequired; }
@@ -80,17 +88,73 @@ class MetalXenosProvider final : public IModule, public IDriverModule {
       if (auto r = registry->Register(bridge_); r) bridge_.ApplyCurrent();
     }
     ApplyLegacyMetalEnv();
+    ArmTraceTrigger();
     return {};
   }
   void Disconnect() override { rex::gpu::v10::metal::MetalGraphicsSystem::SetGraphicsSettings(nullptr); }
   [[nodiscard]] Result<void> Init() override { return {}; }
   void Shutdown() override {}
   IInterface* QueryInterface(std::string_view name, u32 version) override {
-    return FindModuleInterface<IDriverModule>(*this, name, version);
+    return FindModuleInterface<IDriverModule, IFrameGrab>(*this, name, version);
   }
   std::span<const DriverRegistration> GetDrivers() const override { return kDrivers; }
 
+  bool GrabGuestFrame(u32& width, u32& height, u32& stride, std::vector<u8>& rgba) override {
+    return rex::gpu::v10::metal::CaptureGuestOutputRgba(width, height, stride, rgba);
+  }
+
+  std::filesystem::path TraceNextFrame(const std::filesystem::path& into, u32 timeout_ms) override {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (pending_.empty()) return {};
+    for (const auto& e : fs::directory_iterator(pending_, ec)) {
+      if (e.path().extension() == ".xtr") fs::remove(e.path(), ec);
+    }
+    std::ofstream(pending_ / "trigger") << "1";
+    fs::path found;
+    uintmax_t last_size = 0;
+    for (u32 waited = 0; waited < timeout_ms && found.empty(); waited += 100) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      for (const auto& f : fs::directory_iterator(pending_, ec)) {
+        if (f.path().extension() != ".xtr") continue;
+        // The recorder closes the file when the frame ends; a size that stops growing means done.
+        const uintmax_t size = fs::file_size(f.path(), ec);
+        if (size && size == last_size) found = f.path();
+        last_size = size;
+      }
+    }
+    if (found.empty()) {
+      fs::remove(pending_ / "trigger", ec);
+      return {};
+    }
+    const fs::path dest = into / found.filename();
+    fs::rename(found, dest, ec);
+    if (ec) {  // the pending folder is on another volume
+      ec.clear();
+      fs::copy_file(found, dest, fs::copy_options::overwrite_existing, ec);
+      fs::remove(found, ec);
+    }
+    return ec ? fs::path{} : dest;
+  }
+
  private:
+  // Report a Glitch: arm the frame recorder on a per-process trigger file (one stat per frame until
+  // it appears). An explicit REX_GPU_TRACE_FRAME/TRIGGER wins and turns TraceNextFrame off.
+  void ArmTraceTrigger() {
+    if (std::getenv("REX_GPU_TRACE_TRIGGER") || std::getenv("REX_GPU_TRACE_FRAME")) return;
+    std::error_code ec;
+    // Per process: split screen runs one process per player.
+    const auto pending = std::filesystem::temp_directory_path(ec) /
+                         ("rex-glitch-pending-" + std::to_string(getpid()));
+    std::filesystem::create_directories(pending, ec);
+    std::filesystem::remove(pending / "trigger", ec);  // left by a crash, it would record frame 1
+    if (ec) return;
+    setenv("REX_GPU_TRACE_TRIGGER", (pending / "trigger").c_str(), 0);
+    setenv("REX_GPU_TRACE_DIR", pending.c_str(), 0);
+    pending_ = pending;
+  }
+
+  std::filesystem::path pending_;
   MetalSettingsBridge bridge_;
 };
 }  // namespace rex::gpu::metal

@@ -30,6 +30,7 @@
 #include <rex/ui/style.h>
 #include "ui/ui_system.h"
 
+#include "ui/glitch_report.h"
 #include "ui/imgui_host.h"
 #include "ui/overlay/achievement_toast.h"
 #include "ui/overlay/console/model.h"
@@ -102,6 +103,7 @@ struct UISystem::State {
   ISettingsRegistry* registry = nullptr;
   ILogger* logger = nullptr;
   ui::BindTable binds;
+  std::unique_ptr<ui::GlitchReporter> glitch;
   std::unique_ptr<ui::OverlayRegistry> overlays;
   std::unique_ptr<ui::ModuleOverlayContext> overlay_context;
   std::unique_ptr<log::LogCaptureSink> log_capture;

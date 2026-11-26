@@ -4,6 +4,7 @@ add_library(
   assignment.cpp
   binding.cpp
   idle_pad.cpp
+  input_record.cpp
   input_module.cpp
   input_system.cpp
   key_capture.cpp

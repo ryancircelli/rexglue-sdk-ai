@@ -15,6 +15,7 @@
 
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/input_record.h>
 #include <rex/hid/input_system.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -26,7 +27,7 @@ REXLOG_TABLE(kInputLog, hid)
 namespace rex::hid {
 
 /** Merges the pads of the selected drivers. The app starts and stops it. */
-class InputSystem final : public rex::hid::IInputSystem {
+class InputSystem final : public rex::hid::IInputSystem, public rex::hid::IInputRecord {
  public:
   InputSystem();
   ~InputSystem() override;
@@ -86,6 +87,8 @@ class InputSystem final : public rex::hid::IInputSystem {
 
   /** Stops merging and forgets the drivers. */
   void Stop();
+
+  [[nodiscard]] std::string RecentInputText(u32 window_ms) override;
 
  private:
   rex::hid::InputSettings settings_;

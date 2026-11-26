@@ -1,0 +1,4 @@
+# NFSMW Report a Glitch + XN_SYS_UI proof: the Guide route, then Guide again, LB wraps to the last blade
+# (Leave Game: Resume, Report a Glitch, Quit), Down, A writes a glitch report; the drive goes on after.
+players = 1
+pad1 = wait_log FRONTB.LZC 900, 14:start,19:a,26:a,33:a,40:a,47:a,54:a,61:a,68:a,75:a, until_log CAREER_SAFEHOUSE.LZC 600, 5:a,12:a,19:a,22:left,24:a,32-60:rt,62-62.4:guide,65-65.4:rb,68-68.4:lb,71-71.4:guide,74-90:rt,92-92.4:guide,95-95.4:lb,98-98.4:down,101-101.4:a,104-900:rt
