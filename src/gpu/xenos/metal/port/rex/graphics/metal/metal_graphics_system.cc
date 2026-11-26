@@ -84,6 +84,7 @@ Result<void> MetalGraphicsSystem::AttachTitle(
   if (!command_processor_ || !command_processor_->Initialize()) {
     return Err(ErrorCategory::kRuntime, "Unable to initialize Metal command processor");
   }
+  attached_.store(this, std::memory_order_release);
   const std::string effect = rex::string::utf8_lower_ascii(swap_post_effect.Get());
   command_processor_->SetDesiredSwapPostEffect(
       effect == "fxaa" ? CommandProcessor::SwapPostEffect::kFxaa
@@ -166,6 +167,7 @@ Result<void> MetalGraphicsSystem::AttachTitle(
 }
 
 void MetalGraphicsSystem::DetachTitle() {
+  attached_.store(nullptr, std::memory_order_release);
   StopFrameDump(GetHostPresenter());
   vsync_worker_running_ = false;
   vsync_worker_thread_ = ScopeGuard();

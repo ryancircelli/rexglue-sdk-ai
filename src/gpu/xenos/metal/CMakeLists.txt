@@ -78,13 +78,15 @@ rexgpu_xenos_library(rexgpu-xenos-metal gpu-xenos-metal
 add_dependencies(rexgpu-xenos-metal rexgpu-metal-helpers)
 
 # GPU frame capture is always built in (Report a Glitch records the next frame with it; nothing is written unless
-# a capture is armed through REX_GPU_TRACE_*).
+# a capture is armed through REX_GPU_TRACE_*), and so is offline replay: rex_gpu_trace_replay (replay_api.h) drives
+# the same command processor for rexgpu-replay (tools/gputest/replay).
 target_sources(rexgpu-xenos-metal PRIVATE
   ${_metal_dir}/port/rex/graphics/trace/trace_writer.cpp
   ${_metal_dir}/port/rex/graphics/trace/frame_capture.cpp
+  ${_metal_dir}/port/rex/graphics/trace/frame_replay.cpp
+  ${_metal_dir}/port/rex/graphics/trace/replay_export.cpp
+  ${_metal_dir}/port/rex/graphics/trace/texture_check.cpp
 )
-# shortcut: offline replay (frame_replay.cpp, replay_export.cpp, texture_check.cpp) is not built yet: it needs the
-# v0.10 memory heaps and a replay host on the v0.11 app API; port both together when the replay gate moves here.
 
 foreach(_src
   port/rex/ui/metal/metal_presenter.mm

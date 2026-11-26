@@ -659,6 +659,20 @@ target_include_directories(metal_constant_overrides_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME metal_constant_overrides_tests COMMAND metal_constant_overrides_tests)
 
+# GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.
+if (APPLE AND REXGLUE_USE_METAL)
+  add_executable(rexgpu-replay ${PROJECT_SOURCE_DIR}/tools/gputest/replay/replay_main.cpp)
+  target_include_directories(
+    rexgpu-replay PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests ${PROJECT_SOURCE_DIR}/thirdparty
+                          ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port
+  )
+  target_compile_definitions(rexgpu-replay PRIVATE REX_TEST_REAL_MODULES)
+  target_link_libraries(rexgpu-replay PRIVATE rexkernel rexapp rexppc excrypt simde rexbase)
+  add_dependencies(rexgpu-replay rexfilesystem rexapu rexhid rexui rexgpu rexxam rexxbdm rexgpu-xenos-metal)
+  set_target_properties(rexgpu-replay PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexkernel>)
+  rexglue_link_host_allocator(rexgpu-replay)
+endif ()
+
 add_executable(bench_clock_tests base/bench_clock_test.cpp)
 target_include_directories(bench_clock_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(bench_clock_tests PRIVATE rex::base)

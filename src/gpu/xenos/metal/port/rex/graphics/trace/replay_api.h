@@ -14,9 +14,6 @@
 
 #include <cstdint>
 
-namespace rex::system {
-class IGraphicsSystem;
-}  // namespace rex::system
 
 extern "C" {
 
@@ -69,7 +66,8 @@ struct RexGpuTraceReplayOptions {
 };
 
 // Returns 0 on success, nonzero on failure.
-typedef int (*PFN_rex_gpu_trace_replay)(rex::system::IGraphicsSystem* graphics_system,
-                                        const RexGpuTraceReplayOptions* options);
+// v0.11: replays on the Metal graphics system of the running (placeholder) title. Linked into the host
+// with the plugin's static library. Returns 0 on success.
+int rex_gpu_trace_replay(const RexGpuTraceReplayOptions* options);
 
 }  // extern "C"

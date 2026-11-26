@@ -40,9 +40,8 @@
 
 #include <fmt/format.h>
 
-#include <rex/cvar.h>
 #include <rex/graphics/command_processor.h>
-#include <rex/graphics/graphics_system.h>
+#include "rex/graphics/metal/metal_graphics_system.h"
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
@@ -53,7 +52,6 @@
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
 #include <rex/logging.h>
-#include <rex/system/xmemory.h>
 #include <rex/thread/mutex.h>
 
 #include "texture_check.h"
@@ -62,6 +60,15 @@
 namespace rex::gpu::v10::trace {
 
 namespace {
+
+// Runs the GPU caches' invalidation callbacks for a range the replay is about to write, as a guest CPU write would.
+void InvalidateGuestRange(memory::Memory& memory, uint32_t address, uint32_t length) {
+  struct Region : rex::thread::global_critical_region {
+    auto Acquire() const { return AcquireDirect(); }
+  };
+  auto lock = Region().Acquire();
+  memory.RunCallbacks({address & 0x1FFFFFFFu, length}, true);
+}
 
 constexpr uint32_t kDefaultScratchAddress = 0x1C000000;
 constexpr uint32_t kScratchSize = 32 * 1024 * 1024;
@@ -410,10 +417,10 @@ struct TargetImage {
 
 class Replayer {
  public:
-  Replayer(GraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& options)
+  Replayer(metal::MetalGraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& options)
       : gs_(graphics_system),
         cp_(*graphics_system->command_processor()),
-        memory_(graphics_system->memory()),
+        memory_(TraceAccess::memory(*graphics_system->command_processor())),
         options_(options),
         out_dir_(options.output_dir ? options.output_dir : "replay_out") {}
 
@@ -465,7 +472,7 @@ class Replayer {
   void EmitTarget(const std::string& label, TargetImage& image, std::string& json);
   uint32_t ScratchAddress() const;
 
-  GraphicsSystem* gs_;
+  metal::MetalGraphicsSystem* gs_;
   CommandProcessor& cp_;
   memory::Memory* memory_;
   RexGpuTraceReplayOptions options_;
@@ -916,8 +923,7 @@ void Replayer::WriteMemory(uint32_t address, const void* data, uint32_t length, 
   }
   // Invalidate GPU caches (and unprotect watched pages) before writing, as
   // the guest CPU would have.
-  memory_->TriggerPhysicalMemoryCallbacks(rex::thread::global_critical_region::AcquireDirect(),
-                                          0xA0000000u | address, length, true, false);
+  InvalidateGuestRange(*memory_, address, length);
   std::memcpy(memory_->TranslatePhysical(address), data, length);
 }
 
@@ -1275,8 +1281,7 @@ bool Replayer::ReadbackTarget(int source, uint32_t width, uint32_t height, Targe
   };
   WriteMemory(scratch + kScratchPm4Offset, pm4, sizeof(pm4), false);
   // Poison the destination so a dropped resolve is detectable.
-  memory_->TriggerPhysicalMemoryCallbacks(rex::thread::global_critical_region::AcquireDirect(),
-                                          0xA0000000u | image_address, image_bytes, true, false);
+  InvalidateGuestRange(*memory_, image_address, image_bytes);
   std::memset(memory_->TranslatePhysical(image_address), 0xFF, image_bytes);
   // REX_GPU_TRACE_POISON_GPU=1: also fill the GPU copy with 0xEE, so a
   // readback page left 0xEE was skipped by the resolve and one left 0xFF came
@@ -1632,7 +1637,7 @@ void Replayer::RecordDraw(const DrawEvent& draw) {
 #if defined(FABLE2_NO_CONVERTER)
       // Built into rexgpu-metal: the plugin's private SDK copy keeps Xenia's
       // TraceWriter argument (a no-op in release builds).
-      static ::rex::gpu::TraceWriter unused_trace_writer(nullptr);
+      static ::rex::gpu::v10::TraceWriter unused_trace_writer(nullptr);
       if (draw_util::GetResolveInfo(regs, *memory_, unused_trace_writer, 1, 1, false, false,
                                     info) &&
 #else
@@ -1713,7 +1718,7 @@ uint64_t EncodeThreadCpuDelta(const std::map<uint64_t, uint64_t>& before,
 // with a fresh Replayer (guest memory and registers are rebuilt from the
 // trace; the GPU caches stay warm, so pass 1 is reported apart). Writes
 // bench.json and prints one "bench" line per pass and a summary line.
-int BenchTrace(GraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& options,
+int BenchTrace(metal::MetalGraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& options,
                const std::vector<uint8_t>& trace) {
   const uint32_t passes = options.bench_iterations ? options.bench_iterations : 6;
   std::vector<BenchPass> results(passes);
@@ -1861,7 +1866,7 @@ int BenchTrace(GraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& 
 
 }  // namespace
 
-int ReplayTrace(GraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& options) {
+int ReplayTrace(metal::MetalGraphicsSystem* graphics_system, const RexGpuTraceReplayOptions& options) {
   if (!graphics_system || !graphics_system->command_processor() || !options.trace_path) {
     return 1;
   }
@@ -1891,11 +1896,8 @@ int ReplayTrace(GraphicsSystem* graphics_system, const RexGpuTraceReplayOptions&
   // Deterministic output: never skip a draw while its pipeline compiles.
   rex::cvar::SetFlagByName("async_shader_compilation", "false");
 
-  memory::Memory* memory = graphics_system->memory();
-  auto heap = memory->LookupHeapByType(true, 64 * 1024);
-  heap->AllocFixed(heap->heap_base(), heap->heap_size(), heap->page_size(),
-                   memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
-                   memory::kMemoryProtectRead | memory::kMemoryProtectWrite);
+  // v0.11: the replay host (tools/gputest/replay) runs a placeholder title whose physical memory is all
+  // writable, so nothing is reserved here.
 
   if (bench) {
     return BenchTrace(graphics_system, options, trace);

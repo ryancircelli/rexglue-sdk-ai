@@ -61,6 +61,8 @@ class MetalGraphicsSystem final : public IXenosGraphicsDriver,
   CommandProcessor* command_processor() const { return command_processor_.get(); }
   void PrepareForHardExit();
   const TitleInfo& title_info() const { return title_info_; }
+  /** The instance with a title attached, for the GPU trace replay host (one per process). */
+  static MetalGraphicsSystem* attached() { return attached_.load(std::memory_order_acquire); }
 
  private:
   void CreateProvider(bool with_presentation);
@@ -69,6 +71,7 @@ class MetalGraphicsSystem final : public IXenosGraphicsDriver,
   void NotifySwap();
 
   static inline GraphicsSettings* provided_settings_ = nullptr;
+  static inline std::atomic<MetalGraphicsSystem*> attached_{nullptr};
   ISettingsRegistry* settings_ = nullptr;
   GraphicsSettings* graphics_settings_ = nullptr;
   TitleInfo title_info_{};
