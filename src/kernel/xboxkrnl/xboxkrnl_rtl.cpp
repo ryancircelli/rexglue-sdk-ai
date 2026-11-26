@@ -31,6 +31,7 @@
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
 #include <rex/kernel/types/xex.h>
+#include <cwctype>
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::kernel;
@@ -633,19 +634,26 @@ REX_EXPORT_STUB(__imp__RtlCompareUnicodeString);
 REX_EXPORT_STUB(__imp__RtlCompareUnicodeStringN);
 REX_EXPORT_STUB(__imp__RtlCompareUtf8ToUnicode);
 REX_EXPORT_STUB(__imp__RtlCreateUnicodeString);
-REX_EXPORT_STUB(__imp__RtlDowncaseUnicodeChar);
 REX_EXPORT_STUB(__imp__RtlGetCallersAddress);
 REX_EXPORT_STUB(__imp__RtlGetStackLimits);
 REX_EXPORT_STUB(__imp__RtlLookupFunctionEntry);
 REX_EXPORT_STUB(__imp__RtlUnicodeToUtf8);
 REX_EXPORT_STUB(__imp__RtlUnicodeToUtf8Size);
 REX_EXPORT_STUB(__imp__RtlUnwind2);
-REX_EXPORT_STUB(__imp__RtlUpcaseUnicodeChar);
 REX_EXPORT_STUB(__imp__RtlVirtualUnwind);
 REX_EXPORT_STUB(__imp__RtlImageDirectoryEntryToData);
 REX_EXPORT_STUB(__imp__RtlCaptureStackBackTrace);
 REX_EXPORT_STUB(__imp__RtlSetVectoredExceptionHandler);
 REX_EXPORT_STUB(__imp__RtlClearVectoredExceptionHandler);
+
+// Single UTF-16 code unit case mapping, as the NT routines do.
+u32 RtlUpcaseUnicodeChar_entry(u32 ch) {
+  return static_cast<u16>(std::towupper(static_cast<wint_t>(ch & 0xFFFF)));
+}
+
+u32 RtlDowncaseUnicodeChar_entry(u32 ch) {
+  return static_cast<u16>(std::towlower(static_cast<wint_t>(ch & 0xFFFF)));
+}
 
 }  // namespace rex::kernel::xboxkrnl
 
@@ -686,3 +694,5 @@ REX_EXPORT(__imp__RtlComputeCrc32, rex::kernel::xboxkrnl::RtlComputeCrc32_entry)
 REX_EXPORT(__imp__RtlCaptureContext, rex::kernel::xboxkrnl::RtlCaptureContext_entry)
 REX_EXPORT(__imp__RtlUnwind, rex::kernel::xboxkrnl::RtlUnwind_entry)
 REX_EXPORT(__imp____C_specific_handler, rex::kernel::xboxkrnl::__C_specific_handler_entry)
+REX_EXPORT(__imp__RtlUpcaseUnicodeChar, rex::kernel::xboxkrnl::RtlUpcaseUnicodeChar_entry)
+REX_EXPORT(__imp__RtlDowncaseUnicodeChar, rex::kernel::xboxkrnl::RtlDowncaseUnicodeChar_entry)
