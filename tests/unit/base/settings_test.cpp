@@ -15,6 +15,7 @@
 #include <sstream>
 
 #include <rex/logging/logger.h>
+#include <rex/platform/process.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 #include <rex/console_command.h>
@@ -98,6 +99,18 @@ REX_TEST_CASE("settings: alias maps an old name", "[base][settings]") {
     notices += line.text.find("apu.old") != std::string::npos;
   }
   REQUIRE(notices == 1);
+}
+
+REX_TEST_CASE("settings: an old name still works in the environment", "[base][settings]") {
+  RunInInit([] {
+    AudioOwner audio;
+    REQUIRE(REX_SETTINGS().Register(audio));
+    REX_SETTINGS().AddAlias("apu.old", "audio.gain");
+    rex::platform::SetEnvironmentValue("REX_APU_OLD", "0.25");
+    REX_SETTINGS().ApplyEnvironment();
+    rex::platform::UnsetEnvironmentValue("REX_APU_OLD");
+    REQUIRE(audio.gain.Get() == 0.25);
+  });
 }
 
 REX_TEST_CASE("a setting cannot take a name that is an alias", "[base][settings]") {
