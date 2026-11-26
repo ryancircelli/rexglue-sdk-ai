@@ -423,6 +423,8 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
           return;
         }
         SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+        // Minimized/unfocused test runs (virtual test pad) must still get pad events.
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
         if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
           REXHID_ERROR("SDL: failed to init events subsystem: {}", SDL_GetError());
           return;
