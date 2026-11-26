@@ -625,10 +625,35 @@ void ModuleRegistry::AddImportCandidate(std::string_view path) {
 
 std::optional<ModuleRegistry::RecompiledModule> ModuleRegistry::FindRecompiledModule(
     std::string_view guest_path) {
-  std::lock_guard lock(recompiled_mutex_);
+  std::vector<RecompiledModule> modules;
+  {
+    std::lock_guard lock(recompiled_mutex_);
+    modules = recompiled_modules_;
+  }
   auto normalized = rex::string::NormalizeGuestPath(guest_path);
-  for (const auto& info : recompiled_modules_) {
+  for (const auto& info : modules) {
     if (info.guest_path == normalized) {
+      return info;
+    }
+  }
+
+  // Manifest keys are title relative, but loaded modules carry the resolved device path. Match
+  // the same VFS file instead (the file system is queried outside the registry locks).
+  auto* file_system = StateOf(runtime_).GetFileSystem();
+  auto requested = file_system->Stat(guest_path);
+  if (!requested) {
+    return std::nullopt;
+  }
+  std::string executable_directory;
+  if (auto executable = table_.Get<ModuleObject>(GetExecutable().value_or(0))) {
+    executable_directory = rex::string::utf8_find_base_guest_path(executable->path);
+  }
+  for (const auto& info : modules) {
+    auto entry = file_system->Stat(
+        executable_directory.empty()
+            ? info.guest_path
+            : rex::string::utf8_join_guest_paths(executable_directory, info.guest_path));
+    if (entry && rex::string::utf8_equal_case(entry->absolute_path, requested->absolute_path)) {
       return info;
     }
   }

@@ -271,6 +271,17 @@ Result<void> TitleState::LoadKernel() {
       if (auto linked = file_system_->Link("cache:", kCacheMount); !linked) {
         return fail(X_STATUS_UNSUCCESSFUL, linked.error().message);
       }
+      // Halo 3 opens named files on the drive-letter cache volumes cache0: / cache1:.
+      for (const std::string_view name : {"cache0", "cache1"}) {
+        const std::string mount = std::format("\\Device\\Harddisk0\\Partition{}", name);
+        const auto root = std::filesystem::absolute(user_data_root_) / "cache" / name;
+        std::filesystem::create_directories(root, ec);
+        auto volume = file_system_->Mount(
+            {mount, filesystem::ProviderType::kHostDirectory, root, filesystem::MountFlags::kWritable, {}});
+        if (!volume || !file_system_->Link(std::format("{}:", name), mount)) {
+          REXSYS_WARN("TitleRuntime::Load: could not mount {}:", name);
+        }
+      }
     }
   }
 
