@@ -1271,6 +1271,18 @@ u32 XeKeysHmacShaUsingKey_entry(MappedVoid obscured_key, MappedVoid inp_1, u32 i
   return X_STATUS_SUCCESS;
 }
 
+// Fixed fake console id (the same values xenia-canary reports); there is no key vault.
+u32 XeKeysGetConsoleID_entry(MappedVoid raw_bytes, MappedVoid hex_string) {
+  if (raw_bytes) {
+    static constexpr u8 kId[5] = {0x93, 0x01, 0x64, 0xE6, 0x07};
+    std::memcpy(raw_bytes.As<u8*>(), kId, sizeof(kId));
+  }
+  if (hex_string) {
+    std::memcpy(hex_string.As<char*>(), "245149100000", 12);
+  }
+  return X_STATUS_SUCCESS;
+}
+
 u32 XeKeysConsolePrivateKeySign_entry([[maybe_unused]] MappedVoid hash,
                                       [[maybe_unused]] MappedVoid signature) {
   REX_KERNEL_STUB("XeKeysConsolePrivateKeySign");
@@ -1303,7 +1315,7 @@ REX_EXPORT_STUB(__imp__XeKeysSetKey);
 REX_EXPORT_STUB(__imp__XeKeysGenerateRandomKey);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGetKey, 0xC0000001);
 REX_EXPORT_STUB(__imp__XeKeysGetDigest);
-REX_EXPORT_STUB_RETURN(__imp__XeKeysGetConsoleID, 0xC0000001);
+REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleType);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysQwNeRsaPrvCrypt, 0);
 REX_EXPORT_STUB(__imp__XeKeysAesCbc);
