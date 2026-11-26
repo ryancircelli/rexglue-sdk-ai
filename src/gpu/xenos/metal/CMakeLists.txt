@@ -77,6 +77,15 @@ rexgpu_xenos_library(rexgpu-xenos-metal gpu-xenos-metal
   "ReXGlue Xenos GPU emulation on Metal" ${REXGPU_METAL_SOURCES} metal_flags.cpp)
 add_dependencies(rexgpu-xenos-metal rexgpu-metal-helpers)
 
+# GPU frame capture is always built in (Report a Glitch records the next frame with it; nothing is written unless
+# a capture is armed through REX_GPU_TRACE_*).
+target_sources(rexgpu-xenos-metal PRIVATE
+  ${_metal_dir}/port/rex/graphics/trace/trace_writer.cpp
+  ${_metal_dir}/port/rex/graphics/trace/frame_capture.cpp
+)
+# shortcut: offline replay (frame_replay.cpp, replay_export.cpp, texture_check.cpp) is not built yet: it needs the
+# v0.10 memory heaps and a replay host on the v0.11 app API; port both together when the replay gate moves here.
+
 foreach(_src
   port/rex/ui/metal/metal_presenter.mm
   port/rex/ui/metal/metal_immediate_drawer.mm
@@ -109,6 +118,7 @@ target_include_directories(rexgpu-xenos-metal BEFORE PRIVATE
 )
 target_compile_definitions(rexgpu-xenos-metal PRIVATE
   REX_GPU_XENOS_STATIC
+  REX_GPU_TRACE=1
   REX_PLATFORM_MAC=1
   METAL_SHADER_CONVERTER_AVAILABLE=1
   IR_RUNTIME_METALCPP=1

@@ -21,7 +21,6 @@
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
 #include <rex/logging.h>
-#include <rex/system/xmemory.h>
 
 namespace rex::gpu::v10::trace {
 

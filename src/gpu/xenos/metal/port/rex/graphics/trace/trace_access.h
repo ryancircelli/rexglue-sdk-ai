@@ -11,8 +11,7 @@
 
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/register_file.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/user_module.h>
+#include "rex/graphics/metal/metal_graphics_system.h"
 
 namespace rex::gpu::v10::trace {
 
@@ -21,12 +20,10 @@ class TraceAccess {
   static RegisterFile& registers(CommandProcessor& cp) { return *cp.register_file_; }
   static memory::Memory* memory(CommandProcessor& cp) { return cp.memory_; }
   static uint32_t title_id(CommandProcessor& cp) {
-    // KernelState::title_id() needs an executable module, which the replay
-    // tool (no game loaded) does not have.
-    if (!cp.kernel_state_ || !cp.kernel_state_->GetExecutableModule()) {
-      return 0;
-    }
-    return cp.kernel_state_->title_id();
+    // The plugin's only graphics system is Metal's; it holds the attached title (0 = none).
+    return cp.graphics_system_
+               ? static_cast<metal::MetalGraphicsSystem*>(cp.graphics_system_)->title_info().title_id
+               : 0;
   }
 
   static void WriteRegister(CommandProcessor& cp, uint32_t index, uint32_t value) {

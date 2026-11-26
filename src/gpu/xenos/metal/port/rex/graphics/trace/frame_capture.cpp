@@ -32,7 +32,6 @@
 #include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/string/buffer.h>
-#include <rex/system/xmemory.h>
 
 #include "trace_access.h"
 
@@ -167,7 +166,7 @@ void FrameCapture::OnDrawEnd(CommandProcessor& cp, const DrawEvent& draw) {
 #if defined(FABLE2_NO_CONVERTER)
     // Built into rexgpu-metal: the plugin's private SDK copy keeps Xenia's
     // TraceWriter argument (a no-op in release builds).
-    static ::rex::gpu::TraceWriter unused_trace_writer(nullptr);
+    static ::rex::gpu::v10::TraceWriter unused_trace_writer(nullptr);
     if (draw_util::GetResolveInfo(regs, *memory_, unused_trace_writer, 1, 1, false, false, info) &&
 #else
     if (draw_util::GetResolveInfo(regs, *memory_, 1, 1, false, false, info) &&
