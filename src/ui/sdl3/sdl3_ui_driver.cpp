@@ -148,6 +148,7 @@ struct SDL3UIDriver::State {
   IDriverContext* context = nullptr;
   bool video_started = false;
   SDL_Window* window = nullptr;
+  bool stay_minimized = false;
   SDL_WindowID window_id = 0;
   u32 wakeup_event = 0;
   bool event_watch = false;
@@ -274,7 +275,7 @@ struct SDL3UIDriver::State {
         UIEvent e(UIEvent::Type::kRestored);
         Deliver(e);
         // A minimized (test) start stays minimized whatever restores it later (the game, the OS).
-        if (start_minimized.Get() && window) {
+        if (stay_minimized && window) {
           SDL_MinimizeWindow(window);
         }
         break;
@@ -508,6 +509,7 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   }
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
   const bool minimized = start_minimized.Get();
+  s.stay_minimized = minimized;
   if (minimized) {
     // Created hidden, so SDL keeps the minimize pending and applies it at SDL_ShowWindow below.
     // Without the activation hints, showing (and raising) the window would still make it key and
