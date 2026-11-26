@@ -273,6 +273,10 @@ struct SDL3UIDriver::State {
       case SDL_EVENT_WINDOW_RESTORED: {
         UIEvent e(UIEvent::Type::kRestored);
         Deliver(e);
+        // A minimized (test) start stays minimized whatever restores it later (the game, the OS).
+        if (start_minimized.Get() && window) {
+          SDL_MinimizeWindow(window);
+        }
         break;
       }
       case SDL_EVENT_WINDOW_CLOSE_REQUESTED: {
