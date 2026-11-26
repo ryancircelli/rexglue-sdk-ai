@@ -320,3 +320,77 @@ REX_TEST_CASE("Many multi waiters lose no wakeup under contention", "[base][posi
   REQUIRE_FALSE(lost);
   REQUIRE(consumed.load() == kRounds);
 }
+
+REX_TEST_CASE("A set and reset right away still releases a thread already waiting",
+              "[base][posix_wait]") {
+  for (const bool alertable : {false, true}) {
+    auto event = Event::CreateManualResetEvent(false);
+    std::atomic<int> result{-1};
+    std::thread waiter([&] { result = int(rex::platform::Wait(event.get(), alertable, 5s)); });
+    std::this_thread::sleep_for(50ms);  // let the waiter block
+    event->Set();
+    event->Reset();
+    waiter.join();
+    REQUIRE(result.load() == int(WaitResult::kSuccess));
+  }
+}
+
+REX_TEST_CASE("An auto-reset set goes to the thread already waiting, not a later one",
+              "[base][posix_wait]") {
+  auto event = Event::CreateAutoResetEvent(false);
+  std::atomic<int> result{-1};
+  std::thread waiter([&] { result = int(rex::platform::Wait(event.get(), false, 5s)); });
+  std::this_thread::sleep_for(50ms);
+  event->Set();
+  REQUIRE(rex::platform::Wait(event.get(), false, 0ms) == WaitResult::kTimeout);
+  waiter.join();
+  REQUIRE(result.load() == int(WaitResult::kSuccess));
+}
+
+REX_TEST_CASE("A pulse releases every thread waiting on a manual-reset event and leaves it clear",
+              "[base][posix_wait]") {
+  auto event = Event::CreateManualResetEvent(false);
+  std::atomic<int> released{0};
+  std::vector<std::thread> waiters;
+  for (int i = 0; i < 3; ++i) {
+    waiters.emplace_back([&] {
+      if (rex::platform::Wait(event.get(), false, 5s) == WaitResult::kSuccess) {
+        ++released;
+      }
+    });
+  }
+  std::this_thread::sleep_for(50ms);
+  event->Pulse();
+  for (auto& waiter : waiters) {
+    waiter.join();
+  }
+  REQUIRE(released.load() == 3);
+  REQUIRE(rex::platform::Wait(event.get(), false, 0ms) == WaitResult::kTimeout);
+}
+
+REX_TEST_CASE("Signal and wait ping-pong loses no wakeup", "[base][posix_wait]") {
+  auto ping = Event::CreateAutoResetEvent(false);
+  auto pong = Event::CreateAutoResetEvent(false);
+  constexpr int kRounds = 10000;
+  std::atomic<bool> lost{false};
+  std::thread partner([&] {
+    if (rex::platform::Wait(ping.get(), false, 5s) != WaitResult::kSuccess) {
+      lost = true;
+      return;
+    }
+    for (int i = 1; i < kRounds && !lost; ++i) {
+      if (rex::platform::SignalAndWait(pong.get(), ping.get(), false, 5s) != WaitResult::kSuccess) {
+        lost = true;
+      }
+    }
+    pong->Set();
+  });
+  for (int i = 0; i < kRounds && !lost; ++i) {
+    if (rex::platform::SignalAndWait(ping.get(), pong.get(), i % 2 == 0, 5s) !=
+        WaitResult::kSuccess) {
+      lost = true;
+    }
+  }
+  partner.join();
+  REQUIRE_FALSE(lost);
+}
