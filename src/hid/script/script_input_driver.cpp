@@ -51,6 +51,7 @@ constexpr Control kControls[] = {
     {"right", kPadDPadRight, 0x5813},
     {"start", kPadStart, 0x5814},
     {"back", kPadBack, 0x5815},
+    {"guide", kPadGuide, 0},  // no keystroke: the Guide overlay takes the button
     {"ls", kPadLeftThumb, 0x5816},
     {"rs", kPadRightThumb, 0x5817},
     {"stick_up", kControlMoveUp, 0x5820},

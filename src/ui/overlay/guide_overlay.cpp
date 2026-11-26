@@ -705,6 +705,7 @@ bool GuideDialog::HandleNumberEntry(std::vector<guide::Item>& items) {
 void GuideDialog::RequestClose() {
   if (close_requested_) return;
   close_requested_ = true;
+  REXUI_INFO("[guide] closed");  // the guide gate (gate.py guide) waits for this line
   context_.base.ui.ShowOverlay("guide", false);
 }
 
