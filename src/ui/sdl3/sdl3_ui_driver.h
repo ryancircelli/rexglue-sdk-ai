@@ -36,6 +36,13 @@ class SDL3UIDriver final : public IUIDriver, public SettingOwner {
               "windowed (fullscreen is skipped at start). For test runs",
               kStartupOnly);
 
+  // Test runs (runq, gates, live): no window, Dock icon, menu bar or audio device; frames render to an
+  // off-screen CAMetalLayer at the window size. REX_HEADLESS=true is honoured too (one name on every engine line).
+  REX_SETTING(bool, headless, false,
+              "Off-screen test mode: no window, Dock icon or audio device; frames render to an "
+              "off-screen Metal layer (macOS)",
+              kStartupOnly);
+
   SDL3UIDriver();
   ~SDL3UIDriver() override;
 

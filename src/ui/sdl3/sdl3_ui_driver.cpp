@@ -30,11 +30,21 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <SDL3/SDL_metal.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #endif
+#include <rex/platform/process.h>
 
 namespace rex::ui::sdl3 {
 
 namespace {
+
+// headless setting: the window has no SDL window and takes this id, which SDL never assigns (ids count up from 1).
+constexpr SDL_WindowID kHeadlessWindowId = 0x7FFFFFF0u;
+
+bool EnvHeadless() {
+  const auto value = platform::GetEnvironmentValue("REX_HEADLESS");
+  return value && (*value == "1" || *value == "true");
+}
 
 std::unique_ptr<IDriver> CreateDriver() {
   return std::make_unique<SDL3UIDriver>();
@@ -166,6 +176,10 @@ struct SDL3UIDriver::State {
   IUIEventListener* listener = nullptr;
 #if REX_PLATFORM_MAC
   void* metal_view = nullptr;
+  // headless: standalone CAMetalLayer (one reference held) and the size it reports.
+  void* headless_layer = nullptr;
+  u32 headless_width = 0;
+  u32 headless_height = 0;
 #endif
 
   f32 GetPixelDensity() const {
@@ -453,6 +467,19 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
   if (!driver.empty()) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, driver.c_str());
   }
+#if REX_PLATFORM_MAC
+  const bool off_screen = headless.Get() || EnvHeadless();
+  if (off_screen) {
+    // SDL must not make the app a regular (Dock + menu bar) app; audio goes to SDL's dummy driver, which consumes
+    // samples at the real-time rate without opening a CoreAudio device.
+    SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    // Prohibited before SDL's finishLaunching: no Dock icon (not even a flash), no menu bar, never activated.
+    id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
+        reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
+    reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2);
+  }
+#endif
   if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
     REXUI_WARN("no video driver, running headless: {}", SDL_GetError());
     return Ok();
@@ -499,9 +526,30 @@ bool SDL3UIDriver::HasDisplay() const {
 
 Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   State& s = *state_;
-  if (s.window) {
+  if (s.window || s.window_id) {
     return Err(ErrorCategory::kRuntime, "a window is already open");
   }
+#if REX_PLATFORM_MAC
+  if (headless.Get() || EnvHeadless()) {
+    // No SDL/Cocoa window. A layer outside any window still vends drawables paced at the main display's refresh
+    // (measured 119.6 fps on a 120 Hz panel), so presentation cost and vsync pacing stay close to an on-screen run.
+    using MsgFn = id (*)(id, SEL);
+    id layer = reinterpret_cast<MsgFn>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")),
+                                                     sel_registerName("layer"));
+    if (!layer) {
+      return Err(ErrorCategory::kPlatform, "headless: CAMetalLayer unavailable");
+    }
+    reinterpret_cast<MsgFn>(objc_msgSend)(layer, sel_registerName("retain"));
+    s.headless_layer = layer;
+    s.headless_width = config.width;
+    s.headless_height = config.height;
+    s.window_id = kHeadlessWindowId;
+    s.has_focus = false;
+    REXUI_INFO("[headless] active {}x{} (headless_active): no window, off-screen Metal layer", config.width,
+               config.height);
+    return Ok();
+  }
+#endif
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
   const bool minimized = start_minimized.Get();
   if (minimized) {
@@ -566,6 +614,11 @@ void SDL3UIDriver::CloseUIWindow() {
   if (s.metal_view) {
     SDL_Metal_DestroyView(static_cast<SDL_MetalView>(s.metal_view));
     s.metal_view = nullptr;
+  }
+  if (s.headless_layer) {
+    reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(static_cast<id>(s.headless_layer), sel_registerName("release"));
+    s.headless_layer = nullptr;
+    s.window_id = 0;
   }
 #endif
   if (s.window) {
@@ -705,6 +758,11 @@ f32 SDL3UIDriver::GetContentScale() const {
 
 WindowSize SDL3UIDriver::GetWindowSize() const {
   const State& s = *state_;
+#if REX_PLATFORM_MAC
+  if (s.headless_layer) {
+    return {s.headless_width, s.headless_height};
+  }
+#endif
   if (!s.window) {
     return {};
   }
@@ -733,6 +791,14 @@ void SDL3UIDriver::SetTextInputActive(bool active) {
 
 Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
   const State& s = *state_;
+#if REX_PLATFORM_MAC
+  if (s.headless_layer) {
+    NativeWindow result;
+    result.type = NativeWindow::Type::kCocoa;
+    result.layer = s.headless_layer;
+    return result;
+  }
+#endif
   if (!s.window) {
     return Err<NativeWindow>(ErrorCategory::kNotFound, "the window is not open");
   }
