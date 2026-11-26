@@ -474,20 +474,16 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
     // samples at the real-time rate without opening a CoreAudio device.
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    // Prohibited before SDL's finishLaunching: no Dock icon (not even a flash), no menu bar, never activated.
+    id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
+        reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
+    reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2);
   }
 #endif
   if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
     REXUI_WARN("no video driver, running headless: {}", SDL_GetError());
     return Ok();
   }
-#if REX_PLATFORM_MAC
-  if (off_screen) {
-    // Prohibited: no Dock icon, no menu bar, never activated, never takes focus.
-    id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
-        reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
-    reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2);
-  }
-#endif
   s.video_started = true;
   const char* in_use = SDL_GetCurrentVideoDriver();
   REXUI_INFO("SDL video driver: {}", in_use ? in_use : "unknown");
