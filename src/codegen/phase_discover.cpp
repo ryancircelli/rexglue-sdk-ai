@@ -119,7 +119,7 @@ void DiscoverFunction(CodegenContext& ctx, u32 func_addr,
 
   if (pdata_size > 0) {
     std::unordered_set<u32> discovered_addrs;
-    for (const auto& block : result.blocks) {
+    for (const auto& block : node->GetBlocks()) {
       for (u32 addr = block.base; addr < block.base + block.size; addr += 4) {
         discovered_addrs.insert(addr);
       }

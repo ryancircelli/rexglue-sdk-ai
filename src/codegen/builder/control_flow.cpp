@@ -76,8 +76,11 @@ bool Build<PPC_INST_BL>(BuilderContext& ctx) {
 
   auto type = ctx.GetGraph().ClassifyTarget(target, ctx.base, true);
 
-  if (!ctx.GetConfig().skip_lr || type == TargetType::kImport)
+  if (!ctx.GetConfig().skip_lr || type == TargetType::kImport || target == ctx.base + 4)
     ctx.Println("\tctx.lr = 0x{:X};", ctx.base + 4);
+
+  // bl-to-next materializes the guest PC in LR; it has no separate callee.
+  if (target == ctx.base + 4) return true;
 
   switch (type) {
     case TargetType::kInternalLabel:

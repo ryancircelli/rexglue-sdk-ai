@@ -1483,8 +1483,12 @@ TargetType FunctionGraph::ClassifyTarget(u32 target, u32 caller_addr,
     return TargetType::kImport;
   }
 
+  if (is_call_instruction) {
+    return IsEntryPoint(target) ? TargetType::kFunction : TargetType::kUnknown;
+  }
+
   if (caller_fn && target == caller_fn->GetBase()) {
-    return is_call_instruction ? TargetType::kFunction : TargetType::kInternalLabel;
+    return TargetType::kInternalLabel;
   }
 
   if (IsEntryPoint(target)) {

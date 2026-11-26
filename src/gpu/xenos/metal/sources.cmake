@@ -79,6 +79,7 @@ set(REXGPU_METAL_SOURCES
   port/rex/graphics/metal/metal_texture_cache.cc
   port/rex/ui/metal/metal_api.cc
   port/rex/ui/metal/metal_provider.cc
+  port/rex/ui/metal/metal_test_control.mm
   port/rex/ui/metal/metal_presenter.mm
   port/rex/ui/metal/metal_frame_interp.mm
   port/rex/ui/metal/metal_immediate_drawer.mm

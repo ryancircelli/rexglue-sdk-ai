@@ -197,10 +197,11 @@ if (APPLE)
 endif ()
 find_package(Vulkan ${REXGLUE_VULKAN_MIN_VERSION} REQUIRED ${REXGLUE_VULKAN_COMPONENTS} GLOBAL)
 
-# VMA - header-only, from the Vulkan SDK and private to the Vulkan backend
+# VMA - header-only and private to the Vulkan backend. The pinned submodule
+# supplies it when the installed Vulkan SDK does not include the optional header.
 find_path(
   REXGLUE_VMA_INCLUDE_DIR vk_mem_alloc.h
-  HINTS "${Vulkan_INCLUDE_DIR}"
+  HINTS "${Vulkan_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-memory-allocator/include"
   PATH_SUFFIXES vma REQUIRED
 )
 add_library(rex-vma INTERFACE)

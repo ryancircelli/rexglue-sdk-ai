@@ -324,6 +324,21 @@ bool CodegenWriter::Write(bool force) {
   out_ = RenderWithJSON(registry, "codegen/register_cpp", tmpl_data);
   QueueOutput(std::format("{}_register.cpp", project_name));
 
+  // image.bin: the image as loaded (title update patches applied), for tools that analyse the generated code
+  // against its bytes. Extracting it from the .xex on disk would miss the patch.
+  {
+    const auto& bin = GetBinary();
+    const u32 base = bin.GetBaseAddress(), size = bin.GetImageSize();
+    out_.assign(size, '\0');
+    for (const auto& section : bin.GetSections()) {
+      if (section.data && section.base_address >= base && section.base_address < base + size) {
+        std::copy_n(section.data, std::min<u32>(section.size, base + size - section.base_address),
+                    out_.data() + (section.base_address - base));
+      }
+    }
+    QueueOutput("image.bin");
+  }
+
   std::erase_if(functions, [](const FunctionNode* fn) {
     return fn->GetAuthority() == FunctionAuthority::kImport;
   });

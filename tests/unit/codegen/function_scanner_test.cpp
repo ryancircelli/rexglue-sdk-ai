@@ -258,3 +258,55 @@ REX_TEST_CASE("A return with nothing after it is not a cut", "[codegen][scanner]
   const BlockDiscoveryResult result = fixture.Discover({kBase});
   CHECK_FALSE(FindReturnCut(result, kBase).has_value());
 }
+
+REX_TEST_CASE("Converging conditional paths do not emit overlapping instruction ranges",
+              "[codegen][scanner]") {
+  // +0 bne +16; +4 bne +12; +8 b +32; +12..+20 nop; +24 blr; +32 blr.
+  // The +16 path is visited before the queued +12 path scans into its suffix.
+  ScannerFixture fixture({0x409A0010, 0x409A0008, 0x48000018,
+                           kNop, kNop, kNop, kBlr, kNop, kBlr});
+  const auto result = fixture.Discover({kBase});
+  std::set<u32> addresses;
+  for (const auto& block : result.blocks) {
+    for (u32 address = block.base; address < block.GetEnd(); address += 4) {
+      CHECK(addresses.insert(address).second);
+    }
+  }
+  CHECK(addresses.size() == result.instructions.size());
+  CHECK(addresses.size() == 8);
+}
+
+REX_TEST_CASE("Out of line switch cases discover forward branches beyond the table targets",
+              "[codegen][scanner]") {
+  // PDATA ends at +8. A configured switch reaches +16, whose conditional
+  // branch reaches +32 beyond every configured target. The shared epilogue
+  // must be discovered in this function rather than borrowed from a neighbor.
+  ScannerFixture fixture({kNop, 0x4E800420, kNop, kNop,
+                           0x2F0B0001, 0x409A000C, kNop, kBlr, kBlr});
+  const CodeRegion* region = fixture.ctx->GetDecoded().FindRegionContaining(kBase);
+  REQUIRE(region != nullptr);
+  JumpTable table;
+  table.targets = {kBase + 16};
+  std::unordered_map<u32, JumpTable> tables{{kBase + 4, table}};
+  const auto result = DiscoverBlocks(fixture.ctx->GetDecoded(), fixture.ctx->GetLimits(),
+                                      kBase, *region, {kBase}, 8, &tables);
+  bool found = false;
+  for (const auto& block : result.blocks) found |= block.Contains(kBase + 32);
+  CHECK(found);
+  for (const auto& jump : result.unresolved_jumps) CHECK(jump.target != kBase + 32);
+}
+
+REX_TEST_CASE("Linked branches inside declared bounds still discover callees",
+              "[codegen][scanner]") {
+  ScannerFixture fixture({0x48000011, kBlr, kNop, kNop, kBlr});
+  const auto result = fixture.Discover({kBase});
+  REQUIRE(result.external_calls.size() == 1);
+  CHECK(result.external_calls.front() == kBase + 16);
+}
+
+REX_TEST_CASE("Linked branch to next instruction materializes LR without a callee",
+              "[codegen][scanner]") {
+  ScannerFixture fixture({0x48000005, kBlr});
+  const auto result = fixture.Discover({kBase});
+  CHECK(result.external_calls.empty());
+}

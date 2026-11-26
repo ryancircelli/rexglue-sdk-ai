@@ -1315,7 +1315,6 @@ REX_EXPORT_STUB(__imp__XeKeysSetKey);
 REX_EXPORT_STUB(__imp__XeKeysGenerateRandomKey);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGetKey, 0xC0000001);
 REX_EXPORT_STUB(__imp__XeKeysGetDigest);
-REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleType);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysQwNeRsaPrvCrypt, 0);
 REX_EXPORT_STUB(__imp__XeKeysAesCbc);
@@ -1456,6 +1455,7 @@ REX_EXPORT(__imp__XeKeysObscureKey, rex::kernel::xboxkrnl::XeKeysObscureKey_entr
 REX_EXPORT(__imp__XeKeysHmacShaUsingKey, rex::kernel::xboxkrnl::XeKeysHmacShaUsingKey_entry)
 REX_EXPORT(__imp__XeKeysConsolePrivateKeySign,
            rex::kernel::xboxkrnl::XeKeysConsolePrivateKeySign_entry)
+REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
 REX_EXPORT(__imp__XeKeysConsoleSignatureVerification,
            rex::kernel::xboxkrnl::XeKeysConsoleSignatureVerification_entry)
 

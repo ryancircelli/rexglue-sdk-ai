@@ -71,8 +71,8 @@ struct Fixture {
     return node;
   }
 
-  std::string Emit(const FunctionNode* node) const {
-    EmitContext emit{ctx->GetBinary(), ctx->GetConfig(), ctx->graph, ctx->GetLimits(), 0};
+  std::string Emit(const FunctionNode* node, u32 entry_point = 0) const {
+    EmitContext emit{ctx->GetBinary(), ctx->GetConfig(), ctx->graph, ctx->GetLimits(), entry_point};
     return node->EmitCpp(emit);
   }
 };
@@ -128,4 +128,49 @@ REX_TEST_CASE("A conditional branch to a target outside every block stays fatal"
   const std::string code = fx.Emit(node);
   INFO("emitted code:\n" << code);
   CHECK(Has(code, "Unresolved branch from 0x82000004 to 0x82000104"));
+}
+
+REX_TEST_CASE("A linked branch to a callee inside an overlapping extent is a call",
+              "[codegen][branch]") {
+  Fixture fx({0x48000011, 0x4E800020, 0x60000000, 0x60000000, 0x4E800020});
+  auto* outer = fx.Add(kBase, 20, {{kBase, 8}});
+  auto* callee = fx.Add(kBase + 16, 4, {{kBase + 16, 4}});
+  REQUIRE(callee != nullptr);
+  fx.ctx->graph.AddUnresolvedJumpToFunction(kBase, kBase, kBase + 16, true, false);
+  const auto code = fx.Emit(outer);
+  CHECK(Has(code, "sub_82000010(ctx, base);"));
+  CHECK_FALSE(Has(code, "goto loc_82000010"));
+}
+
+REX_TEST_CASE("A linked branch to next instruction only writes LR",
+              "[codegen][branch]") {
+  Fixture fx({0x48000005, 0x4E800020});
+  const auto code = fx.Emit(fx.Add(kBase, 8, {{kBase, 8}}));
+  CHECK(Has(code, "ctx.lr = 0x82000004;"));
+  CHECK_FALSE(Has(code, "goto loc_"));
+  CHECK_FALSE(Has(code, "FATAL"));
+}
+
+REX_TEST_CASE("Calls and tail branches to the entrypoint use its emitted xstart symbol",
+              "[codegen][branch]") {
+  for (u32 branch : {0x48000011u, 0x48000010u, 0x409A0010u}) {
+    Fixture fx({branch, 0x4E800020, 0x60000000, 0x60000000, 0x4E800020});
+    auto* outer = fx.Add(kBase, 4, {{kBase, 4}});
+    fx.Add(kBase + 16, 4, {{kBase + 16, 4}});
+    fx.ctx->graph.AddUnresolvedJumpToFunction(kBase, kBase, kBase + 16,
+                                               branch == 0x48000011u, branch == 0x409A0010u);
+    const auto code = fx.Emit(outer, kBase + 16);
+    CHECK(Has(code, "xstart(ctx, base);"));
+    CHECK_FALSE(Has(code, "sub_82000010(ctx, base);"));
+  }
+}
+
+REX_TEST_CASE("Fallthrough from a gap stub into the entrypoint uses xstart",
+              "[codegen][branch]") {
+  Fixture fx({0x60000000, 0x60000000, 0x4E800020});
+  auto* outer = fx.Add(kBase, 8, {{kBase, 8}});
+  fx.Add(kBase + 8, 4, {{kBase + 8, 4}});
+  const auto code = fx.Emit(outer, kBase + 8);
+  CHECK(Has(code, "xstart(ctx, base);"));
+  CHECK_FALSE(Has(code, "sub_82000008(ctx, base);"));
 }

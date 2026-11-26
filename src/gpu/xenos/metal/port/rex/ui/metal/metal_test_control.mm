@@ -1,7 +1,8 @@
 #import <AppKit/AppKit.h>
 #include <SDL3/SDL.h>
 #include "rex/ui/metal/metal_test_control.h"
-#include "rex/ui/windowed_app_context.h"
+#include "metal_cvar_compat.h"
+#include <functional>
 #include "rex/ui/presenter.h"
 #include "rex/ui/metal/metal_presenter.h"
 #include "rex/graphics/metal/metal_trace.h"
@@ -26,6 +27,35 @@
 
 namespace rex::gpu::v10::metal {
 namespace {
+// v0.11 owns the event loop in the SDL UI driver. SDL dispatch keeps Cocoa
+// and presenter operations on that same main thread without the removed context.
+struct TestUI {
+  bool CallInUIThreadSynchronous(std::function<void()> fn) {
+    return SDL_RunOnMainThread([](void* p) { (*static_cast<std::function<void()>*>(p))(); }, &fn, true);
+  }
+  void CallInUIThreadDeferred(std::function<void()> fn) {
+    auto* task = new std::function<void()>(std::move(fn));
+    if (!SDL_RunOnMainThread([](void* p) {
+      std::unique_ptr<std::function<void()>> task(static_cast<std::function<void()>*>(p));
+      (*task)();
+    }, task, false)) delete task;
+  }
+};
+SDL_Joystick* TestPad() {
+  static SDL_Joystick* pad = [] {
+    SDL_VirtualJoystickDesc desc{};
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.axis_mask = (1u << desc.naxes) - 1;
+    desc.button_mask = (1u << desc.nbuttons) - 1;
+    desc.name = "ReXGlue test controller";
+    const auto id = SDL_AttachVirtualJoystick(&desc);
+    return id ? SDL_OpenJoystick(id) : nullptr;
+  }();
+  return pad;
+}
 int64_t MonotonicUs() {
   timespec t{};
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -71,15 +101,6 @@ bool SendKey(SDL_Scancode key, bool down) {
   Uint32 id = count ? SDL_GetWindowID(windows[0]) : 0;
   SDL_free(windows);
   if (!id) return false;
-  if (BackgroundMode()) {
-    // Synthetic test key: the app's keyboard driver takes it through an SDL
-    // event watch, without the focus gate that applies to real keys.
-    SDL_Event event{};
-    event.type = kTestKeyEventType;
-    event.user.windowID = id;
-    event.user.code = Sint32(key) | (down ? kTestKeyDownBit : 0);
-    return SDL_PushEvent(&event);
-  }
   SDL_Event event{};
   event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
   event.key.windowID = id; event.key.scancode = key;
@@ -102,13 +123,19 @@ int PadAxis(const std::string& name) {
   return -1;
 }
 bool SendPadAxis(int axis, int value) {
-  SDL_Event event{};
-  event.type = kTestPadEventType;
-  event.user.code = Sint32(axis) | kTestPadAxisBit;
-  event.user.data1 = reinterpret_cast<void*>(intptr_t(value));
-  return SDL_PushEvent(&event);
+  auto* pad = TestPad();
+  return pad && SDL_SetJoystickVirtualAxis(pad, axis, Sint16(value));
 }
+
 int PadButton(const std::string& name) {
+  static const std::map<std::string, int> buttons = {
+    {"a", SDL_GAMEPAD_BUTTON_SOUTH}, {"b", SDL_GAMEPAD_BUTTON_EAST},
+    {"x", SDL_GAMEPAD_BUTTON_WEST}, {"y", SDL_GAMEPAD_BUTTON_NORTH},
+    {"start", SDL_GAMEPAD_BUTTON_START}, {"back", SDL_GAMEPAD_BUTTON_BACK},
+    {"up", SDL_GAMEPAD_BUTTON_DPAD_UP}, {"down", SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+    {"left", SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {"right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+    {"lb", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"rb", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}};
+  if (auto it = buttons.find(name); it != buttons.end()) return it->second;
   if (name == "share") return SDL_GAMEPAD_BUTTON_MISC1;
   if (name == "view") return SDL_GAMEPAD_BUTTON_BACK;
   if (name == "ls") return SDL_GAMEPAD_BUTTON_LEFT_STICK;
@@ -116,11 +143,11 @@ int PadButton(const std::string& name) {
   return -1;
 }
 bool SendPad(int button, Sint32 flags) {
-  SDL_Event event{};
-  event.type = kTestPadEventType;
-  event.user.code = Sint32(button) | flags;
-  return SDL_PushEvent(&event);
+  auto* pad = TestPad();
+  if (!pad) return false;
+  return (flags & kTestPadPrepareBit) || SDL_SetJoystickVirtualButton(pad, button, flags & kTestPadDownBit);
 }
+
 // Input-isolation check (local agent docs): push events exactly as SDL delivers real
 // hardware input - a window focus gain then a genuine SDL key down/up, or a gamepad button from a
 // device id that is not the test virtual pad. A test-only instance (FABLE2_PHYSICAL_INPUT=0) must
@@ -196,7 +223,9 @@ std::string WriteCapture(const std::filesystem::path& folder, const std::string&
   return "ok " + image_path.string();
 }
 }  // namespace
-void StartMetalTestControl(WindowedAppContext* context, Presenter* presenter) {
+void StartMetalTestControl(Presenter* presenter) {
+  static TestUI ui;
+  auto* context = &ui;
   const char* value = MetalDebugEnv("TEST_CONTROL_DIR");  // getenv-ok: once, at start
   if (!value || !*value || !context || !presenter) return;
   std::filesystem::path folder(value);

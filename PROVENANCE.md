@@ -346,3 +346,24 @@ Commits from the bo2-360-nx fork's SDK (11-13 to 11-23) were hand-ported onto v0
 metal360-v0.11-fork-fixes; each message ends "ported from bo2-360-nx <hash>". All are Ryan Circelli's. Nothing
 first written by Alvaro Pena was copied: the Guide overlay's integration with the input system and UI system was
 written fresh against v0.11.
+
+### API 2 dependency portability correction
+
+The clean branch accidentally recorded its 15 upstream submodules as local absolute symlinks.
+Restore each gitlink at the exact commit from upstream v0.11 release `ebac1cf0`;
+no third-party source is copied or modified. VMA remains the separately pinned addition.
+- `FFmpeg`: `0604b464c7cb4ebc94940cf1f324a3b26b87717c`
+- `catch2`: `88abf9bf325c798c33f54f6b9220ef885b267f4f`
+- `cli11`: `bfffd37e1f804ca4fae1caae106935791696b6a9`
+- `excrypt`: `088094585aee1694cdeef9a9330d29d14aef9203`
+- `glslang`: `f4f1d8a352ca1908943aea2ad8c54b39b4879080`
+- `imgui`: `6d910d5487d11ca567b61c7824b0c78c569d62f0`
+- `inja`: `7d1b4600b68595085a949743331c2e5673f511ea`
+- `libmspack`: `305907723a4e7ab2018e58040059ffb5e77db837`
+- `sdl3`: `147a8ee32dbf9ac02f3794964490687b6bbda1bc`
+- `simde`: `71fd833d9666141edcd1d3c109a80e228303d8d7`
+- `spdlog`: `79524ddd08a4ec981b7fea76afd08ee05f83755d`
+- `tlsf`: `deff9ab509341f264addbd3c8ada533678591905`
+- `tomlplusplus`: `30172438cee64926dc41fdd9c11fb3ba5b2ba9de`
+- `tracy`: `05cceee0df3b8d7c6fa87e9638af311dbabc63cb`
+- `xxHash`: `e626a72bc2321cd320e953a0ccf1584cad60f363`
