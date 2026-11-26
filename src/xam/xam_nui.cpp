@@ -39,8 +39,14 @@ u32 XamShowNuiTroubleshooterUI_entry([[maybe_unused]] u32 unk1, [[maybe_unused]]
   return 0;
 }
 
+// Identifies the Kinect identity session; any non-zero id works with no sensor attached.
+u32 XamNuiIdentityGetSessionId_entry() {
+  return 0xDEADF00D;
+}
+
 }  // namespace xam
 }  // namespace rex
 
 REX_XAM_BODY(__imp__XamNuiGetDeviceStatus, rex::xam::XamNuiGetDeviceStatus_entry)
 REX_XAM_BODY(__imp__XamShowNuiTroubleshooterUI, rex::xam::XamShowNuiTroubleshooterUI_entry)
+REX_XAM_BODY(__imp__XamNuiIdentityGetSessionId, rex::xam::XamNuiIdentityGetSessionId_entry)

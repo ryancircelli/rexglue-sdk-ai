@@ -419,6 +419,13 @@ u32 XamSwapDisc_entry(u32 disc_number) {
   return kernel::X_STATUS_SUCCESS;
 }
 
+// No dashboard app is active: report an empty X_DASH_APP_INFO (three zero words).
+void XamGetActiveDashAppInfo_entry(MappedVoid dash_app) {
+  if (dash_app) {
+    std::memset(dash_app.As<u8*>(), 0, 12);
+  }
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -452,3 +459,4 @@ REX_XAM_BODY(__imp__XamFree, rex::xam::XamFree_entry)
 REX_XAM_BODY(__imp__XamQueryLiveHiveW, rex::xam::XamQueryLiveHiveW_entry)
 REX_XAM_BODY(__imp__XamLoaderGetDvdTrayState, rex::xam::XamLoaderGetDvdTrayState_entry)
 REX_XAM_BODY(__imp__XamSwapDisc, rex::xam::XamSwapDisc_entry)
+REX_XAM_BODY(__imp__XamGetActiveDashAppInfo, rex::xam::XamGetActiveDashAppInfo_entry)
