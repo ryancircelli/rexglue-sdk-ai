@@ -693,7 +693,8 @@ void SDL3UIDriver::SetFullscreen(bool fullscreen, bool exclusive, i32 monitor, u
 
 void SDL3UIDriver::RaiseWindow() {
   State& s = *state_;
-  if (s.window) {
+  // Raising restores a minimized window; a start-minimized test run must stay hidden.
+  if (s.window && !start_minimized.Get()) {
     SDL_RaiseWindow(s.window);
   }
 }
