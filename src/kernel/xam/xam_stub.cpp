@@ -645,7 +645,6 @@ REX_EXPORT_STUB(__imp__XamPrepareGamerTiles);
 REX_EXPORT_STUB(__imp__XamProfileClose);
 REX_EXPORT_STUB(__imp__XamProfileControlPec);
 REX_EXPORT_STUB(__imp__XamProfileCreate);
-REX_EXPORT_STUB_RETURN(__imp__XamProfileCreateEnumerator, 0x8007065B);
 REX_EXPORT_STUB(__imp__XamProfileDelete);
 REX_EXPORT_STUB_RETURN(__imp__XamProfileEnumerate, 0x80070012);
 REX_EXPORT_STUB(__imp__XamProfileFindAccount);

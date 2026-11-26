@@ -104,11 +104,55 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, MappedVoid buffer, [[maybe_unused]
   return result;
 }
 
-u32 XamCreateEnumeratorHandle_entry([[maybe_unused]] u32 unk1, [[maybe_unused]] u32 unk2,
-                                    [[maybe_unused]] u32 unk3, [[maybe_unused]] u32 unk4,
-                                    [[maybe_unused]] u32 unk5, [[maybe_unused]] u32 unk6,
-                                    [[maybe_unused]] u32 unk7, [[maybe_unused]] u32 unk8) {
-  return kernel::X_ERROR_INVALID_PARAMETER;
+// An empty enumerator: valid handle, no items (offline, nothing to list).
+static kernel::X_RESULT CreateEmptyEnumerator(u32* out_handle, const EnumeratorInit& init,
+                                       size_t item_size) {
+  kernel::X_HANDLE handle = kernel::kXInvalidHandleValue;
+  auto result = CreateEnumerator(
+      &handle, init,
+      EnumeratorObject(1, item_size, [](u32, u8*, u32* written_count) -> u32 {
+        if (written_count) {
+          *written_count = 0;
+        }
+        return kernel::X_ERROR_NO_MORE_FILES;
+      }));
+  if (result == kernel::X_STATUS_NO_MEMORY) {
+    return kernel::X_ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (kernel::XFAILED(result)) {
+    return result;
+  }
+  *out_handle = handle;
+  return kernel::X_ERROR_SUCCESS;
+}
+
+// Offline: no profile manager, so the enumerator is valid but lists no accounts.
+u32 XamProfileCreateEnumerator_entry([[maybe_unused]] u32 device_id, MappedU32 handle_ptr) {
+  if (!handle_ptr) {
+    return kernel::X_ERROR_INVALID_PARAMETER;
+  }
+  u32 handle = 0;
+  auto result = CreateEmptyEnumerator(&handle, EnumeratorInit{0xFF, 0xFE, 0x23001, 0x23003, 0}, 0x28);
+  if (result == kernel::X_ERROR_SUCCESS) {
+    *handle_ptr = handle;
+  }
+  return result;
+}
+
+// Generic enumerator: the guest supplies the item geometry; offline it lists nothing.
+u32 XamCreateEnumeratorHandle_entry(u32 user_index, u32 app_id, u32 open_message,
+                                    u32 close_message, u32 extra_size, u32 item_count, u32 flags,
+                                    MappedU32 out_handle) {
+  if (!out_handle || !item_count) {
+    return kernel::X_ERROR_INVALID_PARAMETER;
+  }
+  u32 handle = 0;
+  auto result = CreateEmptyEnumerator(
+      &handle, EnumeratorInit{user_index, app_id, open_message, close_message, flags}, extra_size);
+  if (result == kernel::X_ERROR_SUCCESS) {
+    *out_handle = handle;
+  }
+  return result;
 }
 
 u32 XamGetPrivateEnumStructureFromHandle_entry(u32 handle, MappedU32 out_object_ptr) {
@@ -135,3 +179,4 @@ REX_XAM_BODY(__imp__XamEnumerate, rex::xam::XamEnumerate_entry)
 REX_XAM_BODY(__imp__XamCreateEnumeratorHandle, rex::xam::XamCreateEnumeratorHandle_entry)
 REX_XAM_BODY(__imp__XamGetPrivateEnumStructureFromHandle,
              rex::xam::XamGetPrivateEnumStructureFromHandle_entry)
+REX_XAM_BODY(__imp__XamProfileCreateEnumerator, rex::xam::XamProfileCreateEnumerator_entry)
