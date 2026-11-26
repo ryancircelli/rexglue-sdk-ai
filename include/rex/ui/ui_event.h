@@ -14,6 +14,7 @@
 
 #include <climits>
 #include <filesystem>
+#include <string_view>
 
 #include <rex/input_keys.h>
 #include <rex/types.h>
@@ -35,6 +36,7 @@ class UIEvent {
     kClose,         /**< The user asked to close the window. No data. */
     kFocus,         /**< The window gained or lost focus. UISetupEvent. */
     kTouch,         /**< A touch point changed. TouchEvent. */
+    kOverlay,       /**< A named overlay (the Guide, ...) was shown or hidden. OverlayEvent. */
   };
 
   explicit UIEvent(Type type) : type_(type) {}
@@ -178,6 +180,22 @@ class TouchEvent : public UIEvent {
   Action action_;
   f32 x_;
   f32 y_;
+};
+
+/** A named overlay was shown or hidden (the XAM module turns the Guide into XN_SYS_UI). */
+class OverlayEvent : public UIEvent {
+ public:
+  OverlayEvent(std::string_view name, bool visible)
+      : UIEvent(Type::kOverlay), name_(name), visible_(visible) {}
+  /** Reports whether this class carries a type. */
+  static constexpr bool Carries(Type type) { return type == Type::kOverlay; }
+  /** The overlay's registered name, valid only during the call. */
+  std::string_view GetName() const { return name_; }
+  bool IsVisible() const { return visible_; }
+
+ private:
+  std::string_view name_;
+  bool visible_;
 };
 
 /** Receives window and input events on the UI thread. */

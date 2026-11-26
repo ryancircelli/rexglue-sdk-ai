@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <rex/hid/input_system.h>
+#include <rex/ui/ui_event.h>
 #include <rex/kernel/types/content.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/xam/app_manager.h>
@@ -149,7 +150,15 @@ class XAMState : public rex::NonCopyable {
 
   int GetShownPrompts() const { return shown_prompts_; }
 
-  void SetUI(rex::ui::IUISystem* ui) { ui_ = ui; }
+  /**
+   * Connects the UI system the XAM prompts use and watches its Guide overlay: open and close
+   * count as a shown system UI and broadcast XN_SYS_UI 1/0, as the console's Guide does. Null
+   * detaches (an open Guide is counted closed).
+   */
+  void SetUI(rex::ui::IUISystem* ui);
+
+  /** The Guide overlay opened or closed; repeats are ignored. */
+  void SetGuideOpen(bool open);
 
   rex::ui::IUISystem* GetUI() const { return ui_; }
 
@@ -190,6 +199,15 @@ class XAMState : public rex::NonCopyable {
   std::atomic<int> shown_prompts_{0};
   std::atomic<int> input_state_calls_{0};
   ScopeGuard pad_watch_;
+  struct GuideWatch final : rex::ui::IUIEventListener {
+    explicit GuideWatch(XAMState& state) : state(state) {}
+    void OnUIEvent(const rex::ui::UIEvent& event) override;
+    void OnInputEvent(InputEvent&) override {}
+    XAMState& state;
+  };
+  GuideWatch guide_watch_{*this};
+  std::atomic<bool> guide_open_{false};
+  ScopeGuard ui_watch_;
 };
 
 }  // namespace rex::xam

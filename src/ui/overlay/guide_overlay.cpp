@@ -737,7 +737,11 @@ void GuideDialog::Back() {
 }
 
 void GuideDialog::HandleButtons(uint32_t pressed, std::vector<guide::Item>& items) {
-  if (pressed & (kGuide | kY)) {
+  // With hid.guide_button off the press listener (UISystem) toggles the Guide; closing here too let the
+  // same press reopen it once the title polled again after XN_SYS_UI.
+  hid::IInputSystem* input = context_.base.input;
+  const bool title_gets_guide = !input || input->GetSettings().guide_button.Get();
+  if ((pressed & kY) || ((pressed & kGuide) && title_gets_guide)) {
     RequestClose();
     return;
   }

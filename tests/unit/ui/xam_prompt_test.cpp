@@ -270,3 +270,36 @@ REX_TEST_CASE("xam keyboard prompt returns typed text", "[ui][xam]") {
   CHECK(completion == 0);
   CHECK(text == u"hi");
 }
+
+REX_TEST_CASE("the Guide overlay sends XN_SYS_UI and counts as a shown system UI", "[ui][xam]") {
+  static_cast<rex::test_ui::FakeUIData&>(rex::test_ui::g_ui) = rex::test_ui::FakeUIData{};
+  rex::test_ui::FakeUIProvider provider;
+  rex::test::KernelFixture fixture({}, {&provider}, {}, "fake");
+  AttachUI(fixture);
+  rex::u32 listener = 0;
+  rex::u32 id_ptr = 0;
+  rex::u32 param_ptr = 0;
+  fixture.RunOnGuestThread([&](rex::test::Caller& c) {
+    listener = c.XAM("XamNotifyCreateListener", {~0ull, 0});
+    id_ptr = c.Alloc(4);
+    param_ptr = c.Alloc(4);
+    while (c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 1) {}
+  });
+  REQUIRE(listener != 0);
+  auto expect = [&](rex::u32 param, rex::u32 ui_active) {
+    fixture.RunOnGuestThread([&](rex::test::Caller& c) {
+      CHECK(c.XAM("XNotifyGetNext", {listener, 0x9, id_ptr, param_ptr}) == 1);
+      CHECK(c.Load32(param_ptr) == param);
+      CHECK(c.XAM("XNotifyGetNext", {listener, 0x9, id_ptr, param_ptr}) == 0);
+      CHECK(c.XAM("XamIsUIActive", {}) == ui_active);
+    });
+  };
+  rex::ui::IUISystem& ui = fixture.GetUI();
+  ui.ShowOverlay("guide", true);
+  Frames(fixture, 2);
+  expect(1, 1);
+  ui.ShowOverlay("guide", true);  // a repeat sends nothing
+  ui.ShowOverlay("guide", false);  // "Resume Game" closes this way
+  Frames(fixture, 2);
+  expect(0, 0);
+}

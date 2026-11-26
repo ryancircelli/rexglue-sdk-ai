@@ -108,7 +108,7 @@ void OverlayRegistry::Show(std::string_view name, bool visible) {
     drawer_.RemoveDialog(*entry->overlay);
   }
   if (on_change_) {
-    on_change_();
+    on_change_(entry->name, visible);
   }
 }
 

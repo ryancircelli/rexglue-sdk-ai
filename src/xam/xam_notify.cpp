@@ -85,6 +85,10 @@ u32 XNotifyGetNext_entry(u32 handle, u32 match_id, MappedU32 id_ptr, MappedU32 p
     *param_ptr = dequeued ? param : 0;
   }
 
+  if (dequeued && id == 0x9) {
+    // XN_SYS_UI (the Guide or a system dialog): rare, and the proof a game saw it.
+    REXXAM_INFO("XNotifyGetNext: game read XN_SYS_UI = {}", param);
+  }
   if (dequeued) {
     REXXAM_DEV("XNotifyGetNext({:08X}, {:08X}) -> id={:#x}, param={}", static_cast<u32>(handle),
                static_cast<u32>(match_id), id, param);

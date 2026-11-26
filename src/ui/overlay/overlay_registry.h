@@ -41,7 +41,7 @@ class OverlayRegistry : public NonCopyable {
   IDialog* Get(std::string_view name);
   void Clear();
 
-  void SetChangeCallback(MoveOnlyFunction<void()> callback) { on_change_ = std::move(callback); }
+  void SetChangeCallback(MoveOnlyFunction<void(std::string_view name, bool visible)> callback) { on_change_ = std::move(callback); }
 
  private:
   struct Entry {
@@ -56,7 +56,7 @@ class OverlayRegistry : public NonCopyable {
   BindTable& binds_;
   const ModuleOverlayContext& context_;
   std::vector<Entry> entries_;
-  MoveOnlyFunction<void()> on_change_;
+  MoveOnlyFunction<void(std::string_view, bool)> on_change_;
 };
 
 }  // namespace rex::ui

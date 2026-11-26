@@ -305,7 +305,19 @@ void UISystem::State::OpenWindow() {
                          input ? &input->GetSettings() : nullptr},
       *console, *console_host, *log_capture, achievements, frame_stats, [this] { RequestClose(); }});
   overlays = std::make_unique<ui::OverlayRegistry>(*imgui, binds, *overlay_context);
-  overlays->SetChangeCallback([this] { SyncOverlayBlock(); });
+  overlays->SetChangeCallback([this](std::string_view name, bool visible) {
+    SyncOverlayBlock();
+    // Listeners only, without delivery_mutex: a Guide toggled from an input event is inside it.
+    std::vector<rex::ui::IUIEventListener*> snapshot;
+    {
+      std::lock_guard lock(listener_mutex);
+      snapshot = listeners;
+    }
+    const ui::OverlayEvent event(name, visible);
+    for (rex::ui::IUIEventListener* listener : snapshot) {
+      listener->OnUIEvent(event);
+    }
+  });
   if (auto added = overlays->Add(kStandardOverlayEntries); !added) {
     REXUI_WARN("{}", added.error().message);
   }
@@ -315,7 +327,10 @@ void UISystem::State::OpenWindow() {
     guide_guard = input->OnGuidePress([this](u32 user) {
       owner.PostTask([this, user] {
         auto* guide = overlays ? static_cast<ui::GuideDialog*>(overlays->Get("guide")) : nullptr;
-        if (guide && !overlays->IsExclusiveVisible()) {
+        if (!guide) return;
+        if (imgui->Contains(*guide)) {
+          guide->RequestClose();  // the Guide button toggles it, as on the console
+        } else if (!overlays->IsExclusiveVisible()) {
           guide->SetOwner(static_cast<int>(user));
           overlays->Show("guide", true);
         }

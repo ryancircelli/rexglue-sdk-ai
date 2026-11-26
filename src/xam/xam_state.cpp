@@ -10,6 +10,7 @@
 #include <rex/xam/launch_data.h>
 #include <rex/xam/title_lifecycle.h>
 #include <rex/kernel/object/notification_broadcaster.h>
+#include <rex/ui/ui_system.h>
 
 #include "xam/app/xam_apps.h"
 #include "xam/xam_module.h"
@@ -178,6 +179,35 @@ void XAMState::AttachInput(rex::hid::IInputSystem* input) {
 void XAMState::DetachInput() {
   pad_watch_ = {};
   input_ = nullptr;
+}
+
+void XAMState::SetUI(rex::ui::IUISystem* ui) {
+  ui_watch_ = {};
+  SetGuideOpen(false);
+  ui_ = ui;
+  if (ui_) {
+    ui_watch_ = ui_->AddEventListener(guide_watch_);
+  }
+}
+
+void XAMState::SetGuideOpen(bool open) {
+  if (guide_open_.exchange(open) == open) {
+    return;
+  }
+  if (open) {
+    IncrementShownPrompts();
+  } else {
+    DecrementShownPrompts();
+  }
+  // XN_SYS_UI (0x9): the notification the XAM dialogs send, so games pause where the 360 would.
+  title_.notifier.BroadcastNotification(0x9, open ? 1 : 0);
+  REXXAM_INFO("[guide] XN_SYS_UI {} sent (system UI {})", open, open ? "open" : "closed");
+}
+
+void XAMState::GuideWatch::OnUIEvent(const rex::ui::UIEvent& event) {
+  if (const auto* overlay = event.As<rex::ui::OverlayEvent>(); overlay && overlay->GetName() == "guide") {
+    state.SetGuideOpen(overlay->IsVisible());
+  }
 }
 
 }  // namespace rex::xam

@@ -53,6 +53,7 @@ class GuideDialog : public DialogBase {
   bool Draw(ImGuiIO& io) override;
   void OnShow() override;
   bool WantsExclusiveInput() const override { return true; }
+  void RequestClose();
 
  private:
   struct Entry {
@@ -83,7 +84,6 @@ class GuideDialog : public DialogBase {
   void SetSlider(guide::Item& item, double value);
   void SwitchBlade(int delta);
   void Back();
-  void RequestClose();
   static void RegisterCorePages(const ModuleOverlayContext& context);
 
   // Drawing (design units: a 700 px tall Guide).
