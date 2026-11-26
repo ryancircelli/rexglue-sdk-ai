@@ -1,0 +1,4 @@
+# NFSMW Guide gate (v0.11): the nfsmw-driving.route drive, with the Guide opened mid-drive (Guide, RB, LB, Guide as
+# harness gate.py guide presses them), then RT again: the game must stay alive and keep drawing after the close.
+players = 1
+pad1 = wait_log FRONTB.LZC 900, 14:start,19:a,26:a,33:a,40:a,47:a,54:a,61:a,68:a,75:a, until_log CAREER_SAFEHOUSE.LZC 600, 5:a,12:a,19:a,22:left,24:a,32-60:rt,62-62.4:guide,65-65.4:rb,68-68.4:lb,71-71.4:guide,74-900:rt
