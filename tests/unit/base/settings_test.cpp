@@ -21,6 +21,7 @@
 #include <rex/console_command.h>
 
 #include "base/app_harness.h"
+#include "base/process_control.h"
 
 namespace {
 
@@ -107,7 +108,7 @@ REX_TEST_CASE("settings: an old name still works in the environment", "[base][se
     REQUIRE(REX_SETTINGS().Register(audio));
     REX_SETTINGS().AddAlias("apu.old", "audio.gain");
     rex::platform::SetEnvironmentValue("REX_APU_OLD", "0.25");
-    REX_SETTINGS().ApplyEnvironment();
+    rex::ProcessSettingsControl().ApplyEnvironment();
     rex::platform::UnsetEnvironmentValue("REX_APU_OLD");
     REQUIRE(audio.gain.Get() == 0.25);
   });
