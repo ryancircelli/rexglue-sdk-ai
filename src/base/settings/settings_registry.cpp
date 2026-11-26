@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <map>
+#include <optional>
 
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -29,6 +31,20 @@ std::string ToUpperEnv(std::string_view name) {
     out += (c == '.') ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
   }
   return out;
+}
+
+// The canonical env name wins; otherwise an old (aliased) name still works, as it does in toml and CLI.
+std::optional<std::string> EnvText(const std::map<std::string, std::string, std::less<>>& aliases,
+                                   const std::string& name) {
+  if (auto env = platform::GetEnvironmentValue(ToUpperEnv(name)))
+    return env;
+  for (const auto& [old_name, new_name] : aliases) {
+    if (new_name == name) {
+      if (auto env = platform::GetEnvironmentValue(ToUpperEnv(old_name)))
+        return env;
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -93,7 +109,7 @@ Result<void> SettingsRegistry::Register(SettingOwner& owner) {
     }
     if (!state_->env_active)
       continue;
-    if (auto env = platform::GetEnvironmentValue(ToUpperEnv(name))) {
+    if (auto env = EnvText(state_->aliases, name)) {
       if (setting->GetLayer() <= SettingLayer::kEnvironment) {
         if (auto r = setting->SetText(SettingLayer::kEnvironment, *env); !r) {
           state_->notices.push_back(r.error().GetDescription());
@@ -118,7 +134,7 @@ void SettingsRegistry::ApplyEnvironment() {
   std::lock_guard lock(state_->mutex);
   state_->env_active = true;
   for (auto& [name, setting] : state_->settings) {
-    if (auto env = platform::GetEnvironmentValue(ToUpperEnv(name))) {
+    if (auto env = EnvText(state_->aliases, name)) {
       if (setting->GetLayer() > SettingLayer::kEnvironment)
         continue;
       if (auto r = setting->SetText(SettingLayer::kEnvironment, *env); !r) {
