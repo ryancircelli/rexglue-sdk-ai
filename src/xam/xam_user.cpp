@@ -863,6 +863,17 @@ u32 XamSessionRefObjByHandle_entry(u32 handle, MappedU32 obj_ptr) {
   return kernel::X_ERROR_SUCCESS;
 }
 
+// The title passes (user, users_needed, flags); there is no sign-in dialog, so it behaves like
+// XamShowSigninUI.
+u32 XamShowSigninUIp_entry([[maybe_unused]] u32 user_index, u32 users_needed, u32 flags) {
+  return XamShowSigninUI_entry(users_needed, flags);
+}
+
+// No profile flags are cached for the offline users.
+u32 XamUserGetCachedUserFlags_entry([[maybe_unused]] u32 user_index) {
+  return 0;
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -900,3 +911,5 @@ REX_XAM_BODY(__imp__XamReadTileToTexture, rex::xam::XamReadTileToTexture_entry)
 REX_XAM_BODY(__imp__XamWriteGamerTile, rex::xam::XamWriteGamerTile_entry)
 REX_XAM_BODY(__imp__XamSessionCreateHandle, rex::xam::XamSessionCreateHandle_entry)
 REX_XAM_BODY(__imp__XamSessionRefObjByHandle, rex::xam::XamSessionRefObjByHandle_entry)
+REX_XAM_BODY(__imp__XamShowSigninUIp, rex::xam::XamShowSigninUIp_entry)
+REX_XAM_BODY(__imp__XamUserGetCachedUserFlags, rex::xam::XamUserGetCachedUserFlags_entry)

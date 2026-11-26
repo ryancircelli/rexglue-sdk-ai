@@ -374,9 +374,49 @@ bool DeadlinePassed(Deadline deadline) {
   return deadline != Deadline::max() && std::chrono::steady_clock::now() >= deadline;
 }
 
+class PosixConditionBase;
+
 /** Blocks one thread until an object it waits on changes or a user callback arrives. */
 class Waiter {
  public:
+  /**
+   * Starts a wait. A grantable wait (one object, or wait any) can be ended by an object handing its
+   * signal straight to this thread (TryGrant), as the Xbox 360 kernel releases a queued waiter.
+   */
+  void Open(bool grantable) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    grantable_ = grantable;
+    grant_ = nullptr;
+  }
+
+  /** Ends the wait: no more grants. Returns the object that granted one, if any. */
+  PosixConditionBase* Close() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    grantable_ = false;
+    return std::exchange(grant_, nullptr);
+  }
+
+  /** Like Close, but only when a grant arrived; otherwise the wait stays open. */
+  PosixConditionBase* TakeGrant() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (grant_) {
+      grantable_ = false;
+    }
+    return std::exchange(grant_, nullptr);
+  }
+
+  /** Hands a signal to this waiter. Called with the granting object's mutex held. */
+  bool TryGrant(PosixConditionBase* from) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!grantable_ || grant_) {
+      return false;
+    }
+    grant_ = from;
+    ++sequence_;
+    changed_.notify_all();
+    return true;
+  }
+
   void Wake() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++sequence_;
@@ -427,6 +467,8 @@ class Waiter {
   std::mutex mutex_;
   std::condition_variable changed_;
   u64 sequence_ = 0; /**< Protected by mutex_. */
+  bool grantable_ = false;               /**< Protected by mutex_. */
+  PosixConditionBase* grant_ = nullptr;  /**< Protected by mutex_. */
 };
 
 Waiter& CurrentWaiter(bool alertable);
@@ -566,24 +608,45 @@ class PosixConditionBase {
    */
   static std::pair<WaitResult, size_t> WaitMultiple(std::span<PosixConditionBase* const> handles,
                                                     bool wait_all, bool alertable,
-                                                    Deadline deadline) {
+                                                    Deadline deadline,
+                                                    PosixConditionBase* to_signal = nullptr) {
     REX_ASSERT(!handles.empty());
     Waiter& waiter = CurrentWaiter(alertable);
     std::vector<PosixConditionBase*> order(handles.begin(), handles.end());
     std::ranges::sort(order, std::less<>{});
     order.erase(std::ranges::unique(order).begin(), order.end());
+    waiter.Open(!wait_all || order.size() == 1);
     WaitRegistration registration(waiter, order);
+    const auto granted = [&](PosixConditionBase* from) {
+      return std::make_pair(WaitResult::kSuccess,
+                            size_t(std::ranges::find(handles, from) - handles.begin()));
+    };
+    // SignalAndWait signals only once this thread is queued, with no lock held, so a thread it wakes
+    // that signals back cannot have that signal taken by a later arrival.
+    if (to_signal && !to_signal->Signal()) {
+      if (PosixConditionBase* from = waiter.Close()) {
+        registration.Release();
+        from->ReturnGrant();
+      }
+      return std::make_pair(WaitResult::kFailed, size_t{0});
+    }
     while (true) {
       const u64 seen = waiter.GetSequence();
       if (alertable && CurrentThreadHasUserCallback()) {
+        if (PosixConditionBase* from = waiter.Close()) {
+          return granted(from);  // the callback stays queued for the next alertable wait
+        }
         registration.Release();
         DispatchCurrentThreadUserCallback();
         return std::make_pair(WaitResult::kUserCallback, size_t{0});
       }
-      if (auto result = TryComplete(handles, order, wait_all)) {
+      if (auto result = TryComplete(handles, order, wait_all, waiter)) {
         return *result;
       }
       if (DeadlinePassed(deadline)) {
+        if (PosixConditionBase* from = waiter.Close()) {
+          return granted(from);
+        }
         return std::make_pair(WaitResult::kTimeout, size_t{0});
       }
       waiter.WaitChange(seen, deadline);
@@ -615,6 +678,23 @@ class PosixConditionBase {
   inline virtual bool GetSignaled() const = 0;
   inline virtual void PostExecution() = 0;
   virtual bool TakeAbandoned() { return false; }
+
+ public:
+  /** A grant came back unused (SignalAndWait's signal failed): pass it on. Takes mutex_. */
+  virtual void ReturnGrant() {}
+
+ protected:
+  /** Hands the signal to the registered waiter that has waited longest. Callers hold mutex_. */
+  bool GrantOldest() {
+    return std::ranges::any_of(waiters_, [this](Waiter* waiter) { return waiter->TryGrant(this); });
+  }
+
+  /** Hands the signal to every registered waiter that can take one. Callers hold mutex_. */
+  void GrantAll() {
+    for (Waiter* waiter : waiters_) {
+      waiter->TryGrant(this);
+    }
+  }
 
   /** Wakes everything blocked on this object. Callers hold mutex_. */
   void NotifyWaiters() {
@@ -648,7 +728,7 @@ class PosixConditionBase {
 
   static std::optional<std::pair<WaitResult, size_t>> TryComplete(
       std::span<PosixConditionBase* const> handles, std::span<PosixConditionBase* const> order,
-      bool wait_all) {
+      bool wait_all, Waiter& waiter) {
     size_t locked = 0;
     const auto unlock = [&] {
       while (locked > 0) {
@@ -661,6 +741,13 @@ class PosixConditionBase {
         return std::make_pair(WaitResult::kFailed, size_t{0});
       }
       ++locked;
+    }
+    // With every object locked no grant can arrive: take one that did, or close once this wait
+    // consumes, so no object hands a second signal to it.
+    if (PosixConditionBase* from = waiter.TakeGrant()) {
+      unlock();
+      return std::make_pair(WaitResult::kSuccess,
+                            size_t(std::ranges::find(handles, from) - handles.begin()));
     }
     size_t first_signaled = std::numeric_limits<size_t>::max();
     bool condition_met = false;
@@ -680,6 +767,7 @@ class PosixConditionBase {
       unlock();
       return std::nullopt;
     }
+    waiter.Close();
     size_t first_abandoned = std::numeric_limits<size_t>::max();
     if (wait_all) {
       for (size_t i = 0; i < handles.size(); ++i) {
@@ -720,11 +808,36 @@ class PosixCondition<Event> : public PosixConditionBase {
     }
   }
 
+  /**
+   * Sets the event. A manual-reset event releases every thread waiting now (they succeed even if
+   * the event is reset before they run) and stays set. An auto-reset event hands the signal to the
+   * thread that has waited longest and stays clear; with nobody waiting it stays set.
+   */
   bool Signal() override {
     auto lock = std::unique_lock<std::mutex>(mutex_);
-    Raise();
+    SetLocked();
     NotifyWaiters();
     return true;
+  }
+
+  /** Releases the threads waiting now (one for an auto-reset event) and leaves the event clear. */
+  void Pulse() {
+    auto lock = std::unique_lock<std::mutex>(mutex_);
+    if (manual_reset_) {
+      GrantAll();
+    } else {
+      GrantOldest();
+    }
+    Lower();
+    NotifyWaiters();
+  }
+
+  void ReturnGrant() override {
+    auto lock = std::unique_lock<std::mutex>(mutex_);
+    if (!manual_reset_) {
+      SetLocked();
+      NotifyWaiters();
+    }
   }
 
   void Reset() {
@@ -775,6 +888,14 @@ class PosixCondition<Event> : public PosixConditionBase {
   void PostExecution() override {
     if (!manual_reset_) {
       Lower();
+    }
+  }
+  void SetLocked() {
+    if (manual_reset_) {
+      Raise();
+      GrantAll();
+    } else if (!signal_ && !GrantOldest()) {
+      Raise();
     }
   }
   void Raise() {
@@ -1739,12 +1860,9 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::millise
   if (posix_wait_handle == nullptr) {
     return WaitResult::kFailed;
   }
-  if (!is_alertable) {
-    return posix_wait_handle->GetCondition().Wait(timeout);
-  }
-  ScopedAlertableState alertable_state_guard(true);
+  ScopedAlertableState alertable_state_guard(is_alertable);
   PosixConditionBase* condition = &posix_wait_handle->GetCondition();
-  return PosixConditionBase::WaitMultiple(std::span(&condition, 1), true, true,
+  return PosixConditionBase::WaitMultiple(std::span(&condition, 1), false, is_alertable,
                                           MakeDeadline(timeout))
       .first;
 }
@@ -1882,10 +2000,12 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_han
   if (posix_wait_handle_to_signal == nullptr || posix_wait_handle_to_wait_on == nullptr) {
     return WaitResult::kFailed;
   }
-  if (!posix_wait_handle_to_signal->GetCondition().Signal()) {
-    return WaitResult::kFailed;
-  }
-  return Wait(wait_handle_to_wait_on, is_alertable, timeout);
+  ScopedAlertableState alertable_state_guard(is_alertable);
+  PosixConditionBase* condition = &posix_wait_handle_to_wait_on->GetCondition();
+  return PosixConditionBase::WaitMultiple(std::span(&condition, 1), false, is_alertable,
+                                          MakeDeadline(timeout),
+                                          &posix_wait_handle_to_signal->GetCondition())
+      .first;
 }
 
 std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
@@ -1901,9 +2021,6 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
     }
     conditions.push_back(&handle->GetCondition());
   }
-  if (!is_alertable && conditions.size() == 1) {
-    return std::make_pair(conditions[0]->Wait(timeout), size_t{0});
-  }
   ScopedAlertableState alertable_state_guard(is_alertable);
   return PosixConditionBase::WaitMultiple(conditions, wait_all, is_alertable,
                                           MakeDeadline(timeout));
@@ -1916,13 +2033,7 @@ class PosixEvent : public PosixConditionHandle<Event> {
   ~PosixEvent() override = default;
   void Set() override { handle_.Signal(); }
   void Reset() override { handle_.Reset(); }
-  void Pulse() override {
-    using namespace std::chrono_literals;
-    handle_.Signal();
-    MaybeYield();
-    SleepFor(10us);
-    handle_.Reset();
-  }
+  void Pulse() override { handle_.Pulse(); }
 };
 
 std::unique_ptr<Event> Event::CreateManualResetEvent(bool initial_state) {
