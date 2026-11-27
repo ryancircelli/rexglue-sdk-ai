@@ -42,6 +42,7 @@
 #include <rex/kernel/runtime_settings.h>
 #include <rex/thread_audio.h>
 #include "kernel/delay_observer.h"
+#include "kernel/thread_spin.h"
 #include "kernel/thread_registry.h"
 #include "kernel/guest_stack.h"
 #include "kernel/settings_access.h"
@@ -1118,6 +1119,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
         rex::platform::SleepFor(std::chrono::microseconds(100));
       } else {
         rex::platform::MaybeYield();
+        NoteGuestPoll();
       }
     } else {
       rex::platform::MaybeYield();

@@ -93,6 +93,7 @@ set(REXKERNEL_SOURCES
     title_state.cpp
     thread_state.cpp
     kernel_thread.cpp
+    thread_spin.cpp
     thread_registry.cpp
     ppc_hooks.cpp
     guest_stack.cpp

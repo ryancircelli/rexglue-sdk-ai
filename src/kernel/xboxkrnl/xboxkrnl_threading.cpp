@@ -24,6 +24,7 @@
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/logging/log_category.h>
 #include "kernel/categories.h"
+#include "kernel/thread_spin.h"
 #include <rex/ppc/hook.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/kernel/thread_registry.h>
@@ -362,6 +363,7 @@ u32 NtYieldExecution_entry() {
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
   rex::platform::MaybeYield();
+  NoteGuestPoll();
   return X_STATUS_SUCCESS;
 }
 
