@@ -1220,7 +1220,11 @@ bool LoadFile(const std::string& path) {
   const u64 landing = LandingAddress();
   u32 resumed = 0;
   for (const ThreadRec& rec : recs) {
-    ThreadPin pin = registry.FindByHandle(rec.handle);
+    // By id: a running thread's handles may all be closed.
+    const auto pending_it = std::find_if(pending.begin(), pending.end(), [&](const PendingThread& p) {
+      return p.record.handle == rec.handle;
+    });
+    ThreadPin pin = pending_it == pending.end() ? ThreadPin{} : registry.Find(pending_it->record.thread_id);
     Parked* pk = FindParked(rec.handle);
     if (!pin || !pk || !pin->GetThread() || !pin->GetThreadState()) {
       return LoadError(std::format("thread {:08X} has no restored thread", rec.handle));
