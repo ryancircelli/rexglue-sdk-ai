@@ -58,7 +58,7 @@ rexglue_game_manifest(nfsmw "${CMAKE_CURRENT_SOURCE_DIR}/game.toml")
 # rexruntime keeps the imgui and renderdoc include paths private, but rex_app.cpp
 # is built into this target and needs both headers (and the Vulkan ones below).
 foreach(dep IN ITEMS imgui renderdoc)
-    if(NOT REXGLUE_PLATFORM_SWITCH AND TARGET ${dep})
+    if(TARGET ${dep})
         target_include_directories(nfsmw PRIVATE $<TARGET_PROPERTY:${dep},INTERFACE_INCLUDE_DIRECTORIES>)
     endif()
 endforeach()
