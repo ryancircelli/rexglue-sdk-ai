@@ -49,7 +49,10 @@ constexpr size_t kMaxThreadNameLength = 256;
 void HandleSetThreadName(GuestPtrT<X_EXCEPTION_RECORD> record) {
   auto thread_info = reinterpret_cast<X_THREADNAME_INFO*>(&record->exception_information[0]);
 
-  if (thread_info->type != 0x1000) {
+  // Read only the parameters the record carries (xenia-canary 59496965b): type and name need two, the
+  // thread id a third; a shorter record names the calling thread or nothing.
+  const u32 count = record->number_parameters;
+  if (count < 2 || thread_info->type != 0x1000) {
     return;
   }
 
@@ -66,7 +69,7 @@ void HandleSetThreadName(GuestPtrT<X_EXCEPTION_RECORD> record) {
   std::replace_if(name.begin(), name.end(), [](auto c) { return c < 32 || c > 127; }, '?');
 
   ThreadPin thread;
-  if (thread_info->thread_id == ~u32{0}) {
+  if (count < 3 || thread_info->thread_id == ~u32{0}) {
     thread = kernel::GetCurrent().GetThreadRegistry().Find(
         KernelThread::GetCallingThread()->GetThreadID());
   } else {

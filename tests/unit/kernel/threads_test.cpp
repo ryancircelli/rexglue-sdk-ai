@@ -696,10 +696,10 @@ REX_TEST_CASE(
 
 namespace {
 
-std::string NameAfterSetThreadNameRecord(Caller& c, u32 type, u32 name) {
+std::string NameAfterSetThreadNameRecord(Caller& c, u32 type, u32 name, u32 parameters = 4) {
   const u32 record = c.Alloc(0x50);
   c.Store32(record, 0x406D1388);
-  c.Store32(record + 16, 4);
+  c.Store32(record + 16, parameters);
   c.Store32(record + 20, type);
   c.Store32(record + 24, name);
   c.Store32(record + 28, 0xFFFFFFFF);
@@ -717,6 +717,17 @@ REX_TEST_CASE("A thread name entry of another type leaves the thread name alone"
     const std::string before = rex::kernel::KernelThread::GetCallingThread()->GetName();
     CHECK(NameAfterSetThreadNameRecord(c, 0x2000, name) == before);
     CHECK(NameAfterSetThreadNameRecord(c, 0x1000, name).rfind("Worker", 0) == 0);
+  });
+}
+
+REX_TEST_CASE("A thread name record shorter than its fields is read only as far as it goes",
+              "[kernel][threads][name]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 name = c.AllocString("Short");
+    const std::string before = rex::kernel::KernelThread::GetCallingThread()->GetName();
+    CHECK(NameAfterSetThreadNameRecord(c, 0x1000, name, 1) == before);
+    CHECK(NameAfterSetThreadNameRecord(c, 0x1000, name, 2).rfind("Short", 0) == 0);
   });
 }
 
