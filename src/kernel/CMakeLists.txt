@@ -101,6 +101,7 @@ set(REXKERNEL_SOURCES
     dispatcher.cpp
     notification_broadcaster.cpp
     object_table.cpp
+    object_table_state.cpp
     overlapped.cpp
     module.cpp
     module_import.cpp
