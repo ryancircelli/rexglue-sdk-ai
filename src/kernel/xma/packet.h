@@ -48,4 +48,12 @@ inline u8 GetPacketSkipCount(const u8* packet) {
   return packet[3];
 }
 
+// Index of the next packet of the same stream after `packet` (at `index`): a buffer may
+// interleave several streams, so follow the skip count instead of index + 1 (xenia-canary
+// 7015473a7, BSD-3; LEGO games froze). Skip 0xFF ends the stream in this buffer (returns count).
+inline u32 NextStreamPacket(const u8* packet, u32 index, u32 count) {
+  const u8 skip = GetPacketSkipCount(packet);
+  return skip == 0xFF ? count : index + skip + 1;
+}
+
 }  // namespace rex::kernel::xma

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "kernel/xma/decoder.h"
+#include "kernel/xma/packet.h"
 #include <rex/logging/logger.h>
 #include <rex/ppc/mmio.h>
 #include <rex/kernel/title_runtime.h>
@@ -127,4 +128,15 @@ REX_TEST_CASE("Signaling an XMA context outside the context array writes no regi
     CHECK(decoder->ReadRegister(kEnableBase + i * 4) == before[i]);
   }
   CHECK(decoder->SignalContext(0x1A40, array + 5 * 64));
+}
+
+REX_TEST_CASE("XMA packet walk follows the stream's skip chain", "[kernel][xma]") {
+  using rex::kernel::xma::NextStreamPacket;
+  std::array<rex::u8, 4> packet{};
+  packet[3] = 0;  // next packet belongs to the same stream
+  CHECK(NextStreamPacket(packet.data(), 2, 8) == 3);
+  packet[3] = 2;  // two packets of other streams in between
+  CHECK(NextStreamPacket(packet.data(), 2, 8) == 5);
+  packet[3] = 0xFF;  // stream ends in this buffer
+  CHECK(NextStreamPacket(packet.data(), 2, 8) == 8);
 }

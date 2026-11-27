@@ -301,7 +301,8 @@ u32 XMAContext::GetNextPacketReadOffset(u8* buffer, u32 next_packet_index,
     if (packet_frame_offset <= kMaxFrameSizeInBits) {
       return (next_packet_index * kBitsPerPacket) + packet_frame_offset;
     }
-    next_packet_index++;
+    next_packet_index =
+        xma::NextStreamPacket(next_packet, next_packet_index, current_input_packet_count);
   }
 
   return kBitsPerPacketHeader;
