@@ -858,6 +858,8 @@ class PrimitiveProcessor {
     size_t buckets_next[2];
     CacheKey key;
     CachedResult result;
+    // The key only says whether reset is enabled, not which index resets.
+    uint32_t reset_index_guest_endian;
     static uint32_t GetBucketCount(CacheKey key) {
       uint32_t count =
           ((key.base + (key.GetSizeBytes() - 1)) >> kCacheBucketSizeBytesLog2) -
@@ -893,7 +895,8 @@ class PrimitiveProcessor {
   // possibility replace existing entries.
   class CacheTransaction final {
    public:
-    CacheTransaction(PrimitiveProcessor& processor, CacheKey key);
+    CacheTransaction(PrimitiveProcessor& processor, CacheKey key,
+                     uint32_t reset_index_guest_endian = 0);
     const CachedResult* GetFoundResult() const {
       return result_type_ == ResultType::kExisting ? &result_ : nullptr;
     }
@@ -912,6 +915,7 @@ class PrimitiveProcessor {
     // special logic, and count == 0 is also used as a special indicator for
     // vertex count below the cache usage threshold.
     CacheKey key_;
+    uint32_t reset_index_guest_endian_;
     CachedResult result_;
     enum class ResultType {
       kNewUnset,
@@ -937,6 +941,8 @@ class PrimitiveProcessor {
   // 0 if not in a cache transaction that hasn't found an existing entry
   // currently.
   uint32_t cache_currently_processing_size_bytes_ = 0;
+  // Set by the invalidation callback when it hits the range being processed.
+  bool cache_currently_processing_invalidated_ = false;
   // Modified by both the processor and the invalidation callback.
   size_t cache_bucket_free_first_entry_ = SIZE_MAX;
   // Modified by both the processor and the invalidation callback.

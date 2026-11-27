@@ -788,7 +788,8 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
       CacheTransaction cache_transaction(
           *this, CacheKey(guest_index_base, guest_draw_vertex_count,
                           guest_index_format, guest_index_endian,
-                          guest_primitive_reset_enabled, guest_primitive_type));
+                          guest_primitive_reset_enabled, guest_primitive_type),
+          guest_primitive_reset_index_guest_endian);
       if (cache_transaction.GetFoundResult()) {
         cacheable = *cache_transaction.GetFoundResult();
       } else {
@@ -956,7 +957,8 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
             CacheTransaction cache_transaction(
                 *this, CacheKey(guest_index_base, guest_draw_vertex_count,
                                 guest_index_format, guest_index_endian,
-                                guest_primitive_reset_enabled));
+                                guest_primitive_reset_enabled),
+                guest_primitive_reset_index_guest_endian);
             if (cache_transaction.GetFoundResult()) {
               cacheable = *cache_transaction.GetFoundResult();
             } else {
@@ -1014,7 +1016,8 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
           CacheTransaction cache_transaction(
               *this, CacheKey(guest_index_base, guest_draw_vertex_count,
                               guest_index_format, guest_index_endian,
-                              guest_primitive_reset_enabled));
+                              guest_primitive_reset_enabled),
+              guest_primitive_reset_index_guest_endian);
           if (cache_transaction.GetFoundResult()) {
             cacheable = *cache_transaction.GetFoundResult();
           } else {
@@ -1520,8 +1523,11 @@ uint32_t PrimitiveProcessor::GetMultiPrimitiveHostIndexCountAndRanges(
 }
 
 PrimitiveProcessor::CacheTransaction::CacheTransaction(
-    PrimitiveProcessor& processor, CacheKey key)
-    : processor_(processor), key_(key) {
+    PrimitiveProcessor& processor, CacheKey key,
+    uint32_t reset_index_guest_endian)
+    : processor_(processor),
+      key_(key),
+      reset_index_guest_endian_(reset_index_guest_endian) {
   assert_zero(processor_.cache_currently_processing_size_bytes_);
   if (REXCVAR_GET(primitive_processor_cache_min_indices) < 0 ||
       key_.count < uint32_t(REXCVAR_GET(primitive_processor_cache_min_indices))) {
@@ -1539,13 +1545,22 @@ PrimitiveProcessor::CacheTransaction::CacheTransaction(
     auto global_lock = processor_.global_critical_region_.Acquire();
     auto cache_map_it = processor_.cache_map_.find(key_);
     if (cache_map_it != processor_.cache_map_.end()) {
-      result_ = processor_.cache_entry_pool_[cache_map_it->second].result;
+      const CacheEntry& entry =
+          processor_.cache_entry_pool_[cache_map_it->second];
+      if (key_.is_reset_enabled &&
+          entry.reset_index_guest_endian != reset_index_guest_endian_) {
+        // Converted with another reset index: process without the cache.
+        key_.key = 0;
+        return;
+      }
+      result_ = entry.result;
       result_type_ = ResultType::kExisting;
     } else {
       // Inhibit writing the new result if the range happens to be modified
       // during the processing outside the lock.
       processor_.cache_currently_processing_base_ = key_.base;
       processor_.cache_currently_processing_size_bytes_ = size_bytes;
+      processor_.cache_currently_processing_invalidated_ = false;
     }
   }
   if (result_type_ != ResultType::kExisting) {
@@ -1572,6 +1587,11 @@ PrimitiveProcessor::CacheTransaction::~CacheTransaction() {
 
   processor_.cache_currently_processing_base_ = 0;
   processor_.cache_currently_processing_size_bytes_ = 0;
+
+  // The guest wrote the indices while they were being converted.
+  if (processor_.cache_currently_processing_invalidated_) {
+    return;
+  }
 
   if (result_type_ == ResultType::kNewSet) {
     size_t new_entry_index;
@@ -1619,6 +1639,7 @@ PrimitiveProcessor::CacheTransaction::~CacheTransaction() {
 
     new_entry.key = key_;
     new_entry.result = result_;
+    new_entry.reset_index_guest_endian = reset_index_guest_endian_;
 
     processor_.cache_map_.emplace(key_, new_entry_index);
   }
@@ -1646,6 +1667,14 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
   uint32_t bucket_l2_bits_index_first = bucket_index_first >> 12;
   uint32_t bucket_l2_bits_index_last = bucket_index_last >> 12;
   auto global_lock = global_critical_region_.Acquire();
+  // A write into the range being converted makes that conversion stale.
+  const uint32_t pending_start = cache_currently_processing_base_;
+  const uint32_t pending_end = pending_start + cache_currently_processing_size_bytes_;
+  if (pending_end != pending_start && pending_start < physical_address_end &&
+      pending_end > physical_address_start) {
+    cache_currently_processing_invalidated_ = true;
+    any_invalidated = true;
+  }
   for (uint32_t bucket_l2_bits_index = bucket_l2_bits_index_first;
        bucket_l2_bits_index <= bucket_l2_bits_index_last; ++bucket_l2_bits_index) {
     uint64_t bucket_l2_bits_mask = UINT64_MAX;
