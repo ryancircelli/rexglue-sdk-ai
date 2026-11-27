@@ -45,6 +45,11 @@ bool Build<PPC_INST_B>(BuilderContext& ctx) {
 
   switch (type) {
     case TargetType::kInternalLabel:
+      // `b .` parks a guest thread forever: an empty C++ loop is undefined and clang turns it into a
+      // trap (Forza Horizon died on Start), so the loop reads a volatile.
+      if (target == ctx.base) {
+        ctx.Println("\t{{ static volatile u8 park; (void)park; }}");
+      }
       ctx.Println("\tgoto loc_{:X};", target);
       break;
 

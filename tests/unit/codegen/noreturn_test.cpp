@@ -205,3 +205,13 @@ REX_TEST_CASE("A conditional branch whose condition is ignored ends the path lik
   CHECK_FALSE(Calls(tree, 2));
   CHECK_FALSE(Calls(tree, 6));
 }
+
+REX_TEST_CASE("A branch to itself stays a loop the compiler cannot turn into a trap",
+              "[codegen][noreturn]") {
+  Image image;
+  AddFunction(image, 0x48000000);  // li r3,1; b .
+  const auto tree = Generate(std::move(image), kExTerminateThread);
+  const auto park = tree.find("static volatile u8 park;");
+  REQUIRE(park != std::string::npos);
+  CHECK(tree.find(std::format("goto loc_{:X};", Address(1)), park) != std::string::npos);
+}
