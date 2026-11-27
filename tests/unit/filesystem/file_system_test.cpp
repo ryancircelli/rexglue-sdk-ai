@@ -102,7 +102,7 @@ REX_TEST_CASE_METHOD(Fixture, "A link that never ends is kInvalidPath", "[filesy
   CHECK(OpenError(*this, "loop:\\a.txt", {}) == FileSystemError::kInvalidPath);
 }
 
-REX_TEST_CASE_METHOD(Fixture, "The first registered mount wins", "[filesystem][mounts]") {
+REX_TEST_CASE_METHOD(Fixture, "The longest mount wins", "[filesystem][mounts]") {
   WriteHost(GetTemp() / "outer" / "B" / "x.txt", "from outer");
   WriteHost(GetTemp() / "inner" / "x.txt", "from inner");
   REQUIRE(GetFileSystem().Mount(
@@ -112,7 +112,7 @@ REX_TEST_CASE_METHOD(Fixture, "The first registered mount wins", "[filesystem][m
                                  GetTemp() / "inner",
                                  MountFlags::kNone,
                                  {}}));
-  CHECK(ReadText(*Open("\\Device\\A\\B\\x.txt").file) == "from outer");
+  CHECK(ReadText(*Open("\\Device\\A\\B\\x.txt").file) == "from inner");
 
   auto duplicate = GetFileSystem().Mount(
       {"\\Device\\A", ProviderType::kHostDirectory, GetTemp() / "inner", MountFlags::kNone, {}});
