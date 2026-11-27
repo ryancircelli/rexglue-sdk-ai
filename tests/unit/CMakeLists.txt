@@ -677,6 +677,25 @@ target_link_libraries(script_live_pad_tests PRIVATE rex::base Catch2::Catch2With
 rexglue_link_host_allocator(script_live_pad_tests)
 add_test(NAME script_live_pad_tests COMMAND script_live_pad_tests)
 
+# Metal port tree texture layout and shader parsing, compiled directly with the plugin's flags
+# (rexgpu-xenos-metal hides its symbols). Fork canary-gpu-delta-study tests.
+if (APPLE AND REXGLUE_USE_METAL)
+  set(_mp ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/graphics)
+  add_executable(texture_util_tests gpu/texture_util_test.cpp ${_mp}/pipeline/texture/util.cpp
+                                    ${_mp}/pipeline/texture/info.cpp ${_mp}/pipeline/texture/info_formats.cpp)
+  add_executable(shader_parse_tests gpu/shader_parse_test.cpp ${_mp}/pipeline/shader/translator.cpp
+                                    ${_mp}/pipeline/shader/translator_disasm.cpp ${_mp}/pipeline/shader/shader.cpp
+                                    ${_mp}/format/ucode.cpp ${_mp}/flags.cpp)
+  foreach(_t texture_util_tests shader_parse_tests)
+    target_include_directories(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
+    target_compile_options(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
+    target_link_libraries(${_t} PRIVATE rex::base xxHash::xxhash Catch2::Catch2WithMain)
+    rexglue_link_host_allocator(${_t})
+    add_test(NAME ${_t} COMMAND ${_t})
+  endforeach()
+endif ()
+
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.
 if (APPLE AND REXGLUE_USE_METAL)
   add_executable(rexgpu-replay ${PROJECT_SOURCE_DIR}/tools/gputest/replay/replay_main.cpp)
