@@ -9,6 +9,11 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <utility>
+
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/file_stat.h>
 #include <rex/filesystem/file_open.h>
@@ -17,7 +22,9 @@
 #include <rex/logging/log_category.h>
 #include "kernel/categories.h"
 #include <rex/memory.h>
+#include <rex/kernel/heap.h>
 #include <rex/ppc/hook.h>
+#include <rex/string/path.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/kernel/object/object_pin.h>
 #include <rex/kernel/object/object_table.h>
@@ -331,6 +338,87 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, MappedVoid apc_ro
   return result;
 }
 
+// Deletes the file named by the attributes through the VFS (documented NT behaviour).
+u32 NtDeleteFile_entry(GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs) {
+  if (!object_attrs) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  auto* memory = kernel::GetCurrentState().GetAddressSpace();
+  auto object_name = memory->TranslateVirtual<X_ANSI_STRING*>(object_attrs->name_ptr);
+  auto path = StripDosDevicePrefix(kernel::TranslateAnsiPath(memory, object_name));
+  if (!IsValidPath(path, PathUse::kExisting)) {
+    return X_STATUS_OBJECT_NAME_INVALID;
+  }
+  auto* fs = kernel::GetCurrentState().GetFileSystem();
+  auto stat = fs->Stat(path);
+  if (!stat) {
+    return ToXStatus(stat.error());
+  }
+  // shortcut: VFS Remove deletes a directory tree, so directories are refused rather than
+  // risk save data; upgrade if a title needs empty-directory deletes.
+  if (std::to_underlying(stat->attributes) &
+      std::to_underlying(filesystem::FileAttributes::kDirectory)) {
+    return X_STATUS_FILE_IS_A_DIRECTORY;
+  }
+  return ToXStatus(fs->Remove(path));
+}
+
+// All file I/O completes synchronously, so there is never a pending request to cancel.
+u32 NtCancelIoFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_status_block) {
+  if (!kernel::GetCurrent().GetObjectTable().Get<FileObject>(file_handle)) {
+    return X_STATUS_INVALID_HANDLE;
+  }
+  if (io_status_block) {
+    io_status_block->status = X_STATUS_SUCCESS;
+    io_status_block->information = 0;
+  }
+  return X_STATUS_SUCCESS;
+}
+
+// Xbox FILE_SEGMENT_ELEMENT entries are 32-bit guest page pointers (as in ReadScatter). Stage
+// the pages into one guest buffer so the file sees one write and one completion.
+u32 NtWriteFileGather_entry(u32 file_handle, u32 event_handle, u32 apc_routine,
+                            MappedVoid apc_context, GuestPtrT<X_IO_STATUS_BLOCK> io_status_block,
+                            MappedU32 segment_array, u32 length, MappedU64 byte_offset_ptr) {
+  auto ev = kernel::GetCurrent().GetObjectTable().Get<EventObject>(event_handle);
+  auto file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(file_handle);
+  if ((event_handle && !ev) || !file) {
+    return X_STATUS_INVALID_HANDLE;
+  }
+  if (length && !segment_array) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  auto* memory = kernel::GetCurrentState().GetAddressSpace();
+  const u32 staging = length ? memory->SystemHeapAlloc(length) : 0;
+  if (length && !staging) {
+    return X_STATUS_NO_MEMORY;
+  }
+  for (u32 offset = 0; offset < length;) {
+    const u32 bytes = std::min(kPageSize4KiB, length - offset);
+    std::memcpy(memory->TranslateVirtual<u8*>(staging) + offset,
+                memory->TranslateVirtual<u8*>(segment_array[offset / kPageSize4KiB]), bytes);
+    offset += bytes;
+  }
+  u32 written = 0;
+  X_STATUS result = file->Write(kernel::GetCurrent(), staging, length,
+                                byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1,
+                                &written, apc_context.GetGuestAddress());
+  if (staging) {
+    memory->SystemHeapFree(staging);
+  }
+  if (!IsErrorStatus(result)) {
+    if (io_status_block) {
+      io_status_block->status = result;
+      io_status_block->information = written;
+    }
+    QueueCompletionAPC(apc_routine, apc_context.GetGuestAddress(),
+                       io_status_block.GetGuestAddress(), result);
+    if (!file->is_synchronous) result = X_STATUS_PENDING;
+    if (ev) ev->Set();
+  }
+  return result;
+}
+
 u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, MappedVoid apc_context,
                       GuestPtrT<X_IO_STATUS_BLOCK> io_status_block, MappedVoid buffer,
                       u32 buffer_length, MappedU64 byte_offset_ptr) {
@@ -571,6 +659,26 @@ u32 NtFlushBuffersFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_st
   return result;
 }
 
+namespace {
+/** Adds a symbolic link object for `path` -> `target` and stores its handle. */
+u32 AddSymbolicLinkHandle(std::string_view path, std::string_view target, MappedU32 handle_out) {
+  auto& table = kernel::GetCurrent().GetObjectTable();
+  ObjectBlock block =
+      table.AllocateObjectBlock(kSymbolicLinkObjectSize + static_cast<u32>(target.size()),
+                                ObjectType::kSymbolicLink, ObjectBlockHeap::kSystem);
+  if (!block.address) {
+    return X_STATUS_NO_MEMORY;
+  }
+  auto added = table.Emplace<SymbolicLinkObject>(AddOptions{{}, block}, path, target);
+  X_STATUS status = ToXStatus(added);
+  if (XFAILED(status)) {
+    return status;
+  }
+  *handle_out = *added;
+  return X_STATUS_SUCCESS;
+}
+}  // namespace
+
 u32 NtOpenSymbolicLinkObject_entry(MappedU32 handle_out,
                                    GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs) {
   REX_KERNEL_REQUIRE_NONNULL(object_attrs);
@@ -592,26 +700,37 @@ u32 NtOpenSymbolicLinkObject_entry(MappedU32 handle_out,
     return X_STATUS_OBJECT_NAME_NOT_FOUND;
   }
 
-  X_HANDLE handle = kXInvalidHandleValue;
-  auto& table = kernel::GetCurrent().GetObjectTable();
-  ObjectBlock block =
-      table.AllocateObjectBlock(kSymbolicLinkObjectSize + static_cast<u32>(link_path->size()),
-                                ObjectType::kSymbolicLink, ObjectBlockHeap::kSystem);
-  if (!block.address) {
-    return X_STATUS_NO_MEMORY;
-  }
-  auto added = table.Emplace<SymbolicLinkObject>(AddOptions{{}, block}, target_path, *link_path);
-  if (added) {
-    handle = *added;
-  }
-  X_STATUS status = ToXStatus(added);
-  if (XFAILED(status)) {
-    return status;
-  }
+  return AddSymbolicLinkHandle(target_path, *link_path, handle_out);
+}
 
-  *handle_out = handle;
-
-  return X_STATUS_SUCCESS;
+/**
+ * Links `\??\X:` to its target in the same VFS table ObCreateSymbolicLink fills, and returns a
+ * handle to the link.
+ *
+ * shortcut: the link outlives its handle (as if OBJ_PERMANENT); unlink on last close if a title
+ * relies on temporary links.
+ */
+u32 NtCreateSymbolicLinkObject_entry(MappedU32 handle_out,
+                                     GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs,
+                                     GuestPtrT<X_ANSI_STRING> target_ptr) {
+  if (!object_attrs || !target_ptr || !handle_out) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  auto* memory = kernel::GetCurrentState().GetAddressSpace();
+  auto* name = memory->TranslateVirtual<X_ANSI_STRING*>(object_attrs->name_ptr);
+  auto path = StripDosDevicePrefix(
+      rex::string::utf8_canonicalize_guest_path(kernel::TranslateAnsiPath(memory, name)));
+  if (!IsValidPath(path, PathUse::kExisting)) {
+    return X_STATUS_OBJECT_NAME_INVALID;
+  }
+  auto target =
+      rex::string::utf8_canonicalize_guest_path(kernel::TranslateAnsiPath(memory, target_ptr));
+  if (auto linked = kernel::GetCurrentState().GetFileSystem()->Link(path, target); !linked) {
+    return filesystem::CodeOf(linked.error()) == filesystem::FileSystemError::kExists
+               ? X_STATUS_OBJECT_NAME_COLLISION
+               : X_STATUS_UNSUCCESSFUL;
+  }
+  return AddSymbolicLinkHandle(path, target, handle_out);
 }
 
 u32 NtQuerySymbolicLinkObject_entry(u32 handle, GuestPtrT<X_ANSI_STRING> target) {
@@ -633,8 +752,11 @@ u32 NtQuerySymbolicLinkObject_entry(u32 handle, GuestPtrT<X_ANSI_STRING> target)
   return X_STATUS_SUCCESS;
 }
 
+// No file-system cache is modelled; the count is kept so Get returns the last Set.
+static std::atomic<u32> fsc_cache_element_count{0};
+
 u32 FscGetCacheElementCount_entry([[maybe_unused]] u32 r3) {
-  return 0;
+  return fsc_cache_element_count.load();
 }
 
 /**
@@ -644,7 +766,8 @@ u32 FscGetCacheElementCount_entry([[maybe_unused]] u32 r3) {
  * @param unk_1 Unused.
  * @return X_STATUS_SUCCESS.
  */
-u32 FscSetCacheElementCount_entry([[maybe_unused]] u32 unk_0, [[maybe_unused]] u32 unk_1) {
+u32 FscSetCacheElementCount_entry([[maybe_unused]] u32 unk_0, u32 unk_1) {
+  fsc_cache_element_count = unk_1;
   return X_STATUS_SUCCESS;
 }
 
@@ -829,7 +952,6 @@ REX_EXPORT_STUB_RETURN(__imp__IoBuildSynchronousFsdRequest, 0);
 REX_EXPORT_STUB_RETURN(__imp__IoCallDriver, 0xC0000010);
 REX_EXPORT_STUB_RETURN(__imp__IoCheckShareAccess, 0);
 REX_EXPORT_STUB(__imp__IoCompleteRequest);
-REX_EXPORT_STUB_RETURN(__imp__IoCreateFile, 0xC0000001);
 REX_EXPORT_STUB(__imp__IoDeleteDevice);
 REX_EXPORT_STUB_RETURN(__imp__IoDismountVolume, 0);
 REX_EXPORT_STUB(__imp__IoFreeIrp);
@@ -844,13 +966,16 @@ REX_EXPORT_STUB(__imp__IoStartNextPacket);
 REX_EXPORT_STUB(__imp__IoStartNextPacketByKey);
 REX_EXPORT_STUB(__imp__IoStartPacket);
 REX_EXPORT_STUB_RETURN(__imp__IoSynchronousFsdRequest, 0xC0000010);
-REX_EXPORT_STUB_RETURN(__imp__NtDeleteFile, 0xC0000034);
 REX_EXPORT_STUB_RETURN(__imp__NtSetSystemTime, 0xC0000061);
-REX_EXPORT_STUB_RETURN(__imp__NtWriteFileGather, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__IoAcquireCancelSpinLock, 0);
 REX_EXPORT_STUB(__imp__IoReleaseCancelSpinLock);
-REX_EXPORT_STUB_RETURN(__imp__NtCancelIoFile, 0);
 REX_EXPORT_STUB_RETURN(__imp__NtCancelIoFileEx, 0xC0000225);
 REX_EXPORT_STUB_RETURN(__imp__SvodCreateDevice, 0xC0000001);
 
 REX_EXPORT_STUB(__imp__SataCdRomRecordReset);
+// IoCreateFile = NtCreateFile plus a trailing driver-flags arg, which is ignored.
+REX_EXPORT(__imp__IoCreateFile, rex::kernel::xboxkrnl::NtCreateFile_entry)
+REX_EXPORT(__imp__NtDeleteFile, rex::kernel::xboxkrnl::NtDeleteFile_entry)
+REX_EXPORT(__imp__NtWriteFileGather, rex::kernel::xboxkrnl::NtWriteFileGather_entry)
+REX_EXPORT(__imp__NtCancelIoFile, rex::kernel::xboxkrnl::NtCancelIoFile_entry)
+REX_EXPORT(__imp__NtCreateSymbolicLinkObject, rex::kernel::xboxkrnl::NtCreateSymbolicLinkObject_entry)

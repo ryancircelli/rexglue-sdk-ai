@@ -122,6 +122,20 @@ X_HANDLE CreateXboxkrnlModule(TitleRuntime& runtime) {
   kernel_version->build = 0xFFFF;
   kernel_version->qfe = 0x8000;
 
+  // XboxKrnlBaseVersion: the retail 2.0.1888.0 base kernel.
+  u32 p_xbox_krnl_base_version = mem->SystemHeapAlloc(sizeof(X_KERNEL_VERSION));
+  auto* base_version = mem->TranslateVirtual<X_KERNEL_VERSION*>(p_xbox_krnl_base_version);
+  module.SetVariable(0x0157, p_xbox_krnl_base_version);
+  base_version->major = 2;
+  base_version->minor = 0;
+  base_version->build = 1888;
+  base_version->qfe = 0;
+
+  // KiBugCheckData: five zeroed be u32 (no bugcheck has happened).
+  u32 p_ki_bug_check_data = mem->SystemHeapAlloc(20);
+  std::memset(mem->TranslateVirtual<u8*>(p_ki_bug_check_data), 0, 20);
+  module.SetVariable(0x00B5, p_ki_bug_check_data);
+
   // Updated at 1 ms intervals by a system timer.
   u32 p_ke_time_stamp_bundle = mem->SystemHeapAlloc(sizeof(X_KE_TIMESTAMP_BUNDLE));
   auto* timestamp_bundle = mem->TranslateVirtual<X_KE_TIMESTAMP_BUNDLE*>(p_ke_time_stamp_bundle);

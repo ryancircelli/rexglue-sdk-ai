@@ -515,7 +515,8 @@ bool Build<PPC_INST_STMW>(BuilderContext& ctx) {
   else
     ctx.Println("\t{} = {};", ctx.EA(), offset);
   for (u32 i = r_s; i <= 31; ++i) {
-    ctx.Println("\tREX_STORE_U32({} + {}, {}.u32);", ctx.EA(), (i - r_s) * 4, ctx.R(i));
+    ctx.Println("\t{}({} + {}, {}.u32);", ctx.StackMacro("REX_STORE_U32"), ctx.EA(), (i - r_s) * 4,
+                ctx.R(i));
   }
   return true;
 }

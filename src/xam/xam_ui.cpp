@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <limits>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include <rex/memory/mapped_ptr.h>
@@ -491,6 +493,153 @@ u32 XamShowMarketplaceDownloadItemsUI_entry(u32 user_index, [[maybe_unused]] u32
   return kernel::X_ERROR_SUCCESS;
 }
 
+// ---- Ported from the bo2-360-nx stub backfill (xenia-canary checks, BSD-3-Clause) ----
+
+/**
+ * Guide panels with no Live service behind them: no profile -> NO_SUCH_USER, UI already up ->
+ * ACCESS_DENIED, else the panel opens and closes at once (XN_SYS_UI true then false).
+ */
+u32 XamShowOfflinePanelUI_entry(u32 user_index) {
+  if (user_index >= 4 || !CurrentXAM().SignedInProfile(user_index)) {
+    return X_ERROR_NO_SUCH_USER;
+  }
+  if (XAMIsUIActive()) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  CurrentTitle().notifier.BroadcastNotification(0x9, true);
+  CurrentTitle().notifier.BroadcastNotification(0x9, false);
+  return X_ERROR_SUCCESS;
+}
+
+/** No subscription flow exists. Three arguments, no overlapped pointer. */
+u32 XamShowGoldUpgradeUI_entry(u32, u32, u32) {
+  return X_ERROR_FUNCTION_FAILED;
+}
+
+u32 XamShowMultiplayerUpgradeUI_entry(u32 user_index) {
+  return XamShowGoldUpgradeUI_entry(user_index, 6, 0);
+}
+
+/** Keeps Canary's argument checks; with no marketplace a valid request is an offline panel. */
+u32 XamShowMarketplaceUIEx_entry(u32 user_index, u32 type, u64, u32, u32, u32, u32, u32) {
+  if (user_index >= 4 || type >= 25) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  return XamShowOfflinePanelUI_entry(user_index);
+}
+
+u32 XamShowMarketplaceUI_entry(u32 user_index, u32 type, u64 offer, u32 offer_type, u32 category,
+                               u32 title) {
+  return XamShowMarketplaceUIEx_entry(user_index, type, offer, offer_type, category, 0, 0, title);
+}
+
+u32 XamShowMessageBox_entry(u32 user_index, MappedWString title, MappedWString text,
+                            u32 button_count, MappedU32 buttons, u32 active_button, u32 flags,
+                            MappedU32 result, MappedVoid overlapped) {
+  return XamShowMessageBoxUI_entry(user_index, title, text, button_count, buttons, active_button,
+                                   flags, result, overlapped);
+}
+
+/** The synchronous form: no overlapped, so the box completes before this returns. */
+u32 XamShowAndWaitForMessageBoxEx_entry(u32 user_index, MappedWString title, MappedWString text,
+                                        u32 button_count, MappedU32 buttons, u32 active_button,
+                                        u32 flags, u32 extra, MappedU32 result) {
+  return XamShowMessageBoxUIEx_entry(user_index, title, text, button_count, buttons, active_button,
+                                     flags, extra, result, MappedVoid{});
+}
+
+void XamShowNuiDirtyDiscErrorUI_entry(u32 user_index) {
+  XamShowDirtyDiscErrorUI_entry(user_index);
+}
+
+u32 XamShowNuiGuideUI_entry(u32, u32) {
+  return X_ERROR_ACCESS_DENIED;
+}
+
+// XUI heap on the system heap. Sizes are kept so XuiRealloc can copy.
+namespace {
+std::mutex g_xui_heap_mutex;
+std::unordered_map<u32, u32> g_xui_heap;
+}  // namespace
+
+u32 XuiAlloc_entry(u32 size) {
+  if (!size) {
+    return 0;
+  }
+  const u32 address = CurrentTitle().heap.SystemHeapAlloc(size);
+  if (address) {
+    std::lock_guard lock(g_xui_heap_mutex);
+    g_xui_heap[address] = size;
+  }
+  return address;
+}
+
+void XuiFree_entry(u32 address) {
+  {
+    std::lock_guard lock(g_xui_heap_mutex);
+    if (!g_xui_heap.erase(address)) {
+      return;  // not an XUI block: ignore rather than corrupt the heap
+    }
+  }
+  CurrentTitle().heap.SystemHeapFree(address);
+}
+
+/** Like realloc: a failed grow leaves the old block valid. */
+u32 XuiRealloc_entry(u32 address, u32 size) {
+  if (!address) {
+    return XuiAlloc_entry(size);
+  }
+  if (!size) {
+    XuiFree_entry(address);
+    return 0;
+  }
+  u32 old_size = 0;
+  {
+    std::lock_guard lock(g_xui_heap_mutex);
+    const auto it = g_xui_heap.find(address);
+    if (it == g_xui_heap.end()) {
+      return 0;
+    }
+    old_size = it->second;
+  }
+  const u32 fresh = XuiAlloc_entry(size);
+  if (!fresh) {
+    return 0;
+  }
+  std::memcpy(CurrentTitle().membase.TranslateVirtual<u8*>(fresh),
+              CurrentTitle().membase.TranslateVirtual<u8*>(address), std::min(old_size, size));
+  XuiFree_entry(address);
+  return fresh;
+}
+
+/** Copies a UTF-16 string into an XuiAlloc block. */
+u32 XuiCopyString_entry(MappedU32 out, MappedWString source) {
+  if (!out || !source) {
+    return X_E_INVALIDARG;
+  }
+  const char16_t* chars = source.GetHostPtr();
+  u32 length = 0;
+  while (chars[length]) {
+    ++length;
+  }
+  const u32 copy = XuiAlloc_entry((length + 1) * 2);
+  if (!copy) {
+    return 0x8007000E;  // E_OUTOFMEMORY
+  }
+  std::memcpy(CurrentTitle().membase.TranslateVirtual<u8*>(copy), chars, (length + 1) * 2);
+  *out = copy;
+  return 0;
+}
+
+u32 XuiDefault_True_entry() {
+  return 1;
+}
+
+/** XuiDefault_False, XuiDefault_IntegerZero, and XuiHandleIsValid (no XUI objects exist). */
+u32 XuiDefault_Zero_entry() {
+  return 0;
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -503,3 +652,33 @@ REX_XAM_BODY(__imp__XamShowPartyUI, rex::xam::XamShowPartyUI_entry)
 REX_XAM_BODY(__imp__XamShowCommunitySessionsUI, rex::xam::XamShowCommunitySessionsUI_entry)
 REX_XAM_BODY(__imp__XamShowMessageBoxUIEx, rex::xam::XamShowMessageBoxUIEx_entry)
 REX_XAM_BODY(__imp__XamShowMarketplaceDownloadItemsUI, rex::xam::XamShowMarketplaceDownloadItemsUI_entry)
+REX_XAM_BODY(__imp__XamShowAchievementsUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowFriendRequestUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowFriendsUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowGameInviteUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowGameVoiceChannelUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowGamerCardUIForXUID, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowMessageComposeUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowMessagesUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowPlayerReviewUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowPlayersUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowQuickChatUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowVoiceMailUI, rex::xam::XamShowOfflinePanelUI_entry)
+REX_XAM_BODY(__imp__XamShowGoldUpgradeUI, rex::xam::XamShowGoldUpgradeUI_entry)
+REX_XAM_BODY(__imp__XamShowMultiplayerUpgradeUI, rex::xam::XamShowMultiplayerUpgradeUI_entry)
+REX_XAM_BODY(__imp__XamShowMarketplaceUI, rex::xam::XamShowMarketplaceUI_entry)
+REX_XAM_BODY(__imp__XamShowMarketplaceUIEx, rex::xam::XamShowMarketplaceUIEx_entry)
+REX_XAM_BODY(__imp__XamShowMessageBox, rex::xam::XamShowMessageBox_entry)
+REX_XAM_BODY(__imp__XamShowAndWaitForMessageBoxEx, rex::xam::XamShowAndWaitForMessageBoxEx_entry)
+REX_XAM_BODY(__imp__XamShowNuiDirtyDiscErrorUI, rex::xam::XamShowNuiDirtyDiscErrorUI_entry)
+REX_XAM_BODY(__imp__XamShowNuiGuideUI, rex::xam::XamShowNuiGuideUI_entry)
+REX_XAM_BODY(__imp__XamIsMessageBoxActive, rex::xam::XamIsUIActive_entry)
+REX_XAM_BODY(__imp__XamIsNuiUIActive, rex::xam::XamIsUIActive_entry)
+REX_XAM_BODY(__imp__XuiAlloc, rex::xam::XuiAlloc_entry)
+REX_XAM_BODY(__imp__XuiFree, rex::xam::XuiFree_entry)
+REX_XAM_BODY(__imp__XuiRealloc, rex::xam::XuiRealloc_entry)
+REX_XAM_BODY(__imp__XuiCopyString, rex::xam::XuiCopyString_entry)
+REX_XAM_BODY(__imp__XuiDefault_True, rex::xam::XuiDefault_True_entry)
+REX_XAM_BODY(__imp__XuiDefault_False, rex::xam::XuiDefault_Zero_entry)
+REX_XAM_BODY(__imp__XuiDefault_IntegerZero, rex::xam::XuiDefault_Zero_entry)
+REX_XAM_BODY(__imp__XuiHandleIsValid, rex::xam::XuiDefault_Zero_entry)

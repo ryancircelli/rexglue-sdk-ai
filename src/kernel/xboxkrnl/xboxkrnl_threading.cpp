@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <rex/chrono.h>
@@ -475,6 +476,26 @@ u32 KeSetEvent(u32 event_address, [[maybe_unused]] u32 increment, [[maybe_unused
 
 u32 KeSetEvent_entry(GuestPtrT<X_KEVENT> event_ptr, u32 increment, u32 wait) {
   return KeSetEvent(event_ptr.GetGuestAddress(), increment, wait);
+}
+
+// No priority boost on the host: wake the waiter like KeSetEvent and report no boosted thread.
+u32 KeSetEventBoostPriority_entry(GuestPtrT<X_KEVENT> event_ptr, MappedU32 boosted_thread_ptr) {
+  if (boosted_thread_ptr) {
+    *boosted_thread_ptr = 0;
+  }
+  return KeSetEvent(event_ptr.GetGuestAddress(), 1, 0);
+}
+
+// Short stalls spin (sleep granularity is far coarser), longer ones sleep.
+void KeStallExecutionProcessor_entry(u32 microseconds) {
+  const auto duration = std::chrono::microseconds(microseconds);
+  if (microseconds < 50) {
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end) {
+    }
+  } else {
+    std::this_thread::sleep_for(duration);
+  }
 }
 
 u32 KePulseEvent_entry(GuestPtrT<X_KEVENT> event_ptr, [[maybe_unused]] u32 increment,
@@ -1177,6 +1198,16 @@ void KeEnterCriticalRegion_entry() {
 static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f0) == 31 * sizeof(PPCRegister));
 static_assert(offsetof(PPCContext, v127) - offsetof(PPCContext, v0) == 127 * sizeof(PPCVRegister));
 
+/**
+ * One processor is modelled: the routine runs once, on the calling thread, and its result is
+ * returned (NT runs it on every processor at IPI level and returns the current one's result).
+ */
+u32 KeIpiGenericCall_entry(u32 routine, u32 context) {
+  u64 args[] = {context};
+  return static_cast<u32>(kernel::GetCurrentState().GetFunctionDispatcher()->Execute(
+      ThreadState::Get(), routine, args, std::size(args)));
+}
+
 void KeSaveFloatingPointState_entry() {
   ThreadState* state = ThreadState::Get();
   PPCContext* ctx = state->GetContext();
@@ -1602,7 +1633,6 @@ REX_EXPORT_STUB_RETURN(__imp__KeRemoveByKeyDeviceQueue, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeRemoveDeviceQueue, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeRemoveEntryDeviceQueue, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeRemoveQueue, 0);
-REX_EXPORT_STUB(__imp__KeSetEventBoostPriority);
 REX_EXPORT_STUB(__imp__KiApcNormalRoutineNop_);
 
 u32 KeSuspendThread_entry(MappedVoid kthread_ptr) {
@@ -1714,7 +1744,6 @@ REX_EXPORT(__imp__InterlockedPushEntrySList, rex::kernel::xboxkrnl::InterlockedP
 REX_EXPORT(__imp__InterlockedPopEntrySList, rex::kernel::xboxkrnl::InterlockedPopEntrySList_entry)
 REX_EXPORT(__imp__InterlockedFlushSList, rex::kernel::xboxkrnl::InterlockedFlushSList_entry)
 
-REX_EXPORT_STUB(__imp__KeAlertResumeThread);
 REX_EXPORT_STUB_RETURN(__imp__KeAlertThread, 0);
 REX_EXPORT_STUB(__imp__KeBoostPriorityThread);
 REX_EXPORT_STUB_RETURN(__imp__KeContextFromKframes, 0);
@@ -1727,7 +1756,7 @@ REX_EXPORT_STUB(__imp__KeFlushUserModeCurrentTb);
 REX_EXPORT_STUB(__imp__KeFlushUserModeTb);
 REX_EXPORT_STUB_RETURN(__imp__KeInitializeDeviceQueue, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeInitializeQueue, 0);
-REX_EXPORT_STUB_RETURN(__imp__KeIpiGenericCall, 0);
+REX_EXPORT(__imp__KeIpiGenericCall, rex::kernel::xboxkrnl::KeIpiGenericCall_entry)
 REX_EXPORT_STUB_RETURN(__imp__KeQueryBackgroundProcessors, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeRegisterDriverNotification, 0);
 REX_EXPORT(__imp__KeRestoreFloatingPointState,
@@ -1739,8 +1768,11 @@ REX_EXPORT(__imp__KeSaveVectorUnitState, rex::kernel::xboxkrnl::KeSaveVectorUnit
 REX_EXPORT_STUB(__imp__KeSetBackgroundProcessors);
 REX_EXPORT_STUB_RETURN(__imp__KeSetPriorityClassThread, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeSetPriorityThread, 0);
-REX_EXPORT_STUB(__imp__KeStallExecutionProcessor);
 REX_EXPORT_STUB(__imp__KeSweepDcacheRange);
 REX_EXPORT_STUB(__imp__KeSweepIcacheRange);
 REX_EXPORT_STUB_RETURN(__imp__KeTestAlertThread, 0);
 REX_EXPORT(__imp__KfRaiseIrql, rex::kernel::xboxkrnl::KfRaiseIrql_entry)
+REX_EXPORT(__imp__KeSetEventBoostPriority, rex::kernel::xboxkrnl::KeSetEventBoostPriority_entry)
+// Alerts are not modelled, so an alert-resume is a plain resume.
+REX_EXPORT(__imp__KeAlertResumeThread, rex::kernel::xboxkrnl::KeResumeThread_entry)
+REX_EXPORT(__imp__KeStallExecutionProcessor, rex::kernel::xboxkrnl::KeStallExecutionProcessor_entry)

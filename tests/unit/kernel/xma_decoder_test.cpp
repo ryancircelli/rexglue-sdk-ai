@@ -140,3 +140,19 @@ REX_TEST_CASE("XMA packet walk follows the stream's skip chain", "[kernel][xma]"
   packet[3] = 0xFF;  // stream ends in this buffer
   CHECK(NextStreamPacket(packet.data(), 2, 8) == 8);
 }
+
+REX_TEST_CASE("Pausing an XMA decoder whose worker has stopped returns", "[kernel][xma]") {
+  rex::test::KernelFixture fixture;
+  auto decoder = std::make_unique<rex::kernel::XMADecoder>(
+      StateOf(fixture.GetRuntime()).GetFunctionDispatcher());
+  REQUIRE(decoder->Setup() == rex::kernel::X_STATUS_SUCCESS);
+  decoder->Shutdown();
+  std::promise<void> paused;
+  std::future<void> done = paused.get_future();
+  std::thread([&decoder, signal = std::move(paused)]() mutable {
+    decoder->Pause();
+    signal.set_value();
+  }).detach();
+  REQUIRE(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  decoder->Resume();
+}

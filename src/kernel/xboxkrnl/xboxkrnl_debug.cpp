@@ -148,6 +148,23 @@ void KeBugCheck_entry(u32 code) {
   KeBugCheckEx_entry(code, 0, 0, 0, 0);
 }
 
+// Logs the failed assertion and continues (a retail kernel would break into the debugger).
+void RtlAssert_entry(u32 expr, u32 file, u32 line, u32 msg) {
+  auto* memory = kernel::GetCurrentState().GetAddressSpace();
+  auto str = [memory](u32 a) {
+    return a ? std::string(memory->TranslateVirtual<const char*>(a)) : std::string();
+  };
+  REXKRNL_WARN("ASSERT: {} ({}:{}) {}", str(expr), str(file), line, str(msg));
+}
+
+/** Raises a non-continuable exception carrying `status`. */
+void RtlRaiseStatus_entry(u32 status) {
+  X_EXCEPTION_RECORD record{};
+  record.code = status;
+  record.exception_flags = 1;  // EXCEPTION_NONCONTINUABLE
+  RtlRaiseException_entry(GuestPtrT<X_EXCEPTION_RECORD>::FromHost(&record));
+}
+
 }  // namespace rex::kernel::xboxkrnl
 
 REX_EXPORT(__imp__DbgBreakPoint, rex::kernel::xboxkrnl::DbgBreakPoint_entry)
@@ -167,6 +184,6 @@ REX_EXPORT_STUB_RETURN(__imp__DumpSetCollectionFacility, 0);
 REX_EXPORT_STUB_RETURN(__imp__DumpUpdateDumpSettings, 0);
 REX_EXPORT_STUB_RETURN(__imp__DumpWriteDump, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__DumpXitThread, 0);
-REX_EXPORT_STUB(__imp__RtlAssert);
-REX_EXPORT_STUB(__imp__RtlRaiseStatus);
+REX_EXPORT(__imp__RtlAssert, rex::kernel::xboxkrnl::RtlAssert_entry)
+REX_EXPORT(__imp__RtlRaiseStatus, rex::kernel::xboxkrnl::RtlRaiseStatus_entry)
 REX_EXPORT_STUB(__imp__RtlRip);

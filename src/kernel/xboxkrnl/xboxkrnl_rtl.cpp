@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <string>
 
 #include <rex/chrono.h>
@@ -637,22 +638,158 @@ void __C_specific_handler_entry() {
   REX_KERNEL_STUB("__C_specific_handler");
 }
 
-REX_EXPORT_STUB(__imp__RtlAppendStringToString);
-REX_EXPORT_STUB(__imp__RtlAppendUnicodeStringToString);
-REX_EXPORT_STUB(__imp__RtlAppendUnicodeToString);
-REX_EXPORT_STUB(__imp__RtlCompareUnicodeString);
-REX_EXPORT_STUB(__imp__RtlCompareUnicodeStringN);
+// Rtl string family: behaviour per public NT docs (clean-room spec).
+namespace {
+template <typename S>
+u32 AppendBytes(S* dst, const uint8_t* src, u32 src_bytes, u32 unit) {
+  if (dst->length + src_bytes > dst->maximum_length) return X_STATUS_BUFFER_TOO_SMALL;
+  auto* d = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<uint8_t*>(dst->pointer);
+  if (src_bytes) std::memcpy(d + dst->length, src, src_bytes);
+  dst->length = static_cast<u16>(dst->length + src_bytes);
+  if (unit == 2 && dst->length + 2 <= dst->maximum_length) {
+    d[dst->length] = 0;
+    d[dst->length + 1] = 0;
+  }
+  return X_STATUS_SUCCESS;
+}
+
+int CompareWide(const be_u16* a, u32 na, const be_u16* b, u32 nb, bool ci) {
+  u32 n = std::min(na, nb);
+  for (u32 i = 0; i < n; ++i) {
+    int x = a[i], y = b[i];
+    if (ci) {
+      x = static_cast<uint16_t>(std::towupper(static_cast<wint_t>(x)));
+      y = static_cast<uint16_t>(std::towupper(static_cast<wint_t>(y)));
+    }
+    if (x != y) return x - y;
+  }
+  return static_cast<int>(na) - static_cast<int>(nb);
+}
+
+std::string Utf16ToUtf8(const be_u16* src, u32 n) {
+  std::string out;
+  for (u32 i = 0; i < n; ++i) {
+    uint32_t c = src[i];
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] < 0xE000) {
+      c = 0x10000 + ((c - 0xD800) << 10) + (src[++i] - 0xDC00);
+    }
+    if (c < 0x80) {
+      out += char(c);
+    } else if (c < 0x800) {
+      out += char(0xC0 | c >> 6);
+      out += char(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+      out += char(0xE0 | c >> 12);
+      out += char(0x80 | ((c >> 6) & 0x3F));
+      out += char(0x80 | (c & 0x3F));
+    } else {
+      out += char(0xF0 | c >> 18);
+      out += char(0x80 | ((c >> 12) & 0x3F));
+      out += char(0x80 | ((c >> 6) & 0x3F));
+      out += char(0x80 | (c & 0x3F));
+    }
+  }
+  return out;
+}
+
+const be_u16* Wide(u32 guest) {
+  return kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<be_u16*>(guest);
+}
+}  // namespace
+
+u32 RtlAppendStringToString_entry(GuestPtrT<X_ANSI_STRING> dst, GuestPtrT<X_ANSI_STRING> src) {
+  if (!src || src->length == 0) return X_STATUS_SUCCESS;
+  auto* m = kernel::GetCurrentState().GetAddressSpace();
+  return AppendBytes(dst.GetHostPtr(), m->TranslateVirtual<uint8_t*>(src->pointer), src->length, 1);
+}
+
+u32 RtlAppendUnicodeStringToString_entry(GuestPtrT<X_UNICODE_STRING> dst,
+                                         GuestPtrT<X_UNICODE_STRING> src) {
+  if (!src || src->length == 0) return X_STATUS_SUCCESS;
+  auto* m = kernel::GetCurrentState().GetAddressSpace();
+  return AppendBytes(dst.GetHostPtr(), m->TranslateVirtual<uint8_t*>(src->pointer), src->length, 2);
+}
+
+u32 RtlAppendUnicodeToString_entry(GuestPtrT<X_UNICODE_STRING> dst, u32 src_ptr) {
+  if (!src_ptr) return X_STATUS_SUCCESS;
+  const auto* w = Wide(src_ptr);
+  u32 n = 0;
+  while (w[n]) ++n;
+  return AppendBytes(dst.GetHostPtr(), reinterpret_cast<const uint8_t*>(w), n * 2, 2);
+}
+
+u32 RtlCompareUnicodeString_entry(GuestPtrT<X_UNICODE_STRING> a, GuestPtrT<X_UNICODE_STRING> b,
+                                  u32 ci) {
+  return static_cast<u32>(
+      CompareWide(Wide(a->pointer), a->length / 2, Wide(b->pointer), b->length / 2, ci & 0xFF));
+}
+
+u32 RtlCompareUnicodeStringN_entry(u32 a_ptr, u32 a_chars, u32 b_ptr, u32 b_chars, u32 ci) {
+  const auto* a = Wide(a_ptr);
+  const auto* b = Wide(b_ptr);
+  if (a_chars == 0xFFFF) {
+    a_chars = 0;
+    while (a[a_chars]) ++a_chars;
+  }
+  if (b_chars == 0xFFFF) {
+    b_chars = 0;
+    while (b[b_chars]) ++b_chars;
+  }
+  return static_cast<u32>(CompareWide(a, a_chars, b, b_chars, ci & 0xFF));
+}
+
+u32 RtlCreateUnicodeString_entry(GuestPtrT<X_UNICODE_STRING> dst, u32 src_ptr) {
+  if (!src_ptr) return 0;
+  auto* m = kernel::GetCurrentState().GetAddressSpace();
+  const auto* w = Wide(src_ptr);
+  u32 n = 0;
+  while (w[n]) ++n;
+  if (n * 2 + 2 > kMaxStringBytes) return 0;
+  u32 buf = m->SystemHeapAlloc(n * 2 + 2);
+  if (!buf) return 0;
+  std::memcpy(m->TranslateVirtual<uint8_t*>(buf), w, n * 2 + 2);
+  dst->length = static_cast<u16>(n * 2);
+  dst->maximum_length = static_cast<u16>(n * 2 + 2);
+  dst->pointer = buf;
+  return 1;
+}
+
+u32 RtlUnicodeToUtf8_entry(u32 dst_ptr, u32 dst_bytes, MappedU32 written, u32 src_ptr,
+                           u32 src_bytes) {
+  auto utf8 = Utf16ToUtf8(Wide(src_ptr), src_bytes / 2);
+  u32 n = static_cast<u32>(std::min<size_t>(utf8.size(), dst_bytes));
+  if (n) {
+    std::memcpy(kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<uint8_t*>(dst_ptr),
+                utf8.data(), n);
+  }
+  if (written.GetGuestAddress()) *written = n;
+  return n < utf8.size() ? X_STATUS_BUFFER_OVERFLOW : X_STATUS_SUCCESS;
+}
+
+u32 RtlUnicodeToUtf8Size_entry(MappedU32 bytes, u32 src_ptr, u32 src_bytes) {
+  auto utf8 = Utf16ToUtf8(Wide(src_ptr), src_bytes / 2);
+  if (bytes.GetGuestAddress()) *bytes = static_cast<u32>(utf8.size());
+  return X_STATUS_SUCCESS;
+}
+
+u32 RtlCaptureStackBackTrace_entry(u32 /*skip*/, u32 /*count*/, u32 /*frames*/, MappedU32 hash) {
+  // No guest unwinder: report zero frames and a zero hash.
+  if (hash.GetGuestAddress()) *hash = 0;
+  return 0;
+}
+
+void RtlGetCallersAddress_entry(MappedU32 caller, MappedU32 caller_caller) {
+  // No guest unwinder: unknown callers are 0.
+  if (caller.GetGuestAddress()) *caller = 0;
+  if (caller_caller.GetGuestAddress()) *caller_caller = 0;
+}
+
 REX_EXPORT_STUB_RETURN(__imp__RtlCompareUtf8ToUnicode, 0xC0000002);
-REX_EXPORT_STUB(__imp__RtlCreateUnicodeString);
-REX_EXPORT_STUB(__imp__RtlGetCallersAddress);
 REX_EXPORT_STUB(__imp__RtlGetStackLimits);
 REX_EXPORT_STUB_RETURN(__imp__RtlLookupFunctionEntry, 0);
-REX_EXPORT_STUB(__imp__RtlUnicodeToUtf8);
-REX_EXPORT_STUB(__imp__RtlUnicodeToUtf8Size);
 REX_EXPORT_STUB(__imp__RtlUnwind2);
 REX_EXPORT_STUB_RETURN(__imp__RtlVirtualUnwind, 0);
 REX_EXPORT_STUB_RETURN(__imp__RtlImageDirectoryEntryToData, 0);
-REX_EXPORT_STUB(__imp__RtlCaptureStackBackTrace);
 REX_EXPORT_STUB_RETURN(__imp__RtlSetVectoredExceptionHandler, 0);
 REX_EXPORT_STUB_RETURN(__imp__RtlClearVectoredExceptionHandler, 0);
 
@@ -706,3 +843,13 @@ REX_EXPORT(__imp__RtlUnwind, rex::kernel::xboxkrnl::RtlUnwind_entry)
 REX_EXPORT(__imp____C_specific_handler, rex::kernel::xboxkrnl::__C_specific_handler_entry)
 REX_EXPORT(__imp__RtlUpcaseUnicodeChar, rex::kernel::xboxkrnl::RtlUpcaseUnicodeChar_entry)
 REX_EXPORT(__imp__RtlDowncaseUnicodeChar, rex::kernel::xboxkrnl::RtlDowncaseUnicodeChar_entry)
+REX_EXPORT(__imp__RtlAppendStringToString, rex::kernel::xboxkrnl::RtlAppendStringToString_entry)
+REX_EXPORT(__imp__RtlAppendUnicodeStringToString, rex::kernel::xboxkrnl::RtlAppendUnicodeStringToString_entry)
+REX_EXPORT(__imp__RtlAppendUnicodeToString, rex::kernel::xboxkrnl::RtlAppendUnicodeToString_entry)
+REX_EXPORT(__imp__RtlCaptureStackBackTrace, rex::kernel::xboxkrnl::RtlCaptureStackBackTrace_entry)
+REX_EXPORT(__imp__RtlCompareUnicodeString, rex::kernel::xboxkrnl::RtlCompareUnicodeString_entry)
+REX_EXPORT(__imp__RtlCompareUnicodeStringN, rex::kernel::xboxkrnl::RtlCompareUnicodeStringN_entry)
+REX_EXPORT(__imp__RtlCreateUnicodeString, rex::kernel::xboxkrnl::RtlCreateUnicodeString_entry)
+REX_EXPORT(__imp__RtlGetCallersAddress, rex::kernel::xboxkrnl::RtlGetCallersAddress_entry)
+REX_EXPORT(__imp__RtlUnicodeToUtf8, rex::kernel::xboxkrnl::RtlUnicodeToUtf8_entry)
+REX_EXPORT(__imp__RtlUnicodeToUtf8Size, rex::kernel::xboxkrnl::RtlUnicodeToUtf8Size_entry)

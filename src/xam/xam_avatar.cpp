@@ -30,8 +30,27 @@ u32 XamAvatarInitialize_entry([[maybe_unused]] u32 unk1, [[maybe_unused]] u32 un
 
 void XamAvatarShutdown_entry() {}
 
+// ---- Ported from the bo2-360-nx stub backfill: no avatar assets ----
+u32 XamAvatarGetAssetsResultSize_entry(u32, MappedU32 result_size, MappedU32 gpu_size) {
+  if (!result_size || !gpu_size) {
+    return kernel::X_E_INVALIDARG;
+  }
+  *result_size = 0;
+  *gpu_size = 0;
+  return kernel::X_ERROR_SUCCESS;
+}
+
+u32 XamAvatarGetInstrumentation_entry(u64, MappedU32 output) {
+  if (output) {
+    *output = 0;
+  }
+  return 1;
+}
+
 }  // namespace xam
 }  // namespace rex
 
 REX_XAM_BODY(__imp__XamAvatarInitialize, rex::xam::XamAvatarInitialize_entry)
 REX_XAM_BODY(__imp__XamAvatarShutdown, rex::xam::XamAvatarShutdown_entry)
+REX_XAM_BODY(__imp__XamAvatarGetAssetsResultSize, rex::xam::XamAvatarGetAssetsResultSize_entry)
+REX_XAM_BODY(__imp__XamAvatarGetInstrumentation, rex::xam::XamAvatarGetInstrumentation_entry)

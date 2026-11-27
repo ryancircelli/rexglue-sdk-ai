@@ -2969,18 +2969,13 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (shared_memory_ && MetalSharedMemory::UploadStatsEnabled()) {
     shared_memory_->UploadStatsFrameEnd();
   }
-  // REX_SHMEM_UPLOAD_FIX=1 (default off): do not drop the valid bit of
+  // metal_cmdcost_all: do not drop the valid bit of
   // CPU-uploaded pages at frame end. They stay valid while their guest write
   // watch is armed, so unchanged pages are not re-copied every frame. GPU-
   // written pages (resolve/memexport) are unaffected either way. Risk: a CPU
   // write that bypasses the watch is no longer repaired by the frame refresh.
-  static const bool shmem_upload_fix_env = [] {
-    const char* v = std::getenv("REX_SHMEM_UPLOAD_FIX");
-    return v && v[0] == '1';
-  }();
-  const bool shmem_upload_fix = shmem_upload_fix_env || cmdcost_all_active_;
   if (shared_memory_ && REXCVAR_GET(clear_memory_page_state) &&
-      !shmem_upload_fix) {
+      !cmdcost_all_active_) {
     shared_memory_->SetSystemPageBlocksValidWithGpuDataWritten();
   }
 
@@ -5052,14 +5047,21 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
           mode == xenos::TessellationMode::kAdaptive &&
           ReadAdaptiveTessFactors(primitive_processing_result, factor_min,
                                   factor_max, tess_cp_scratch_);
-      // Continuous quads (continuous_quad_1cp_hs): every factor is the
-      // maximum; one patch per control point.
-      if (mode == xenos::TessellationMode::kContinuous &&
+      // Factors per patch: 4 for quads, 3 for triangles (Halo 3 water,
+      // adaptive_triangle_hs), one per control point.
+      const bool tess_tri =
           primitive_processing_result.host_vertex_shader_type ==
-              Shader::HostVertexShaderType::kQuadDomainPatchIndexed &&
+          Shader::HostVertexShaderType::kTriangleDomainPatchIndexed;
+      const uint32_t tess_cps = tess_tri ? 3u : 4u;
+      // Continuous quads / triangles (continuous_*_1cp_hs): every factor is
+      // the maximum; one patch per control point.
+      if (mode == xenos::TessellationMode::kContinuous &&
+          IsNativeDomainType(
+              primitive_processing_result.host_vertex_shader_type) &&
           NativeTessMode()) {
         tess_cp_scratch_.assign(
-            size_t(primitive_processing_result.host_draw_vertex_count) * 4,
+            size_t(primitive_processing_result.host_draw_vertex_count) *
+                tess_cps,
             factor_max);
         have_factors = !tess_cp_scratch_.empty();
       }
@@ -5083,7 +5085,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
             have_factors && mode == xenos::TessellationMode::kAdaptive;
         const uint32_t patches =
             adaptive_factors
-                ? uint32_t(tess_cp_scratch_.size() / 4)
+                ? uint32_t(tess_cp_scratch_.size() / tess_cps)
                 : primitive_processing_result.host_draw_vertex_count;
         emu_stats::Stats::Get().NoteTessellation(
             frame_current_, kind, vs_hash, patches,
@@ -5138,10 +5140,12 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
           (tess_mode == 1 || (tess_mode == 3 && tess_blended))) {
         const float* cp = tess_cp_scratch_.data();
         bool uniform = true;
-        for (size_t i = 0; i + 3 < tess_cp_scratch_.size() && uniform;
-             i += 4) {
-          uniform = cp[i] == cp[i + 1] && cp[i] == cp[i + 2] &&
-                    cp[i] == cp[i + 3] && float(__fp16(cp[i])) == cp[i];
+        for (size_t i = 0; i + tess_cps <= tess_cp_scratch_.size() && uniform;
+             i += tess_cps) {
+          uniform = float(__fp16(cp[i])) == cp[i];
+          for (uint32_t j = 1; j < tess_cps && uniform; ++j) {
+            uniform = cp[i + j] == cp[i];
+          }
         }
         if (tess_blended) {
           // Only the tessellator order was accepted for blended draws.
@@ -5173,6 +5177,11 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       if (terrain_shared_path && (tess_mode == 1 || tess_mode == 3)) {
         tess_exact = true;
         tess_cpu = true;
+      }
+      // The reference patterns are quad-domain only: triangles always take
+      // Metal's tessellator (no emulation to fall back to in this build).
+      if (tess_tri) {
+        tess_cpu = false;
       }
       // The reference pattern path (exact): runs of consecutive patches
       // sharing a pattern are drawn instanced.
@@ -5270,9 +5279,10 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
                 vertex_translation, pixel_translation,
                 primitive_processing_result, attachment_formats,
                 rendering_key);
-        const uint32_t patches = uint32_t(tess_cp_scratch_.size() / 4);
-        // MTLQuadTessellationFactorsHalf: 4 edge + 2 inside halves.
-        constexpr size_t kPatchBytes = 12;
+        const uint32_t patches = uint32_t(tess_cp_scratch_.size() / tess_cps);
+        // MTLQuadTessellationFactorsHalf: 4 edge + 2 inside halves;
+        // MTLTriangleTessellationFactorsHalf: 3 edge + 1 inside.
+        const size_t kPatchBytes = tess_tri ? 8 : 12;
         MTL::Buffer* buffer = nullptr;
         size_t offset = 0;
         uint64_t gpu_address = 0;
@@ -5299,7 +5309,17 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
           }();
           auto* out = reinterpret_cast<__fp16*>(data);
           const float* cp = tess_cp_scratch_.data();
-          for (uint32_t p = 0; p < patches; ++p, cp += 4, out += 6) {
+          // adaptive_triangle_hs: edge i = control point (i + 1) % 3,
+          // inside = min of the three.
+          for (uint32_t p = 0; tess_tri && p < patches;
+               ++p, cp += 3, out += 4) {
+            for (uint32_t i = 0; i < 3; ++i) {
+              out[i] = __fp16(cp[(i + 1) % 3]);
+            }
+            out[3] = __fp16(std::fmin(std::fmin(cp[0], cp[1]), cp[2]));
+          }
+          for (uint32_t p = 0; !tess_tri && p < patches;
+               ++p, cp += 4, out += 6) {
             for (uint32_t i = 0; i < 4; ++i) {
               out[i] = __fp16(cp[edge_map[i]]);
             }
@@ -5599,7 +5619,11 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       const bool preserve_morph_draw =
           Fable2MorphReadback() && pixel_shader &&
           pixel_shader->ucode_data_hash() == kFable2MorphPixelShader;
-      if (!pipeline && (preserve_morph_draw || pipeline_handle->startup_warmup)) {
+      // A memexport draw writes guest memory the CPU may poll or keep:
+      // skipping it while its pipeline compiles loses those writes for good
+      // (XeniOS 58281bd91/859e554b2: Battlefield 4 hung on a cold cache).
+      if (!pipeline && (preserve_morph_draw || pipeline_handle->startup_warmup ||
+                        memexport_used_vertex || memexport_used_pixel)) {
         // Cached startup draws must not disappear while the logos play or
         // when the player skips directly into gameplay.
         const uint64_t wait_start = frame_log::Enabled() ? frame_log::NowUs() : 0;
@@ -6711,11 +6735,8 @@ bool MetalCommandProcessor::PrepareDrawConstants(
     MTL::RenderPassDescriptor* render_pass_descriptor,
     UniformBufferInfo& uniforms_out, DrawDynamicState& dynamic_state_out) {
   const bool lite2 = DrawPrepLite2Enabled();
-  const bool draw_fastpath =
-      cmdcost_all_active_ || REXCVAR_GET(metal_draw_fastpath);
-  const bool const_fastpath = (cmdcost_all_active_ ||
-                               REXCVAR_GET(metal_const_fastpath)) &&
-                              !REXCVAR_GET(metal_constant_payload_cache);
+  const bool draw_fastpath = cmdcost_all_active_;
+  const bool const_fastpath = cmdcost_all_active_;
   // Determine primitive type characteristics
   bool primitive_polygonal = draw_util::IsPrimitivePolygonal(regs);
 
@@ -7448,7 +7469,7 @@ bool MetalCommandProcessor::PrepareDrawConstants(
   // instead of allocating a new one.  See the descriptor-indices precedent
   // below for the same pattern applied to the descriptor-indices CBV.
   auto try_reuse_or_upload =
-      [&](ConstantBufferBinding& binding, size_t cbv_slot, size_t stage_index,
+      [&](ConstantBufferBinding& binding, size_t cbv_slot,
           std::vector<uint8_t>& current_payload,
           std::vector<uint8_t>& scratch_payload, size_t logical_size,
           const char* name, auto&& writer) -> bool {
@@ -7480,17 +7501,6 @@ bool MetalCommandProcessor::PrepareDrawConstants(
       }
       return true;
     }
-    if (TryReuseConstantPayloadFromCache(binding, cbv_slot, stage_index,
-                                         scratch_payload.data(),
-                                         scratch_payload.size())) {
-      if (lite2) {
-        // [draw-prep-lite2] the scratch is refilled before its next read.
-        current_payload.swap(scratch_payload);
-      } else {
-        current_payload = scratch_payload;
-      }
-      return true;
-    }
     if (!upload_binding(binding, cbv_slot, logical_size, name,
                         [&](uint8_t* data, size_t out_size) {
                           std::memcpy(
@@ -7499,16 +7509,13 @@ bool MetalCommandProcessor::PrepareDrawConstants(
                         })) {
       return false;
     }
-    StoreConstantPayloadInCache(binding, cbv_slot, stage_index,
-                                scratch_payload.data(), scratch_payload.size());
     current_payload.swap(scratch_payload);
     return true;
   };
 
   if (!cbuffer_binding_system_.up_to_date) {
     if (!try_reuse_or_upload(
-            cbuffer_binding_system_, kCbvSlotSystem,
-            kConstantPayloadSharedStage, current_payload_system_,
+            cbuffer_binding_system_, kCbvSlotSystem, current_payload_system_,
             scratch_payload_system_,
             sizeof(DxbcShaderTranslator::SystemConstants), "system",
             [&](uint8_t* data, size_t) {
@@ -7598,7 +7605,7 @@ bool MetalCommandProcessor::PrepareDrawConstants(
     const size_t float_size =
         sizeof(float) * 4 * std::max(float_map_vertex.float_count, uint32_t(1));
     if (!try_reuse_or_upload(
-            cbuffer_binding_float_vertex_, kCbvSlotFloat, kStageVertex,
+            cbuffer_binding_float_vertex_, kCbvSlotFloat,
             current_payload_float_vertex_, scratch_payload_float_vertex_,
             float_size, "vertex float", [&](uint8_t* data, size_t size) {
               write_packed_float_constants(data, size, &float_map_vertex,
@@ -7619,7 +7626,7 @@ bool MetalCommandProcessor::PrepareDrawConstants(
         std::max(float_map_pixel ? float_map_pixel->float_count : uint32_t(0),
                  uint32_t(1));
     if (!try_reuse_or_upload(
-            cbuffer_binding_float_pixel_, kCbvSlotFloat, kStagePixel,
+            cbuffer_binding_float_pixel_, kCbvSlotFloat,
             current_payload_float_pixel_, scratch_payload_float_pixel_,
             float_size, "pixel float", [&](uint8_t* data, size_t size) {
               write_packed_float_constants(data, size, float_map_pixel,
@@ -7635,7 +7642,7 @@ bool MetalCommandProcessor::PrepareDrawConstants(
   if (!cbuffer_binding_bool_loop_.up_to_date) {
     if (!try_reuse_or_upload(
             cbuffer_binding_bool_loop_, kCbvSlotBoolLoop,
-            kConstantPayloadSharedStage, current_payload_bool_loop_,
+            current_payload_bool_loop_,
             scratch_payload_bool_loop_, kBoolLoopConstantsSize, "bool loop",
             [&](uint8_t* data, size_t) {
               std::memcpy(data,
@@ -7691,7 +7698,7 @@ bool MetalCommandProcessor::PrepareDrawConstants(
     } else if (!cbuffer_binding_fetch_[stage].up_to_date) {
       if (!try_reuse_or_upload(
               cbuffer_binding_fetch_[stage], kCbvSlotFetch,
-              kConstantPayloadSharedStage, current_payload_fetch_[stage],
+              current_payload_fetch_[stage],
               scratch_payload_fetch_[stage], fetch_size, "fetch",
               [&](uint8_t* data, size_t) {
                 std::memcpy(data,
@@ -7752,11 +7759,6 @@ bool MetalCommandProcessor::PrepareDrawConstants(
       std::memcpy(descriptor_payload.data(), words.data(),
                   descriptor_indices_bytes);
     }
-    if (TryReuseConstantPayloadFromCache(binding, kCbvSlotDescriptorIndices,
-                                         stage, descriptor_payload.data(),
-                                         descriptor_payload.size())) {
-      return true;
-    }
     if (stage < backend_telemetry_.descriptor_index_uploads.size()) {
       ++backend_telemetry_.descriptor_index_uploads[stage];
     }
@@ -7768,9 +7770,6 @@ bool MetalCommandProcessor::PrepareDrawConstants(
             })) {
       return false;
     }
-    StoreConstantPayloadInCache(binding, kCbvSlotDescriptorIndices, stage,
-                                descriptor_payload.data(),
-                                descriptor_payload.size());
     return true;
   };
 
@@ -8067,94 +8066,6 @@ bool MetalCommandProcessor::AllocateStageRootArgument(
                     static_cast<NS::UInteger>(top_level_offset),
                     top_level_gpu_address, frame_current_, true};
   return true;
-}
-
-bool MetalCommandProcessor::TryReuseConstantPayloadFromCache(
-    ConstantBufferBinding& binding, size_t cbv_slot, size_t stage_index,
-    const uint8_t* payload, size_t size) {
-  if (!REXCVAR_GET(metal_constant_payload_cache)) {
-    return false;
-  }
-  if (!payload || !size || constant_payload_cache_.empty()) {
-    return false;
-  }
-  const uint64_t hash = XXH3_64bits(payload, size);
-  const size_t mask = constant_payload_cache_.size() - 1;
-  for (size_t probe = 0; probe < kConstantPayloadCacheProbes; ++probe) {
-    const ConstantPayloadCacheEntry& entry =
-        constant_payload_cache_[(hash + probe) & mask];
-    if (entry.generation != constant_payload_cache_generation_) {
-      break;
-    }
-    if (entry.hash != hash || entry.cbv_slot != cbv_slot ||
-        entry.stage_index != stage_index || entry.size != size ||
-        entry.binding.upload_frame != frame_current_ ||
-        std::memcmp(constant_payload_cache_arena_.data() + entry.arena_offset,
-                    payload, size) != 0) {
-      continue;
-    }
-    binding = entry.binding;
-    binding.up_to_date = true;
-    if (cbv_slot < backend_telemetry_.constant_payload_cache_hits.size()) {
-      ++backend_telemetry_.constant_payload_cache_hits[cbv_slot];
-      backend_telemetry_.constant_payload_cache_bytes_saved[cbv_slot] += size;
-      ++backend_telemetry_.cbv_reuse_hits[cbv_slot];
-    }
-    if (cbv_slot == kCbvSlotDescriptorIndices && stage_index < kStageCount) {
-      ++backend_telemetry_.descriptor_index_payload_cache_hits[stage_index];
-      backend_telemetry_
-          .descriptor_index_payload_cache_bytes_saved[stage_index] += size;
-    }
-    return true;
-  }
-  if (cbv_slot < backend_telemetry_.constant_payload_cache_misses.size()) {
-    ++backend_telemetry_.constant_payload_cache_misses[cbv_slot];
-  }
-  if (cbv_slot == kCbvSlotDescriptorIndices && stage_index < kStageCount) {
-    ++backend_telemetry_.descriptor_index_payload_cache_misses[stage_index];
-  }
-  return false;
-}
-
-void MetalCommandProcessor::StoreConstantPayloadInCache(
-    const ConstantBufferBinding& binding, size_t cbv_slot, size_t stage_index,
-    const uint8_t* payload, size_t size) {
-  if (!REXCVAR_GET(metal_constant_payload_cache)) {
-    return;
-  }
-  if (!binding.buffer || !payload || !size ||
-      binding.upload_frame != frame_current_ ||
-      constant_payload_cache_bytes_ + size > kConstantPayloadCacheMaxBytes) {
-    return;
-  }
-  if (constant_payload_cache_.empty()) {
-    constant_payload_cache_.resize(kConstantPayloadCacheSlots);
-    constant_payload_cache_arena_.reserve(size_t(4) << 20);
-  }
-  const uint64_t hash = XXH3_64bits(payload, size);
-  const size_t mask = constant_payload_cache_.size() - 1;
-  // Take the first free slot of the probe window; when it is full, replace
-  // the slot the hash lands on (the cache is only a shortcut).
-  ConstantPayloadCacheEntry* target = &constant_payload_cache_[hash & mask];
-  for (size_t probe = 0; probe < kConstantPayloadCacheProbes; ++probe) {
-    ConstantPayloadCacheEntry& entry =
-        constant_payload_cache_[(hash + probe) & mask];
-    if (entry.generation != constant_payload_cache_generation_) {
-      target = &entry;
-      break;
-    }
-  }
-  const size_t arena_offset = constant_payload_cache_arena_.size();
-  constant_payload_cache_arena_.insert(constant_payload_cache_arena_.end(),
-                                       payload, payload + size);
-  constant_payload_cache_bytes_ += size;
-  target->hash = hash;
-  target->generation = constant_payload_cache_generation_;
-  target->arena_offset = uint32_t(arena_offset);
-  target->size = uint32_t(size);
-  target->cbv_slot = uint16_t(cbv_slot);
-  target->stage_index = uint16_t(stage_index);
-  target->binding = binding;
 }
 
 bool MetalCommandProcessor::PopulateBindlessTables(
@@ -9942,13 +9853,16 @@ bool MetalCommandProcessor::ReadAdaptiveTessFactors(
   const uint32_t count = primitive_processing_result.host_draw_vertex_count;
   if (primitive_processing_result.tessellation_mode !=
           xenos::TessellationMode::kAdaptive ||
-      primitive_processing_result.host_vertex_shader_type !=
-          Shader::HostVertexShaderType::kQuadDomainPatchIndexed ||
+      !IsNativeDomainType(primitive_processing_result.host_vertex_shader_type) ||
       primitive_processing_result.index_buffer_type !=
           PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA ||
       primitive_processing_result.host_index_format !=
           xenos::IndexFormat::kInt32 ||
-      !count || (count & 3)) {
+      !count ||
+      count % (primitive_processing_result.host_vertex_shader_type ==
+                       Shader::HostVertexShaderType::kTriangleDomainPatchIndexed
+                   ? 3u
+                   : 4u)) {
     return false;
   }
   const auto* words = reinterpret_cast<const uint32_t*>(
@@ -10270,8 +10184,12 @@ bool MetalCommandProcessor::DispatchDraw(
     UseRenderEncoderResource(native->tess_factor_buffer, MTL::ResourceUsageRead);
     current_render_encoder_->setTessellationFactorBuffer(
         native->tess_factor_buffer, native->tess_factor_offset, 0);
-    current_render_encoder_->drawPatches(4, 0, native->tess_patch_count,
-                                         nullptr, 0, 1, 0);
+    current_render_encoder_->drawPatches(
+        primitive_processing_result.host_vertex_shader_type ==
+                Shader::HostVertexShaderType::kTriangleDomainPatchIndexed
+            ? 3
+            : 4,
+        0, native->tess_patch_count, nullptr, 0, 1, 0);
   } else if (use_tessellation_emulation) {
     IRRuntimePrimitiveType tess_primitive = IRRuntimePrimitiveTypeTriangle;
     switch (primitive_processing_result.host_primitive_type) {
@@ -11590,9 +11508,6 @@ void MetalCommandProcessor::InvalidateFrameTransientBindings() {
   for (auto& payload : scratch_payload_fetch_) {
     payload.clear();
   }
-  ++constant_payload_cache_generation_;
-  constant_payload_cache_arena_.clear();
-  constant_payload_cache_bytes_ = 0;
 
   current_bindless_stage_root_valid_.fill(false);
   current_bindless_stage_root_frame_open_rebuild_pending_.fill(true);
@@ -11723,27 +11638,6 @@ void MetalCommandProcessor::MaybeDumpBackendTelemetry(const char* reason,
   const std::string descriptor_index_uploads =
       MetalFormatNamedCounts(backend_telemetry_.descriptor_index_uploads,
                              MetalTelemetryShaderStageName);
-  const std::string constant_payload_cache_hits =
-      MetalFormatNamedCounts(backend_telemetry_.constant_payload_cache_hits,
-                             MetalTelemetryCbvSlotName);
-  const std::string constant_payload_cache_misses =
-      MetalFormatNamedCounts(backend_telemetry_.constant_payload_cache_misses,
-                             MetalTelemetryCbvSlotName);
-  const std::string constant_payload_cache_bytes_saved = MetalFormatNamedCounts(
-      backend_telemetry_.constant_payload_cache_bytes_saved,
-      MetalTelemetryCbvSlotName);
-  const std::string descriptor_index_payload_cache_hits =
-      MetalFormatNamedCounts(
-          backend_telemetry_.descriptor_index_payload_cache_hits,
-          MetalTelemetryShaderStageName);
-  const std::string descriptor_index_payload_cache_misses =
-      MetalFormatNamedCounts(
-          backend_telemetry_.descriptor_index_payload_cache_misses,
-          MetalTelemetryShaderStageName);
-  const std::string descriptor_index_payload_cache_bytes_saved =
-      MetalFormatNamedCounts(
-          backend_telemetry_.descriptor_index_payload_cache_bytes_saved,
-          MetalTelemetryShaderStageName);
   const std::string bindless_root_allocations =
       MetalFormatNamedCounts(backend_telemetry_.bindless_root_allocations,
                              MetalTelemetryRootScopeName);
@@ -11917,14 +11811,6 @@ void MetalCommandProcessor::MaybeDumpBackendTelemetry(const char* reason,
       bindless_root_rebuild_reasons, backend_telemetry_.frame_slot_waits,
       backend_telemetry_.frame_slot_wait_submission_count,
       backend_telemetry_.frame_slot_wait_submission_last);
-  REXLOG_INFO(
-      "MetalTelemetry[{}]: binding_cache constant_payload hits={{ {} }} "
-      "misses={{ {} }} bytes_saved={{ {} }} descriptor_payload hits={{ {} }} "
-      "misses={{ {} }} bytes_saved={{ {} }}",
-      reason, constant_payload_cache_hits, constant_payload_cache_misses,
-      constant_payload_cache_bytes_saved, descriptor_index_payload_cache_hits,
-      descriptor_index_payload_cache_misses,
-      descriptor_index_payload_cache_bytes_saved);
   REXLOG_INFO(
       "MetalTelemetry[{}]: root_args allocs={{ {} }} reuse={{ {} }} "
       "noop={{ {} }} slots_patched={{ {} }} bytes_copied={{ {} }} "
@@ -13756,8 +13642,7 @@ bool MetalCommandProcessor::BeginRenderEncoderForDraw(
       }
       current_render_pass_trace_ =
           pass_trace::BeginRender(current_command_buffer_, pass_descriptor, "draw");
-      if (encode_thread_active_ &&
-          (cmdcost_all_active_ || REXCVAR_GET(metal_encode_thread_xpass))) {
+      if (encode_thread_active_ && cmdcost_all_active_) {
         // Cross-pass encode thread: the worker creates the encoder.
         pass_trace::SetEncodeBarrier([](MTL::CommandBuffer*) {
           if (g_xpass_recorder) g_xpass_recorder->Barrier();

@@ -189,6 +189,44 @@ i32 XamUserGetDeviceContext_entry(u32 user_index, [[maybe_unused]] u32 unk, Mapp
   return DeviceContextResult(GetInput(), user_index);
 }
 
+// ---- Ported from the bo2-360-nx stub backfill: non-controller (portal) devices 5 and 6 ----
+namespace {
+constexpr u32 kPortalBufferSize = 0x20;
+
+u32 NonControllerRaw(u32 device_id, MappedU32 buffer, MappedU32 length, MappedU16 state) {
+  if (device_id != 5 && device_id != 6) {
+    return kernel::X_ERROR_INVALID_PARAMETER;
+  }
+  if (!buffer || !length || !state || *length == 0 || *length > kPortalBufferSize) {
+    return kernel::X_ERROR_INVALID_PARAMETER;
+  }
+  return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
+}
+}  // namespace
+
+u32 XamInputNonControllerGetRawEx_entry(u32 device_id, MappedU32 buffer, MappedU32 length,
+                                        MappedU16 state) {
+  return NonControllerRaw(device_id, buffer, length, state);
+}
+
+u32 XamInputNonControllerGetRaw_entry(MappedU16 state, MappedU32 length, MappedU32 buffer) {
+  return NonControllerRaw(5, buffer, length, state);
+}
+
+u32 XamInputNonControllerSetRawEx_entry(u32 device_id, MappedU32 buffer, u32 length) {
+  if (device_id != 5 && device_id != 6) {
+    return kernel::X_ERROR_INVALID_PARAMETER;
+  }
+  if (!buffer || !length || length > kPortalBufferSize) {
+    return kernel::X_ERROR_INVALID_PARAMETER;
+  }
+  return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+u32 XamInputNonControllerSetRaw_entry(u32 length, MappedU32 buffer) {
+  return XamInputNonControllerSetRawEx_entry(5, buffer, length);
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -201,3 +239,7 @@ REX_XAM_BODY(__imp__XamInputSetState, rex::xam::XamInputSetState_entry)
 REX_XAM_BODY(__imp__XamInputGetKeystroke, rex::xam::XamInputGetKeystroke_entry)
 REX_XAM_BODY(__imp__XamInputGetKeystrokeEx, rex::xam::XamInputGetKeystrokeEx_entry)
 REX_XAM_BODY(__imp__XamUserGetDeviceContext, rex::xam::XamUserGetDeviceContext_entry)
+REX_XAM_BODY(__imp__XamInputNonControllerGetRaw, rex::xam::XamInputNonControllerGetRaw_entry)
+REX_XAM_BODY(__imp__XamInputNonControllerGetRawEx, rex::xam::XamInputNonControllerGetRawEx_entry)
+REX_XAM_BODY(__imp__XamInputNonControllerSetRaw, rex::xam::XamInputNonControllerSetRaw_entry)
+REX_XAM_BODY(__imp__XamInputNonControllerSetRawEx, rex::xam::XamInputNonControllerSetRawEx_entry)

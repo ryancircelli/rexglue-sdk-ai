@@ -12,6 +12,7 @@
 #include "rex_test.h"
 #include "temp_folder.h"
 
+#include <regex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,26 @@ bool Has(const std::string& tree, std::string_view text) {
   return tree.find(text) != std::string::npos;
 }
 
+constexpr u32 DForm(u32 op, u32 rt, u32 ra) {
+  return op << 26 | rt << 21 | ra << 16 | 8;
+}
+constexpr u32 XForm(u32 xo, u32 rt, u32 ra) {
+  return 31u << 26 | rt << 21 | ra << 16 | 5u << 11 | xo << 1;
+}
+
+// r1-based emission with the stack macros renamed back and r1 renamed to r4 must equal the
+// r4-based emission: only the macro changes, update forms still write rA.
+void CheckOnlyMacroDiffers(u32 r1_word, u32 r4_word) {
+  const auto stack = Generate({r1_word, kBlr});
+  INFO(stack);
+  CHECK(Has(stack, "REX_STACK_"));
+  const auto plain = Generate({r4_word, kBlr});
+  CHECK_FALSE(Has(plain, "REX_STACK_"));
+  auto normal = std::regex_replace(stack, std::regex("REX_STACK_"), "REX_");
+  normal = std::regex_replace(normal, std::regex("\\br1\\b"), "r4");
+  CHECK(normal == plain);
+}
+
 }  // namespace
 
 REX_TEST_CASE("A load through r1 uses the stack macro", "[codegen][stack]") {
@@ -79,4 +100,21 @@ REX_TEST_CASE("A load through another base keeps the offset form", "[codegen][st
   const auto tree = Generate({kLwzR3FromR4, kBlr});
   CHECK(Has(tree, "REX_LOAD_U32"));
   CHECK_FALSE(Has(tree, "REX_STACK_LOAD"));
+}
+
+REX_TEST_CASE("Update and multiple-word D-form ops through r1 use the stack macro",
+              "[codegen][stack]") {
+  // lhau, lfsu, lfdu, stfsu, stfdu, then stmw r30
+  for (u32 op : {43u, 49u, 51u, 53u, 55u}) {
+    CheckOnlyMacroDiffers(DForm(op, 3, 1), DForm(op, 3, 4));
+  }
+  CheckOnlyMacroDiffers(DForm(47, 30, 1), DForm(47, 30, 4));
+}
+
+REX_TEST_CASE("Update and byte-reverse X-form ops with r1 as rA use the stack macro",
+              "[codegen][stack]") {
+  // lwaux, lhaux, lwbrx, lfsux, lfdux, stfsux, stfdux, lhbrx
+  for (u32 xo : {373u, 375u, 534u, 567u, 631u, 695u, 759u, 790u}) {
+    CheckOnlyMacroDiffers(XForm(xo, 3, 1), XForm(xo, 3, 4));
+  }
 }

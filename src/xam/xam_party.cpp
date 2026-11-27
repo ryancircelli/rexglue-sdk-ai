@@ -29,6 +29,19 @@ u32 XamPartyGetUserList_entry([[maybe_unused]] u32 player_count, MappedU32 party
   return 0x807D0003;
 }
 
+// The internal form has the same arguments.
+u32 XamPartyGetUserListInternal_entry(u32 player_count, MappedU32 party_list) {
+  return XamPartyGetUserList_entry(player_count, party_list);
+}
+
+// Not in a party: access level, formation, joinable and state all read 0.
+u32 XamPartyGetZero_entry(MappedU32 out) {
+  if (out) {
+    *out = 0;
+  }
+  return 0;
+}
+
 u32 XamPartySendGameInvites_entry([[maybe_unused]] u32 r3, [[maybe_unused]] u32 r4,
                                   [[maybe_unused]] u32 r5) {
   return kernel::X_ERROR_FUNCTION_FAILED;
@@ -50,3 +63,8 @@ REX_XAM_BODY(__imp__XamPartyGetUserList, rex::xam::XamPartyGetUserList_entry)
 REX_XAM_BODY(__imp__XamPartySendGameInvites, rex::xam::XamPartySendGameInvites_entry)
 REX_XAM_BODY(__imp__XamPartySetCustomData, rex::xam::XamPartySetCustomData_entry)
 REX_XAM_BODY(__imp__XamPartyGetBandwidth, rex::xam::XamPartyGetBandwidth_entry)
+REX_XAM_BODY(__imp__XamPartyGetAccessLevel, rex::xam::XamPartyGetZero_entry)
+REX_XAM_BODY(__imp__XamPartyGetFormation, rex::xam::XamPartyGetZero_entry)
+REX_XAM_BODY(__imp__XamPartyGetJoinable, rex::xam::XamPartyGetZero_entry)
+REX_XAM_BODY(__imp__XamPartyGetState, rex::xam::XamPartyGetZero_entry)
+REX_XAM_BODY(__imp__XamPartyGetUserListInternal, rex::xam::XamPartyGetUserListInternal_entry)

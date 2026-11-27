@@ -85,7 +85,6 @@ using BYTE = uint8_t;
 #endif
 
 DECLARE_bool(async_shader_compilation);
-DECLARE_bool(metal_draw_fastpath);
 DECLARE_bool(depth_float24_convert_in_pixel_shader);
 DECLARE_bool(depth_float24_round);
 
@@ -2616,8 +2615,10 @@ void MetalPipelineCache::PrewarmStoredPipelines(
           (primitive.tessellation_mode == xenos::TessellationMode::kAdaptive ||
            primitive.tessellation_mode ==
                xenos::TessellationMode::kContinuous) &&
-          primitive.host_vertex_shader_type ==
-              Shader::HostVertexShaderType::kQuadDomainPatchIndexed &&
+          IsNativeDomainType(primitive.host_vertex_shader_type) &&
+          !(cpu_pattern && primitive.host_vertex_shader_type ==
+                               Shader::HostVertexShaderType::
+                                   kTriangleDomainPatchIndexed) &&
           (cpu_pattern || !blended || NativeTessBlendedMode() ||
            NativeTessMode() == 2) &&
           !vertex_translation->shader().memexport_eM_written()) {
@@ -5075,7 +5076,7 @@ MetalPipelineCache::GetOrCreatePipelineState(
   // formats and the rendering key, so an identical input tuple maps to the same
   // cached handle: skip the description build, XXH3 and map lookup.  Handles
   // are never erased except by the full clear that resets last_fast_handle_.
-  const bool fastpath = draw_fastpath_all_ || REXCVAR_GET(metal_draw_fastpath);
+  const bool fastpath = draw_fastpath_all_;
   if (fastpath && last_fast_handle_ &&
       last_fast_vertex_translation_ == vertex_translation &&
       last_fast_pixel_translation_ == pixel_translation &&
@@ -6624,8 +6625,10 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreateNativeTessPipeline(
            xenos::TessellationMode::kAdaptive &&
        primitive_processing_result.tessellation_mode !=
            xenos::TessellationMode::kContinuous) ||
-      primitive_processing_result.host_vertex_shader_type !=
-          Shader::HostVertexShaderType::kQuadDomainPatchIndexed) {
+      !IsNativeDomainType(primitive_processing_result.host_vertex_shader_type) ||
+      // The reference (CPU) pattern is quad-only.
+      (cpu_pattern && primitive_processing_result.host_vertex_shader_type ==
+                          Shader::HostVertexShaderType::kTriangleDomainPatchIndexed)) {
     return nullptr;
   }
   // The native domain function, once per domain translation.

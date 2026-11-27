@@ -10,6 +10,7 @@
  */
 
 #include <utility>
+#include <mutex>
 #include <variant>
 
 #include <rex/assert.h>
@@ -25,6 +26,8 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/types/io.h>
 #include <rex/kernel/object/event_object.h>
+#include <rex/kernel/object/io_completion_object.h>
+#include <rex/kernel/object/mutant_object.h>
 #include <rex/kernel/object/object.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/types/status.h>
@@ -287,6 +290,47 @@ u32 NtQueryEvent_entry(u32 handle, MappedU32 out_event_info_ptr) {
   return result;
 }
 
+/** NtQueryMutant output: the Xbox 360 form takes no information class. */
+struct X_MUTANT_BASIC_INFORMATION {
+  be_i32 current_count;  // 1 when free, 1 - recursion depth when owned (NT signal state)
+  u8 owned_by_caller;
+  u8 abandoned;
+};
+
+u32 NtQueryMutant_entry(u32 handle, GuestPtrT<X_MUTANT_BASIC_INFORMATION> info) {
+  auto mutant = kernel::GetCurrent().GetObjectTable().Get<MutantObject>(handle);
+  if (!mutant) {
+    return X_STATUS_INVALID_HANDLE;
+  }
+  std::lock_guard lock(mutant->state_mutex);
+  const u32 owner = mutant->owner_thread_id;
+  info->current_count = 1 - mutant->hold_count;
+  info->owned_by_caller = owner && KernelThread::IsInThread() &&
+                          owner == KernelThread::GetCallingThread()->GetThreadID();
+  info->abandoned = mutant->abandoned;
+  return X_STATUS_SUCCESS;
+}
+
+/** Depth of the completion queue. */
+u32 NtQueryIoCompletion_entry(u32 handle, MappedU32 depth) {
+  auto port = kernel::GetCurrent().GetObjectTable().Get<IOCompletionObject>(handle);
+  if (!port) {
+    return X_STATUS_INVALID_HANDLE;
+  }
+  std::lock_guard lock(port->notification_lock);
+  *depth = static_cast<u32>(port->notifications.size());
+  return X_STATUS_SUCCESS;
+}
+
+/** No object-manager directories are modelled, so every enumeration is already at its end. */
+u32 NtQueryDirectoryObject_entry(u32, MappedVoid, u32, u32, u32, MappedU32,
+                                 MappedU32 return_length) {
+  if (return_length) {
+    *return_length = 0;
+  }
+  return 0x8000001A;  // STATUS_NO_MORE_ENTRIES
+}
+
 }  // namespace rex::kernel::xboxkrnl
 
 REX_EXPORT(__imp__ObOpenObjectByName, rex::kernel::xboxkrnl::ObOpenObjectByName_entry)
@@ -305,16 +349,17 @@ REX_EXPORT(__imp__NtQueryEvent, rex::kernel::xboxkrnl::NtQueryEvent_entry)
 REX_EXPORT_STUB_RETURN(__imp__ObCreateObject, 0xC0000001);
 REX_EXPORT_STUB(__imp__ObGetWaitableObject);
 REX_EXPORT_STUB_RETURN(__imp__ObInsertObject, 0xC0000001);
-REX_EXPORT_STUB_RETURN(__imp__ObIsTitleObject, 0);
-REX_EXPORT_STUB_RETURN(__imp__ObLookupAnyThreadByThreadId, 0);
+// Every object in this process is title-made; BO2 picks the title pool when this is 1.
+REX_EXPORT_STUB_RETURN(__imp__ObIsTitleObject, 1);
+// Same lookup; a bare success left callers (Halo 3) with a stack-garbage KTHREAD.
+REX_EXPORT(__imp__ObLookupAnyThreadByThreadId, rex::kernel::xboxkrnl::ObLookupThreadByThreadId_entry)
 REX_EXPORT_STUB(__imp__ObMakeTemporaryObject);
 REX_EXPORT_STUB_RETURN(__imp__ObTranslateSymbolicLink, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__NtCreateDirectoryObject, 0xC0000001);
-REX_EXPORT_STUB_RETURN(__imp__NtCreateSymbolicLinkObject, 0xC0000001);
 REX_EXPORT_STUB_RETURN(__imp__NtMakeTemporaryObject, 0);
 REX_EXPORT_STUB_RETURN(__imp__NtOpenDirectoryObject, 0xC0000034);
-REX_EXPORT_STUB_RETURN(__imp__NtQueryDirectoryObject, 0x8000001A);
-REX_EXPORT_STUB_RETURN(__imp__NtQueryIoCompletion, 0xC0000001);
-REX_EXPORT_STUB_RETURN(__imp__NtQueryMutant, 0xC0000001);
 REX_EXPORT_STUB_RETURN(__imp__NtQuerySemaphore, 0xC0000001);
 REX_EXPORT_STUB_RETURN(__imp__NtQueryTimer, 0xC0000001);
+REX_EXPORT(__imp__NtQueryDirectoryObject, rex::kernel::xboxkrnl::NtQueryDirectoryObject_entry)
+REX_EXPORT(__imp__NtQueryMutant, rex::kernel::xboxkrnl::NtQueryMutant_entry)
+REX_EXPORT(__imp__NtQueryIoCompletion, rex::kernel::xboxkrnl::NtQueryIoCompletion_entry)

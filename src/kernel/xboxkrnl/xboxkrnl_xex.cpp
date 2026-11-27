@@ -70,6 +70,28 @@ u32 XexGetModuleHandle_entry(MappedString module_name, MappedU32 hmodule_ptr) {
   return X_ERROR_SUCCESS;
 }
 
+/**
+ * Returns the XEX header base of the module holding `pc`, and its loader entry. Only the title
+ * image is looked up; 0 when `pc` is outside it.
+ */
+u32 XexPcToFileHeader_entry(u32 pc, MappedU32 entry_out) {
+  const X_HANDLE handle = kernel::GetCurrent().GetModuleRegistry().GetExecutable().value_or(0);
+  auto module = kernel::GetCurrent().GetObjectTable().Get<ModuleObject>(handle);
+  if (!module) {
+    return 0;
+  }
+  auto* memory = kernel::GetCurrentState().GetAddressSpace();
+  auto* ldr = memory->TranslateVirtual<X_LDR_DATA_TABLE_ENTRY*>(module->hmodule_ptr);
+  const u32 base = ldr->image_base;
+  if (pc < base || pc - base >= ldr->full_image_size) {
+    return 0;
+  }
+  if (entry_out) {
+    *entry_out = module->hmodule_ptr;
+  }
+  return ldr->xex_header_base;
+}
+
 u32 XexGetModuleSection_entry(MappedVoid hmodule, MappedString name, MappedU32 data_ptr,
                               MappedU32 size_ptr) {
   X_STATUS result = X_STATUS_SUCCESS;
@@ -239,7 +261,7 @@ REX_EXPORT(__imp__XexLoadImageHeaders, rex::kernel::xboxkrnl::XexLoadImageHeader
 
 REX_EXPORT_STUB_RETURN(__imp__XexLoadExecutable, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__XexLoadImageFromMemory, 0xC0000002);
-REX_EXPORT_STUB_RETURN(__imp__XexPcToFileHeader, 0);
+REX_EXPORT(__imp__XexPcToFileHeader, rex::kernel::xboxkrnl::XexPcToFileHeader_entry)
 REX_EXPORT_STUB_RETURN(__imp__XexRegisterPatchDescriptor, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__XexSendDeferredNotifications, 0);
 REX_EXPORT_STUB_RETURN(__imp__XexStartExecutable, 0xC0000002);

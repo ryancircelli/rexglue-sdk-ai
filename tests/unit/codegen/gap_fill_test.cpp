@@ -124,6 +124,21 @@ REX_TEST_CASE("A detected jump table keeps the case bodies after the table in th
   CHECK_FALSE(HasFunction(tree, kSecondCase));
 }
 
+REX_TEST_CASE("A stray literal word that falls into known code is not a function",
+              "[codegen][gapfill]") {
+  // Seen as ~1000 one-word 'lbz' functions in FH1/Halo 3/NFSHP helper modules.
+  constexpr u32 kLbzR3FromR8 = 0x88680000;
+  rex::test::TempFolder folder;
+  const rex::test::PDataEntry pdata[] = {{Address(0), 2}, {Address(3), 2}};
+  const std::vector<u32> words = {kLiR3One, kBlr, kLbzR3FromR8, kLiR3Two, kBlr};
+  const auto result =
+      rex::test::GenerateFromImage(folder, rex::test::BuildCodeImage(words, pdata));
+  REQUIRE(result);
+  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
+  CHECK(HasFunction(tree, 3));
+  CHECK_FALSE(HasFunction(tree, 2));
+}
+
 REX_TEST_CASE("Padding between functions is not a function", "[codegen][gapfill]") {
   const auto tree = Generate({kLiR3One, kBlr, 0, 0, kLiR3Two, kBlr});
   CHECK(HasFunction(tree, 4));

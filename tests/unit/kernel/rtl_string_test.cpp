@@ -460,3 +460,46 @@ REX_TEST_CASE("rtl strings: RtlUpperChar maps every byte like the console", "[ke
     }
   });
 }
+
+REX_TEST_CASE("rtl strings: append, compare, create and UTF-8 conversion follow the NT docs",
+              "[kernel][rtl]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 abc = CopyToGuest(c, Wide({'a', 'b', 'c', 0}));
+    const u32 abd = CopyToGuest(c, Wide({'A', 'B', 'D', 0}));
+    const u32 a = MakeString(c, 6, 8, abc);
+    const u32 b = MakeString(c, 6, 8, abd);
+    // case-sensitive 'a' > 'A'; case-insensitive "abc" < "ABD"
+    CHECK(static_cast<int32_t>(c.Kernel("RtlCompareUnicodeString", {a, b, 0})) > 0);
+    CHECK(static_cast<int32_t>(c.Kernel("RtlCompareUnicodeString", {a, b, 1})) < 0);
+    // 0xFFFF = NUL-terminated; "abc" vs "AB" differs by length only
+    CHECK(static_cast<int32_t>(c.Kernel("RtlCompareUnicodeStringN", {abc, 0xFFFF, abd, 2, 1})) > 0);
+
+    const u32 xyz = CopyToGuest(c, Wide({'x', 'y', 'z', 0}));
+    const u32 dst = MakeString(c, 0, 8, c.Alloc(8));
+    CHECK(c.Kernel("RtlAppendUnicodeToString", {dst, xyz}) == 0);
+    CHECK(Length(c, dst) == 6);
+    CHECK(ReadBytes(c, Pointer(c, dst), 8) == Wide({'x', 'y', 'z', 0}));
+    CHECK(c.Kernel("RtlAppendUnicodeToString", {dst, xyz}) == 0xC0000023);  // BUFFER_TOO_SMALL
+    CHECK(Length(c, dst) == 6);
+
+    const u32 created = MakeString(c, 0, 0, 0);
+    CHECK(c.Kernel("RtlCreateUnicodeString", {created, xyz}) == 1);
+    CHECK(Length(c, created) == 6);
+    CHECK(Maximum(c, created) == 8);
+    CHECK(ReadBytes(c, Pointer(c, created), 8) == Wide({'x', 'y', 'z', 0}));
+
+    // U+00E9 -> C3 A9, U+20AC -> E2 82 AC
+    const u32 wide = CopyToGuest(c, Wide({0x00E9, 0x20AC}));
+    const u32 out = c.Alloc(16);
+    const u32 written = c.Alloc(4);
+    CHECK(c.Kernel("RtlUnicodeToUtf8", {out, 16, written, wide, 4}) == 0);
+    CHECK(c.Load32(written) == 5);
+    CHECK(ReadBytes(c, out, 5) == std::vector<u8>{0xC3, 0xA9, 0xE2, 0x82, 0xAC});
+    CHECK(c.Kernel("RtlUnicodeToUtf8", {out, 3, written, wide, 4}) == kBufferOverflow);
+    CHECK(c.Load32(written) == 3);
+    c.Store32(written, kStringPoison);
+    CHECK(c.Kernel("RtlUnicodeToUtf8Size", {written, wide, 4}) == 0);
+    CHECK(c.Load32(written) == 5);
+  });
+}

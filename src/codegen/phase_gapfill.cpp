@@ -173,7 +173,7 @@ bool HasNonvolatileFirst(const u8* code) {
  *         data, or never reaches a terminator inside the region.
  */
 bool IsDataWord(const CodegenContext& ctx, const BinaryView& binary, const CodeRegion& region,
-                u32 addr) {
+                const Coverage& coverage, u32 addr) {
   const u8* first = binary.Translate(addr);
   if (!first)
     return true;
@@ -183,6 +183,9 @@ bool IsDataWord(const CodegenContext& ctx, const BinaryView& binary, const CodeR
     return true;
 
   for (u32 cursor = addr; cursor < region.end; cursor += 4) {
+    // A single word that falls straight into known code is a stray literal, not a function.
+    if (cursor == addr + 4 && coverage.GetCoveredEnd(cursor))
+      return true;
     const u8* data = binary.Translate(cursor);
     if (!data)
       return true;
@@ -232,7 +235,7 @@ void GapFillCodeRegions(CodegenContext& ctx) {
         addr = end;
         continue;
       }
-      if (IsDataWord(ctx, binary, region, addr)) {
+      if (IsDataWord(ctx, binary, region, coverage, addr)) {
         addr += 4;
         continue;
       }

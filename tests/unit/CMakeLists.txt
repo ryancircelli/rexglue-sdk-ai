@@ -62,6 +62,7 @@ add_executable(
   kernel/handles_test.cpp
   kernel/format_test.cpp
   kernel/rtl_string_test.cpp
+  kernel/stub_backfill_test.cpp
   kernel/strings_test.cpp
   kernel/varargs_test.cpp
   kernel/shutdown_test.cpp
@@ -69,6 +70,9 @@ add_executable(
   kernel/files_test.cpp
   kernel/memory_test.cpp
   kernel/net_test.cpp
+  kernel/xhttp_url_test.cpp
+  kernel/xam_ui_backfill_test.cpp
+  kernel/crypt_backfill_test.cpp
   kernel/crypt_bignum_test.cpp
   kernel/crypt_measured_test.cpp
   kernel/crypt_cipher_test.cpp
