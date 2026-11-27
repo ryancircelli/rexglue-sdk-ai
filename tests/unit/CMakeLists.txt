@@ -669,6 +669,14 @@ target_link_libraries(metal_readback_merge_tests PRIVATE rex::base)
 rexglue_link_host_allocator(metal_readback_merge_tests)
 add_test(NAME metal_readback_merge_tests COMMAND metal_readback_merge_tests)
 
+add_executable(script_live_pad_tests hid/script_live_pad_test.cpp
+                                     ${PROJECT_SOURCE_DIR}/src/hid/script/script_input_driver.cpp)
+target_include_directories(script_live_pad_tests PRIVATE ${PROJECT_SOURCE_DIR}/src
+                                                         ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(script_live_pad_tests PRIVATE rex::base Catch2::Catch2WithMain)
+rexglue_link_host_allocator(script_live_pad_tests)
+add_test(NAME script_live_pad_tests COMMAND script_live_pad_tests)
+
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.
 if (APPLE AND REXGLUE_USE_METAL)
   add_executable(rexgpu-replay ${PROJECT_SOURCE_DIR}/tools/gputest/replay/replay_main.cpp)

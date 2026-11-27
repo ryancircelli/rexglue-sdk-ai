@@ -11,6 +11,7 @@
 #include <time.h>
 #include "rex/logging.h"
 #include <rex/kernel/live_control.h>
+#include <rex/settings_registry.h>
 #include "rex/cvar.h"
 #include <algorithm>
 #include <cctype>
@@ -127,6 +128,18 @@ bool SendPadAxis(int axis, int value) {
   return pad && SDL_SetJoystickVirtualAxis(pad, axis, Sint16(value));
 }
 
+// Live virtual-pad verbs (hid.script commands, hid/script/script_input_driver.h): "" when the script
+// pads are not running or the press names no pad control, so the older handlers below get the request.
+std::string LivePad(const std::string& command, const std::string& args) {
+  if (command != "press" && command != "hold" && command != "release" && command != "stick" &&
+      command != "trigger" && command != "pad") {
+    return {};
+  }
+  auto ran = REX_SETTINGS().Run("hid.script." + command, args);
+  if (ran) return "ok " + command + " " + args;
+  if (ran.error().category == rex::ErrorCategory::kNotFound) return {};
+  return "error " + ran.error().GetDescription();
+}
 int PadButton(const std::string& name) {
   static const std::map<std::string, int> buttons = {
     {"a", SDL_GAMEPAD_BUTTON_SOUTH}, {"b", SDL_GAMEPAD_BUTTON_EAST},
@@ -298,6 +311,9 @@ void StartMetalTestControl(Presenter* presenter) {
               [window makeKeyAndOrderFront:nil];
             });
             result = success ? "ok focused" : "error UI unavailable";
+          } else if (std::string pad = LivePad(command, rest.empty() ? argument : argument + " " + rest);
+                     !pad.empty()) {
+            result = pad;
           } else if (command == "stick") {
             // stick lx|ly|rx|ry <value>: hold a virtual-pad stick axis at value (SDL units -32768..32767, ly/ry
             // positive = down as SDL reports it; the game sees ly/ry inverted). It stays until set again.
