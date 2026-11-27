@@ -188,9 +188,14 @@ i32 XamUserGetDeviceContext_entry(u32 user_index, [[maybe_unused]] u32 unk, Mapp
   *out_ptr = 0;
   if (!user_index || (user_index & 0xFF) == 0xFF) {
     return kernel::X_E_SUCCESS;
-  } else {
-    return static_cast<i32>(kernel::X_E_DEVICE_NOT_CONNECTED);
   }
+  // Split screen: a later user whose pad is connected has a device too (the fork did this for 4p).
+  rex::hid::IInputSystem* input = GetInput();
+  if (input && user_index < rex::hid::IInputSystem::kMaxUsers &&
+      input->GetCapabilities(user_index)) {
+    return kernel::X_E_SUCCESS;
+  }
+  return static_cast<i32>(kernel::X_E_DEVICE_NOT_CONNECTED);
 }
 
 }  // namespace xam
