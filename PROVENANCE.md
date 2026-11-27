@@ -378,3 +378,21 @@ metal360-port-gfx-ui; tests updated for v0.11. Gates passed: BO2 and Need for Sp
 Guide gate, timed A/B against the previous clean tip (+1.8%, no loss). Not run: PPC instruction tests (the PPC
 assembler does not run on macOS), a live command (the live session passes a Metal cvar on the command line, which
 this app rejects as unknown because the plugin registers it after parsing), Forza Horizon (no glue yet).
+
+## Public-readiness audit (2026-11-27)
+
+The line check above was run per commit against his files. A later check compared every line of his two commits
+(4bab074a, dd189961) that appears in no upstream rexglue tag or main against every blob on this branch. It found
+his code that had arrived by porting "fork fixes" whose fork version was his, not Ryan's:
+
+- Removed: 375493c6 (Metal port primitive processor: reset-index cache clear and in-flight conversion
+  invalidation), b0da56d3 (shader interpreter packed-component shift), 3f8902c8 (Metal port read-pointer publish).
+  The upstream part of 375493c6 (invalidate entries ending inside the written range, rexglue 30eaa073) is kept.
+- Removed: the unused sdk-metal patch series (only `sdk-metal-resolve-uint.patch` is applied); its context lines
+  held his fork's sources.
+- **Open:** internet play (`src/xam/online_link.cpp`, `online_relay.cpp`, `online_net.h`, `system_link*.cpp`,
+  `xam_ui.cpp` text input, `include/rex/xam/{join_code,relay_wire,online_link,online_relay,text_input}.h`). Its
+  internal names match his implementation one for one; the spec it was written from carried those names. It is not
+  clean-room and must be removed or re-implemented before this tree is published.
+- This branch's history still contains his code (the commits above, 149be3df, the 11-10 mac-port merges). Publish a
+  squashed tree, not this history.
