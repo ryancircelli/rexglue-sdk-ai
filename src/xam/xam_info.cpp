@@ -29,6 +29,7 @@
 #include <rex/kernel/heap.h>
 #include "xam/enumerator_object.h"
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_registry.h>
 #include <rex/kernel/types/status.h>
 #include "xam/stub_log.h"
 
@@ -520,6 +521,18 @@ void XamLoaderGetMediaInfo_entry(MappedU32 media_type, MappedU32 title_id) {
   XamLoaderGetMediaInfoEx_entry(media_type, title_id, MappedU32());
 }
 
+// Xenia's behaviour: report the disc verified and fire the completion callback. As a stub, r3
+// kept the first argument, so BO2 saw a failure and re-ran the disc check every 2 s.
+u32 XamMediaVerificationVerify_entry([[maybe_unused]] u32 unk, [[maybe_unused]] u32 overlapped,
+                                     u32 callback) {
+  if (callback) {
+    if (auto* thread = dynamic_cast<kernel::KernelThread*>(CurrentTitle().threads.GetCallingThread())) {
+      thread->EnqueueAPC(callback & ~1u, 0, 0, 0);
+    }
+  }
+  return kernel::X_ERROR_SUCCESS;
+}
+
 // No dashboard app is active: report an empty X_DASH_APP_INFO (three zero words).
 void XamGetActiveDashAppInfo_entry(MappedVoid dash_app) {
   if (dash_app) {
@@ -563,3 +576,4 @@ REX_XAM_BODY(__imp__XamSwapDisc, rex::xam::XamSwapDisc_entry)
 REX_XAM_BODY(__imp__XamLoaderGetMediaInfo, rex::xam::XamLoaderGetMediaInfo_entry)
 REX_XAM_BODY(__imp__XamLoaderGetMediaInfoEx, rex::xam::XamLoaderGetMediaInfoEx_entry)
 REX_XAM_BODY(__imp__XamGetActiveDashAppInfo, rex::xam::XamGetActiveDashAppInfo_entry)
+REX_XAM_BODY(__imp__XamMediaVerificationVerify, rex::xam::XamMediaVerificationVerify_entry)
