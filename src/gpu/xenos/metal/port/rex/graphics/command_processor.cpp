@@ -731,12 +731,24 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
   if (trace_hooks_) { trace_hooks_->OnPrimaryBufferStart(primary_buffer_ptr_ + read_index * sizeof(uint32_t), 0); }
+  // Like the hardware, write the read pointer back every RB_BLKSZ block, not
+  // only at batch end: a guest polling it waits on packets already executed.
+  const uint32_t publish_bytes = std::max(read_ptr_update_freq_, 1u) * sizeof(uint32_t);
+  uint32_t unpublished_bytes = 0;
   do {
+    const uint32_t count_before = reader.read_count();
     if (!ExecutePacket(&reader)) {
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
+    }
+    unpublished_bytes += count_before - reader.read_count();
+    if (read_ptr_writeback_ptr_ && unpublished_bytes >= publish_bytes && reader.read_count()) {
+      memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
+                                       reader.read_offset() / sizeof(uint32_t));
+      fable2_ring_writeback_stored();
+      unpublished_bytes = 0;
     }
   } while (reader.read_count());
 
