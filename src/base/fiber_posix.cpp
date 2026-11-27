@@ -1,6 +1,7 @@
 #if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
 // Darwin exposes ucontext only with a feature level set before <ucontext.h>.
 #define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE  // keeps MAP_ANON visible under _XOPEN_SOURCE
 #endif
 
 #include <rex/platform.h>
@@ -11,6 +12,9 @@
 #if defined(__APPLE__)
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"  // Darwin deprecates the ucontext API
 #endif
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <cassert>
 #include <memory>
@@ -39,13 +43,24 @@ Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
   auto f = std::make_unique<Fiber>();
   f->entry_ = entry;
   f->arg_ = arg;
-  f->stack_.resize(stack_size);
-
-  if (getcontext(&f->context_) == -1) {
+  // Guard page below the stack: an overflow faults instead of silently corrupting the heap.
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  stack_size = (stack_size + page - 1) & ~(page - 1);
+  void* mem =
+      mmap(nullptr, stack_size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (mem == MAP_FAILED) {
     return nullptr;
   }
-  f->context_.uc_stack.ss_sp = f->stack_.data();
-  f->context_.uc_stack.ss_size = f->stack_.size();
+  mprotect(mem, page, PROT_NONE);
+  f->stack_ = mem;
+  f->stack_size_ = stack_size + page;
+
+  if (getcontext(&f->context_) == -1) {
+    munmap(f->stack_, f->stack_size_);
+    return nullptr;
+  }
+  f->context_.uc_stack.ss_sp = static_cast<u8*>(mem) + page;
+  f->context_.uc_stack.ss_size = stack_size;
   f->context_.uc_link = nullptr;
   makecontext(&f->context_, &Fiber::Trampoline, 0);
   return f.release();
@@ -70,6 +85,9 @@ void Fiber::Destroy() {
     }
   } else {
     assert(this != g_current_fiber && "Destroy called on the currently running fiber");
+  }
+  if (stack_) {
+    munmap(stack_, stack_size_);
   }
   delete this;
 }

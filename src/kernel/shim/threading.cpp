@@ -220,8 +220,8 @@ REX_SHIM_FN(CreateFiber, u32, u32 dwStackSize, u32 lpStartAddress, MappedVoid lp
   fiber->stack_limit = stack_bottom;
   fiber->sp_save = initial_sp;
 
-  size_t host_stack =
-      std::max(static_cast<size_t>(guest_stack_size), static_cast<size_t>(256u * 1024u));
+  // Recompiled code needs the same host stack on a fiber as on a thread (pages commit on touch).
+  const size_t host_stack = 16_MiB;
   auto args_owner = std::make_unique<FiberEntryData>(FiberEntryData{
       start_fn,
       buf_addr,
