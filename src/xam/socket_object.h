@@ -153,7 +153,7 @@ struct SocketObject final : kernel::IXAMObject {
   bool secure = true;
   /** True after the title enabled non blocking mode, so calls return instead of waiting. */
   bool nonblocking = false;
-  /** Guest port bound for internet play filtering, 0 until Bind. */
+  /** Guest port from Bind, 0 until then; a save point binds it again on restore. */
   mutable u16 bound_port = 0;
   /** Event that Prepare binds to the native socket for readiness waits. */
   std::unique_ptr<rex::platform::Event> event;

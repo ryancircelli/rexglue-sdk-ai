@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -29,7 +28,6 @@
 #include <rex/platform.h>
 #include "xam/socket_object.h"
 #include "xam/system_link.h"
-#include "xam/system_link_socket.h"
 
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/thread_registry.h>
@@ -86,10 +84,8 @@ void SetHostError(int error) {
 
 #if REX_PLATFORM_WIN32
 constexpr int kNoSocketsLeft = WSAEMFILE;
-constexpr int kWouldBlockError = WSAEWOULDBLOCK;
 #else
 constexpr int kNoSocketsLeft = EMFILE;
-constexpr int kWouldBlockError = EAGAIN;
 #endif
 
 #if REX_PLATFORM_WIN32
@@ -296,11 +292,7 @@ bool SocketObject::SaveState(std::vector<u8>& out) const {
 SocketObject::SocketObject(SocketAddressFamily af_in, SocketType type_in, SocketProtocol proto_in)
     : af(af_in), type(type_in), proto(proto_in) {}
 
-SocketObject::~SocketObject() {
-  if (bound_port) {
-    system_link::UnregisterTitleSocket(socket.GetHandle());
-  }
-}
+SocketObject::~SocketObject() = default;
 
 kernel::X_STATUS SocketObject::Initialize() {
   SocketProtocol native_proto = proto;
@@ -578,20 +570,19 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
   sockaddr_in host = ToHost(*name);
-  if (system_link::LocalInstance()) {
+  if (auto instance = system_link::LocalInstance()) {
     // Only 127.0.0.1 exists on the host's loopback interface; the copies tell each other apart by
     // port instead.
     if (system_link::InstanceOfAddress(name->sin_addr)) {
       host.sin_addr.s_addr = htonl(system_link::kLoopbackAddress);
     }
+    host.sin_port = htons(system_link::HostPort(*instance, name->sin_port));
   }
-  host.sin_port = htons(system_link::HostPort(name->sin_port));
   int ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
   if (ret < 0) {
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
   bound_port = name->sin_port;
-  system_link::RegisterTitleSocket(socket.GetHandle(), bound_port);
 
   return kernel::X_STATUS_SUCCESS;
 }
@@ -701,11 +692,6 @@ int SocketObject::RecvFrom(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* from
   u16 from_port = ntohs(nfrom.sin_port);
   if (ret >= 0) {
     ToGuestSource(from_address, from_port);
-    if (bound_port > 0 && bound_port < 1024 &&
-        !system_link::FilterTitlePacket(bound_port, &from_address, &from_port, buf, ret)) {
-      SetHostError(kWouldBlockError);
-      return -1;
-    }
   }
   if (from) {
     from->sin_family = nfrom.sin_family;
@@ -736,13 +722,6 @@ ReceiveResult SocketObject::TryRecvFrom(u8* buf, u32 buf_len, u32 flags) const {
   u32 from_address = ntohl(nfrom.sin_addr.s_addr);
   u16 from_port = ntohs(nfrom.sin_port);
   ToGuestSource(from_address, from_port);
-  if (bound_port > 0 && bound_port < 1024 &&
-      !system_link::FilterTitlePacket(bound_port, &from_address, &from_port, buf,
-                                      result.received)) {
-    result.received = -1;
-    result.would_block = true;
-    return result;
-  }
   result.from.sin_family = nfrom.sin_family;
   result.from.sin_addr = from_address;
   result.from.sin_port = from_port;
@@ -832,6 +811,9 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
   const auto instance = system_link::LocalInstance();
   if (!to) {
     ret = send(nullptr);
+  } else if (!instance) {
+    const sockaddr_in nto = ToHost(*to);
+    ret = send(&nto);
   } else {
     const u32 address = to->sin_addr;
     const u16 port = to->sin_port;
@@ -840,30 +822,20 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
       // 127.0.0.1 is this copy itself.
       target = instance;
     }
-    int online_result = -1;
     if (system_link::IsBroadcastAddress(address) && system_link::IsMappedPort(port)) {
-      system_link::BroadcastOnline(socket.GetHandle(), port, buf, buf_len, flags);
-      ret = send_to(address, system_link::HostPort(port));
-      if (instance) {
-        // The host does not hand a broadcast to other processes' sockets on loopback, so every
-        // other copy also gets its own unicast copy.
-        for (u32 other = 0; other < system_link::kMaxInstances; ++other) {
-          if (other != *instance &&
-              send_to(system_link::kLoopbackAddress, system_link::HostPort(other, port)) >= 0) {
-            ret = static_cast<int>(buf_len);
-          }
+      // The host does not hand a broadcast to other processes' sockets on loopback, so every
+      // other copy also gets its own unicast copy.
+      ret = send_to(address, port);
+      for (u32 other = 0; other < system_link::kMaxInstances; ++other) {
+        if (other != *instance &&
+            send_to(system_link::kLoopbackAddress, system_link::HostPort(other, port)) >= 0) {
+          ret = static_cast<int>(buf_len);
         }
       }
-    } else if (system_link::SendOnline(socket.GetHandle(), address, port,
-                                       system_link::HostPort(port), buf, buf_len, flags,
-                                       &online_result)) {
-      ret = online_result;
-    } else if (!instance) {
-      ret = send_to(address, system_link::HostPort(port));
     } else if (target) {
       ret = send_to(system_link::kLoopbackAddress, system_link::HostPort(*target, port));
     } else {
-      ret = send_to(address, system_link::HostPort(*instance, port));
+      ret = send_to(address, port);
     }
   }
   if (ret == -1) {

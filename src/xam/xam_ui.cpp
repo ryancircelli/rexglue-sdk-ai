@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -12,11 +11,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
-#include <limits>
-#include <optional>
-#include <system_error>
-#include <thread>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -34,7 +28,6 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/logging/log_category.h>
 #include "xam/categories.h"
-#include <rex/xam/text_input.h>
 #include <rex/string/text.h>
 
 #include "xam/xam_ui.h"
@@ -278,75 +271,6 @@ u32 XamShowMessageBoxUIEx_entry(u32 user_index, MappedWString title_ptr, MappedW
   return ShowMessageBox(title_ptr, text_ptr, button_count, button_ptrs, active_button, result_ptr,
                         overlapped);
 }
-
-namespace {
-
-std::atomic<bool> text_input_open_{false};
-std::atomic<int64_t> text_input_closed_ms_{std::numeric_limits<int64_t>::min() / 2};
-
-int64_t TextInputNow() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-
-}  // namespace
-
-bool ShowTextInput(std::string title, std::string default_text, size_t max_length,
-                   std::function<void(std::optional<std::string>)> done) {
-  bool expected = false;
-  if (!text_input_open_.compare_exchange_strong(expected, true)) {
-    return false;
-  }
-  try {
-    std::thread([title = std::move(title), default_text = std::move(default_text), max_length,
-                 done = std::move(done)]() mutable {
-      std::optional<std::string> result;
-      XAMState* state = FindCurrentXAM();
-      ui::IUISystem* user_interface = state ? state->GetUI() : nullptr;
-      if (user_interface && user_interface->HasWindow()) {
-        ScopedTitleInputBlock input_block;  // the controller keeps quiet while the keyboard is up
-        struct Wait {
-          std::mutex mutex;
-          std::condition_variable cv;
-          bool finished = false;
-          std::optional<std::string> text;
-        };
-        auto wait = std::make_shared<Wait>();
-        ui::PromptConfig config{.title = title,
-                                .body = "",
-                                .buttons = {"OK", "Cancel"},
-                                .text_input = true,
-                                .default_text = default_text,
-                                .max_length = static_cast<u32>(max_length)};
-        user_interface->ShowPrompt(config, [wait](const ui::PromptResult& prompt) {
-          std::lock_guard lock(wait->mutex);
-          if (!prompt.canceled && prompt.button == 0) {
-            wait->text = prompt.text;
-          }
-          wait->finished = true;
-          wait->cv.notify_all();
-        });
-        std::unique_lock lock(wait->mutex);
-        wait->cv.wait(lock, [&] { return wait->finished; });
-        result = std::move(wait->text);
-      }
-      text_input_closed_ms_ = TextInputNow();
-      text_input_open_ = false;
-      done(std::move(result));
-    }).detach();
-  } catch (const std::system_error&) {
-    text_input_open_ = false;
-    return false;
-  }
-  return true;
-}
-
-bool TextInputOpen() {
-  return text_input_open_.load(std::memory_order_relaxed) ||
-         TextInputNow() - text_input_closed_ms_.load(std::memory_order_relaxed) < 300;
-}
-
 
 void FillKeyboardAnswer(char16_t* buffer, size_t buffer_length, std::u16string_view guest_default,
                         std::string_view fallback_text) {

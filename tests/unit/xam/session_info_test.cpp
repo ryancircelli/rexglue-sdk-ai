@@ -5,7 +5,6 @@
 #include <cstring>
 
 #include "xam/session_info.h"
-#include "xam/system_link.h"
 
 using namespace rex::xam;
 
@@ -26,21 +25,12 @@ REX_TEST_CASE("Host session info has a system-link id, the host address and a ke
   }
 }
 
-REX_TEST_CASE("Title address carries the System Link identity", "[xam][session_info]") {
+REX_TEST_CASE("Title address is loopback with the 0xCC placeholder MAC", "[xam][session_info]") {
   uint8_t host[kXnAddrSize];
   GetTitleXnAddrBytes(host);
-  uint32_t lan = 0;
   const uint8_t loopback[4] = {127, 0, 0, 1};
-  if (rex::xam::system_link::LanAddress(&lan, nullptr)) {
-    const uint8_t expected[4] = {uint8_t(lan >> 24), uint8_t(lan >> 16), uint8_t(lan >> 8),
-                                 uint8_t(lan)};
-    CHECK(std::memcmp(host, expected, 4) == 0);
-    CHECK(std::memcmp(host + 12, expected, 4) == 0);
-  } else {
-    CHECK(std::memcmp(host, loopback, 4) == 0);
-  }
-  CHECK(host[10] == 0x02);
-  CHECK(host[11] == 0x42);
+  CHECK(std::memcmp(host, loopback, 4) == 0);
+  for (int i = 0; i < 6; ++i) CHECK(host[10 + i] == 0xCC);
 }
 
 REX_TEST_CASE("Session ids and keys differ between creates", "[xam][session_info]") {

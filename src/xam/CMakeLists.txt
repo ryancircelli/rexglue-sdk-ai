@@ -9,9 +9,6 @@ set(REXXAM_SOURCES
     session_info.cpp
     socket_object.cpp
     system_link.cpp
-    system_link_socket.cpp
-    online_link.cpp
-    online_relay.cpp
     content_manager.cpp
     content_package.cpp
     user_profile.cpp
