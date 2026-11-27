@@ -367,3 +367,14 @@ no third-party source is copied or modified. VMA remains the separately pinned a
 - `tomlplusplus`: `30172438cee64926dc41fdd9c11fb3ba5b2ba9de`
 - `tracy`: `05cceee0df3b8d7c6fa87e9638af311dbabc63cb`
 - `xxHash`: `e626a72bc2321cd320e953a0ccf1584cad60f363`
+
+## Fork fixes gated (2026-11-27)
+
+The branch was built with Metal on and run in real games before it became metal360-v0.11-clean. Fixes made while
+gating (all Ryan Circelli's): the v0.11 namespace and link fixes for the prebuilt-shader port; a start-minimized
+window no longer goes full screen or un-minimizes (SDL driver, env lookup through old setting names, and the
+Metal test control's background mode); the Metal test control and the pad script `guide` button, ported from
+metal360-port-gfx-ui; tests updated for v0.11. Gates passed: BO2 and Need for Speed Most Wanted gate scripts,
+Guide gate, timed A/B against the previous clean tip (+1.8%, no loss). Not run: PPC instruction tests (the PPC
+assembler does not run on macOS), a live command (the live session passes a Metal cvar on the command line, which
+this app rejects as unknown because the plugin registers it after parsing), Forza Horizon (no glue yet).

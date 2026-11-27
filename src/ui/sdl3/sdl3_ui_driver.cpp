@@ -557,6 +557,7 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
 #endif
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
   const bool minimized = start_minimized.Get();
+  REXUI_INFO("window start minimized: {}", minimized);
   s.stay_minimized = minimized;
   if (minimized) {
     // Created hidden and never shown (below), so the minimized test window stays off screen.

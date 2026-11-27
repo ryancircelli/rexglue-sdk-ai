@@ -140,6 +140,7 @@ std::string LivePad(const std::string& command, const std::string& args) {
   if (ran.error().category == rex::ErrorCategory::kNotFound) return {};
   return "error " + ran.error().GetDescription();
 }
+
 int PadButton(const std::string& name) {
   static const std::map<std::string, int> buttons = {
     {"a", SDL_GAMEPAD_BUTTON_SOUTH}, {"b", SDL_GAMEPAD_BUTTON_EAST},
@@ -266,7 +267,14 @@ void StartMetalTestControl(Presenter* presenter) {
 #endif
         }
         // The window must not cover the user's frontmost app.
-        if (!NSApp.active) {
+        // A start-minimized window still has its minimize pending here (SDL applies it asynchronously and
+        // reports no minimized flag yet), so ordering it back would cancel the minimize and put the test
+        // window on screen.
+        // shortcut: reads the env names only, so a start_minimized set in a toml file is not seen; upgrade
+        // by having the SDL driver publish the state as a window property.
+        auto env_true = [](const char* name) { const char* v = std::getenv(name); return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T'); };
+        const bool minimized = env_true("REX_UI_SDL_START_MINIMIZED") || env_true("REX_WINDOW_START_MINIMIZED");
+        if (!NSApp.active && !minimized) {
           for (NSWindow* window in NSApp.windows) {
             if (window.visible) [window orderBack:nil];
           }

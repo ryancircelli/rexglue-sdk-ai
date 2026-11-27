@@ -299,20 +299,20 @@ REX_TEST_CASE("the default pattern writes the timestamp, level letter, category 
   REQUIRE(REX_LOGGER().level.Set("trace"));
   HarnessApp app;
   REQUIRE(app.Start());
-  REXLOG_TRACE("pattern line");
-  REXLOG_DEV("pattern line");
-  REXLOG_DEBUG("pattern line");
-  REXLOG_INFO("pattern line");
-  REXLOG_WARN("pattern line");
-  REXLOG_ERROR("pattern line");
-  REXLOG_CRITICAL("pattern line");
+  REXLOG_TRACE("pattern line t");
+  REXLOG_DEV("pattern line v");
+  REXLOG_DEBUG("pattern line d");
+  REXLOG_INFO("pattern line i");
+  REXLOG_WARN("pattern line w");
+  REXLOG_ERROR("pattern line e");
+  REXLOG_CRITICAL("pattern line c");
   app.Finish();
   const auto files = LogFiles(app.folder);
   REQUIRE(files.size() == 1);
   const std::string text = ReadFile(files[0]);
   const std::regex line(
       "(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}) ([TVDIWEC]) core       t\\d{5} "
-      "pattern line\n");
+      "pattern line [a-z]\n");
   std::string letters;
   for (std::sregex_iterator it(text.begin(), text.end(), line), end; it != end; ++it) {
     letters += (*it)[2].str();

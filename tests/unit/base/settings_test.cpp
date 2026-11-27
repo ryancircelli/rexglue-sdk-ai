@@ -105,10 +105,9 @@ REX_TEST_CASE("settings: alias maps an old name", "[base][settings]") {
 REX_TEST_CASE("settings: an old name still works in the environment", "[base][settings]") {
   RunInInit([] {
     AudioOwner audio;
-    REQUIRE(REX_SETTINGS().Register(audio));
     REX_SETTINGS().AddAlias("apu.old", "audio.gain");
     rex::platform::SetEnvironmentValue("REX_APU_OLD", "0.25");
-    rex::ProcessSettingsControl().ApplyEnvironment();
+    REQUIRE(REX_SETTINGS().Register(audio));  // a registering owner picks up the environment
     rex::platform::UnsetEnvironmentValue("REX_APU_OLD");
     REQUIRE(audio.gain.Get() == 0.25);
   });
