@@ -144,6 +144,13 @@ void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<Completi
   REXSYS_DEBUG("CompleteDeferred: queuing for overlapped {:08X}", overlapped);
   auto ptr = StateOf(runtime_).GetAddressSpace()->TranslateVirtual(overlapped);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  // The console clears the caller's event when an asynchronous call starts; an OVERLAPPED reused with its
+  // event still set would otherwise wake its waiter at once while the result still says pending.
+  if (X_HANDLE event_handle = XOverlappedGetEvent(ptr)) {
+    if (auto ev = runtime_.GetObjectTable().Get<EventObject>(event_handle)) {
+      ev->Reset();
+    }
+  }
   XOverlappedSetContext(ptr, KernelThread::GetCurrentThreadHandle());
   std::lock_guard lock(dispatch_mutex_);
   dispatch_queue_.push_back([this, work = std::move(work), overlapped, pre = std::move(pre),

@@ -149,3 +149,30 @@ REX_TEST_CASE("XamGetOverlappedResult sees the event set once the result is comp
     CHECK(unset == 0);
   });
 }
+
+REX_TEST_CASE("Starting a deferred call clears the caller's event", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    // A manual-reset event still set from the OVERLAPPED's previous call.
+    REQUIRE(c.Kernel("NtCreateEvent", {handle_ptr, 0, 0, 1}) == 0);
+    const u32 event = c.Load32(handle_ptr);
+    const u32 overlapped = c.Alloc(sizeof(XOVERLAPPED));
+    const u32 poll = c.AllocQuad(0);
+    c.Store32(overlapped + offsetof(XOVERLAPPED, event), event);
+    std::atomic<bool> release{false};
+    StateOf(c.GetRuntime()).GetOverlappedDispatcher().CompleteDeferred(overlapped, [&] {
+      SpinUntil([&] { return release.load(std::memory_order_acquire); });
+      return rex::kernel::CompletionOptions{.result = 0, .length = 0};
+    });
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, poll}) == 0x102);  // STATUS_TIMEOUT
+    release.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (c.LoadAcquire32(overlapped + offsetof(XOVERLAPPED, result)) ==
+               rex::kernel::X_ERROR_IO_PENDING &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, poll}) == 0);
+  });
+}

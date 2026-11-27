@@ -309,3 +309,28 @@ REX_TEST_CASE("A thread handle destroyed right after its body ends frees nothing
   }
   CHECK(rex::platform::detail::GetThreadCount() == before);
 }
+
+REX_TEST_CASE("A thread created suspended stops when it is suspended after its first resume",
+              "[base][thread]") {
+  std::atomic<bool> stop{false};
+  std::atomic<rex::u64> count{0};
+  rex::platform::Thread::CreationParameters params;
+  params.create_suspended = true;
+  auto thread = rex::platform::Thread::Create(params, [&] {
+    while (!stop.load()) {
+      count.fetch_add(1);
+    }
+  });
+  REQUIRE(thread->Resume());
+  while (count.load() == 0) {
+    std::this_thread::yield();
+  }
+  REQUIRE(thread->Suspend());
+  std::this_thread::sleep_for(20ms);
+  const rex::u64 parked = count.load();
+  std::this_thread::sleep_for(50ms);
+  CHECK(count.load() == parked);  // a leftover resume token let it run on while counted suspended
+  stop = true;
+  REQUIRE(thread->Resume());
+  CHECK(rex::platform::Wait(thread.get(), false, 1s) == rex::platform::WaitResult::kSuccess);
+}

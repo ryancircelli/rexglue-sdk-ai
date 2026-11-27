@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 
+#include <rex/kernel/object/object_table.h>
 #include <rex/chrono.h>
 #include <rex/platform/thread.h>
 #include <rex/kernel/xboxkrnl.h>
@@ -427,6 +428,8 @@ void RtlInitializeCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
       "RtlInitializeCriticalSection "
       "cs={:#x}",
       cs.GetGuestAddress());
+  // A previous use of this memory (another object, or this section) must not lend its host object.
+  kernel::GetCurrent().GetObjectTable().ForgetAddress(cs.GetGuestAddress());
   RtlInitializeCriticalSection(cs);
 }
 
@@ -448,6 +451,7 @@ X_STATUS RtlInitializeCriticalSectionAndSpinCount(X_RTL_CRITICAL_SECTION* cs, u3
 
 u32 RtlInitializeCriticalSectionAndSpinCount_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs,
                                                    u32 spin_count) {
+  kernel::GetCurrent().GetObjectTable().ForgetAddress(cs.GetGuestAddress());
   return RtlInitializeCriticalSectionAndSpinCount(cs, spin_count);
 }
 
