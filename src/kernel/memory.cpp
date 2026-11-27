@@ -1430,6 +1430,9 @@ bool BaseHeap::ReleaseLocked(u32 base_address, u32* out_region_size) {
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
   u32 base_page_number = (base_address - heap_base_) >> page_size_shift_;
+  if (base_page_number >= page_table_.size()) {
+    REXSYS_FAIL(false, "BaseHeap::Release passed out of range address");
+  }
   auto base_page_entry = page_table_[base_page_number];
   if (!base_page_entry.state || base_page_entry.base_address != base_page_number) {
     REXSYS_FAIL(false, "BaseHeap::Release failed because address is not a region start");
