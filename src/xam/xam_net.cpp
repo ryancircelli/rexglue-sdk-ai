@@ -11,11 +11,14 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <random>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -252,6 +255,12 @@ u32 NetDll_XNetStartup_entry([[maybe_unused]] u32 caller, GuestPtrT<XNetStartupP
   return 0;
 }
 
+// The Ex form only adds a requested version, which is ignored.
+u32 NetDll_XNetStartupEx_entry(u32 caller, GuestPtrT<XNetStartupParams> params,
+                               [[maybe_unused]] u32 requested_version) {
+  return NetDll_XNetStartup_entry(caller, params);
+}
+
 u32 NetDll_XNetCleanup_entry([[maybe_unused]] u32 caller, [[maybe_unused]] MappedVoid params) {
   return 0;
 }
@@ -311,6 +320,12 @@ u32 NetDll_WSAStartup_entry([[maybe_unused]] u32 caller, u16 version,
 #endif
 
   return ret;
+}
+
+// The Ex form only adds a requested version, which is ignored.
+u32 NetDll_WSAStartupEx_entry(u32 caller, u16 version, GuestPtrT<X_WSADATA> data_ptr,
+                             [[maybe_unused]] u32 requested_version) {
+  return NetDll_WSAStartup_entry(caller, version, data_ptr);
 }
 
 u32 NetDll_WSACleanup_entry([[maybe_unused]] u32 caller) {
@@ -506,6 +521,21 @@ u32 NetDll_WSASendTo_entry([[maybe_unused]] u32 caller, u32 socket_handle,
     return -1;
   }
   return 0;
+}
+
+// WSARecv/WSASend are the From/To calls on a connected socket, with no address.
+u32 NetDll_WSARecv_entry(u32 caller, u32 socket_handle, GuestPtrT<XWSABUF> buffers,
+                         u32 buffer_count, MappedU32 num_bytes_recv, MappedU32 flags_ptr,
+                         GuestPtrT<XWSAOVERLAPPED> overlapped, MappedVoid completion_routine) {
+  return NetDll_WSARecvFrom_entry(caller, socket_handle, buffers, buffer_count, num_bytes_recv,
+                                  flags_ptr, nullptr, nullptr, overlapped, completion_routine);
+}
+
+u32 NetDll_WSASend_entry(u32 caller, u32 socket_handle, GuestPtrT<XWSABUF> buffers,
+                         u32 num_buffers, MappedU32 num_bytes_sent, u32 flags,
+                         GuestPtrT<XWSAOVERLAPPED> overlapped, MappedVoid completion_routine) {
+  return NetDll_WSASendTo_entry(caller, socket_handle, buffers, num_buffers, num_bytes_sent, flags,
+                                nullptr, 0, overlapped, completion_routine);
 }
 
 /**
@@ -732,8 +762,118 @@ u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller, u32 in_addr,
   return 0;
 }
 
-u32 NetDll_XNetSetSystemLinkPort_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 port) {
+// Network byte order as the guest passes it; 3074 until a title sets one.
+static std::atomic<u16> g_system_link_port{0x0C02};
+
+u32 NetDll_XNetSetSystemLinkPort_entry([[maybe_unused]] u32 caller, u32 port) {
+  g_system_link_port = static_cast<u16>(port);
   return 1;
+}
+
+u32 NetDll_XNetGetSystemLinkPort_entry([[maybe_unused]] u32 caller, MappedU16 port) {
+  if (port) {
+    *port = g_system_link_port.load();
+  }
+  return 0;
+}
+
+// Platform 0: a retail console.
+u32 NetDll_XNetGetXnAddrPlatform_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 xn_addr,
+                                       MappedU32 platform) {
+  if (platform) {
+    *platform = 0;
+  }
+  return 0;
+}
+
+// Fills the 8-byte XNKID and 16-byte XNKEY with random bytes; type bits 0 mark a system-link id.
+u32 NetDll_XNetCreateKey_entry(u32 caller, MappedVoid key_id, MappedVoid key) {
+  if (!key_id || !key) {
+    return kWSAEINVAL;
+  }
+  NetDll_XNetRandom_entry(caller, key_id, 8);
+  static_cast<u8*>(key_id.GetHostPtr())[0] = 0;
+  NetDll_XNetRandom_entry(caller, key, 16);
+  return 0;
+}
+
+// Registered key ids, kept only so XNetReplaceKey can tell registered from unknown.
+static std::mutex g_key_mutex;
+static std::set<u64> g_registered_keys;
+
+static u64 KeyId(MappedVoid id) {
+  u64 value;
+  std::memcpy(&value, id.GetHostPtr(), sizeof(value));
+  return value;
+}
+
+u32 NetDll_XNetRegisterKey_entry([[maybe_unused]] u32 caller, MappedVoid key_id,
+                                 [[maybe_unused]] MappedVoid key) {
+  if (key_id) {
+    std::lock_guard lock(g_key_mutex);
+    g_registered_keys.insert(KeyId(key_id));
+  }
+  return 0;
+}
+
+u32 NetDll_XNetUnregisterKey_entry([[maybe_unused]] u32 caller, MappedVoid key_id) {
+  if (key_id) {
+    std::lock_guard lock(g_key_mutex);
+    g_registered_keys.erase(KeyId(key_id));
+  }
+  return 0;
+}
+
+// Swaps a registered id for another; WSAEINVAL when the first is not registered.
+u32 NetDll_XNetReplaceKey_entry([[maybe_unused]] u32 caller, MappedVoid unregister_id,
+                                MappedVoid replace_id) {
+  if (!unregister_id || !replace_id) {
+    return kWSAEINVAL;
+  }
+  std::lock_guard lock(g_key_mutex);
+  if (!g_registered_keys.erase(KeyId(unregister_id))) {
+    return kWSAEINVAL;
+  }
+  g_registered_keys.insert(KeyId(replace_id));
+  return 0;
+}
+
+// Offline: no XNet server or title-server services, so WSAENETDOWN with zeroed outputs.
+static constexpr u32 kWSAENETDOWN = 10050;
+
+u32 NetDll_XNetServerToInAddr_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 server,
+                                    [[maybe_unused]] u32 service, MappedU32 out) {
+  if (out) {
+    *out = 0;
+  }
+  return kWSAENETDOWN;
+}
+
+u32 NetDll_XNetTsAddrToInAddr_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 ts_addr,
+                                    [[maybe_unused]] u32 service,
+                                    [[maybe_unused]] MappedVoid key_id, MappedU32 out) {
+  if (out) {
+    *out = 0;
+  }
+  return kWSAENETDOWN;
+}
+
+// The out is one 4-byte IN_ADDR, not an XNADDR.
+u32 NetDll_XNetInAddrToServer_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 in_addr,
+                                    MappedU32 out) {
+  if (out) {
+    *out = 0;
+  }
+  return kWSAENETDOWN;
+}
+
+// The stats block starts with its own size; zero it when the size is sane.
+u32 NetDll_XNetQosGetListenStats_entry([[maybe_unused]] u32 caller,
+                                       [[maybe_unused]] MappedVoid key_id, MappedU32 stats) {
+  if (stats && *stats >= 4 && *stats <= 0x100) {
+    std::memset(stats.GetHostPtr(), 0, *stats);
+  }
+  return kWSAENETDOWN;
 }
 
 struct XEthernetStatus {
@@ -965,6 +1105,27 @@ u32 NetDll_getsockname_entry([[maybe_unused]] u32 caller, u32 socket_handle,
   if (kernel::XFAILED(status)) {
     CurrentThread().SetLastError(
         status == kernel::X_STATUS_INVALID_PARAMETER_1 ? kWSAEINVAL : CallError(*socket));
+    return -1;
+  }
+  name_ptr->address_family = native_name.address_family;
+  std::memcpy(name_ptr->sa_data, native_name.sa_data, sizeof(native_name.sa_data));
+  *namelen_ptr = sizeof(XSOCKADDR_IN);
+  return 0;
+}
+
+u32 NetDll_getpeername_entry([[maybe_unused]] u32 caller, u32 socket_handle,
+                             GuestPtrT<XSOCKADDR> name_ptr, MappedU32 namelen_ptr) {
+  auto socket = GetSocket(socket_handle);
+  if (!socket) {
+    return -1;
+  }
+  if (!name_ptr || !namelen_ptr || *namelen_ptr < sizeof(XSOCKADDR_IN)) {
+    CurrentThread().SetLastError(kWSAEFAULT);
+    return -1;
+  }
+  N_XSOCKADDR native_name;
+  if (kernel::XFAILED(socket->GetPeerName(&native_name))) {
+    CurrentThread().SetLastError(CallError(*socket));
     return -1;
   }
   name_ptr->address_family = native_name.address_family;
@@ -1344,3 +1505,18 @@ REX_XAM_BODY(__imp__NetDll___WSAFDIsSet, rex::xam::NetDll___WSAFDIsSet_entry)
 REX_XAM_BODY(__imp__NetDll_WSASetLastError, rex::xam::NetDll_WSASetLastError_entry)
 
 REX_XAM_BODY(__imp__NetDll_WSACancelOverlappedIO, rex::xam::NetDll_WSACancelOverlappedIO_entry)
+REX_XAM_BODY(__imp__NetDll_XNetStartupEx, rex::xam::NetDll_XNetStartupEx_entry)
+REX_XAM_BODY(__imp__NetDll_WSAStartupEx, rex::xam::NetDll_WSAStartupEx_entry)
+REX_XAM_BODY(__imp__NetDll_WSARecv, rex::xam::NetDll_WSARecv_entry)
+REX_XAM_BODY(__imp__NetDll_WSASend, rex::xam::NetDll_WSASend_entry)
+REX_XAM_BODY(__imp__NetDll_getpeername, rex::xam::NetDll_getpeername_entry)
+REX_XAM_BODY(__imp__NetDll_XNetGetSystemLinkPort, rex::xam::NetDll_XNetGetSystemLinkPort_entry)
+REX_XAM_BODY(__imp__NetDll_XNetGetXnAddrPlatform, rex::xam::NetDll_XNetGetXnAddrPlatform_entry)
+REX_XAM_BODY(__imp__NetDll_XNetCreateKey, rex::xam::NetDll_XNetCreateKey_entry)
+REX_XAM_BODY(__imp__NetDll_XNetRegisterKey, rex::xam::NetDll_XNetRegisterKey_entry)
+REX_XAM_BODY(__imp__NetDll_XNetUnregisterKey, rex::xam::NetDll_XNetUnregisterKey_entry)
+REX_XAM_BODY(__imp__NetDll_XNetReplaceKey, rex::xam::NetDll_XNetReplaceKey_entry)
+REX_XAM_BODY(__imp__NetDll_XNetServerToInAddr, rex::xam::NetDll_XNetServerToInAddr_entry)
+REX_XAM_BODY(__imp__NetDll_XNetTsAddrToInAddr, rex::xam::NetDll_XNetTsAddrToInAddr_entry)
+REX_XAM_BODY(__imp__NetDll_XNetInAddrToServer, rex::xam::NetDll_XNetInAddrToServer_entry)
+REX_XAM_BODY(__imp__NetDll_XNetQosGetListenStats, rex::xam::NetDll_XNetQosGetListenStats_entry)

@@ -1433,3 +1433,100 @@ REX_TEST_CASE("net: an accepted stream socket disables Nagle on the host",
     CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
   });
 }
+
+REX_TEST_CASE("net: WSASend/WSARecv and getpeername on a connected socket", "[kernel][net]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartupEx", {0, 0x0202, c.Alloc(0x200), 0x0202}) == 0);
+    const u32 listener = c.XAM("NetDll_socket", {0, 2, 1, 6});
+    const u32 client = c.XAM("NetDll_socket", {0, 2, 1, 6});
+    REQUIRE(listener != kSocketError);
+    REQUIRE(client != kSocketError);
+    const u32 port = BindAny(c, listener);
+    REQUIRE(c.XAM("NetDll_listen", {0, listener, 1}) == 0);
+    REQUIRE(c.XAM("NetDll_connect", {0, client, LoopbackAddress(c, port), 16}) == 0);
+    const u32 accepted = c.Alloc(16);
+    const u32 accepted_length = c.Alloc(4);
+    c.Store32(accepted_length, 16);
+    const u32 peer = c.XAM("NetDll_accept", {0, listener, accepted, accepted_length});
+    REQUIRE(peer != kSocketError);
+
+    const u32 name = c.Alloc(16);
+    const u32 length = c.Alloc(4);
+    c.Store32(length, 16);
+    REQUIRE(c.XAM("NetDll_getpeername", {0, client, name, length}) == 0);
+    CHECK((c.Load32(name) & 0xFFFF) == port);
+    CHECK(c.Load32(name + 4) == kLoopback);
+    c.Store32(length, 4);
+    CHECK(c.XAM("NetDll_getpeername", {0, client, name, length}) == kSocketError);
+
+    const u32 send_buf = c.AllocString("ping");
+    const u32 wsabuf = c.Alloc(8);
+    c.Store32(wsabuf, 4);
+    c.Store32(wsabuf + 4, send_buf);
+    const u32 sent = c.Alloc(4);
+    REQUIRE(c.XAM("NetDll_WSASend", {0, client, wsabuf, 1, sent, 0, 0, 0}) == 0);
+    CHECK(c.Load32(sent) == 4);
+
+    const u32 recv_buf = c.Alloc(8);
+    const u32 recv_wsabuf = c.Alloc(8);
+    c.Store32(recv_wsabuf, 8);
+    c.Store32(recv_wsabuf + 4, recv_buf);
+    const u32 received = c.Alloc(4);
+    const u32 flags = c.Alloc(4);
+    REQUIRE(c.XAM("NetDll_WSARecv", {0, peer, recv_wsabuf, 1, received, flags, 0, 0}) == 0);
+    CHECK(c.Load32(received) == 4);
+    CHECK(c.Load32(recv_buf) == 0x70696E67);  // "ping"
+
+    CHECK(c.XAM("NetDll_closesocket", {0, peer}) == 0);
+    CHECK(c.XAM("NetDll_closesocket", {0, client}) == 0);
+    CHECK(c.XAM("NetDll_closesocket", {0, listener}) == 0);
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: XNet keys, system-link port and offline lookups", "[kernel][net]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 id = c.Alloc(8);
+    const u32 key = c.Alloc(16);
+    REQUIRE(c.XAM("NetDll_XNetCreateKey", {0, id, key}) == 0);
+    CHECK((c.Load32(id) >> 24) == 0);
+    CHECK(c.XAM("NetDll_XNetCreateKey", {0, 0, key}) == 0x2726);
+
+    const u32 other = c.Alloc(8);
+    c.Store32(other, 0x01020304);
+    c.Store32(other + 4, 0x05060708);
+    CHECK(c.XAM("NetDll_XNetReplaceKey", {0, id, other}) == 0x2726);
+    REQUIRE(c.XAM("NetDll_XNetRegisterKey", {0, id, key}) == 0);
+    CHECK(c.XAM("NetDll_XNetReplaceKey", {0, id, other}) == 0);
+    CHECK(c.XAM("NetDll_XNetReplaceKey", {0, id, other}) == 0x2726);
+    CHECK(c.XAM("NetDll_XNetUnregisterKey", {0, other}) == 0);
+    CHECK(c.XAM("NetDll_XNetReplaceKey", {0, other, id}) == 0x2726);
+
+    const u32 port = c.Alloc(4);
+    c.Store32(port, 0xFFFFFFFF);
+    CHECK(c.XAM("NetDll_XNetGetSystemLinkPort", {0, port}) == 0);
+    CHECK((c.Load32(port) >> 16) == 0x0C02);
+    CHECK(c.XAM("NetDll_XNetSetSystemLinkPort", {0, 0x1234}) == 1);
+    CHECK(c.XAM("NetDll_XNetGetSystemLinkPort", {0, port}) == 0);
+    CHECK((c.Load32(port) >> 16) == 0x1234);
+    c.XAM("NetDll_XNetSetSystemLinkPort", {0, 0x0C02});
+
+    const u32 out = c.Alloc(4);
+    c.Store32(out, 0xFFFFFFFF);
+    CHECK(c.XAM("NetDll_XNetInAddrToServer", {0, 0x0A000001, out}) == 10050);
+    CHECK(c.Load32(out) == 0);
+    c.Store32(out, 0xFFFFFFFF);
+    CHECK(c.XAM("NetDll_XNetServerToInAddr", {0, 0x0A000001, 0, out}) == 10050);
+    CHECK(c.Load32(out) == 0);
+    const u32 stats = c.Alloc(16);
+    c.Store32(stats, 16);
+    c.Store32(stats + 8, 0xFFFFFFFF);
+    CHECK(c.XAM("NetDll_XNetQosGetListenStats", {0, id, stats}) == 10050);
+    CHECK(c.Load32(stats + 8) == 0);
+    c.Store32(out, 0xFFFFFFFF);
+    CHECK(c.XAM("NetDll_XNetGetXnAddrPlatform", {0, 0, out}) == 0);
+    CHECK(c.Load32(out) == 0);
+  });
+}

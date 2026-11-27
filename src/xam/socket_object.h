@@ -214,6 +214,7 @@ struct SocketObject final : kernel::IXAMObject {
    * @param name Receives the local address.
    */
   kernel::X_STATUS GetName(N_XSOCKADDR* name) const;
+  kernel::X_STATUS GetPeerName(N_XSOCKADDR* name) const;
 
   kernel::X_STATUS Listen(int backlog) const;
 
