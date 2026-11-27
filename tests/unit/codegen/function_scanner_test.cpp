@@ -310,3 +310,41 @@ REX_TEST_CASE("Linked branch to next instruction materializes LR without a calle
   const auto result = fixture.Discover({kBase});
   CHECK(result.external_calls.empty());
 }
+
+namespace {
+
+// Eight-entry table at +0x40 pointing at blr stubs at +0x60..+0x7C, after `prologue` then the dispatch
+// lis/addi/slwi/lwzx/mtctr/bctr on r11. Returns the detected entry count (0 if none).
+size_t SwitchEntries(std::initializer_list<u32> prologue) {
+  std::vector<u32> words(prologue);
+  for (u32 w : {0x3D808200u, 0x398C0040u, 0x5560103Au, 0x7C0C002Eu, 0x7C0903A6u, 0x4E800420u})
+    words.push_back(w);
+  const u32 bctr = kBase + u32(words.size() - 1) * 4;
+  words.resize(0x10, 0);
+  for (u32 i = 0; i < 8; ++i) words.push_back(kBase + 0x60 + i * 4);
+  for (u32 i = 0; i < 8; ++i) words.push_back(kBlr);
+  std::vector<u8> data;
+  for (u32 word : words) {
+    data.resize(data.size() + 4);
+    rex::memory::store<be_u32>(data.data() + data.size() - 4, word);
+  }
+  StubModule module;
+  module.Load(kBase, data.data(), data.size());
+  RecompilerConfig config;
+  config.project_name = "switchtest";
+  auto ctx = CodegenContext::Create(BinaryView::FromModule(module), std::move(config));
+  ctx.InitDecoded();
+  const CodeRegion region{kBase, kBase + 0x80};
+  auto table = DetectJumpTable(ctx.GetDecoded(), ctx.GetLimits(), bctr, region, kBase, kBase + 0x80);
+  return table ? table->targets.size() : 0;
+}
+
+}  // namespace
+
+TEST_CASE("Switch bounds ignore a compare before the index is redefined", "[codegen][switch]") {
+  CHECK(SwitchEntries({0x2B0B0000, 0x3975FFFE}) == 8);  // cmplwi cr6,r11,0; addi r11,r21,-2
+}
+
+TEST_CASE("Switch bounds ignore a compare before the index is loaded and extended", "[codegen][switch]") {
+  CHECK(SwitchEntries({0x2B0B0000, 0xA16A001A, 0x7D6B0734}) == 8);  // cmplwi; lhz r11,26(r10); extsh r11,r11
+}

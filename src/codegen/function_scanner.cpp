@@ -140,6 +140,18 @@ Bounds ScanForBounds(DecodedBinary& decoded, const Limits& limits, u32 bctr_addr
 
     using namespace rex::codegen::detail;
 
+    // A redefinition (arithmetic, load or sign-extension) starts a new index value; a compare before it
+    // bounds the old value, so stop and let table validation find the extent.
+    if ((insn->opcode == Opcode::addi || insn->opcode == Opcode::addis ||
+         insn->opcode == Opcode::li || insn->opcode == Opcode::lis ||
+         insn->opcode == Opcode::mulli || insn->opcode == Opcode::lwz ||
+         insn->opcode == Opcode::lhz || insn->opcode == Opcode::lha ||
+         insn->opcode == Opcode::lbz) && insn->D.RT == expected_reg)
+      break;
+    if ((insn->opcode == Opcode::extsh || insn->opcode == Opcode::extsb) &&
+        insn->X.RA == expected_reg)
+      break;
+
     if (insn->opcode == Opcode::cmpli) {
       REXCG_TRACE("scanForBounds: found cmpli at 0x{:08X} RA=r{} UIMM={} (expecting r{})",
                   scan_addr, static_cast<unsigned>(insn->D.RA), static_cast<int>(insn->D.d),

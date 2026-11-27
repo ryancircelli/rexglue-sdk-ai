@@ -116,6 +116,10 @@ Opcode FromPrimary31(u32 xop) {
       return Opcode::sraw;
     case 824:
       return Opcode::srawi;
+    case 922:
+      return Opcode::extsh;
+    case 954:
+      return Opcode::extsb;
     default:
       return Opcode::kOther;
   }
@@ -191,6 +195,8 @@ Opcode OpcodeOf(const powerpc_opcode* entry) {
   switch (PPC_OP(base)) {
     case 3:
       return Opcode::twi;
+    case 7:
+      return Opcode::mulli;
     case 10:
       return Opcode::cmpli;
     case 11:
@@ -217,6 +223,8 @@ Opcode OpcodeOf(const powerpc_opcode* entry) {
       return Opcode::stwu;
     case 40:
       return Opcode::lhz;
+    case 42:
+      return Opcode::lha;
     default:
       return Opcode::kOther;
   }

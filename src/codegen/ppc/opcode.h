@@ -50,6 +50,7 @@ enum class Opcode : u8 {
 
   lbz,
   lbzx,
+  lha,
   lhz,
   lhzx,
   lwz,
@@ -58,6 +59,9 @@ enum class Opcode : u8 {
   add,
   addi,
   addis,
+  mulli,
+  extsb,
+  extsh,
   subf,
   ori,
   and_,
