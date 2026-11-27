@@ -20,6 +20,7 @@
 #include <rex/math.h>
 #include <rex/types.h>
 #include "xam/enumerator_object.h"
+#include "xam/xam_state.h"
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/types/status.h>
 #include "xam/xam_module.h"
