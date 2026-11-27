@@ -1028,8 +1028,11 @@ X_STATUS KernelThread::Suspend(u32* out_suspend_count) {
   if (out_suspend_count) {
     *out_suspend_count = previous;
   }
+  if (previous == 0xFF) {
+    return X_STATUS_UNSUCCESSFUL;  // NT: STATUS_SUSPEND_COUNT_EXCEEDED; a wrap to 0 would strand the park
+  }
   guest_thread->suspend_count = static_cast<u8>(previous + 1);
-  if (previous > 0 || guest_thread->suspend_count == 0) {
+  if (previous > 0) {
     return X_STATUS_SUCCESS;
   }
   const auto in_recompiled_code = [](u64 pc, void*) { return rex::ppc::IsRecompiledCode(pc); };
