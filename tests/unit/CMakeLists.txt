@@ -70,6 +70,7 @@ add_executable(
   kernel/memory_test.cpp
   kernel/net_test.cpp
   kernel/xhttp_url_test.cpp
+  kernel/crypt_backfill_test.cpp
   kernel/crypt_bignum_test.cpp
   kernel/crypt_measured_test.cpp
   kernel/crypt_cipher_test.cpp

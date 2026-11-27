@@ -1335,76 +1335,29 @@ u32 XeKeysConsoleSignatureVerification_entry([[maybe_unused]] MappedVoid hash,
   return 1;
 }
 
-REX_EXPORT_STUB(__imp__XeKeysGetConsoleCertificate);
-REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhEqualBase);
-REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhInvalBase);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptBnDwLeDhModExp, 0);
-REX_EXPORT_STUB(__imp__XeCryptBnQwNeModExp);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptBnQwNeModExpRoot, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptBnQwNeRsaKeyGen, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGetFactoryChallenge, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysSetFactoryResponse, 0xC0000022);
-REX_EXPORT_STUB(__imp__XeKeysInitializeFuses);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysSaveBootLoader, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysSaveKeyVault, 0xC0000022);
-REX_EXPORT_STUB(__imp__XeKeysGetStatus);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGeneratePrivateKey, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGetKeyProperties, 0xC0000001);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysSetKey, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGenerateRandomKey, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGetKey, 0xC0000001);
-REX_EXPORT_STUB(__imp__XeKeysGetDigest);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysGetConsoleType, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysQwNeRsaPrvCrypt, 0);
-REX_EXPORT_STUB(__imp__XeKeysAesCbc);
-REX_EXPORT_STUB(__imp__XeKeysDes2Cbc);
-REX_EXPORT_STUB(__imp__XeKeysDesCbc);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysSaveBootLoaderEx, 0xC0000022);
-REX_EXPORT_STUB(__imp__XeKeysDes2CbcUsingKey);
-REX_EXPORT_STUB(__imp__XeKeysDesCbcUsingKey);
-REX_EXPORT_STUB(__imp__XeKeysObfuscate);
-REX_EXPORT_STUB(__imp__XeKeysUnObfuscate);
-REX_EXPORT_STUB(__imp__XeKeysVerifyRSASignature);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysSaveSystemUpdate, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysLockSystemUpdate, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysExecute, 0xC0000022);
-REX_EXPORT_STUB(__imp__XeKeysGetVersions);
-REX_EXPORT_STUB(__imp__XeKeysSetRevocationList);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysExSaveKeyVault, 0xC0000022);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysExSetKey, 0xC0000022);
-REX_EXPORT_STUB(__imp__XeKeysExGetKey);
-REX_EXPORT_STUB(__imp__XeKeysSecurityInitialize);
-REX_EXPORT_STUB(__imp__XeKeysSecurityLoadSettings);
-REX_EXPORT_STUB(__imp__XeKeysSecuritySaveSettings);
-REX_EXPORT_STUB(__imp__XeKeysSecuritySetDetected);
-REX_EXPORT_STUB(__imp__XeKeysSecurityGetDetected);
-REX_EXPORT_STUB(__imp__XeKeysSecuritySetActivated);
-REX_EXPORT_STUB(__imp__XeKeysSecurityGetActivated);
-REX_EXPORT_STUB(__imp__XeKeysDvdAuthAP25InstallTable);
-REX_EXPORT_STUB(__imp__XeKeysDvdAuthAP25GetTableVersion);
-REX_EXPORT_STUB(__imp__XeKeysGetProtectedFlag);
-REX_EXPORT_STUB(__imp__XeKeysSetProtectedFlag);
-REX_EXPORT_STUB(__imp__XeKeysGetUpdateSequence);
-REX_EXPORT_STUB(__imp__XeKeysDvdAuthExActivate);
-REX_EXPORT_STUB(__imp__XeKeysRevokeSaveSettings);
-REX_EXPORT_STUB(__imp__XeKeysGetMediaID);
 REX_EXPORT_STUB_RETURN(__imp__XeKeysLoadKeyVault, 0xC0000022);
-REX_EXPORT_STUB(__imp__XeKeysRevokeUpdateDynamic);
-REX_EXPORT_STUB(__imp__XeKeysSecuritySetStat);
-REX_EXPORT_STUB(__imp__XeKeysFcrtLoad);
-REX_EXPORT_STUB(__imp__XeKeysFcrtSave);
-REX_EXPORT_STUB(__imp__XeKeysFcrtSet);
-REX_EXPORT_STUB(__imp__XeKeysRevokeIsDeviceRevoked);
-REX_EXPORT_STUB(__imp__XeKeysDvdAuthExSave);
-REX_EXPORT_STUB(__imp__XeKeysDvdAuthExInstall);
-REX_EXPORT_STUB(__imp__XeKeysObfuscateEx);
-REX_EXPORT_STUB(__imp__XeKeysUnObfuscateEx);
-REX_EXPORT_STUB(__imp__XeKeysVerifyPIRSSignature);
-REX_EXPORT_STUB(__imp__XeCryptAesCtr);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptAesCbcMac, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptAesDmMac, 0);
-REX_EXPORT_STUB(__imp__XeKeysGetTruncatedSecondaryConsoleId);
-REX_EXPORT_STUB(__imp__XeCryptSha224Init);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptAesGcmInitialize, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptAesGcmUpdate, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptAesGcmFinalize, 0);
@@ -1412,6 +1365,254 @@ REX_EXPORT_STUB_RETURN(__imp__XeCryptEccEcdhGenerateKeypair, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptEccEcdhExponentiate, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptEccEcdsaGenerateSignature, 0);
 REX_EXPORT_STUB_RETURN(__imp__XeCryptEccEcdsaVerifySignature, 0);
+
+
+// ---- Ported from the bo2-360-nx stub backfill: SHA-224, AES-CTR, ModExp and XeKeys results ----
+
+/** FIPS 180-4 5.3.2: SHA-224 runs on the SHA-256 state; finish with a 28-byte Sha256Final. */
+void XeCryptSha224Init_entry(GuestPtrT<XECRYPT_SHA256_STATE> sha_state) {
+  EXCRYPT_SHA256_STATE state{};
+  ExCryptSha224Init(&state);
+  ToGuest(state, *sha_state);
+}
+
+/** AES-CTR (SP 800-38A) over the expanded key; the big-endian counter is written back. */
+void XeCryptAesCtr_entry(GuestPtrT<XECRYPT_AES_STATE> state_ptr, MappedVoid inp_ptr, u32 inp_size,
+                         MappedVoid out_ptr, MappedVoid counter_ptr) {
+  alignas(16) EXCRYPT_AES_STATE state;
+  ToHost(*state_ptr, state);
+  const u8* in = inp_ptr.As<const u8*>();
+  u8* out = out_ptr.As<u8*>();
+  u8* counter = counter_ptr.As<u8*>();
+  for (u32 offset = 0; offset < inp_size; offset += 16) {
+    u8 stream[16];
+    ExCryptAesEcb(&state, counter, stream, 1);
+    for (u32 i = 0; i < 16 && offset + i < inp_size; ++i) {
+      out[offset + i] = in[offset + i] ^ stream[i];
+    }
+    for (int i = 15; i >= 0 && ++counter[i] == 0; --i) {
+    }
+  }
+}
+
+/**
+ * out = base^exp mod mod on little-endian-ordered qword bignums, square-and-multiply over
+ * XeCryptBnQwNeModMul's Montgomery form. FALSE with out zeroed for an even modulus.
+ */
+u32 XeCryptBnQwNeModExp_entry(MappedU64 out, MappedU64 base, MappedU64 exp, MappedU64 mod,
+                              u32 n) {
+  if (n == 0 || n > kBignumMaxDigits) {
+    return 0;
+  }
+  // out may alias base, exp or mod: only the failure path writes it before the end.
+  if (!(static_cast<u64>(mod[0]) & 1)) {
+    for (u32 i = 0; i < n; ++i) {
+      out[i] = 0;
+    }
+    return 0;
+  }
+  const u64 m0 = mod[0];
+  u64 inverse = m0;  // mod^-1 mod 2^64 by Newton iteration
+  for (int i = 0; i < 6; ++i) {
+    inverse *= 2 - m0 * inverse;
+  }
+  std::vector<u64> modulus(n + 1, 0);
+  for (u32 i = 0; i < n; ++i) {
+    modulus[i] = mod[i];
+  }
+  // r2 = 2^(128n) mod m, by doubling 1 with a conditional subtract.
+  std::vector<u64> r2(n + 1, 0);
+  r2[0] = 1;
+  auto at_least_modulus = [&] {
+    for (u32 i = n + 1; i-- > 0;) {
+      if (r2[i] != modulus[i]) {
+        return r2[i] > modulus[i];
+      }
+    }
+    return true;
+  };
+  for (u32 k = 0; k < 128 * n; ++k) {
+    u64 carry = 0;
+    for (u32 i = 0; i <= n; ++i) {
+      const u64 next = r2[i] >> 63;
+      r2[i] = (r2[i] << 1) | carry;
+      carry = next;
+    }
+    if (at_least_modulus()) {
+      u64 borrow = 0;
+      for (u32 i = 0; i <= n; ++i) {
+        const u64 d = r2[i] - modulus[i] - borrow;
+        borrow = (r2[i] < modulus[i]) || (r2[i] - modulus[i] < borrow);
+        r2[i] = d;
+      }
+    }
+  }
+  r2.resize(n);
+  auto mul = [&](const std::vector<u64>& a, const std::vector<u64>& b) {
+    std::vector<be_u64> ga(a.begin(), a.end()), gb(b.begin(), b.end()), gc(n);
+    XeCryptBnQwNeModMul_entry(MappedU64::FromHost(ga.data()), MappedU64::FromHost(gb.data()),
+                              MappedU64::FromHost(gc.data()), inverse, mod, n);
+    return std::vector<u64>(gc.begin(), gc.end());
+  };
+  std::vector<u64> b(n), unit(n, 0);
+  unit[0] = 1;
+  for (u32 i = 0; i < n; ++i) {
+    b[i] = base[i];
+  }
+  const std::vector<u64> x = mul(b, r2);  // base in Montgomery form
+  std::vector<u64> acc = mul(unit, r2);   // 1 in Montgomery form
+  for (u32 w = n; w-- > 0;) {
+    const u64 word = exp[w];
+    for (int bit = 63; bit >= 0; --bit) {
+      acc = mul(acc, acc);
+      if ((word >> bit) & 1) {
+        acc = mul(acc, x);
+      }
+    }
+  }
+  acc = mul(acc, unit);  // leave Montgomery form
+  for (u32 i = 0; i < n; ++i) {
+    out[i] = acc[i];
+  }
+  return 1;
+}
+
+/** Nobody is known to call these: "not equal" / "not invalid". */
+u32 XeCryptBnDwLeDhCheck_entry() {
+  return 0;
+}
+
+/** Vault key 0x19 is the only key there is; any other key number fails. */
+u32 XeKeysAesCbc_entry(u32 key_num, MappedVoid inp_ptr, u32 inp_size, MappedVoid out_ptr,
+                       MappedVoid feed_ptr, u32 encrypt) {
+  if (key_num != 0x19) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  if (inp_size % 16) {
+    return 0xC8000004;
+  }
+  alignas(16) EXCRYPT_AES_STATE aes;
+  ExCryptAesKey(&aes, kKey19);
+  ExCryptAesCbc(&aes, inp_ptr.As<const u8*>(), inp_size, out_ptr.As<u8*>(), feed_ptr.As<u8*>(),
+                static_cast<u8>(encrypt != 0));
+  return X_STATUS_SUCCESS;
+}
+
+/** No vault DES keys exist here. */
+u32 XeKeysDesFail_entry() {
+  return X_STATUS_UNSUCCESSFUL;
+}
+
+u32 XeKeysDesCbcUsingKey_entry(MappedVoid obscured_key, MappedVoid inp_ptr, u32 inp_size,
+                               MappedVoid out_ptr, MappedVoid feed_ptr, u32 encrypt) {
+  if (!obscured_key || inp_size % 8) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  alignas(8) u8 key[16];
+  UnobscureKey(obscured_key.As<const u8*>(), key);
+  XECRYPT_DES_STATE state;
+  auto state_ptr = GuestPtrT<XECRYPT_DES_STATE>::FromHost(&state);
+  XeCryptDesKey_entry(state_ptr, MappedU64::FromHost(reinterpret_cast<be_u64*>(key)));
+  XeCryptDesCbc_entry(state_ptr, MappedU64::FromHost(inp_ptr.As<be_u64*>()), inp_size,
+                      MappedU64::FromHost(out_ptr.As<be_u64*>()),
+                      MappedU64::FromHost(feed_ptr.As<be_u64*>()), encrypt);
+  return X_STATUS_SUCCESS;
+}
+
+/** Two-key 3DES: K1 K2 K1. */
+u32 XeKeysDes2CbcUsingKey_entry(MappedVoid obscured_key, MappedVoid inp_ptr, u32 inp_size,
+                                MappedVoid out_ptr, MappedVoid feed_ptr, u32 encrypt) {
+  if (!obscured_key || inp_size % 8) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  alignas(8) u8 key[24];
+  UnobscureKey(obscured_key.As<const u8*>(), key);
+  std::memcpy(key + 16, key, 8);
+  XECRYPT_DES3_STATE state;
+  auto state_ptr = GuestPtrT<XECRYPT_DES3_STATE>::FromHost(&state);
+  XeCryptDes3Key_entry(state_ptr, MappedU64::FromHost(reinterpret_cast<be_u64*>(key)));
+  XeCryptDes3Cbc_entry(state_ptr, MappedU64::FromHost(inp_ptr.As<be_u64*>()), inp_size,
+                       MappedU64::FromHost(out_ptr.As<be_u64*>()),
+                       MappedU64::FromHost(feed_ptr.As<be_u64*>()), encrypt);
+  return X_STATUS_SUCCESS;
+}
+
+namespace {
+void StoreBe32(MappedVoid out, u32 value) {
+  if (out) {
+    *out.As<be_u32*>() = value;
+  }
+}
+void ZeroBytes(MappedVoid out, u32 size) {
+  if (out) {
+    std::memset(out.As<u8*>(), 0, size);
+  }
+}
+}  // namespace
+
+// Obfuscating needs the console key, which does not exist here; unobfuscating reports no output.
+u32 XeKeysObfuscate_entry() {
+  return X_STATUS_UNSUCCESSFUL;
+}
+u32 XeKeysUnObfuscate_entry(u32, MappedVoid, u32, MappedVoid, MappedVoid out_size) {
+  StoreBe32(out_size, 0);
+  return 0;
+}
+u32 XeKeysUnObfuscateEx_entry(u32, u32, MappedVoid, u32, MappedVoid, MappedVoid out_size) {
+  StoreBe32(out_size, 0);
+  return 0;
+}
+/** No disc: the buffer is left alone. */
+u32 XeKeysGetMediaID_entry() {
+  return 0xC0052000;
+}
+/** No Microsoft keys here: report the retail key slots 0-3 as verified. */
+u32 XeKeysVerifyRSASignature_entry(u32 key_index) {
+  return key_index <= 3;
+}
+/** The content loader already skips signatures. */
+u32 XeKeysVerifyPIRSSignature_entry() {
+  return 1;
+}
+u32 XeKeysGetConsoleCertificate_entry(MappedVoid cert) {
+  ZeroBytes(cert, 0x1A8);
+  return X_STATUS_UNSUCCESSFUL;
+}
+u32 XeKeysGetDigest_entry(MappedVoid out) {
+  ZeroBytes(out, 20);
+  return X_STATUS_UNSUCCESSFUL;
+}
+u32 XeKeysGetTruncatedSecondaryConsoleId_entry(MappedVoid out) {
+  ZeroBytes(out, 5);
+  return X_STATUS_SUCCESS;
+}
+u32 XeKeysGetU32Zero_entry(MappedVoid out) {
+  StoreBe32(out, 0);
+  return X_STATUS_SUCCESS;
+}
+u32 XeKeysExGetKey_entry(u32, MappedVoid, MappedVoid size) {
+  StoreBe32(size, 0);
+  return 0xC0000225;  // STATUS_NOT_FOUND
+}
+u32 XeKeysSuccess_entry() {
+  return X_STATUS_SUCCESS;
+}
+u32 XeKeysFcrtLoad_entry() {
+  return 0xC0000225;  // STATUS_NOT_FOUND
+}
+u32 XeKeysFcrtDeny_entry() {
+  return 0xC0000022;  // STATUS_ACCESS_DENIED
+}
+u32 XeKeysRevoked_entry() {
+  return 0;
+}
+/** The statistics layout is unknown: write nothing. */
+u32 DevAuthGetStatistics_entry() {
+  return 0xC0000002;
+}
+u32 DevAuthShouldAlwaysEnforce_entry() {
+  return 0;
+}
 
 }  // namespace rex::kernel::xboxkrnl
 
@@ -1497,6 +1698,52 @@ REX_EXPORT(__imp__XeKeysConsolePrivateKeySign,
 REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
 REX_EXPORT(__imp__XeKeysConsoleSignatureVerification,
            rex::kernel::xboxkrnl::XeKeysConsoleSignatureVerification_entry)
-
-REX_EXPORT_STUB(__imp__DevAuthGetStatistics);
-REX_EXPORT_STUB(__imp__DevAuthShouldAlwaysEnforce);
+REX_EXPORT(__imp__XeCryptSha224Init, rex::kernel::xboxkrnl::XeCryptSha224Init_entry)
+REX_EXPORT(__imp__XeCryptAesCtr, rex::kernel::xboxkrnl::XeCryptAesCtr_entry)
+REX_EXPORT(__imp__XeCryptBnQwNeModExp, rex::kernel::xboxkrnl::XeCryptBnQwNeModExp_entry)
+REX_EXPORT(__imp__XeCryptBnDwLeDhEqualBase, rex::kernel::xboxkrnl::XeCryptBnDwLeDhCheck_entry)
+REX_EXPORT(__imp__XeCryptBnDwLeDhInvalBase, rex::kernel::xboxkrnl::XeCryptBnDwLeDhCheck_entry)
+REX_EXPORT(__imp__XeKeysAesCbc, rex::kernel::xboxkrnl::XeKeysAesCbc_entry)
+REX_EXPORT(__imp__XeKeysDesCbc, rex::kernel::xboxkrnl::XeKeysDesFail_entry)
+REX_EXPORT(__imp__XeKeysDes2Cbc, rex::kernel::xboxkrnl::XeKeysDesFail_entry)
+REX_EXPORT(__imp__XeKeysDesCbcUsingKey, rex::kernel::xboxkrnl::XeKeysDesCbcUsingKey_entry)
+REX_EXPORT(__imp__XeKeysDes2CbcUsingKey, rex::kernel::xboxkrnl::XeKeysDes2CbcUsingKey_entry)
+REX_EXPORT(__imp__XeKeysObfuscate, rex::kernel::xboxkrnl::XeKeysObfuscate_entry)
+REX_EXPORT(__imp__XeKeysObfuscateEx, rex::kernel::xboxkrnl::XeKeysObfuscate_entry)
+REX_EXPORT(__imp__XeKeysUnObfuscate, rex::kernel::xboxkrnl::XeKeysUnObfuscate_entry)
+REX_EXPORT(__imp__XeKeysUnObfuscateEx, rex::kernel::xboxkrnl::XeKeysUnObfuscateEx_entry)
+REX_EXPORT(__imp__XeKeysGetMediaID, rex::kernel::xboxkrnl::XeKeysGetMediaID_entry)
+REX_EXPORT(__imp__XeKeysVerifyRSASignature, rex::kernel::xboxkrnl::XeKeysVerifyRSASignature_entry)
+REX_EXPORT(__imp__XeKeysVerifyPIRSSignature, rex::kernel::xboxkrnl::XeKeysVerifyPIRSSignature_entry)
+REX_EXPORT(__imp__XeKeysGetConsoleCertificate, rex::kernel::xboxkrnl::XeKeysGetConsoleCertificate_entry)
+REX_EXPORT(__imp__XeKeysGetDigest, rex::kernel::xboxkrnl::XeKeysGetDigest_entry)
+REX_EXPORT(__imp__XeKeysGetTruncatedSecondaryConsoleId, rex::kernel::xboxkrnl::XeKeysGetTruncatedSecondaryConsoleId_entry)
+REX_EXPORT(__imp__XeKeysExGetKey, rex::kernel::xboxkrnl::XeKeysExGetKey_entry)
+REX_EXPORT(__imp__XeKeysRevokeIsDeviceRevoked, rex::kernel::xboxkrnl::XeKeysRevoked_entry)
+REX_EXPORT(__imp__XeKeysFcrtLoad, rex::kernel::xboxkrnl::XeKeysFcrtLoad_entry)
+REX_EXPORT(__imp__XeKeysFcrtSave, rex::kernel::xboxkrnl::XeKeysFcrtDeny_entry)
+REX_EXPORT(__imp__XeKeysFcrtSet, rex::kernel::xboxkrnl::XeKeysFcrtDeny_entry)
+REX_EXPORT(__imp__DevAuthGetStatistics, rex::kernel::xboxkrnl::DevAuthGetStatistics_entry)
+REX_EXPORT(__imp__DevAuthShouldAlwaysEnforce, rex::kernel::xboxkrnl::DevAuthShouldAlwaysEnforce_entry)
+REX_EXPORT(__imp__XeKeysGetStatus, rex::kernel::xboxkrnl::XeKeysGetU32Zero_entry)
+REX_EXPORT(__imp__XeKeysGetVersions, rex::kernel::xboxkrnl::XeKeysGetU32Zero_entry)
+REX_EXPORT(__imp__XeKeysGetUpdateSequence, rex::kernel::xboxkrnl::XeKeysGetU32Zero_entry)
+REX_EXPORT(__imp__XeKeysGetProtectedFlag, rex::kernel::xboxkrnl::XeKeysGetU32Zero_entry)
+REX_EXPORT(__imp__XeKeysSecurityGetDetected, rex::kernel::xboxkrnl::XeKeysGetU32Zero_entry)
+REX_EXPORT(__imp__XeKeysSecurityGetActivated, rex::kernel::xboxkrnl::XeKeysGetU32Zero_entry)
+REX_EXPORT(__imp__XeKeysDvdAuthAP25GetTableVersion, rex::kernel::xboxkrnl::XeKeysGetU32Zero_entry)
+REX_EXPORT(__imp__XeKeysInitializeFuses, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysDvdAuthAP25InstallTable, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysDvdAuthExActivate, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysDvdAuthExInstall, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysDvdAuthExSave, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysRevokeSaveSettings, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysRevokeUpdateDynamic, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSetRevocationList, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSecurityInitialize, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSecurityLoadSettings, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSecuritySaveSettings, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSecuritySetDetected, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSecuritySetActivated, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSecuritySetStat, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
+REX_EXPORT(__imp__XeKeysSetProtectedFlag, rex::kernel::xboxkrnl::XeKeysSuccess_entry)
