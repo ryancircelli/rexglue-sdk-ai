@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <string_view>
 
 #include <rex/filesystem/mount.h>
@@ -1266,5 +1267,72 @@ REX_TEST_CASE("files: GetFileAttributesExA on a missing file sets the last error
     CallingThread(c).SetLastError(kSentinelError);
     CHECK(c.XAM("GetFileAttributesExA", {0, c.AllocString("scratch:\\absent.bin"), info}) == 0);
     CHECK(CallingThread(c).GetLastError() == NtToDos(rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND));
+  });
+}
+
+REX_TEST_CASE("files: a gather write joins 32-bit page segments into one write",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "g.bin", 0); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\g.bin", 0x20);
+    const u32 page0 = c.Alloc(4096);
+    const u32 page1 = c.Alloc(4096);
+    for (u32 i = 0; i < 4096; i += 4) {
+      c.Store32(page0 + i, 0x12121212);
+      c.Store32(page1 + i, 0x34343434);
+    }
+    const u32 segments = c.Alloc(8);
+    c.Store32(segments, page0);
+    c.Store32(segments + 4, page1);
+    const u32 block = PrefilledBlock(c);
+    CHECK(c.Kernel("NtWriteFileGather",
+                   {handle, 0, 0, 0, block, segments, 8192, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 8192);
+    CHECK(c.Kernel("NtWriteFileGather", {handle, 0, 0, 0, block, 0, 16, 0}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtCancelIoFile", {handle, block}) == 0);
+    CHECK(c.Load32(block + 4) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+    CHECK(c.Kernel("NtCancelIoFile", {handle, block}) == rex::kernel::X_STATUS_INVALID_HANDLE);
+    CHECK(c.Kernel("NtWriteFileGather", {handle, 0, 0, 0, block, segments, 8192, 0}) ==
+          rex::kernel::X_STATUS_INVALID_HANDLE);
+  });
+  std::ifstream in(fixture.GetRoot() / "scratch" / "g.bin", std::ios::binary);
+  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  REQUIRE(bytes.size() == 8192);
+  CHECK(bytes[0] == 0x12);
+  CHECK(bytes[4095] == 0x12);
+  CHECK(bytes[4096] == 0x34);
+  CHECK(bytes[8191] == 0x34);
+}
+
+REX_TEST_CASE("files: NtDeleteFile removes a file and refuses a directory", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root, "d.bin", 4);
+    std::filesystem::create_directories(root / "scratch" / "dir");
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.Kernel("NtDeleteFile", {c.AllocAttributes("scratch:\\d.bin")}) == 0);
+    CHECK(c.Kernel("NtDeleteFile", {c.AllocAttributes("scratch:\\d.bin")}) != 0);
+    CHECK(c.Kernel("NtDeleteFile", {c.AllocAttributes("scratch:\\dir")}) ==
+          rex::kernel::X_STATUS_FILE_IS_A_DIRECTORY);
+    CHECK(c.Kernel("NtDeleteFile", {0}) == rex::kernel::X_STATUS_INVALID_PARAMETER);
+  });
+  CHECK_FALSE(std::filesystem::exists(fixture.GetRoot() / "scratch" / "d.bin"));
+  CHECK(std::filesystem::exists(fixture.GetRoot() / "scratch" / "dir"));
+}
+
+REX_TEST_CASE("files: IoCreateFile opens like NtCreateFile", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "i.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    CHECK(c.Kernel("IoCreateFile", {handle_ptr, kReadWriteAccess,
+                                    c.AllocAttributes("scratch:\\i.bin"), c.Alloc(8), 0, 0, 3, 1, 0})
+          == 0);
+    CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
   });
 }
