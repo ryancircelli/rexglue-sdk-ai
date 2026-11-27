@@ -1,0 +1,74 @@
+# Lines that also occur in the GPL BO2 port and are allowed here, one normalised line each (whitespace
+# collapsed). gplcheck.py fails on any other line of his. Add a line only after checking it is generic or
+# was written here independently; say why in the commit.
+#
+# Generic code: language and library idioms, Vulkan spec field names, argparse boilerplate, a README table
+# header. Each was reviewed 2026-11-27 in its file; none carries his logic.
+ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+InputSystem input(nullptr);
+__asm__ __volatile__("yield");
+ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+ap.add_argument('--top', type=int, default=25)
+auto host = [base](uint32_t address) {
+auto it = textures_.find(key);
+bool bufferDeviceAddress = false;
+bool descriptorBindingPartiallyBound = false;
+bool descriptorBindingSampledImageUpdateAfterBind = false;
+bool descriptorBindingUpdateUnusedWhilePending = false;
+bool ext_EXT_external_memory_host = false; // #179
+bool pipelineCreationCacheControl = false;
+bool pipelineStatisticsQuery = false;
+bool runtimeDescriptorArray = false;
+bool shaderInt64 = false;
+bool shaderSampledImageArrayDynamicIndexing = false;
+c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+const auto before = std::chrono::steady_clock::now();
+const auto t1 = Clock::now();
+const int64_t now = NowMs();
+const size_t dash = times.find('-');
+const std::filesystem::path exe = rex::filesystem::GetExecutableFolder();
+const std::filesystem::path folder =
+const std::streamsize got = in.gcount();
+const std::string text(value);
+const uint32_t dst = ctx.r3.u32;
+const uint32_t n = ctx.r5.u32;
+const uint64_t m = 1ull << (bits - 1);
+else if constexpr (sizeof(T) == 4)
+else if constexpr (sizeof(T) == 8)
+for (int i = 0; i < 256; ++i) {
+for (int i = 0; i < 5; ++i) {
+for index, name in enumerate(names):
+header->size = uint32_t(size);
+if (!output) return false;
+if (c == '"' || c == '\\') out += '\\';
+if (first == std::string_view::npos) {
+if (it == textures_.end()) {
+in.read(buffer.data(), std::streamsize(buffer.size()));
+nto.sin_addr.s_addr = htonl(address);
+os.makedirs(args.out, exist_ok=True)
+page_count << page_size_shift_, alloc_type,
+rex::string::StringBuffer disassembly;
+static bool started = false;
+static const auto start = std::chrono::steady_clock::now();
+static std::mt19937_64 rng{std::random_device{}()};
+static std::recursive_mutex mutex;
+std::atomic<bool> g_enabled{false};
+std::condition_variable g_cv;
+std::filesystem::create_directories(root, ec);
+std::string Lower(std::string_view text) {
+std::this_thread::sleep_for(duration);
+std::unique_lock lock(g_mutex);
+uint32_t cursor = address;
+uint32_t height) override {
+uint32_t width, uint32_t height) {
+using namespace rex::input;
+void Pulse() override { handle_.Pulse(); }
+void set_formatter_(std::unique_ptr<spdlog::formatter> formatter) override {
+while (std::getline(lines, line)) {
+| Setting | Default | What it does |
+
+# Public names that match his release (written here 11-01 with their own bodies; only the signature line
+# matches). Owner decision pending: keep for the existing game packages, or rename.
+bool OnHoldModuleLaunch(std::function<void()> start) override {
+std::filesystem::path CurrentLogFile() {
+void HideSettingsInMenu(const std::vector<std::string>& names) {
