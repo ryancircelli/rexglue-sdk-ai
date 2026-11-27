@@ -414,6 +414,20 @@ u32 XamLoaderGetDvdTrayState_entry(MappedU32 out_state) {
   return kernel::X_STATUS_SUCCESS;
 }
 
+// The title always runs from its game disc: report an Xbox 360 game disc and the running title.
+void XamLoaderGetMediaInfoEx_entry(MappedU32 media_type, MappedU32 title_id, MappedU32 unknown) {
+  if (media_type)
+    *media_type = 1;
+  if (title_id)
+    *title_id = XamGetCurrentTitleId_entry();
+  if (unknown)
+    *unknown = 0;
+}
+
+void XamLoaderGetMediaInfo_entry(MappedU32 media_type, MappedU32 title_id) {
+  XamLoaderGetMediaInfoEx_entry(media_type, title_id, MappedU32());
+}
+
 u32 XamSwapDisc_entry(u32 disc_number) {
   REX_XAM_STUB("XamSwapDisc({})", static_cast<u32>(disc_number));
   return kernel::X_STATUS_SUCCESS;
@@ -458,5 +472,7 @@ REX_XAM_BODY(__imp__XamAllocEx, rex::xam::XamAllocEx_entry)
 REX_XAM_BODY(__imp__XamFree, rex::xam::XamFree_entry)
 REX_XAM_BODY(__imp__XamQueryLiveHiveW, rex::xam::XamQueryLiveHiveW_entry)
 REX_XAM_BODY(__imp__XamLoaderGetDvdTrayState, rex::xam::XamLoaderGetDvdTrayState_entry)
+REX_XAM_BODY(__imp__XamLoaderGetMediaInfo, rex::xam::XamLoaderGetMediaInfo_entry)
+REX_XAM_BODY(__imp__XamLoaderGetMediaInfoEx, rex::xam::XamLoaderGetMediaInfoEx_entry)
 REX_XAM_BODY(__imp__XamSwapDisc, rex::xam::XamSwapDisc_entry)
 REX_XAM_BODY(__imp__XamGetActiveDashAppInfo, rex::xam::XamGetActiveDashAppInfo_entry)
