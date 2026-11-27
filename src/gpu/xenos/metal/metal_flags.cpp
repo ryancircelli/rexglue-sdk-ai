@@ -335,4 +335,5 @@ DEFINE_string(metal_shader_live_dump, "", "Dump translated shaders by stage/hash
 DEFINE_string(metal_shader_live_overrides, "", "Watch compatible .metal/.metallib overrides once per second (restart required).", "Metal");
 
 DEFINE_string(metal_shader_constant_overrides, "", "Live scalar overrides: ps|vs hash register component value per line.", "Metal");
-DEFINE_bool(metal_fh1_blur_threshold, false, "Use 0.5 for FH1 velocity shader PS c253.w only.", "Metal");
+// On by default: it matches one FH1 shader hash only, and no metal360 package sets it (bo2-360-nx sets it in game.toml).
+DEFINE_bool(metal_fh1_blur_threshold, true, "Use 0.5 for FH1 velocity shader PS c253.w only.", "Metal");
