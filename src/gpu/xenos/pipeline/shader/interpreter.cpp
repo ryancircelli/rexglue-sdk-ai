@@ -959,8 +959,7 @@ void ShaderInterpreter::ExecuteVertexFetchInstruction(xenos::ucode::VertexFetchI
     }
 
     u32 packed_components = 0b0000;
-    // Offsets start at 0: the cases below only set the nonzero ones.
-    u32 packed_widths[4] = {}, packed_offsets[4] = {};
+    u32 packed_widths[4], packed_offsets[4];
     u32 packed_dwords[] = {data[0], data[0]};
     switch (instr.GetDataFormat()) {
       case xenos::VertexFormat::k_8_8_8_8: {
@@ -1100,9 +1099,7 @@ void ShaderInterpreter::ExecuteVertexFetchInstruction(xenos::ucode::VertexFetchI
             continue;
           }
           u32 packed_width = packed_widths[i];
-          // Shift to the component first, or 16_16_16_16 integer fetches return X = Y and Z = W.
-          result[i] = static_cast<f32>((packed_dwords[i >> 1] >> packed_offsets[i]) &
-                                       ((UINT64_C(1) << packed_width) - 1));
+          result[i] = static_cast<f32>(packed_dwords[i >> 1] & ((UINT32_C(1) << packed_width) - 1));
         }
         if (instr.IsNormalized()) {
           for (u32 i = 0; i < 4; ++i) {
