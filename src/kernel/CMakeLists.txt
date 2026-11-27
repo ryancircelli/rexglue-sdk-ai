@@ -156,5 +156,12 @@ set(REXKERNEL_SOURCES
     xam/xam_stub.cpp
 )
 
+# Save points park threads and rewrite host stacks with Mach calls: macOS arm64 only.
+if (APPLE)
+  list(APPEND REXKERNEL_SOURCES savepoint/savepoint_mac.cpp savepoint/savepoint_file_mac.cpp)
+else ()
+  list(APPEND REXKERNEL_SOURCES savepoint/savepoint_stub.cpp)
+endif ()
+
 list(TRANSFORM REXKERNEL_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 target_sources(rexkernel-objects PRIVATE ${REXKERNEL_SOURCES})

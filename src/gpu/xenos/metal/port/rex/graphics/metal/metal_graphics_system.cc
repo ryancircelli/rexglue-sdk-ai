@@ -6,9 +6,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
 #include <format>
 
 #include <rex/chrono.h>
+#include <rex/kernel/savepoint.h>
+#include <rex/stream.h>
 #include <rex/logging/log_category.h>
 #include <rex/string/text.h>
 
@@ -21,6 +25,100 @@
 #include "rex/ui/metal/metal_test_control.h"
 
 namespace rex::gpu::v10::metal {
+
+namespace {
+
+// The GPU part of a save point (rex/kernel/savepoint.h). The kernel holds graphics interrupts.
+bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& gpu_pages) {
+  auto* graphics = static_cast<MetalGraphicsSystem*>(gfx);
+  auto* cp = static_cast<MetalCommandProcessor*>(graphics->command_processor());
+  if (!cp) {
+    return false;
+  }
+  auto& regs = graphics->register_file()->values;
+  constexpr size_t kSwapBytes = 9 * sizeof(uint32_t);
+  if (op == 0) {
+    // On the command-processor thread at its safe point: finish GPU work so the buffer is final.
+    if (!cp->DrainForCheckpoint()) {
+      return false;
+    }
+    std::vector<uint8_t> ring(256);
+    ::rex::stream::ByteStream ring_stream(ring.data(), ring.size());
+    if (!cp->Save(&ring_stream)) {
+      return false;
+    }
+    const uint32_t ring_len = uint32_t(ring_stream.offset());
+    state.resize(4 + ring_len + sizeof(regs) + kSwapBytes);
+    uint8_t* out = state.data();
+    std::memcpy(out, &ring_len, 4);
+    std::memcpy(out + 4, ring.data(), ring_len);
+    std::memcpy(out + 4 + ring_len, regs, sizeof(regs));
+    std::memcpy(out + 4 + ring_len + sizeof(regs), cp->last_swap(), kSwapBytes);
+    auto* sm = cp->shared_memory();
+    const auto* gpu = static_cast<const uint8_t*>(sm->GetBuffer()->contents());
+    gpu_pages.clear();
+    for (auto [address, size] : sm->GpuWrittenRanges()) {
+      const size_t at = gpu_pages.size();
+      gpu_pages.resize(at + 8 + size);
+      std::memcpy(gpu_pages.data() + at, &address, 4);
+      std::memcpy(gpu_pages.data() + at + 4, &size, 4);
+      std::memcpy(gpu_pages.data() + at + 8, gpu + address, size);
+    }
+    return true;
+  }
+  if (op != 1) {
+    return false;
+  }
+  // Before guest threads run again: ring state and register file, GPU-only pages, then the saved
+  // frame on screen.
+  uint32_t ring_len = 0;
+  if (state.size() < 4) {
+    return false;
+  }
+  std::memcpy(&ring_len, state.data(), 4);
+  if (state.size() != 4 + size_t(ring_len) + sizeof(regs) + kSwapBytes) {
+    return false;
+  }
+  if (!cp->PauseForCheckpoint()) {
+    return false;
+  }
+  ::rex::stream::ByteStream ring_stream(state.data() + 4, ring_len);
+  const bool ok = cp->Restore(&ring_stream);
+  std::memcpy(regs, state.data() + 4 + ring_len, sizeof(regs));
+  cp->ResumeFromCheckpoint();
+  cp->CallInThread([cp] { cp->InvalidateGpuMemory(); });
+  // Pages only the GPU copy held current go back there (guest memory keeps the CPU's view).
+  cp->CallInThread([cp, gpu_pages = std::move(gpu_pages)] {
+    auto* sm = cp->shared_memory();
+    auto* gpu = static_cast<uint8_t*>(sm->GetBuffer()->contents());
+    for (size_t at = 0; at + 8 <= gpu_pages.size();) {
+      uint32_t address, size;
+      std::memcpy(&address, &gpu_pages[at], 4);
+      std::memcpy(&size, &gpu_pages[at + 4], 4);
+      if (at + 8 + size > gpu_pages.size() || u64(address) + size > SharedMemory::kBufferSize) {
+        break;
+      }
+      std::memcpy(gpu + address, &gpu_pages[at + 8], size);
+      sm->RangeWrittenByGpu(address, size);
+      at += 8 + size;
+    }
+  });
+  uint32_t swap[9];
+  std::memcpy(swap, state.data() + 4 + ring_len + sizeof(regs), kSwapBytes);
+  if (swap[0]) {
+    // The swap reads fetch constant 0 as it was at that swap; later draws in the frame changed it.
+    cp->CallInThread([cp, swap, rv = &regs[0]] {
+      uint32_t now[6];
+      std::memcpy(now, &rv[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], sizeof now);
+      std::memcpy(&rv[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], &swap[3], sizeof now);
+      static_cast<CommandProcessor*>(cp)->IssueSwap(swap[0], swap[1], swap[2]);
+      std::memcpy(&rv[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], now, sizeof now);
+    });
+  }
+  return ok;
+}
+
+}  // namespace
 
 MetalGraphicsSystem::MetalGraphicsSystem() : XenosSettings() {}
 MetalGraphicsSystem::~MetalGraphicsSystem() { Shutdown(); }
@@ -160,6 +258,7 @@ Result<void> MetalGraphicsSystem::AttachTitle(
   frame_log::Warmup(store_shaders.Get());
   StartFrameDump(GetHostPresenter(), info.title_id);
   StartMetalTestControl(GetHostPresenter());
+  rex::kernel::savepoint::SetGraphicsHook(this, SavepointHook);
   if (const std::filesystem::path cache_root = REX_PATHS().cache_root.Get();
       !cache_root.empty() && store_shaders.Get()) {
     command_processor_->CallInThread(
@@ -169,6 +268,7 @@ Result<void> MetalGraphicsSystem::AttachTitle(
 }
 
 void MetalGraphicsSystem::DetachTitle() {
+  rex::kernel::savepoint::SetGraphicsHook(nullptr, nullptr);
   attached_.store(nullptr, std::memory_order_release);
   StopFrameDump(GetHostPresenter());
   vsync_worker_running_ = false;

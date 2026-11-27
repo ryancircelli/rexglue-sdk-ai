@@ -2260,3 +2260,45 @@ u32 PhysicalHeap::GetPhysicalAddress(u32 address) const {
 }
 
 }  // namespace rex::kernel
+
+namespace rex::kernel {
+
+BaseHeap::PageState BaseHeap::CapturePageState() {
+  std::lock_guard<std::recursive_mutex> lock(heap_mutex_);
+  PageState state{unreserved_page_count_, {}};
+  state.pages.reserve(page_table_.size());
+  for (const PageEntry& entry : page_table_) {
+    state.pages.push_back(entry.qword);
+  }
+  return state;
+}
+
+bool BaseHeap::RestorePageState(const PageState& state) {
+  std::lock_guard<std::recursive_mutex> lock(heap_mutex_);
+  if (state.pages.size() != page_table_.size()) {
+    return false;
+  }
+  u32 committed = 0;
+  for (size_t i = 0; i < page_table_.size(); ++i) {
+    page_table_[i].qword = state.pages[i];
+    committed += page_table_[i].state & kMemoryAllocationCommit ? 1 : 0;
+  }
+  unreserved_page_count_ = state.unreserved_page_count;
+  committed_pages_.store(committed, std::memory_order_relaxed);
+  return true;
+}
+
+}  // namespace rex::kernel
+
+namespace rex::kernel {
+
+std::vector<std::pair<u32, u32>> GuestAddressSpace::GetFunctionTableRanges() const {
+  std::lock_guard<std::mutex> lock(function_tables_mutex_);
+  std::vector<std::pair<u32, u32>> ranges;
+  for (const FunctionTableEntry& entry : function_tables_) {
+    ranges.emplace_back(entry.table_base, (entry.code_size + entry.thunk_reserve) * 2);
+  }
+  return ranges;
+}
+
+}  // namespace rex::kernel

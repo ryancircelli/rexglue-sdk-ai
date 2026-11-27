@@ -129,6 +129,60 @@ Result<X_HANDLE> ThreadRegistry::Launch(std::unique_ptr<KernelThread> thread) {
   return handle;
 }
 
+bool ThreadRegistry::DropUnstartedGuestThreads() {
+  std::vector<std::unique_ptr<KernelThread>> dropped;
+  {
+    std::unique_lock lock(mutex_);
+    for (const auto& [id, thread] : threads_) {
+      if (thread->IsGuestThread() && thread->IsRunning()) {
+        return false;
+      }
+    }
+    for (auto it = threads_.begin(); it != threads_.end();) {
+      if (it->second->IsGuestThread()) {
+        dropped.push_back(std::move(it->second));
+        it = threads_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& thread : dropped) {
+    // Its handle stays in the table until the restore replaces it; id 0 keeps that from
+    // closing a restored thread that reuses this id.
+    if (auto ref = table_.Get<ThreadRef>(thread->GetHandle())) {
+      ref->thread_id = 0;
+    }
+    thread->abandoned_.store(true, std::memory_order_release);
+    thread->thread_->Resume();
+    rex::platform::Wait(thread->thread_.get(), false, std::chrono::milliseconds::max());
+    // Guest blocks belong to the memory the load brings back.
+    thread->scratch_address_ = 0;
+    thread->stack_alloc_base_ = 0;
+    thread->pcr_address_ = 0;
+    thread->guest_object_ptr_ = 0;
+    Dispose(std::move(thread));
+  }
+  return true;
+}
+
+X_STATUS ThreadRegistry::AdoptRestored(std::unique_ptr<KernelThread> thread) {
+  KernelThread* raw = thread.get();
+  raw->registry_ = this;
+  for (u32 id = next_id_.load(); id < raw->GetThreadID() &&
+                                 !next_id_.compare_exchange_weak(id, raw->GetThreadID());) {
+  }
+  const X_STATUS status = raw->CreateRestored();
+  if (XFAILED(status)) {
+    return status;
+  }
+  std::unique_lock lock(mutex_);
+  if (!threads_.emplace(raw->GetThreadID(), std::move(thread)).second) {
+    return X_STATUS_OBJECT_NAME_COLLISION;
+  }
+  return X_STATUS_SUCCESS;
+}
+
 ThreadPin ThreadRegistry::Find(u32 thread_id) {
   std::shared_lock lock(mutex_);
   auto it = threads_.find(thread_id);

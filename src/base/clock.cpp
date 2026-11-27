@@ -206,6 +206,16 @@ void Clock::SetGuestSystemTimeBase(u64 time_base) {
   g_guest_system_time_base = time_base;
 }
 
+void Clock::RestoreGuestClock(u64 guest_tick_count, u64 time_base) {
+  const u64 host_tick_count = GetHostTickCount();
+  std::lock_guard<std::mutex> lock(g_tick_mutex);
+  g_guest_system_time_base = time_base;
+  g_last_guest_tick_count = guest_tick_count;
+  g_last_host_tick_count = host_tick_count;
+  g_frame_lock.host = host_tick_count;
+  g_frame_lock.base = guest_tick_count;
+}
+
 u64 Clock::QueryGuestTickCount() {
   if (GetClockSettings().no_scaling.Get()) {
     const u64 host_tick_count = GetHostTickCount();

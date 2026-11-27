@@ -81,6 +81,8 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   void PostDrain();
 
   bool IsDispatchThread() const;
+  /** Guest address of the DPC list head, allocated at boot; a save point checks it matches. */
+  u32 GetDPCListHead() const { return dpc_list_head_; }
 
   /** Reports whether the dispatch thread runs. */
   bool IsRunning() const;

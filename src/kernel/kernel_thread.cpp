@@ -464,6 +464,10 @@ X_STATUS KernelThread::Create() {
     }
   }
 
+  return CreateHostThread(cpu_index);
+}
+
+X_STATUS KernelThread::CreateHostThread(u8 cpu_index) {
   rex::platform::Thread::CreationParameters params;
   params.stack_size = 16_MiB;
   params.create_suspended = true;
@@ -497,7 +501,12 @@ X_STATUS KernelThread::Create() {
     running_ = true;
     int exit_code = 0;
     try {
-      exit_code = Execute();
+      if (restore_park_) {
+        main_fiber_ = rex::platform::Fiber::ConvertCurrentThread();
+        exit_code = restore_park_(*this);
+      } else {
+        exit_code = Execute();
+      }
     } catch (const rex::ThreadStop& stop) {
       exit_code = stop.exit_code;
     }
@@ -534,6 +543,64 @@ X_STATUS KernelThread::Create() {
   SetActiveCPU(cpu_index);
 
   return X_STATUS_SUCCESS;
+}
+
+KernelThread::SaveRecord KernelThread::GetSaveRecord() const {
+  SaveRecord record;
+  record.thread_id = thread_id_;
+  record.handle = handle_;
+  record.guest_object = guest_object_ptr_;
+  record.params = creation_params_;
+  record.scratch_address = scratch_address_;
+  record.scratch_size = scratch_size_;
+  record.tls_static_address = tls_static_address_;
+  record.tls_dynamic_address = tls_dynamic_address_;
+  record.tls_slot_count = tls_slot_count_.load(std::memory_order_acquire);
+  record.pcr_address = pcr_address_;
+  record.stack_alloc_base = stack_alloc_base_;
+  record.stack_base = stack_base_;
+  record.stack_limit = stack_limit_;
+  record.main_thread = main_thread_;
+  record.priority = priority_;
+  record.name = GetName();
+  return record;
+}
+
+std::unique_ptr<KernelThread> KernelThread::FromSaveRecord(
+    TitleRuntime& runtime, const SaveRecord& record,
+    std::function<int(KernelThread&)> park) {
+  auto thread = std::unique_ptr<KernelThread>(new KernelThread(
+      runtime, record.params.stack_size, record.params.xapi_thread_startup,
+      record.params.start_address, record.params.start_context, record.params.creation_flags,
+      true, record.main_thread, record.params.title_process));
+  thread->thread_id_ = record.thread_id;
+  thread->handle_ = record.handle;
+  thread->guest_object_ptr_ = record.guest_object;
+  thread->scratch_address_ = record.scratch_address;
+  thread->scratch_size_ = record.scratch_size;
+  thread->tls_static_address_ = record.tls_static_address;
+  thread->tls_dynamic_address_ = record.tls_dynamic_address;
+  thread->tls_slot_count_.store(record.tls_slot_count, std::memory_order_release);
+  thread->pcr_address_ = record.pcr_address;
+  thread->stack_alloc_base_ = record.stack_alloc_base;
+  thread->stack_base_ = record.stack_base;
+  thread->stack_limit_ = record.stack_limit;
+  thread->priority_ = record.priority;
+  thread->thread_name_ = record.name;
+  thread->restore_park_ = std::move(park);
+  return thread;
+}
+
+X_STATUS KernelThread::CreateRestored() {
+  {
+    std::lock_guard lock(stop_mutex_);
+    thread_state_ = std::make_unique<kernel::ThreadState>(thread_id_, stack_base_, pcr_address_,
+                                                          GetAddressSpace(), runtime_);
+  }
+  // The register file moved: the restored PCR still points at the saved process's one.
+  GetAddressSpace()->TranslateVirtual<X_KPCR*>(pcr_address_)->host_stash =
+      reinterpret_cast<u64>(thread_state_->GetContext());
+  return CreateHostThread(0);
 }
 
 void KernelThread::Start() {

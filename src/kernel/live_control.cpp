@@ -12,6 +12,7 @@
 
 #include <rex/chrono.h>
 #include <rex/kernel/patch.h>
+#include <rex/kernel/savepoint.h>
 #include <rex/settings_registry.h>
 
 namespace rex::kernel {
@@ -115,7 +116,7 @@ std::string LiveControlCommand(const std::string& command, const std::string& ar
   if (command == "patch") return Patch(args);
   if (command == "slots") return Slots(args);
   if (command == "timescale") return Timescale(args);
-  if (command == "savepoint") return "error savepoint is not in this engine build";
+  if (command == "savepoint") return savepoint::Control(Trim(args));
   return {};
 }
 
