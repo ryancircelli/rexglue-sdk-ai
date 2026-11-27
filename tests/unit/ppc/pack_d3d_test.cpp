@@ -200,3 +200,15 @@ REX_TEST_CASE("PackD3D places the byte of element 0 in bits 16 to 23", "[ppc][pa
   CHECK(rex::ppc::simd::PackD3D<0, 0, 0>(dest, source) == 0);
   CHECK(dest.u32[0] == 0x04010203u);
 }
+
+REX_TEST_CASE("PackD3D float16 keeps exponent 31 finite up to 131008", "[ppc][pack_d3d]") {
+  rex::ppc::VRegister dest{};
+  rex::ppc::VRegister source{};
+  source.u32[3] = 0x47800000;  // element 0: 65536
+  source.u32[2] = 0x48000000;  // element 1: 131072, past the largest Xenos half
+  rex::ppc::simd::PackD3D<3, 0, 0>(dest, source);
+  CHECK(dest.u32[0] == 0x7C007FFFu);
+  source.u32[3] = 0x47FFE000;  // 131008, the largest Xenos half
+  rex::ppc::simd::PackD3D<3, 0, 0>(dest, source);
+  CHECK((dest.u32[0] >> 16) == 0x7FFFu);
+}
