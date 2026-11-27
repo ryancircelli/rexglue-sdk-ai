@@ -10,6 +10,10 @@
 
 #include <string>
 
+#include <rex/kernel/object/module_object.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/title_runtime.h>
+
 #include "kernel_fixture.h"
 
 using rex::test::Caller;
@@ -59,5 +63,46 @@ REX_TEST_CASE("stub backfill: MEC client registration writes a handle", "[kernel
     const u32 handle = c.Alloc(4);
     CHECK(c.Kernel("XAudioRegisterRenderDriverMECClient", {0, handle}) == 0);
     CHECK(c.Load32(handle) == 1);
+  });
+}
+
+REX_TEST_CASE("stub backfill: length-only printf, title objects and kernel variables",
+              "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.Kernel("_scprintf", {c.AllocString("ab%dcd"), 1234}) == 8);
+    CHECK(static_cast<rex::i32>(c.Kernel("_scprintf", {0})) == -1);
+    const u32 args = c.Alloc(4);
+    c.Store32(args, 7);
+    CHECK(c.Kernel("_vscprintf", {c.AllocString("x%dy"), args}) == 3);
+    CHECK(c.Kernel("ObIsTitleObject", {0}) == 1);
+
+    auto& runtime = c.GetRuntime();
+    auto module = runtime.GetObjectTable().Get<rex::kernel::ModuleObject>(
+        runtime.GetModuleRegistry().FindKernelModule("xboxkrnl.exe").value_or(0));
+    REQUIRE(module);
+    const u32 base_version = module->GetVariable(0x0157);
+    REQUIRE(base_version != 0);
+    CHECK(c.Load32(base_version) == 0x00020000);
+    CHECK(c.Load32(base_version + 4) == (1888u << 16));
+    const u32 bug_check = module->GetVariable(0x00B5);
+    REQUIRE(bug_check != 0);
+    CHECK(c.Load32(bug_check) == 0);
+    CHECK(c.Load32(bug_check + 16) == 0);
+  });
+}
+
+REX_TEST_CASE("stub backfill: KeSetEventBoostPriority signals and reports no boost",
+              "[kernel][threading]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 event = c.Alloc(16);
+    c.Kernel("KeInitializeEvent", {event, 0, 0});
+    const u32 boosted = c.Alloc(4);
+    c.Store32(boosted, 0xDEADBEEF);
+    c.Kernel("KeSetEventBoostPriority", {event, boosted});
+    CHECK(c.Load32(boosted) == 0);
+    CHECK(c.Kernel("KeWaitForSingleObject", {event, 0, 0, 0, c.AllocQuad(0)}) == 0);
+    c.Kernel("KeStallExecutionProcessor", {10});
   });
 }
