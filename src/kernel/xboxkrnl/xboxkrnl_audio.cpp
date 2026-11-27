@@ -129,17 +129,17 @@ REX_EXPORT(__imp__XAudioUnregisterRenderDriverClient,
 REX_EXPORT(__imp__XAudioSubmitRenderDriverFrame,
            rex::kernel::xboxkrnl::XAudioSubmitRenderDriverFrame_entry)
 
-REX_EXPORT_STUB(__imp__XAudioRenderDriverInitialize);
+REX_EXPORT_STUB_RETURN(__imp__XAudioRenderDriverInitialize, 0);
 REX_EXPORT_STUB(__imp__XAudioRenderDriverLock);
-REX_EXPORT_STUB(__imp__XAudioSetVoiceCategoryVolume);
-REX_EXPORT_STUB(__imp__XAudioBeginDigitalBypassMode);
-REX_EXPORT_STUB(__imp__XAudioEndDigitalBypassMode);
-REX_EXPORT_STUB(__imp__XAudioSubmitDigitalPacket);
+REX_EXPORT_STUB_RETURN(__imp__XAudioSetVoiceCategoryVolume, 0);
+REX_EXPORT_STUB_RETURN(__imp__XAudioBeginDigitalBypassMode, 0xC0000002);
+REX_EXPORT_STUB_RETURN(__imp__XAudioEndDigitalBypassMode, 0);
+REX_EXPORT_STUB_RETURN(__imp__XAudioSubmitDigitalPacket, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__XAudioQueryDriverPerformance, 0);
-REX_EXPORT_STUB(__imp__XAudioGetRenderDriverThread);
+REX_EXPORT_STUB_RETURN(__imp__XAudioGetRenderDriverThread, 0);
 REX_EXPORT_STUB(__imp__XAudioSetSpeakerConfig);
 REX_EXPORT_STUB(__imp__XAudioOverrideSpeakerConfig);
-REX_EXPORT_STUB(__imp__XAudioSuspendRenderDriverClients);
+REX_EXPORT_STUB_RETURN(__imp__XAudioSuspendRenderDriverClients, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioRegisterRenderDriverMECClient, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioUnregisterRenderDriverMECClient, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioCaptureRenderDriverFrame, 0);
@@ -155,5 +155,5 @@ REX_EXPORT_STUB_RETURN(__imp__XAudioGetDuckerReleaseTime, 0);
 REX_EXPORT_STUB(__imp__XAudioSetDuckerReleaseTime);
 REX_EXPORT_STUB_RETURN(__imp__XAudioGetDuckerHoldTime, 0);
 REX_EXPORT_STUB(__imp__XAudioSetDuckerHoldTime);
-REX_EXPORT_STUB(__imp__XAudioGetUnderrunCount);
-REX_EXPORT_STUB(__imp__XAudioSetProcessFrameCallback);
+REX_EXPORT_STUB_RETURN(__imp__XAudioGetUnderrunCount, 0);
+REX_EXPORT_STUB_RETURN(__imp__XAudioSetProcessFrameCallback, 0);
