@@ -559,7 +559,7 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   const bool minimized = start_minimized.Get();
   s.stay_minimized = minimized;
   if (minimized) {
-    // Created hidden, so SDL keeps the minimize pending and applies it at SDL_ShowWindow below.
+    // Created hidden and never shown (below), so the minimized test window stays off screen.
     // Without the activation hints, showing (and raising) the window would still make it key and
     // bring the app to the front.
     flags |= SDL_WINDOW_MINIMIZED;
@@ -609,7 +609,11 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
                            kCFPreferencesCurrentApplication);
   CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
 #endif
-  SDL_ShowWindow(s.window);
+  // A test run never shows the window: minimize-at-show still left it on screen for seconds
+  // (bo2-360-nx 8c364cb3). A hidden window still gets its layer and presents.
+  if (!minimized) {
+    SDL_ShowWindow(s.window);
+  }
   s.has_focus = (SDL_GetWindowFlags(s.window) & SDL_WINDOW_INPUT_FOCUS) != 0;
   return Ok();
 }
