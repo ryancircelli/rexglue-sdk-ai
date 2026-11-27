@@ -69,7 +69,7 @@ inline ppc::PPCImage MakeTitleImage(const PPCFuncMapping* mappings = nullptr) {
   image.code_base = kTitleEntry;
   image.code_size = 0x1000;
   image.image_base = kTitleImageBase;
-  image.image_size = 0x10000;
+  image.image_size = 0x20000;  // what BuildXEX gives BuildTitleImage; Load refuses another size
   image.func_mappings = mappings;
   return image;
 }

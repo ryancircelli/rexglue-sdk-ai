@@ -528,6 +528,18 @@ Result<void> TitleState::LoadXEXImage(const std::string_view module_path) {
         SetupError(status, std::format("cannot load {}, status {:08X}", module_path, status)));
   }
 
+  // Code generated from another executable or title update would run against the wrong data silently.
+  if (const auto* xex = module->GetXEX(); xex && !tool_mode_ && image_.image_size &&
+      (xex->GetBaseAddress() != image_.image_base || xex->GetImageSize() != image_.image_size)) {
+    auto message = std::format(
+        "the game executable {} does not match this build (loaded image {:08X}+{:X}, built for "
+        "{:08X}+{:X}); check the game files and the title update",
+        module_path, xex->GetBaseAddress(), xex->GetImageSize(), image_.image_base, image_.image_size);
+    REXSYS_ERROR("{}", message);
+    kernel::CloseOwned(*object_table_, handle);
+    return Err(SetupError(X_STATUS_UNSUCCESSFUL, std::move(message)));
+  }
+
   SetExecutableModule(handle);
   REXSYS_DEBUG("  XEX image loaded successfully");
   return Ok();

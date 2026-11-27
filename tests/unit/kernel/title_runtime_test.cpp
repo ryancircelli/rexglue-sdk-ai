@@ -629,3 +629,16 @@ REX_TEST_CASE("codegen loads without launching", "[codegen][tool]") {
 }
 
 }  // namespace tool_runtime_tests
+
+REX_TEST_CASE_METHOD(Title, "load refuses an executable the code was not generated from",
+                     "[kernel][title]") {
+  WriteImage();
+  Start();
+  auto image = MakeImage();
+  image.image_size += 0x1000;
+  rex::kernel::TitleRuntime title(image);
+  auto failed = title.Load();
+  REQUIRE_FALSE(failed);
+  CHECK(failed.error().message.find("does not match this build") != std::string::npos);
+  CHECK_FALSE(title.IsLoaded());
+}
