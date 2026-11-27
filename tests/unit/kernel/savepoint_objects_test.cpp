@@ -16,6 +16,7 @@
 #include <rex/kernel/object/semaphore_object.h>
 #include <rex/kernel/object/symbolic_link_object.h>
 #include <rex/kernel/object/timer_object.h>
+#include <rex/kernel/object/xam_object.h>
 #include <rex/platform/sync.h>
 
 #include "kernel/object_table.h"
@@ -166,4 +167,22 @@ REX_TEST_CASE("Save point restore leaves the table unchanged on a damaged state"
   CHECK_FALSE(table.RestoreState(in).empty());
   CHECK(table.Get<EventObject>(handle));
   CHECK(table.OpenByName("Keep").has_value());
+}
+
+REX_TEST_CASE("Save point restore keeps a live object whose handles are all closed",
+              "[kernel][savepoint]") {
+  ObjectTable table(nullptr);
+  const X_HANDLE handle =
+      *table.Emplace<XAMObject>(AddOptions{{}, ObjectBlock{0x1000}}, std::unique_ptr<IXAMObject>{});
+  auto pin = table.GetByAddress(0x1000);
+  REQUIRE(table.Reference(pin));
+  REQUIRE(ToXStatus(table.Close(handle)) == X_STATUS_SUCCESS);
+  KernelObject* live = &pin.GetKernelObject();
+  ObjectTable::StateHooks hooks;
+  hooks.save = [](KernelObject&, Writer&) { return true; };
+  Writer saved;
+  REQUIRE(table.SaveState(saved, hooks).empty());
+  Reader in{saved.bytes};
+  REQUIRE(table.RestoreState(in, hooks).empty());
+  CHECK(&table.GetByAddress(0x1000).GetKernelObject() == live);
 }

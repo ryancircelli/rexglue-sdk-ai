@@ -466,9 +466,15 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     if (!record.fresh && !OwnedType(type) && state.ok) {
       // Keep this process's object: the boot made it at the same handle.
       std::shared_lock lock(mutex_);
-      Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front());
-      if (slot && slot->object->GetType() == type) {
-        record.kept = slot->object;
+      KernelObject* live = nullptr;
+      if (Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front())) {
+        live = slot->object;
+      } else if (auto it = block_objects_.find(record.guest_ptr);
+                 record.guest_ptr && it != block_objects_.end()) {
+        live = it->second;  // every handle closed: still referenced through its guest block
+      }
+      if (live && live->GetType() == type) {
+        record.kept = live;
       } else if (hooks.drop_missing && hooks.drop_missing(type)) {
         record.dropped = true;
       } else {

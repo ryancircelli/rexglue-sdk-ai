@@ -765,11 +765,12 @@ std::string Control(std::string_view op, u32 timeout_ms) {
     code = 1;
   } else if (op == "load") {
     code = 2;
-  } else if (op.starts_with("file ")) {
+  } else if (op.starts_with("file ") || op.starts_with("save ")) {  // gate.py save sends "save PATH"
     code = 3;
     path = std::string(op.substr(5));
   } else {
-    return "error usage: savepoint save|load|file PATH (a file loads at launch: --load_savepoint)";
+    return "error usage: savepoint save|load|file PATH|save PATH (a file loads at launch: "
+           "--load_savepoint)";
   }
   if (!TitleState::GetActive()) {
     return "error no title is running";
