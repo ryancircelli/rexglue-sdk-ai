@@ -33,7 +33,7 @@ REX_KERNEL_API void AtSafePoint(u32 frame);
 
 /**
  * Live control: "save" and "load" keep a save point in memory and go back to it; "file PATH"
- * writes a save point file that a fresh launch loads with --load_savepoint. Waits up to
+ * writes a save point file that a fresh launch loads with --kernel.load_savepoint. Waits up to
  * `timeout_ms` for a safe point. Returns "ok ..." or "error ...".
  */
 REX_KERNEL_API std::string Control(std::string_view op, u32 timeout_ms = 100000);

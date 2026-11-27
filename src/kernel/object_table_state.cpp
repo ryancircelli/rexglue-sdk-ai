@@ -420,6 +420,15 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
            GetHandleSlot(handle) >= capacity;
   };
 
+  // This process's object for a record: at its first handle, else (every handle closed, or a
+  // guest-initialised object) through its guest block. Callers hold mutex_.
+  const auto find_live = [&](const Record& record) -> KernelObject* {
+    if (Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front())) {
+      return slot->object;
+    }
+    const auto it = record.guest_ptr ? block_objects_.find(record.guest_ptr) : block_objects_.end();
+    return it != block_objects_.end() ? it->second : nullptr;
+  };
   std::vector<Record> records(count);
   std::vector<PendingTimer> timers;
   std::vector<bool> used(capacity);
@@ -452,10 +461,9 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     }
     if (OwnedType(type)) {
       std::shared_lock lock(mutex_);
-      Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front());
-      if (slot && slot->object->GetType() == type &&
-          ApplyOwned(*slot->object, state, timers, false)) {
-        record.kept = slot->object;
+      KernelObject* live = find_live(record);
+      if (live && live->GetType() == type && ApplyOwned(*live, state, timers, false)) {
+        record.kept = live;
         record.apply = state;
         continue;
       }
@@ -466,13 +474,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     if (!record.fresh && !OwnedType(type) && state.ok) {
       // Keep this process's object: the boot made it at the same handle.
       std::shared_lock lock(mutex_);
-      KernelObject* live = nullptr;
-      if (Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front())) {
-        live = slot->object;
-      } else if (auto it = block_objects_.find(record.guest_ptr);
-                 record.guest_ptr && it != block_objects_.end()) {
-        live = it->second;  // every handle closed: still referenced through its guest block
-      }
+      KernelObject* live = find_live(record);
       if (live && live->GetType() == type) {
         record.kept = live;
       } else if (hooks.drop_missing && hooks.drop_missing(type)) {

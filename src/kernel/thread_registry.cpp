@@ -166,6 +166,28 @@ bool ThreadRegistry::DropUnstartedGuestThreads() {
   return true;
 }
 
+size_t ThreadRegistry::DetachGuestThreads() {
+  std::vector<KernelThread*> detached;
+  {
+    std::unique_lock lock(mutex_);
+    for (auto it = threads_.begin(); it != threads_.end();) {
+      if (it->second->IsGuestThread()) {
+        detached.push_back(it->second.release());
+        it = threads_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (KernelThread* thread : detached) {
+    // As DropUnstartedGuestThreads: the restore must not close a restored thread with this id.
+    if (auto ref = table_.Get<ThreadRef>(thread->GetHandle())) {
+      ref->thread_id = 0;
+    }
+  }
+  return detached.size();
+}
+
 X_STATUS ThreadRegistry::AdoptRestored(std::unique_ptr<KernelThread> thread) {
   KernelThread* raw = thread.get();
   raw->registry_ = this;

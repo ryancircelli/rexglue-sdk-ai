@@ -51,26 +51,17 @@ struct Region {
   std::vector<u8> data;
 };
 
-/** One parked thread as captured. */
-struct ThreadCapture {
-  KernelThread* thread = nullptr;
-  u32 port = 0;
-  std::vector<u8> gp;    // arm_thread_state64_t
-  std::vector<u8> neon;  // arm_neon_state64_t
-  std::vector<u8> ctx;   // PPCContext
-};
-
 /**
  * Parks every kernel thread, runs `while_parked` (a non-empty string it returns is the error and
- * nothing is captured), then captures the title into memory, kept for RewindInProcess.
+ * nothing is captured), then captures guest memory and the GPU state for the file writer.
  */
 Stats CaptureInProcess(const std::function<std::string()>& while_parked = {});
-Stats RewindInProcess();
+
+/** Parks the title's threads for good and loads `path` into this process. Reply text. */
+std::string LoadInProcess(const std::string& path, u32 frame);
 
 /** The capture CaptureInProcess keeps; valid while its while_parked hook runs and after. */
 const std::vector<Region>& CapturedRegions();
-const std::vector<ThreadCapture>& CapturedThreads();
-const std::vector<u8>& CapturedObjects();
 const std::vector<std::pair<BaseHeap*, BaseHeap::PageState>>& CapturedHeaps();
 const std::vector<u8>& CapturedGraphicsState();
 const std::vector<u8>& CapturedGraphicsPages();
