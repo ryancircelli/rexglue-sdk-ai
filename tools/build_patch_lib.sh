@@ -5,4 +5,4 @@
 # new file up within ~0.5 s and binds it at the next frame.
 set -e
 out="$1"; inc="$2"; shift 2
-exec nice -n 15 clang++ -std=c++20 -dynamiclib -fvisibility=hidden -I"$inc" "$@" -o "$out"
+exec nice -n 15 clang++ -std=c++23 -dynamiclib -fvisibility=hidden -I"$inc" "$@" -o "$out"
