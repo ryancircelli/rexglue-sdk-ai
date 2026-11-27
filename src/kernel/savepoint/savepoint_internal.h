@@ -68,6 +68,9 @@ const std::vector<u8>& CapturedGraphicsPages();
 
 bool CallGraphicsHook(int op, std::vector<u8>& state, std::vector<u8>& pages);
 
+/** With the title parked: no parked thread holds a lock the capture needs (probe thread, 25 ms). */
+bool ParkedLocksFree();
+
 std::string WriteFile(const std::string& path, u32 frame);
 bool LoadFile(const std::string& path);
 

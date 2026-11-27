@@ -140,6 +140,8 @@ void StartProbe() {
     pthread_detach(t);
   });
 }
+}  // namespace
+
 bool ParkedLocksFree() {
   const u64 gen = ++g_probe_req;
   semaphore_signal(g_probe_sem);
@@ -148,6 +150,8 @@ bool ParkedLocksFree() {
   }
   return g_probe_done.load() >= gen;
 }
+
+namespace {
 
 std::vector<ThreadPin> ParkThreadsOnce() {
   std::vector<ThreadPin> parked;

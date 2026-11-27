@@ -806,6 +806,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   auto analyze = [&]() -> std::string {
     recs.clear();
     kernel = {};
+    bool nudged = false;
     if (Registry().HasGuestFibers()) {
       return "the title made fibers of its own (not saved yet)";
     }
@@ -829,9 +830,27 @@ std::string WriteFile(const std::string& path, u32 frame) {
         return std::format("thread {:08X}: no register state", thread.GetHandle());
       }
       ThreadRec rec;
-      if (std::string error =
-              AnalyzeThread(port, gp, neon, thread.GetThreadState()->GetContext(), exe, rec);
-          !error.empty()) {
+      std::string error =
+          AnalyzeThread(port, gp, neon, thread.GetThreadState()->GetContext(), exe, rec);
+      // A thread busy in engine code the game called directly (an MMIO write that decodes audio)
+      // runs alone a little at a time until it is back in game code or waiting.
+      for (int nudge = 0; nudge < 100 && error.starts_with("inside engine code"); ++nudge) {
+        nudged = true;
+        thread_resume(port);
+        usleep(300);
+        thread_suspend(port);
+        gp_count = ARM_THREAD_STATE64_COUNT;
+        neon_count = ARM_NEON_STATE64_COUNT;
+        if (thread_get_state(port, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&gp),
+                             &gp_count) != KERN_SUCCESS ||
+            thread_get_state(port, ARM_NEON_STATE64, reinterpret_cast<thread_state_t>(&neon),
+                             &neon_count) != KERN_SUCCESS) {
+          return std::format("thread {:08X}: no register state", thread.GetHandle());
+        }
+        rec = {};
+        error = AnalyzeThread(port, gp, neon, thread.GetThreadState()->GetContext(), exe, rec);
+      }
+      if (!error.empty()) {
         return std::format("thread {:08X} ({}): {}", thread.GetHandle(), thread.GetName(), error);
       }
       rec.handle = thread.GetHandle();
@@ -843,6 +862,9 @@ std::string WriteFile(const std::string& path, u32 frame) {
         }
       }
       recs.push_back(std::move(rec));
+    }
+    if (nudged && !ParkedLocksFree()) {
+      return "busy (a thread that ran alone took a host lock)";
     }
     head.membase = reinterpret_cast<u64>(Memory().GetVirtualMembase());
     head.exe_lo = exe.first;
