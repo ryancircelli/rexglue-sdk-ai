@@ -18,8 +18,9 @@ const KernelHooks* GetHooks() {
 }
 
 void InvalidFunctionTrap(PPCContext& ctx, u8* /*base*/) {
-  REXCPU_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
-               ctx.last_indirect_target);
+  // lr names the calling guest function; the in-log crash report has no image list to decode.
+  REXCPU_FATAL("Call to invalid or unregistered function at guest address 0x{:08X} (lr 0x{:08X})",
+               ctx.last_indirect_target, static_cast<u32>(ctx.lr));
 }
 
 }  // namespace
