@@ -285,8 +285,16 @@ bool APU::RestoreClients(const std::vector<ClientRecord>& clients) {
   }
   std::lock_guard lock(mutex_);
   for (const ClientRecord& record : clients) {
-    if (record.index >= kMaxClients || clients_[record.index].in_use) {
+    if (record.index >= kMaxClients) {
       return false;
+    }
+    if (clients_[record.index].in_use) {
+      // A load in the same process: the stream is already open; only the callback is the title's.
+      Client& client = clients_[record.index];
+      client.callback = record.callback;
+      client.callback_arg = record.callback_arg;
+      client.wrapped_callback_arg = record.wrapped_callback_arg;
+      continue;
     }
     platform::Semaphore* semaphore = semaphores_[record.index].get();
     auto stream = audio_->OpenStream([semaphore] { semaphore->Release(1, nullptr); });

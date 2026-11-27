@@ -89,7 +89,7 @@ class APU : public NonCopyable {
   std::vector<ClientRecord> SaveClients();
   /**
    * Registers the saved clients again in their slots (a fresh process has none); their wrapped
-   * argument blocks come back with guest memory. False when a slot is taken or a stream is refused.
+   * argument blocks come back with guest memory. False when a stream is refused.
    */
   bool RestoreClients(const std::vector<ClientRecord>& clients);
 
