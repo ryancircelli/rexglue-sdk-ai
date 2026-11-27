@@ -542,8 +542,19 @@ ObjectTable::StateHooks FileSaveHooks() {
         // shortcut: only modules the boot loads come back (same handles); a title that loaded a
         // module later fails to load the file instead of running without it.
         return true;
+      case ObjectType::kXAM: {
+        const IXAMObject& body = *std::get<XAMObject>(object.data).body;
+        std::vector<u8> state;
+        if (!body.SaveState(state)) {
+          REXSYS_ERROR("[savepoint] XAM object with tag {:08X} cannot be saved", body.GetTag());
+          return false;  // host state no restore rebuilds (sockets)
+        }
+        out.Put(body.GetTag());
+        out.Str(std::string_view(reinterpret_cast<const char*>(state.data()), state.size()));
+        return true;
+      }
       default:
-        return false;  // XAM objects (enumerators, UI) hold host state that is not saved
+        return false;
     }
   };
   return hooks;
@@ -592,6 +603,19 @@ ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads) {
         file.owner = TitleState::GetActive();
         file.SetPosition(position);
         return object;
+      }
+      case ObjectType::kXAM: {
+        const u32 tag = in.Get<u32>();
+        const std::string state = in.Str();
+        const XAMRestoreFunction restore = in.ok ? FindXAMRestore(tag) : nullptr;
+        std::unique_ptr<IXAMObject> body =
+            restore ? restore(std::vector<u8>(state.begin(), state.end())) : nullptr;
+        if (!body) {
+          REXSYS_ERROR("[savepoint] load: XAM object with tag {:08X} did not restore", tag);
+          in.ok = false;
+          return nullptr;
+        }
+        return MakeObject<XAMObject>(std::move(body));
       }
       default:
         return nullptr;  // modules: the boot's own at the same handle

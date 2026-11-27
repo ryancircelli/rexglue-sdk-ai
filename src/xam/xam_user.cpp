@@ -833,7 +833,14 @@ class SessionObject final : public kernel::IXAMObject {
   static constexpr u32 kTag = 0x53455353;
 
   [[nodiscard]] u32 GetTag() const override { return kTag; }
+  bool SaveState(std::vector<u8>&) const override { return true; }  // no host state
 };
+
+const bool kSessionRestoreRegistered = (kernel::RegisterXAMRestore(
+    SessionObject::kTag,
+    [](const std::vector<u8>&) -> std::unique_ptr<kernel::IXAMObject> {
+      return std::make_unique<SessionObject>();
+    }), true);
 
 u32 XamSessionCreateHandle_entry(MappedU32 handle_ptr) {
   kernel::ObjectBlock block = CurrentTitle().objects.AllocateObjectBlock(

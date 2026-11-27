@@ -12,6 +12,7 @@ target_sources(
           cli_arg_list.cpp
           bench.cpp
           clock.cpp
+          xam_restore.cpp
           crash.cpp
           exception_handler.cpp
           hash.cpp

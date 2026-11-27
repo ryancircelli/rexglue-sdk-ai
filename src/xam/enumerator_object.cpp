@@ -24,6 +24,33 @@ EnumeratorObject::EnumeratorObject(size_t items_per_enumerate_in, size_t item_si
       item_size(item_size_in),
       write_items(std::move(write_items_in)) {}
 
+bool EnumeratorObject::SaveState(std::vector<u8>& out) const {
+  const u64 sizes[2] = {items_per_enumerate, item_size};
+  out.insert(out.end(), reinterpret_cast<const u8*>(sizes), reinterpret_cast<const u8*>(sizes + 2));
+  out.push_back(results_in_buffer);
+  return true;
+}
+
+namespace {
+// shortcut: an enumerator open across a save point restores exhausted; titles enumerate at once.
+const bool kEnumeratorRestoreRegistered = (kernel::RegisterXAMRestore(
+    EnumeratorObject::kTag,
+    [](const std::vector<u8>& state) -> std::unique_ptr<kernel::IXAMObject> {
+      u64 sizes[2];
+      if (state.size() != sizeof(sizes) + 1) {
+        return nullptr;
+      }
+      std::memcpy(sizes, state.data(), sizeof(sizes));
+      auto e = std::make_unique<EnumeratorObject>(
+          sizes[0], sizes[1], [](u32, u8*, u32* written_count) -> u32 {
+            *written_count = 0;
+            return kernel::X_ERROR_NO_MORE_FILES;
+          });
+      e->results_in_buffer = state.back();
+      return e;
+    }), true);
+}  // namespace
+
 StaticItemList::StaticItemList(size_t items_per_enumerate, size_t item_size)
     : items_per_enumerate_(items_per_enumerate), item_size_(item_size) {}
 
