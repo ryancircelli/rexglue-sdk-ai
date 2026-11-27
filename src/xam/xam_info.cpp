@@ -38,6 +38,7 @@
 #endif
 
 #include <cstdlib>
+#include <atomic>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -540,6 +541,56 @@ void XamGetActiveDashAppInfo_entry(MappedVoid dash_app) {
   }
 }
 
+// Title id classes, adapted from xenia-canary title_id_utils.h (BSD-3).
+u32 XamIsSystemExperienceTitleId_entry(u32 id) {
+  const u32 publisher = id >> 16;
+  return publisher == 0x5848 || publisher == 0x584A || id == 0x584E07D1 || id == 0x584E07D2;
+}
+
+u32 XamIsSystemTitleId_entry(u32 id) {
+  if (!id) return 1;
+  if ((id >> 24) != 'X' || (id >> 16) == 0x5841) return (id >> 16) == 0xFFFE;
+  return 1;
+}
+
+u32 XamIsXbox1TitleId_entry(u32 id) {
+  if ((id >> 16) == 0xFFFE) return 1;
+  if ((id >> 24) == 0xFF) return 0;
+  return (id & 0x7FFF) < 0x7D0;
+}
+
+// 0xFFFE07D1 is the dashboard; titles here never run as the dash.
+u32 XamIsCurrentTitleDash_entry() {
+  return XamGetCurrentTitleId_entry() == 0xFFFE07D1u;
+}
+
+// A plain value; xenia also broadcasts a change notification nothing here listens to.
+static std::atomic<u32> dash_context{0};
+
+u32 XamSetDashContext_entry(u32 value) {
+  dash_context = value;
+  return 0;
+}
+
+u32 XamGetDashContext_entry() {
+  return dash_context;
+}
+
+// UTF-16 code units of a guest string, a surrogate pair counting as two.
+u32 lstrlenW_entry(MappedU16 string) {
+  if (!string) return 0;
+  u32 length = 0;
+  while (string[length] != 0) ++length;
+  return length;
+}
+
+// Relative 100 ns timeout for a wait: infinite (-1) gives a null pointer, else the written value.
+u32 XapiFormatTimeOut_entry(MappedU64 result, u32 milliseconds) {
+  if (milliseconds == 0xFFFFFFFFu || !result) return 0;
+  *result = static_cast<u64>(-10000ll * static_cast<i64>(milliseconds));
+  return result.GetGuestAddress();
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -577,3 +628,11 @@ REX_XAM_BODY(__imp__XamLoaderGetMediaInfo, rex::xam::XamLoaderGetMediaInfo_entry
 REX_XAM_BODY(__imp__XamLoaderGetMediaInfoEx, rex::xam::XamLoaderGetMediaInfoEx_entry)
 REX_XAM_BODY(__imp__XamGetActiveDashAppInfo, rex::xam::XamGetActiveDashAppInfo_entry)
 REX_XAM_BODY(__imp__XamMediaVerificationVerify, rex::xam::XamMediaVerificationVerify_entry)
+REX_XAM_BODY(__imp__XamIsSystemExperienceTitleId, rex::xam::XamIsSystemExperienceTitleId_entry)
+REX_XAM_BODY(__imp__XamIsSystemTitleId, rex::xam::XamIsSystemTitleId_entry)
+REX_XAM_BODY(__imp__XamIsXbox1TitleId, rex::xam::XamIsXbox1TitleId_entry)
+REX_XAM_BODY(__imp__XamIsCurrentTitleDash, rex::xam::XamIsCurrentTitleDash_entry)
+REX_XAM_BODY(__imp__XamSetDashContext, rex::xam::XamSetDashContext_entry)
+REX_XAM_BODY(__imp__XamGetDashContext, rex::xam::XamGetDashContext_entry)
+REX_XAM_BODY(__imp__lstrlenW, rex::xam::lstrlenW_entry)
+REX_XAM_BODY(__imp__XapiFormatTimeOut, rex::xam::XapiFormatTimeOut_entry)

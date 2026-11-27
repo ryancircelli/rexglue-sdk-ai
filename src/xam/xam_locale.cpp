@@ -365,6 +365,33 @@ u32 XamGetLocaleEx_entry(u32 max_country_id, u32 max_locale_id) {
   return XamGetLocaleEx(static_cast<u8>(max_country_id), static_cast<u8>(max_locale_id));
 }
 
+// Date layout id per locale, 3 = default. Table and bias from xenia-canary xam_locale.cc (BSD-3).
+u32 XamGetLocaleDateFormat_entry(u32 locale) {
+  static constexpr u8 kLocaleDateFormat[] = {
+      2, 1, 3, 1, 3, 3, 3, 3, 3, 3, 3, 2, 3, 2, 1, 4, 2, 3, 1, 2, 2, 3, 3, 3, 3, 3, 2, 1,
+      3, 2, 2, 3, 0, 3, 0, 3, 3, 5, 3, 1, 3, 2, 3, 3, 3, 2, 3, 3, 5, 3, 3, 5, 3, 3, 3, 3,
+      3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 0, 2, 1, 3, 3, 3, 3, 3, 5, 3, 2, 3, 3, 3, 2,
+      3, 5, 0, 3, 1, 3, 3, 3, 3, 3, 3, 3, 4, 3, 3, 3, 3, 3, 3, 3, 5, 1, 1, 1, 1};
+  const u32 biased = locale - 5;
+  return biased < rex::CountOf(kLocaleDateFormat) ? kLocaleDateFormat[biased] : 3;
+}
+
+// Extended language ids end at 11; anything above falls back to English (xenia xeGetLanguage).
+u32 XamGetLanguage_entry() {
+  const auto language = static_cast<u32>(CurrentXAM().GetUserLanguage());
+  return language < 12 ? language : 1;
+}
+
+u32 XamGetCountry_entry() {
+  return GetXAMSettings().user_country->Get();
+}
+
+void XamGetOnlineLanguageAndCountry_entry([[maybe_unused]] u64 xuid, MappedU8 language,
+                                          MappedU8 country) {
+  if (country) *country = static_cast<u8>(XamGetCountry_entry());
+  if (language) *language = static_cast<u8>(XamGetLanguage_entry());
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -383,3 +410,7 @@ REX_XAM_BODY(__imp__XamGetLanguageFromOnlineLanguage,
 REX_XAM_BODY(__imp__XamGetOnlineLanguageString, rex::xam::XamGetOnlineLanguageString_entry)
 REX_XAM_BODY(__imp__XamGetCountryFromOnlineCountry, rex::xam::XamGetCountryFromOnlineCountry_entry)
 REX_XAM_BODY(__imp__XamGetLocaleEx, rex::xam::XamGetLocaleEx_entry)
+REX_XAM_BODY(__imp__XamGetLocaleDateFormat, rex::xam::XamGetLocaleDateFormat_entry)
+REX_XAM_BODY(__imp__XamGetLanguage, rex::xam::XamGetLanguage_entry)
+REX_XAM_BODY(__imp__XamGetCountry, rex::xam::XamGetCountry_entry)
+REX_XAM_BODY(__imp__XamGetOnlineLanguageAndCountry, rex::xam::XamGetOnlineLanguageAndCountry_entry)
