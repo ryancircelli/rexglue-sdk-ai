@@ -253,9 +253,13 @@ void StartMetalTestControl(Presenter* presenter) {
 #endif
         }
         // The window must not cover the user's frontmost app.
-        if (!NSApp.active) {
+        // A start-minimized window still has its minimize pending here (SDL applies it asynchronously), so
+        // ordering it back would cancel the minimize and put the test window on screen.
+        int count = 0; SDL_Window** sdl_windows = SDL_GetWindows(&count);
+        const bool minimized = count && (SDL_GetWindowFlags(sdl_windows[0]) & SDL_WINDOW_MINIMIZED);
+        if (!NSApp.active && !minimized) {
           for (NSWindow* window in NSApp.windows) {
-            if (window.visible && !window.miniaturized) [window orderBack:nil];  // ordering a minimized window back un-minimizes it
+            if (window.visible) [window orderBack:nil];
           }
         }
         const char* bg_hint = SDL_GetHint(SDL_HINT_MAC_BACKGROUND_APP);
