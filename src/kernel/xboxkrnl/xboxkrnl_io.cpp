@@ -253,6 +253,10 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, MappedVoid apc_routine_p
           QueueCompletionAPC(static_cast<u32>(apc_routine_ptr), apc_context.GetGuestAddress(),
                              io_status_block.GetGuestAddress(), result);
 
+      // Async handles report PENDING even though the read already completed (Xenia/fork
+      // behaviour); Forza Horizon re-issues the same read forever when it gets SUCCESS here.
+      if (!file->is_synchronous) result = X_STATUS_PENDING;
+
       // Signal the event only after the info is written.
       signal_event = true;
     }
@@ -310,6 +314,7 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, MappedVoid apc_ro
 
       QueueCompletionAPC(static_cast<u32>(apc_routine_ptr), apc_context.GetGuestAddress(),
                          io_status_block.GetGuestAddress(), result);
+      if (!file->is_synchronous) result = X_STATUS_PENDING;
 
       // Signal the event only after the info is written.
       signal_event = true;
@@ -353,6 +358,7 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, Mapped
 
       QueueCompletionAPC(apc_routine, apc_context.GetGuestAddress(),
                          io_status_block.GetGuestAddress(), result);
+      if (!file->is_synchronous) result = X_STATUS_PENDING;
 
       // Signal the event only after the info is written.
       signal_event = true;

@@ -1095,7 +1095,7 @@ u32 PrefilledBlock(Caller& c) {
 }
 }  // namespace
 
-REX_TEST_CASE("files: an async read returns its status and completes", "[kernel][files]") {
+REX_TEST_CASE("files: an async read completes at once but returns pending", "[kernel][files]") {
   KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "a.bin", 8); });
   MountScratch(fixture);
   fixture.RunOnGuestThread([](Caller& c) {
@@ -1103,7 +1103,8 @@ REX_TEST_CASE("files: an async read returns its status and completes", "[kernel]
     const u32 event = NewEvent(c);
     const u32 block = PrefilledBlock(c);
     const u32 buffer = c.Alloc(8);
-    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 8, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 8, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
     CHECK(c.Load32(block) == 0);
     CHECK(c.Load32(block + 4) == 8);
     CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
@@ -1132,14 +1133,15 @@ REX_TEST_CASE("files: an async read at end of file leaves its block and event al
   });
 }
 
-REX_TEST_CASE("files: an async write returns its status", "[kernel][files]") {
+REX_TEST_CASE("files: an async write completes at once but returns pending", "[kernel][files]") {
   KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "s.bin", 8); });
   MountScratch(fixture);
   fixture.RunOnGuestThread([](Caller& c) {
     const u32 handle = OpenScratch(c, "scratch:\\s.bin", 0);
     const u32 block = PrefilledBlock(c);
     const u32 buffer = c.Alloc(4);
-    CHECK(c.Kernel("NtWriteFile", {handle, 0, 0, 0, block, buffer, 4, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtWriteFile", {handle, 0, 0, 0, block, buffer, 4, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
     CHECK(c.Load32(block) == 0);
     CHECK(c.Load32(block + 4) == 4);
     CHECK(c.Kernel("NtClose", {handle}) == 0);
