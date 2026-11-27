@@ -44,6 +44,7 @@ add_executable(
   kernel/exit_title_test.cpp
   kernel/xam_input_test.cpp
   kernel/object_table_test.cpp
+  kernel/savepoint_objects_test.cpp
   kernel/shim_crt_test.cpp
   kernel/shim_debug_test.cpp
   kernel/shim_math_test.cpp

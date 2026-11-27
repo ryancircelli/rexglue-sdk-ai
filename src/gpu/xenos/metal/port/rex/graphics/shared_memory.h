@@ -13,6 +13,8 @@
 #define XENIA_GPU_SHARED_MEMORY_H_
 
 #include <atomic>
+#include <utility>
+#include <vector>
 
 #include "rex/memory.h"
 
@@ -132,6 +134,9 @@ class SharedMemory {
   // the pages they touch, the CPU data is properly loaded to the unmodified
   // regions in those pages.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
+
+  // Physical ranges (address, length) whose current data only the GPU copy holds, for a save point.
+  std::vector<std::pair<uint32_t, uint32_t>> GpuWrittenRanges();
 
  protected:
   SharedMemory(rex::memory::Memory& memory);

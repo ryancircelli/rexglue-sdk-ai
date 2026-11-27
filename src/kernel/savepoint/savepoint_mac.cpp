@@ -1,0 +1,388 @@
+/**
+ * @file        kernel/savepoint/savepoint_mac.cpp
+ * @brief       Save points on macOS: parking threads, the in-process save point, the control
+ *              channel
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <mach/mach.h>
+#include <mach/semaphore.h>
+#include <malloc/malloc.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/logging/log_category.h>
+
+#include "kernel/dispatcher.h"
+#include "kernel/object_table.h"
+#include "kernel/savepoint/savepoint_internal.h"
+#include "kernel/savepoint/state_stream.h"
+#include "kernel/thread_registry.h"
+#include "kernel/title_state.h"
+
+namespace rex::kernel::savepoint {
+
+TitleState& State() {
+  return StateOf(*TitleState::GetActive());
+}
+ObjectTable& Table() {
+  return static_cast<ObjectTable&>(State().GetObjectTable());
+}
+ThreadRegistry& Registry() {
+  return static_cast<ThreadRegistry&>(State().GetThreadRegistry());
+}
+GuestAddressSpace& Memory() {
+  return *State().GetAddressSpace();
+}
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double Ms(Clock::time_point a, Clock::time_point b) {
+  return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+std::atomic<void*> g_gfx{nullptr};
+std::atomic<GraphicsHook> g_gfx_hook{nullptr};
+
+struct Snapshot {
+  std::vector<Region> regions;
+  std::vector<std::pair<BaseHeap*, BaseHeap::PageState>> heaps;
+  std::vector<u8> gfx_state, gfx_pages;
+} g_snap;
+
+mach_port_t PortOf(KernelThread& thread) {
+  return thread.GetThread() ? mach_port_t(thread.GetThread()->GetSystemID()) : MACH_PORT_NULL;
+}
+
+void CollectRegions(BaseHeap* heap, u32 space, const u8* membase, std::vector<Region>& out) {
+  u64 addr = heap->GetHeapBase();
+  const u64 end = u64(heap->GetHeapBase()) + heap->GetHeapSize();
+  while (addr < end) {
+    HeapAllocation info{};
+    if (!heap->QueryRegionInfo(u32(addr), &info)) {
+      break;
+    }
+    const u32 size = info.region_size ? info.region_size : heap->GetPageSize();
+    if ((info.state & kMemoryAllocationCommit) && info.protect != kMemoryProtectNoAccess &&
+        info.region_size) {
+      out.push_back({space, u32(addr), size, info.protect,
+                     std::vector<u8>(membase + addr, membase + addr + size)});
+    }
+    addr += size;
+  }
+}
+
+constexpr u32 kVirtualHeaps[] = {0x00000000, 0x40000000, 0x80000000, 0x90000000};
+// Views over the physical heap with page tables of their own.
+constexpr u32 kViewHeaps[] = {0xA0000000, 0xC0000000, 0xE0000000};
+
+
+// A thread parked while it holds a host lock the capture needs (object table, thread registry,
+// a heap, a malloc zone) deadlocks the capture. A helper thread takes each of those on request; if
+// it cannot finish in 25 ms a parked thread holds one: resume everyone and park again. A stuck
+// probe finishes once the threads run again. Mach suspension leaves guest suspend counts alone.
+semaphore_t g_probe_sem;
+std::atomic<u64> g_probe_req{0}, g_probe_done{0};
+void* ProbeMain(void*) {
+  for (;;) {
+    semaphore_wait(g_probe_sem);
+    const u64 gen = g_probe_req.load();
+    for (size_t n : {16u, 96u, 1024u, 16384u, 200000u, 3u << 20}) {
+      void* volatile p = std::malloc(n);
+      std::free(p);
+    }
+    { auto pins = Table().GetAll(); }
+    { auto pins = Registry().All(); }
+    bool heaps_idle = Memory().GetPhysicalHeap()->IsIdle();
+    for (u32 base : kVirtualHeaps) {
+      if (BaseHeap* heap = Memory().LookupHeap(base)) {
+        heaps_idle = heaps_idle && heap->IsIdle();
+      }
+    }
+    for (u32 base : kViewHeaps) {
+      if (BaseHeap* heap = Memory().LookupHeap(base)) {
+        heaps_idle = heaps_idle && heap->IsIdle();
+      }
+    }
+    if (heaps_idle) {
+      g_probe_done.store(gen);
+    }
+  }
+  return nullptr;
+}
+void StartProbe() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    semaphore_create(mach_task_self(), &g_probe_sem, SYNC_POLICY_FIFO, 0);
+    pthread_t t;
+    pthread_create(&t, nullptr, ProbeMain, nullptr);
+    pthread_detach(t);
+  });
+}
+}  // namespace
+
+bool ParkedLocksFree() {
+  const u64 gen = ++g_probe_req;
+  semaphore_signal(g_probe_sem);
+  for (int i = 0; i < 25 && g_probe_done.load() < gen; ++i) {
+    usleep(1000);
+  }
+  return g_probe_done.load() >= gen;
+}
+
+namespace {
+
+std::vector<ThreadPin> ParkThreadsOnce() {
+  std::vector<ThreadPin> parked;
+  KernelThread* self = KernelThread::GetCallingThread();
+  for (ThreadPin& pin : Registry().All()) {
+    if (pin.GetThread() == self || !pin->GetThread()) {
+      continue;
+    }
+    const mach_port_t port = PortOf(*pin);
+    if (port == MACH_PORT_NULL || thread_suspend(port) != KERN_SUCCESS) {
+      continue;  // exited
+    }
+    parked.push_back(std::move(pin));
+  }
+  return parked;
+}
+
+void ResumeAll(std::vector<ThreadPin>& parked) {
+  for (ThreadPin& pin : parked) {
+    thread_resume(PortOf(*pin));
+  }
+  parked.clear();
+}
+
+// Empty + *busy: a parked thread kept holding a host lock for 3 s; every thread runs again.
+std::vector<ThreadPin> ParkThreads(bool* busy) {
+  *busy = false;
+  StartProbe();
+  const auto start = Clock::now();
+  for (;;) {
+    std::vector<ThreadPin> parked = ParkThreadsOnce();
+    if (ParkedLocksFree()) {
+      return parked;
+    }
+    ResumeAll(parked);
+    if (Clock::now() - start > std::chrono::seconds(3)) {
+      *busy = true;
+      return {};
+    }
+    usleep(200);
+  }
+}
+
+}  // namespace
+
+void SetGraphicsHook(void* gfx, GraphicsHook hook) {
+  g_gfx_hook.store(hook, std::memory_order_release);
+  g_gfx.store(gfx, std::memory_order_release);
+}
+
+bool CallGraphicsHook(int op, std::vector<u8>& state, std::vector<u8>& pages) {
+  void* gfx = g_gfx.load(std::memory_order_acquire);
+  GraphicsHook hook = g_gfx_hook.load(std::memory_order_acquire);
+  return gfx && hook && hook(gfx, op, state, pages);
+}
+
+const std::vector<Region>& CapturedRegions() {
+  return g_snap.regions;
+}
+const std::vector<std::pair<BaseHeap*, BaseHeap::PageState>>& CapturedHeaps() {
+  return g_snap.heaps;
+}
+const std::vector<u8>& CapturedGraphicsState() {
+  return g_snap.gfx_state;
+}
+const std::vector<u8>& CapturedGraphicsPages() {
+  return g_snap.gfx_pages;
+}
+
+Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
+  Stats st;
+  GuestAddressSpace& mem = Memory();
+  const auto t0 = Clock::now();
+  bool busy = false;
+  std::vector<ThreadPin> parked = ParkThreads(&busy);
+  if (busy) {
+    st.error = "busy (a game thread kept holding a host lock; try again)";
+    return st;
+  }
+  for (ThreadPin& pin : parked) {
+    if (pin->IsGuestThread() && pin->GetSuspendCount() != 0) {
+      // shortcut: a guest-suspended thread waits inside its suspend machinery, which a load
+      // cannot rebuild; save again once the title resumed it.
+      ResumeAll(parked);
+      st.error = std::format("busy (guest thread {:08X} is suspended; try again)",
+                             pin->GetHandle());
+      return st;
+    }
+  }
+  const auto t1 = Clock::now();
+  // The file writer looks at the parked threads first: a thread caught mid-wait means a retry,
+  // before anything is copied.
+  if (while_parked) {
+    if (std::string error = while_parked(); !error.empty()) {
+      ResumeAll(parked);
+      st.error = error;
+      return st;
+    }
+  }
+  g_snap = Snapshot{};
+  if (!CallGraphicsHook(0, g_snap.gfx_state, g_snap.gfx_pages)) {
+    ResumeAll(parked);
+    st.error = "the GPU state was not saved (no Metal save point hook)";
+    return st;
+  }
+  for (u32 base : kVirtualHeaps) {
+    if (BaseHeap* heap = mem.LookupHeap(base)) {
+      g_snap.heaps.emplace_back(heap, heap->CapturePageState());
+      CollectRegions(heap, 0, mem.GetVirtualMembase(), g_snap.regions);
+    }
+  }
+  for (u32 base : kViewHeaps) {
+    if (BaseHeap* heap = mem.LookupHeap(base)) {
+      g_snap.heaps.emplace_back(heap, heap->CapturePageState());
+    }
+  }
+  BaseHeap* physical = mem.GetPhysicalHeap();
+  g_snap.heaps.emplace_back(physical, physical->CapturePageState());
+  CollectRegions(physical, 1, mem.GetPhysicalMembase(), g_snap.regions);
+  for (const Region& r : g_snap.regions) {
+    st.bytes += r.size;
+  }
+  st.regions = u32(g_snap.regions.size());
+  st.threads = u32(parked.size());
+  const auto t2 = Clock::now();
+  ResumeAll(parked);
+  st.park_ms = Ms(t0, t1);
+  st.work_ms = Ms(t1, t2);
+  st.ok = true;
+  return st;
+}
+
+// A load in the same process runs the file loader over this process: the running guest threads
+// stay parked for good (their host stacks hold waits and locks of the present, which a rewound
+// stack could not match) and the loader makes new ones from the file, as a fresh launch does.
+// shortcut: each load leaks the old guest threads (parked host threads and their objects); the
+// title monitor keeps waiting on the first main thread, so a title exit after a load is not seen.
+std::string LoadInProcess(const std::string& path, u32 frame) {
+  if (path.empty() || ::access(path.c_str(), R_OK) != 0) {
+    return "error no savepoint (send savepoint save first)";
+  }
+  const auto t0 = Clock::now();
+  bool busy = false;
+  std::vector<ThreadPin> parked = ParkThreads(&busy);
+  if (busy) {
+    return "error busy (a game thread kept holding a host lock; try again)";
+  }
+  const size_t frozen = Registry().DetachGuestThreads();
+  std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
+  const bool ok = LoadFile(path);
+  ResumeAll(parked);  // the engine's own threads
+  if (!ok) {
+    return "error the load failed after the title's threads stopped (see the log); restart it";
+  }
+  return std::format("ok load frame={} ms={:.1f} threads={}", frame, Ms(t0, Clock::now()), frozen);
+}
+
+// The control channel: a request waits for the command processor's next safe point.
+namespace {
+std::mutex g_control_mutex;  // one request at a time
+std::mutex g_mutex;
+std::condition_variable g_cv;
+std::atomic<bool> g_requested{false};
+int g_op = 0;  // 1 save, 2 load, 3 file
+std::string g_path;
+std::string g_reply;
+bool g_done = false;
+}  // namespace
+
+void AtSafePoint(u32 frame) {
+  if (!g_requested.load(std::memory_order_acquire)) {
+    return;
+  }
+  int op;
+  std::string path;
+  {
+    std::lock_guard lock(g_mutex);
+    op = g_op;
+    path = g_path;
+  }
+  // An unnamed save point is a file of this process's own, loaded with "savepoint load".
+  const std::string own = std::format("{}/rex-savepoint-{}.sp",
+                                      std::filesystem::temp_directory_path().string(), getpid());
+  std::string reply;
+  if (op == 3) {
+    reply = WriteFile(path, frame);
+  } else if (op == 1) {
+    reply = WriteFile(own, frame);
+    if (reply.starts_with("ok file")) {
+      reply.replace(0, 7, "ok save");
+    }
+  } else {
+    reply = LoadInProcess(own, frame);
+  }
+  {
+    std::lock_guard lock(g_mutex);
+    g_reply = reply;
+    g_done = true;
+    g_requested.store(false, std::memory_order_release);
+  }
+  g_cv.notify_all();
+}
+
+std::string Control(std::string_view op, u32 timeout_ms) {
+  int code = 0;
+  std::string path;
+  if (op == "save") {
+    code = 1;
+  } else if (op == "load") {
+    code = 2;
+  } else if (op.starts_with("file ") || op.starts_with("save ")) {  // gate.py save sends "save PATH"
+    code = 3;
+    path = std::string(op.substr(5));
+  } else {
+    return "error usage: savepoint save|load|file PATH|save PATH (a file loads at launch: "
+           "--kernel.load_savepoint)";
+  }
+  if (!TitleState::GetActive()) {
+    return "error no title is running";
+  }
+  std::lock_guard control(g_control_mutex);
+  std::unique_lock lock(g_mutex);
+  g_op = code;
+  g_path = path;
+  g_done = false;
+  g_requested.store(true, std::memory_order_release);
+  if (!g_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return g_done; })) {
+    g_requested.store(false, std::memory_order_release);
+    return "error timeout (no command-processor safe point; is the game rendering?)";
+  }
+  return g_reply;
+}
+
+}  // namespace rex::kernel::savepoint

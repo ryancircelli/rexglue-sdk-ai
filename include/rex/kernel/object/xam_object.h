@@ -12,7 +12,9 @@
 
 #include <memory>
 #include <type_traits>
+#include <vector>
 
+#include <rex/platform.h>
 #include <rex/types.h>
 
 namespace rex::kernel {
@@ -23,7 +25,18 @@ class IXAMObject {
 
   /** Returns the tag Pinned checks before it casts. It is the kTag of the concrete class. */
   [[nodiscard]] virtual u32 GetTag() const = 0;
+  /**
+   * Save point: appends what the restore function registered for this tag rebuilds the object
+   * from. False (the default) = the object cannot be saved.
+   */
+  virtual bool SaveState(std::vector<u8>& /*out*/) const { return false; }
 };
+
+/** Rebuilds a saved XAM object from SaveState's bytes (nullptr = cannot). */
+using XAMRestoreFunction = std::unique_ptr<IXAMObject> (*)(const std::vector<u8>& state);
+/** Registers the save point restore for a tag; the library that defines the class calls it (rexbase). */
+REX_API void RegisterXAMRestore(u32 tag, XAMRestoreFunction restore);
+REX_API XAMRestoreFunction FindXAMRestore(u32 tag);
 
 struct XAMObject {
   explicit XAMObject(std::unique_ptr<IXAMObject> body_in) : body(std::move(body_in)) {}

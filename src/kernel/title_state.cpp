@@ -1,5 +1,6 @@
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <format>
 
 #include <rex/chrono.h>
@@ -37,6 +38,7 @@
 #include <rex/apu/audio_system.h>
 #include <rex/kernel/thread_registry.h>
 #include <rex/kernel/patch.h>
+#include <rex/kernel/savepoint.h>
 #include "base/settings/settings_control.h"
 #include "ui/ui_control.h"
 #include "kernel/thread_wait.h"
@@ -772,7 +774,18 @@ void TitleState::SetLaunchHold(rex::MoveOnlyFunction<bool(std::function<void()> 
 }
 
 void TitleState::StartMainThread(X_HANDLE main_thread) {
-  GetThreadRegistry().FindByHandle(main_thread)->Resume();
+  std::string savepoint_file = GetKernelSettings().load_savepoint.Get();
+  if (const char* env = std::getenv("REX_LOAD_SAVEPOINT"); env && *env) {
+    savepoint_file = env;
+  }
+  if (savepoint_file.empty()) {
+    GetThreadRegistry().FindByHandle(main_thread)->Resume();
+  } else if (!savepoint::LoadAtLaunch(savepoint_file)) {
+    // A launch asked to continue a save point must not quietly start the title from the beginning.
+    REXSYS_ERROR("Save point {} did not load; the title ends", savepoint_file);
+    ReportTitleExit(TitleExitReason::kTitleDataError);
+    return;
+  }
   monitor_ = platform::Spawn("Title Monitor", [this, main_thread](const std::stop_token&) {
     GetThreadRegistry().GetObjectWaiter().WaitGuestObject(main_thread, 0, 0, 0, nullptr);
     kernel::CloseOwned(GetObjectTable(), main_thread);

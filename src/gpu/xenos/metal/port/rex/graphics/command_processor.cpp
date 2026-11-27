@@ -32,6 +32,7 @@
 #include <rex/graphics/swap_hook.h>
 #include <rex/graphics/trace/trace_hooks.h>
 #include <rex/graphics/xenos.h>
+#include <rex/kernel/savepoint.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
@@ -263,6 +264,7 @@ void CommandProcessor::WorkerThreadMain() {
   };
 
   while (worker_running_) {
+    rex::kernel::savepoint::AtSafePoint(counter_);
     while (!pending_fns_.empty()) {
       auto fn = std::move(pending_fns_.front());
       pending_fns_.pop();
@@ -286,6 +288,7 @@ void CommandProcessor::WorkerThreadMain() {
         }
 
         rex::thread::MaybeYield();
+        rex::kernel::savepoint::AtSafePoint(counter_);
         loop_count++;
       } while (worker_running_ && pending_fns_.empty() && ring_idle(write_ptr_index));
       ReturnFromWait();
@@ -340,7 +343,7 @@ void CommandProcessor::Resume() {
 }
 
 bool CommandProcessor::Save(::rex::stream::ByteStream* stream) {
-  assert_true(paused_);
+  // Paused, or the save point calling on the worker thread at its safe point.
 
   stream->Write<uint32_t>(primary_buffer_ptr_);
   stream->Write<uint32_t>(primary_buffer_size_);
@@ -1150,6 +1153,11 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(ringv10::RingBuffer* reader, u
   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
   reader->AdvanceRead((count - 4) * sizeof(uint32_t));
 
+  last_swap_[0] = frontbuffer_ptr;
+  last_swap_[1] = frontbuffer_width;
+  last_swap_[2] = frontbuffer_height;
+  std::memcpy(&last_swap_[3], &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0],
+              6 * sizeof(uint32_t));
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
 
   ++counter_;

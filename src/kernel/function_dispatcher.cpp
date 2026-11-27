@@ -1,10 +1,12 @@
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 
 #include <rex/assert.h>
 #include <rex/math.h>
+#include <rex/utility.h>
 #include <rex/platform/perf.h>
 #include <rex/kernel/types/thread.h>
 #include <rex/logging/log_category.h>
@@ -149,6 +151,26 @@ void FunctionDispatcher::RaiseGraphicsInterrupt(u32 source, u32 cpu) {
   const u32 callback = static_cast<u32>(interrupt);
   if (!callback) {
     return;
+  }
+  interrupts_running_.fetch_add(1, std::memory_order_acq_rel);
+  ScopeGuard running([this] { interrupts_running_.fetch_sub(1, std::memory_order_acq_rel); });
+  if (interrupts_held_.load(std::memory_order_acquire)) {
+    if (source != 0) {
+      std::lock_guard lock(held_mutex_);
+      held_interrupts_.emplace_back(source, cpu);
+    }
+    return;
+  }
+  // Held interrupts go first: the command processor may wait on a register only they release.
+  if (held_pending_.exchange(false, std::memory_order_acq_rel)) {
+    std::vector<std::pair<u32, u32>> held;
+    {
+      std::lock_guard lock(held_mutex_);
+      held.swap(held_interrupts_);
+    }
+    for (auto [held_source, held_cpu] : held) {
+      RaiseGraphicsInterrupt(held_source, held_cpu);
+    }
   }
   KernelThread* thread = KernelThread::GetCallingThread();
   REX_ASSERT(thread != nullptr);
@@ -444,6 +466,61 @@ std::optional<std::pair<u32, u32>> FunctionDispatcher::UnregisterModule(
   module_addresses_.erase(it);
 
   return cleared_range;
+}
+
+}  // namespace rex::kernel
+
+namespace rex::kernel {
+
+std::vector<FunctionDispatcher::ThunkPool> FunctionDispatcher::SaveThunks() const {
+  std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  std::vector<ThunkPool> pools;
+  for (const ModuleTable& mod : module_tables_) {
+    ThunkPool pool{mod.code_base, mod.next_thunk_address, mod.free_thunks, {}};
+    for (const auto& [func, addr] : mod.thunks) {
+      pool.thunks.emplace_back(addr, func);
+    }
+    pools.push_back(std::move(pool));
+  }
+  return pools;
+}
+
+bool FunctionDispatcher::RestoreThunks(const std::vector<ThunkPool>& pools) {
+  std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+  for (const ThunkPool& pool : pools) {
+    ModuleTable* mod = FindModuleByAddress(pool.code_base);
+    if (!mod || mod->code_base != pool.code_base) {
+      return false;
+    }
+    for (const auto& [func, addr] : mod->thunks) {
+      SetFunction(addr, nullptr);
+    }
+    mod->thunks.clear();
+    mod->next_thunk_address = pool.next_thunk_address;
+    mod->free_thunks = pool.free_thunks;
+    for (const auto& [addr, func] : pool.thunks) {
+      if (!SetFunction(addr, func)) {
+        return false;
+      }
+      mod->thunks.emplace(func, addr);
+    }
+  }
+  return true;
+}
+
+}  // namespace rex::kernel
+
+namespace rex::kernel {
+
+void FunctionDispatcher::HoldGraphicsInterrupts(bool hold) {
+  interrupts_held_.store(hold, std::memory_order_release);
+  while (hold && interrupts_running_.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  if (!hold) {
+    std::lock_guard lock(held_mutex_);
+    held_pending_.store(!held_interrupts_.empty(), std::memory_order_release);
+  }
 }
 
 }  // namespace rex::kernel

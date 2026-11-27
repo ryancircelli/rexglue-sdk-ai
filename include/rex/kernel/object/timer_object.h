@@ -18,6 +18,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include <rex/assert.h>
 #include <rex/kernel/object/object.h>
@@ -60,6 +61,14 @@ struct TimerObject {
   u32 callback_thread_id = 0;
   u32 callback_routine = 0; /**< Guest address of the completion routine, 0 for none. */
   u32 callback_routine_arg = 0;
+  u32 timer_type = 0; /**< 0 notification, 1 synchronization. */
+  /** How the timer was last armed, so a save point can arm it again. */
+  struct ArmRecord {
+    u32 ktimer = 0; /**< The KTIMER of a SetDPC timer, 0 for Set. */
+    u32 dpc = 0;
+    u32 period_ms = 0; /**< As the title passed it. */
+    rex::platform::TimerQueueWaitItem::clock::time_point due{}; /**< First expiry. */
+  } armed;
 
   /**
    * Arms a KTIMER that queues its DPC when it expires.
@@ -90,6 +99,18 @@ struct TimerObject {
    * @return X_STATUS_SUCCESS, or X_STATUS_UNSUCCESSFUL.
    */
   REX_KERNEL_API X_STATUS Cancel();
+
+  /**
+   * Arms the timer again as it was last armed, with routines for the thread that armed it.
+   *
+   * @param due_time A negative relative time in 100 nanosecond ticks.
+   * @return X_STATUS_SUCCESS, or X_STATUS_UNSUCCESSFUL.
+   */
+  REX_KERNEL_API X_STATUS Rearm(TitleRuntime& runtime, i64 due_time);
+
+  /** @return The next expiry while armed, nullopt when not armed. */
+  REX_KERNEL_API std::optional<rex::platform::TimerQueueWaitItem::clock::time_point> NextExpiry()
+      const;
 };
 
 }  // namespace rex::kernel

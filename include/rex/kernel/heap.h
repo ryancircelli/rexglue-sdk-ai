@@ -325,6 +325,24 @@ class REX_KERNEL_API BaseHeap {
    */
   bool ReapplyHostPageAccess(void* host_address, bool is_write);
 
+  /** The page table and unreserved count, for a save point. */
+  struct PageState {
+    u32 unreserved_page_count = 0;
+    std::vector<u64> pages;
+  };
+  PageState CapturePageState();
+  /** False while another thread holds this heap's lock (a save point parks threads only when idle). */
+  bool IsIdle() {
+    if (!heap_mutex_.try_lock()) {
+      return false;
+    }
+    heap_mutex_.unlock();
+    return true;
+  }
+  /** Puts a captured page table back; false when the page count differs. Host page access is the
+   * caller's: the save point protects each region again after copying its bytes. */
+  bool RestorePageState(const PageState& state);
+
  protected:
   friend class PhysicalHeap;
 
@@ -796,6 +814,8 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
    * @return False when no table is registered for code_base.
    */
   bool DestroyFunctionTable(u32 code_base);
+  /** Guest ranges (base, size) of the function tables; they hold host pointers. */
+  std::vector<std::pair<u32, u32>> GetFunctionTableRanges() const;
   /**
    * Sets the host function for a guest address.
    *

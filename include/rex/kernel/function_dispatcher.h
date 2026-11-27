@@ -83,6 +83,13 @@ class REX_KERNEL_API FunctionDispatcher : public IFunctionRegistrar {
    * @param cpu The guest CPU the interrupt is for, 0xFFFFFFFF for CPU 2.
    */
   void RaiseGraphicsInterrupt(u32 source, u32 cpu);
+  /** Callback in the low word, its argument in the high word. */
+  u64 GetGraphicsInterrupt() const { return graphics_interrupt_.load(std::memory_order_acquire); }
+  /**
+   * While a save point loads, graphics interrupts are held: vblanks are dropped and one-shot
+   * interrupts queue (the title may wait on them) for the next interrupt after release.
+   */
+  void HoldGraphicsInterrupts(bool hold);
 
   /**
    * Runs recompiled code like a trap frame APC delivery, then restores the register state.
@@ -144,6 +151,17 @@ class REX_KERNEL_API FunctionDispatcher : public IFunctionRegistrar {
    */
   std::optional<std::pair<u32, u32>> UnregisterModule(const std::string& module_id);
 
+  /** One module's procedure thunks, for a save point. */
+  struct ThunkPool {
+    u32 code_base = 0;
+    u32 next_thunk_address = 0;
+    std::vector<u32> free_thunks;
+    std::vector<std::pair<u32, ::PPCFunc*>> thunks;
+  };
+  std::vector<ThunkPool> SaveThunks() const;
+  /** Gives each pool's module the saved thunks; false when a pool's module is not registered. */
+  bool RestoreThunks(const std::vector<ThunkPool>& pools);
+
  private:
   bool Run(ThreadState* thread_state, u32 address, std::span<const u64> args);
   u64 RunInterrupt(ThreadState* thread_state, u32 address, u64 args[], size_t arg_count);
@@ -183,6 +201,11 @@ class REX_KERNEL_API FunctionDispatcher : public IFunctionRegistrar {
   /** Guards module registration and callback dispatch. */
   mutable std::recursive_mutex dispatch_mutex_;
   std::atomic<u64> graphics_interrupt_{0};
+  std::atomic<bool> interrupts_held_{false};
+  std::atomic<int> interrupts_running_{0};
+  std::atomic<bool> held_pending_{false};
+  std::mutex held_mutex_;
+  std::vector<std::pair<u32, u32>> held_interrupts_;
 
   rex::platform::RankedMutex interrupt_mutex_{rex::platform::lock_rank::kInterruptState};
 

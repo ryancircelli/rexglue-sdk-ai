@@ -86,6 +86,12 @@ class REX_API Clock {
    */
   static void SetGuestSystemTimeBase(u64 time_base);
 
+  /**
+   * Continues the guest clock from a save point: ticks count on from `guest_tick_count` and system
+   * time from `time_base`. shortcut: the no_scaling clock reads host ticks and does not continue.
+   */
+  static void RestoreGuestClock(u64 guest_tick_count, u64 time_base);
+
   /** Advances and reads the guest tick count, with frequency adjustment and scaling applied. */
   static u64 QueryGuestTickCount();
 

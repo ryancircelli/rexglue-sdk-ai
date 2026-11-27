@@ -11,8 +11,10 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +29,7 @@
 #include <rex/kernel/object/object_table.h>
 #include <rex/kernel/heap.h>
 #include <rex/string/text.h>
+#include "kernel/savepoint/state_stream.h"
 
 namespace rex::kernel {
 
@@ -81,6 +84,36 @@ class ObjectTable final : public IObjectTable {
   [[nodiscard]] Result<X_HANDLE> OpenByName(std::string_view name) override;
   ObjectPin ResolveObject(u32 address, i32 as_type) override;
   void ForgetAddress(u32 address) override;
+
+  /** Save point handlers for the types whose state lives outside the table (threads, modules, files, XAM). */
+  struct StateHooks {
+    /** Writes the object's state; false when it cannot be saved. */
+    std::function<bool(KernelObject& object, savepoint::Writer& out)> save;
+    /**
+     * Rebuilds an object from what save wrote. Null keeps this process's object at the record's
+     * first handle (the boot made it already); clear in.ok to fail the restore.
+     */
+    std::function<std::unique_ptr<KernelObject>(ObjectType type, savepoint::Reader& in)> restore;
+    /** A record restore leaves null and this process has no object for is left out, not an error. */
+    std::function<bool(ObjectType type)> drop_missing;
+  };
+
+  /**
+   * Writes every object, its handles, names and references, and the slot layout. Callers keep
+   * guest threads stopped while it runs.
+   *
+   * @return Empty, or why an object cannot be saved.
+   */
+  [[nodiscard]] std::string SaveState(savepoint::Writer& out, const StateHooks& hooks = {});
+
+  /**
+   * Replaces the table with what SaveState wrote. Objects not kept are retired (pins keep them
+   * alive for their users) without freeing their guest blocks: guest memory comes from the save
+   * point. Armed timers arm again when the table has an owner. Callers keep guest threads stopped.
+   *
+   * @return Empty, or why the state did not restore (the table is unchanged then).
+   */
+  [[nodiscard]] std::string RestoreState(savepoint::Reader& in, const StateHooks& hooks = {});
 
  private:
   struct Slot {

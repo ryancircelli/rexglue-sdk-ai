@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -184,6 +185,8 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   bool IsMainThread() const override { return main_thread_; }
 
   bool IsRunning() const { return running_; }
+  /** Set once the thread has begun to finish; it runs no guest code after. */
+  bool IsExiting() const { return exiting_; }
 
   u32 GetThreadID() const { return thread_id_; }
 
@@ -289,6 +292,36 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   kernel::ThreadState* GetThreadState() { return thread_state_.get(); }
 
+  /** What a save point keeps of a guest thread; guest memory holds the rest. */
+  struct SaveRecord {
+    u32 thread_id = 0;
+    X_HANDLE handle = 0;
+    u32 guest_object = 0;
+    CreationParams params{};
+    u32 scratch_address = 0;
+    u32 scratch_size = 0;
+    u32 tls_static_address = 0;
+    u32 tls_dynamic_address = 0;
+    u32 tls_slot_count = 0;
+    u32 pcr_address = 0;
+    u32 stack_alloc_base = 0;
+    u32 stack_base = 0;
+    u32 stack_limit = 0;
+    bool main_thread = false;
+    i32 priority = 0;
+    std::string name;
+  };
+  SaveRecord GetSaveRecord() const;
+
+  /**
+   * A guest thread rebuilt from a save point over restored guest memory: nothing is allocated.
+   * Its host thread runs `park`, which the save point loader takes over; park's return value is
+   * the exit code. The registry adopts it (ThreadRegistry::AdoptRestored).
+   */
+  static std::unique_ptr<KernelThread> FromSaveRecord(TitleRuntime& runtime,
+                                                      const SaveRecord& record,
+                                                      std::function<int(KernelThread&)> park);
+
   PinCount pins; /**< Transient pins that keep the object alive while a caller uses it. */
 
  protected:
@@ -363,6 +396,9 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
    * @return X_STATUS_SUCCESS, or the failure status.
    */
   X_STATUS Create();
+  X_STATUS CreateHostThread(u8 cpu_index);
+  /** Create for a thread from FromSaveRecord: a register file and a suspended host thread. */
+  X_STATUS CreateRestored();
 
   /** Runs the host thread unless the title created the thread suspended. */
   void Start();
@@ -406,6 +442,7 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   X_HANDLE handle_ = 0;
   u32 guest_object_ptr_ = 0;
   rex::MoveOnlyFunction<int()> host_fn_;
+  std::function<int(KernelThread&)> restore_park_;
   std::atomic<bool> released_{false};
   std::atomic<bool> abandoned_{false};
   bool exited_ = false;

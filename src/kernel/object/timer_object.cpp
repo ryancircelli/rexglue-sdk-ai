@@ -42,6 +42,7 @@ bool QueueExpiry(TimerObject& timer, TitleRuntime& runtime, i64 due_time, u32 sc
                due_time < 0 ? rex::HundredNanoseconds(-due_time)
                             : rex::XSystemClock::FromFileTime(due_time) - rex::XSystemClock::now());
   const auto due = QueueClock::now() + std::chrono::duration_cast<QueueClock::duration>(wait);
+  timer.armed.due = due;
   timer.expiry = scaled_period
                      ? rex::platform::QueueTimerRecurring(std::move(callback), nullptr, due,
                                                           std::chrono::milliseconds(scaled_period))
@@ -53,10 +54,11 @@ bool QueueExpiry(TimerObject& timer, TitleRuntime& runtime, i64 due_time, u32 sc
   return true;
 }
 
+X_STATUS ArmRoutine(TimerObject& self, TitleRuntime& runtime, i64 due_time, u32 period_ms);
 }  // namespace
 
-TimerObject::TimerObject(u32 timer_type) {
-  switch (timer_type) {
+TimerObject::TimerObject(u32 timer_type_in) : timer_type(timer_type_in) {
+  switch (timer_type_in) {
     case 0:
       timer = rex::platform::Timer::CreateManualResetTimer();
       break;
@@ -82,13 +84,21 @@ X_STATUS TimerObject::Set(TitleRuntime& runtime, i64 due_time, u32 period_ms, u3
   callback_thread_id = KernelThread::GetCallingThread()->GetThreadID();
   callback_routine = routine;
   callback_routine_arg = routine_arg;
-  Disarm(*this);
-  rex::platform::Timer* const host_timer = timer.get();
+  return ArmRoutine(*this, runtime, due_time, period_ms);
+}
+
+namespace {
+X_STATUS ArmRoutine(TimerObject& self, TitleRuntime& runtime, i64 due_time, u32 period_ms) {
+  const u32 routine = self.callback_routine;
+  const u32 routine_arg = self.callback_routine_arg;
+  self.armed = {0, 0, period_ms, {}};
+  Disarm(self);
+  rex::platform::Timer* const host_timer = self.timer.get();
   if (!host_timer->Reset()) {
     return X_STATUS_UNSUCCESSFUL;
   }
   const u32 scaled_period = Clock::ScaleGuestDurationMillis(period_ms);
-  auto callback = [runtime = &runtime, host = host_timer, thread_id = callback_thread_id, routine,
+  auto callback = [runtime = &runtime, host = host_timer, thread_id = self.callback_thread_id, routine,
                    routine_arg](void*) {
     host->SetOnceAfter(rex::HundredNanoseconds(0));
     if (!routine) {
@@ -110,14 +120,16 @@ X_STATUS TimerObject::Set(TitleRuntime& runtime, i64 due_time, u32 period_ms, u3
       }
     });
   };
-  if (!QueueExpiry(*this, runtime, due_time, scaled_period, std::move(callback))) {
+  if (!QueueExpiry(self, runtime, due_time, scaled_period, std::move(callback))) {
     return X_STATUS_UNSUCCESSFUL;
   }
   return X_STATUS_SUCCESS;
 }
+}  // namespace
 
 X_STATUS TimerObject::SetDPC(TitleRuntime& runtime, u32 ktimer, i64 due_time, u32 period_ms,
                              u32 dpc) {
+  armed = {ktimer, dpc, period_ms, {}};
   Disarm(*this);
   rex::platform::Timer* const host_timer = timer.get();
   if (!host_timer->Reset()) {
@@ -143,6 +155,25 @@ X_STATUS TimerObject::SetDPC(TitleRuntime& runtime, u32 ktimer, i64 due_time, u3
     return X_STATUS_UNSUCCESSFUL;
   }
   return X_STATUS_SUCCESS;
+}
+
+X_STATUS TimerObject::Rearm(TitleRuntime& runtime, i64 due_time) {
+  return armed.ktimer ? SetDPC(runtime, armed.ktimer, due_time, armed.period_ms, armed.dpc)
+                      : ArmRoutine(*this, runtime, due_time, armed.period_ms);
+}
+
+std::optional<rex::platform::TimerQueueWaitItem::clock::time_point> TimerObject::NextExpiry()
+    const {
+  if (expiry.expired()) {
+    return std::nullopt;
+  }
+  auto due = armed.due;
+  const auto now = rex::platform::TimerQueueWaitItem::clock::now();
+  if (const u32 scaled = Clock::ScaleGuestDurationMillis(armed.period_ms); scaled && due < now) {
+    const auto period = std::chrono::milliseconds(scaled);
+    due += period * ((now - due) / period + 1);
+  }
+  return due;
 }
 
 X_STATUS TimerObject::Cancel() {

@@ -78,3 +78,19 @@ void NotificationBroadcaster::Shutdown() {
 }
 
 }  // namespace rex::kernel
+
+namespace rex::kernel {
+
+NotificationBroadcaster::SavedState NotificationBroadcaster::Save() {
+  std::lock_guard lock(mutex_);
+  return {listeners_, has_notified_startup_, signed_in_user_mask_};
+}
+
+void NotificationBroadcaster::Restore(const SavedState& state) {
+  std::lock_guard lock(mutex_);
+  listeners_ = state.listeners;
+  has_notified_startup_ = state.has_notified_startup;
+  signed_in_user_mask_ = state.signed_in_user_mask;
+}
+
+}  // namespace rex::kernel

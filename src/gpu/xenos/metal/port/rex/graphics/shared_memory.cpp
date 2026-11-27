@@ -997,3 +997,24 @@ bool SharedMemory::EnsureHostGpuMemoryAllocated(uint32_t start,
 
 }  // namespace gpu
 }  // namespace xe
+
+namespace rex::gpu::v10 {
+
+std::vector<std::pair<uint32_t, uint32_t>> SharedMemory::GpuWrittenRanges() {
+  auto global_lock = global_critical_region_.Acquire();
+  std::vector<std::pair<uint32_t, uint32_t>> out;
+  const uint32_t page = 1u << page_size_log2_;
+  for (size_t block = 0; block < num_system_page_flags_; ++block) {
+    for (uint64_t bits = system_page_flags_valid_and_gpu_written_[block]; bits; bits &= bits - 1) {
+      const uint32_t address = uint32_t((block * 64 + __builtin_ctzll(bits)) << page_size_log2_);
+      if (!out.empty() && out.back().first + out.back().second == address) {
+        out.back().second += page;
+      } else {
+        out.push_back({address, page});
+      }
+    }
+  }
+  return out;
+}
+
+}  // namespace rex::gpu::v10

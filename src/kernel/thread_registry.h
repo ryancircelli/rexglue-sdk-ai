@@ -41,6 +41,22 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
   ~ThreadRegistry() override;
 
   [[nodiscard]] Result<X_HANDLE> Launch(std::unique_ptr<KernelThread> thread) override;
+
+  /**
+   * Save point load at launch: drops the guest threads, which must not have run yet (the boot
+   * main thread), without touching guest memory the load replaces. False when one has run.
+   */
+  bool DropUnstartedGuestThreads();
+  /**
+   * Takes every guest thread out of the registry for a load in the same process; the caller has
+   * them parked and they stay so (never freed: their stacks still use them). Returns the count.
+   */
+  size_t DetachGuestThreads();
+  /**
+   * Publishes a thread from KernelThread::FromSaveRecord. Its handle and object come from the
+   * restored object table; its host thread is created suspended and is the loader's to resume.
+   */
+  X_STATUS AdoptRestored(std::unique_ptr<KernelThread> thread);
   [[nodiscard]] Result<X_HANDLE> CreateTaskThread(u32 start_address, u32 start_context) override;
   [[nodiscard]] ICallingThread* GetCallingThread() override;
   [[nodiscard]] IObjectWaiter& GetObjectWaiter() override { return *this; }
@@ -79,6 +95,8 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
 
   /** Destroys the host fibers no title deleted and frees their guest stacks and context blocks. */
   void DestroyFibers();
+  /** True when the title made a fiber of its own (not a converted thread); save points refuse. */
+  bool HasGuestFibers();
 
   /** Returns a copy of the registered thread notifications, in registration order. */
   std::vector<u32> GetThreadNotifications();

@@ -66,6 +66,8 @@ struct EnumeratorObject final : kernel::IXAMObject {
                                EnumeratorWriter write_items_in);
 
   [[nodiscard]] u32 GetTag() const override { return kTag; }
+  /** Save point: sizes only; a restored enumerator has no items left (its source is host code). */
+  bool SaveState(std::vector<u8>& out) const override;
 
   /** Maximum items an enumerate call writes, copied to X_KENUMERATOR. */
   size_t items_per_enumerate;
