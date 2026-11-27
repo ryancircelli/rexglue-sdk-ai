@@ -9,6 +9,8 @@
 
 #include <chrono>
 #include <mutex>
+#include <optional>
+#include <queue>
 #include <shared_mutex>
 #include <utility>
 
@@ -211,6 +213,105 @@ std::unique_ptr<KernelObject> RestoreOwned(ObjectType type, Reader& in,
   }
 }
 
+/**
+ * Sets a live object of a type the table owns to the saved state, so a thread already waiting on
+ * its host handle sees the restored state. False when the state does not fit this object (it is
+ * then replaced by a fresh one). With apply false only the fit is checked.
+ */
+bool ApplyOwned(KernelObject& object, Reader in, std::vector<PendingTimer>& timers, bool apply) {
+  return std::visit(
+      [&](auto& o) -> bool {
+        using T = std::decay_t<decltype(o)>;
+        if constexpr (std::is_same_v<T, EventObject>) {
+          const bool manual = in.Get<u8>();
+          const bool signaled = in.Get<u8>();
+          if (!in.ok || manual != o.manual_reset.load()) {
+            return false;
+          }
+          if (apply) {
+            signaled ? o.event->Set() : o.event->Reset();
+          }
+        } else if constexpr (std::is_same_v<T, SemaphoreObject>) {
+          const i32 count = in.Get<i32>();
+          const u32 maximum = in.Get<u32>();
+          if (!in.ok || maximum != o.maximum_count || count < 0 || static_cast<u32>(count) > maximum) {
+            return false;
+          }
+          if (apply) {
+            while (Signaled(o.semaphore.get())) {
+            }
+            if (count) {
+              o.semaphore->Release(count, nullptr);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, TimerObject>) {
+          const u32 type = in.Get<u32>();
+          const bool signaled = in.Get<u8>();
+          const u32 thread = in.Get<u32>(), routine = in.Get<u32>(), arg = in.Get<u32>();
+          const u32 ktimer = in.Get<u32>(), dpc = in.Get<u32>(), period = in.Get<u32>();
+          const i64 remaining = in.Get<i64>();
+          if (!in.ok || type != o.timer_type) {
+            return false;
+          }
+          if (apply) {
+            // shortcut: a manual-reset timer signaled now and unsignaled in the save point stays
+            // signaled (the host timer has no reset); replace it if a game waits on that.
+            o.Cancel();
+            o.callback_thread_id = thread;
+            o.callback_routine = routine;
+            o.callback_routine_arg = arg;
+            o.armed = {ktimer, dpc, period, {}};
+            if (signaled) {
+              o.timer->SetOnceAfter(rex::HundredNanoseconds(0));
+            }
+            if (remaining > 0) {
+              timers.push_back({&object, remaining});
+            }
+          }
+        } else if constexpr (std::is_same_v<T, IOCompletionObject>) {
+          std::queue<IONotification> items;
+          for (u32 n = in.Get<u32>(); n && in.ok; --n) {
+            items.push(in.Get<IONotification>());
+          }
+          if (!in.ok) {
+            return false;
+          }
+          if (apply) {
+            std::lock_guard lock(o.notification_lock);
+            while (Signaled(o.notification_semaphore.get())) {
+            }
+            const auto count = static_cast<int>(items.size());
+            o.notifications = std::move(items);
+            if (count) {
+              o.notification_semaphore->Release(count, nullptr);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, NotifyListenerObject>) {
+          const u64 mask = in.Get<u64>();
+          const u32 max_version = in.Get<u32>();
+          std::vector<std::pair<XNotificationID, u32>> items;
+          for (u32 n = in.Get<u32>(); n && in.ok; --n) {
+            const u32 id = in.Get<u32>();
+            items.emplace_back(id, in.Get<u32>());
+          }
+          if (!in.ok) {
+            return false;
+          }
+          if (apply) {
+            std::lock_guard lock(o.notifications_lock);
+            o.mask = mask;
+            o.max_version = max_version;
+            o.notifications = std::move(items);
+            o.notifications.empty() ? o.wait_handle->Reset() : o.wait_handle->Set();
+          }
+        } else {
+          return false;  // mutants (host ownership) and symbolic links are always made again
+        }
+        return true;
+      },
+      object.data);
+}
+
 bool OwnedType(ObjectType type) {
   switch (type) {
     case ObjectType::kEvent:
@@ -298,6 +399,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
   struct Record {
     std::unique_ptr<KernelObject> fresh;
     KernelObject* kept = nullptr;
+    std::optional<Reader> apply;  // owned type kept in place: its state, applied after the swap
     std::vector<X_HANDLE> handles;
     std::string name;
     bool header_hold;
@@ -346,6 +448,16 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     }
     if (!in.ok) {
       return "object record is damaged";
+    }
+    if (OwnedType(type)) {
+      std::shared_lock lock(mutex_);
+      Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front());
+      if (slot && slot->object->GetType() == type &&
+          ApplyOwned(*slot->object, state, timers, false)) {
+        record.kept = slot->object;
+        record.apply = state;
+        continue;
+      }
     }
     record.fresh = OwnedType(type) ? RestoreOwned(type, state, timers)
                    : hooks.restore ? hooks.restore(type, state)
@@ -447,6 +559,11 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
   }
   for (KernelObject* object : retired) {
     Retire(object);
+  }
+  for (Record& record : records) {
+    if (record.apply) {
+      ApplyOwned(*record.kept, *record.apply, timers, true);
+    }
   }
   if (owner_) {
     for (const PendingTimer& pending : timers) {

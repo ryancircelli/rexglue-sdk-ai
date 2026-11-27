@@ -77,6 +77,9 @@ REX_TEST_CASE("Save point restores every table-owned object type at its handles 
   table.Get<IOCompletionObject>(port)->notification_semaphore->Release(1, nullptr);
   table.Get<NotifyListenerObject>(listener)->Enqueue(0x11, 0x22);
   table.Get<TimerObject>(timer)->timer->SetOnceAfter(rex::HundredNanoseconds(0));
+  // The timer queue fires a due timer on its own thread.
+  REQUIRE(rex::platform::Wait(table.Get<TimerObject>(timer)->timer.get(), false,
+                              std::chrono::seconds(2)) == rex::platform::WaitResult::kSuccess);
   const X_HANDLE dup = *table.Duplicate(sem);
 
   const Writer saved = Save(table);
@@ -97,7 +100,8 @@ REX_TEST_CASE("Save point restores every table-owned object type at its handles 
   CHECK(previous == 3);
   CHECK(semaphore->maximum_count == 5);
   CHECK(table.Get<MutantObject>(mutant)->guest_mutant == 0x8000'1000u);
-  CHECK(Signaled(table.Get<TimerObject>(timer)->timer.get()));
+  CHECK(rex::platform::Wait(table.Get<TimerObject>(timer)->timer.get(), false,
+                            std::chrono::seconds(2)) == rex::platform::WaitResult::kSuccess);
   CHECK(table.Get<SymbolicLinkObject>(link)->target == "\\Device\\Cdrom0");
   auto io = table.Get<IOCompletionObject>(port);
   REQUIRE(io->notifications.size() == 1);
@@ -129,6 +133,27 @@ REX_TEST_CASE("Save point restore over a slot holding another object, held pins 
   // The pin from before the restores still holds the retired semaphore alive.
   CHECK(held->maximum_count == 1);
   CHECK(Signaled(held->semaphore.get()));
+}
+
+REX_TEST_CASE("Save point restore sets a live object of the same type in place",
+              "[kernel][savepoint]") {
+  ObjectTable table(nullptr);
+  const X_HANDLE event = *table.Emplace<EventObject>(AddOptions{}, true, true);
+  const X_HANDLE semaphore = *table.Emplace<SemaphoreObject>(AddOptions{}, 2, 4);
+  const Writer saved = Save(table);
+  // A waiter holds the host handles; the restore must signal those, not a replacement.
+  auto held_event = table.Get<EventObject>(event);
+  auto held_semaphore = table.Get<SemaphoreObject>(semaphore);
+  held_event->event->Reset();
+  REQUIRE(Signaled(held_semaphore->semaphore.get()));
+  Restore(table, saved);
+  CHECK(&*table.Get<EventObject>(event) == &*held_event);
+  CHECK(Signaled(held_event->event.get()));
+  int count = 0;
+  while (Signaled(held_semaphore->semaphore.get())) {
+    ++count;
+  }
+  CHECK(count == 2);
 }
 
 REX_TEST_CASE("Save point restore leaves the table unchanged on a damaged state",
