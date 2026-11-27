@@ -367,6 +367,8 @@ void UISystem::State::CloseWindow() {
   }
   if (input) {
     pointer_guard.Reset();
+    // Its callable lives in the input module, which is unloaded before this state is destroyed at exit.
+    guide_guard.Reset();
     if (applied_pointer_mode != PointerMode::kFree) {
       ApplyPointerMode(PointerMode::kFree);
     }
