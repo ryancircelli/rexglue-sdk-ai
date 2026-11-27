@@ -255,7 +255,7 @@ void StartMetalTestControl(Presenter* presenter) {
         // The window must not cover the user's frontmost app.
         if (!NSApp.active) {
           for (NSWindow* window in NSApp.windows) {
-            if (window.visible) [window orderBack:nil];
+            if (window.visible && !window.miniaturized) [window orderBack:nil];  // ordering a minimized window back un-minimizes it
           }
         }
         const char* bg_hint = SDL_GetHint(SDL_HINT_MAC_BACKGROUND_APP);
