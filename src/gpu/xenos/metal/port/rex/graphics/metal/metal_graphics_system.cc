@@ -79,13 +79,17 @@ bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& g
   if (state.size() != 4 + size_t(ring_len) + sizeof(regs) + kSwapBytes) {
     return false;
   }
-  if (!cp->PauseForCheckpoint()) {
+  // A load in the same process runs on the worker thread at its safe point: no pause needed.
+  const bool on_worker = cp->OnWorkerThread();
+  if (on_worker ? !cp->DrainForCheckpoint() : !cp->PauseForCheckpoint()) {
     return false;
   }
   ::rex::stream::ByteStream ring_stream(state.data() + 4, ring_len);
   const bool ok = cp->Restore(&ring_stream);
   std::memcpy(regs, state.data() + 4 + ring_len, sizeof(regs));
-  cp->ResumeFromCheckpoint();
+  if (!on_worker) {
+    cp->ResumeFromCheckpoint();
+  }
   cp->CallInThread([cp] { cp->InvalidateGpuMemory(); });
   // Pages only the GPU copy held current go back there (guest memory keeps the CPU's view).
   cp->CallInThread([cp, gpu_pages = std::move(gpu_pages)] {

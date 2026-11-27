@@ -106,6 +106,9 @@ class CommandProcessor {
   virtual bool Initialize();
   virtual void Shutdown();
 
+  bool OnWorkerThread() const {
+    return worker_thread_id_.load(std::memory_order_acquire) == std::this_thread::get_id();
+  }
   void CallInThread(std::function<void()> fn);
 
   virtual void ClearCaches();
