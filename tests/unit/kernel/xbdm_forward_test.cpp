@@ -63,3 +63,41 @@ REX_TEST_CASE("an XBDM export without a bound body logs and returns its fixed va
   __imp__DmRegisterCommandProcessorEx(ctx, nullptr);
   CHECK(ctx.r3.u32 == 0);
 }
+
+REX_TEST_CASE("DmGetXboxName and DmGetConsoleType answer as a retail console", "[kernel][xbdm]") {
+  const rex::xbdm::XBDMExports exports;
+  auto body = [&](std::string_view name) {
+    for (const auto& b : exports.GetBodies()) {
+      if (b.name == name) {
+        return b.function;
+      }
+    }
+    FAIL("no body for " << name);
+    return static_cast<PPCFunc*>(nullptr);
+  };
+  std::vector<rex::u8> memory(64, 0xA5);
+  PPCContext ctx{};
+
+  ctx.r3.u64 = 16;
+  body("__imp__DmGetConsoleType")(ctx, memory.data());
+  CHECK(ctx.r3.u32 == 0x02DA0000);
+  CHECK(memory[16] == 0xFF);
+  CHECK(memory[19] == 0xFF);
+
+  memory[35] = 4;  // capacity 4 (big-endian) at offset 32
+  memory[32] = memory[33] = memory[34] = 0;
+  ctx.r3.u64 = 40;
+  ctx.r4.u64 = 32;
+  body("__imp__DmGetXboxName")(ctx, memory.data());
+  CHECK(ctx.r3.u32 == 0x82DA0105);
+  memory[35] = 12;
+  ctx.r3.u64 = 40;
+  ctx.r4.u64 = 32;
+  body("__imp__DmGetXboxName")(ctx, memory.data());
+  CHECK(ctx.r3.u32 == 0x02DA0000);
+  CHECK(std::string(reinterpret_cast<const char*>(memory.data() + 40)) == "Xbox360Name");
+
+  ctx.r3.u64 = 0;
+  body("__imp__DmGetConsoleType")(ctx, memory.data());
+  CHECK(ctx.r3.u32 == 0x80070057);
+}
