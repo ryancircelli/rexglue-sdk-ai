@@ -61,6 +61,7 @@ add_executable(
   kernel/handles_test.cpp
   kernel/format_test.cpp
   kernel/rtl_string_test.cpp
+  kernel/stub_backfill_test.cpp
   kernel/strings_test.cpp
   kernel/varargs_test.cpp
   kernel/shutdown_test.cpp

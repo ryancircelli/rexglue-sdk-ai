@@ -9,6 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+#include <chrono>
+
 #include <rex/memory/mapped_ptr.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/logging/log_category.h>
@@ -30,7 +33,14 @@ constexpr u32 kSpeakerAnalogSurround = 0x00000001;
 constexpr u32 kSpeakerDigitalDolbyDigital = 0x00010000;
 constexpr u32 kSurroundChannels = 6;
 
+// Set/OverrideSpeakerConfig value; 0 = none set, report what the APU outputs.
+static std::atomic<u32> speaker_config_override{0};
+
 u32 XAudioGetSpeakerConfig_entry(MappedU32 config_ptr) {
+  if (const u32 config = speaker_config_override.load()) {
+    *config_ptr = config;
+    return X_ERROR_SUCCESS;
+  }
   kernel::APU* apu = kernel::GetCurrentState().GetAPU();
   if (apu && apu->GetOutputChannels() == kSurroundChannels) {
     *config_ptr = kSpeakerDigitalDolbyDigital | kSpeakerAnalogSurround;
@@ -55,7 +65,22 @@ u32 XAudioGetVoiceCategoryVolume_entry([[maybe_unused]] u32 unk, MappedF32 out_p
   return X_ERROR_SUCCESS;
 }
 
-u32 XAudioEnableDucker_entry([[maybe_unused]] u32 unk) {
+// Ducker settings are only stored and read back; the mixer has no ducking stage.
+static std::atomic<u32> ducker_enabled{0};
+static std::atomic<float> ducker_level{1.0f}, ducker_threshold{0}, ducker_attack{0},
+    ducker_release{0}, ducker_hold{0};
+
+u32 XAudioEnableDucker_entry(u32 enable) {
+  ducker_enabled = enable ? 1 : 0;
+  return X_ERROR_SUCCESS;
+}
+
+u32 XAudioIsDuckerEnabled_entry() {
+  return ducker_enabled;
+}
+
+u32 XAudioSetSpeakerConfig_entry(u32 config) {
+  speaker_config_override = config;
   return X_ERROR_SUCCESS;
 }
 
@@ -137,23 +162,44 @@ REX_EXPORT_STUB_RETURN(__imp__XAudioEndDigitalBypassMode, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioSubmitDigitalPacket, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__XAudioQueryDriverPerformance, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioGetRenderDriverThread, 0);
-REX_EXPORT_STUB(__imp__XAudioSetSpeakerConfig);
-REX_EXPORT_STUB(__imp__XAudioOverrideSpeakerConfig);
 REX_EXPORT_STUB_RETURN(__imp__XAudioSuspendRenderDriverClients, 0);
-REX_EXPORT_STUB_RETURN(__imp__XAudioRegisterRenderDriverMECClient, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioUnregisterRenderDriverMECClient, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioCaptureRenderDriverFrame, 0);
-REX_EXPORT_STUB_RETURN(__imp__XAudioGetRenderDriverTic, 0);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerLevel);
-REX_EXPORT_STUB(__imp__XAudioIsDuckerEnabled);
-REX_EXPORT_STUB_RETURN(__imp__XAudioGetDuckerLevel, 0);
-REX_EXPORT_STUB_RETURN(__imp__XAudioGetDuckerThreshold, 0);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerThreshold);
-REX_EXPORT_STUB_RETURN(__imp__XAudioGetDuckerAttackTime, 0);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerAttackTime);
-REX_EXPORT_STUB_RETURN(__imp__XAudioGetDuckerReleaseTime, 0);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerReleaseTime);
-REX_EXPORT_STUB_RETURN(__imp__XAudioGetDuckerHoldTime, 0);
-REX_EXPORT_STUB(__imp__XAudioSetDuckerHoldTime);
 REX_EXPORT_STUB_RETURN(__imp__XAudioGetUnderrunCount, 0);
 REX_EXPORT_STUB_RETURN(__imp__XAudioSetProcessFrameCallback, 0);
+REX_EXPORT(__imp__XAudioIsDuckerEnabled, rex::kernel::xboxkrnl::XAudioIsDuckerEnabled_entry)
+REX_EXPORT(__imp__XAudioSetSpeakerConfig, rex::kernel::xboxkrnl::XAudioSetSpeakerConfig_entry)
+REX_EXPORT(__imp__XAudioOverrideSpeakerConfig,
+           rex::kernel::xboxkrnl::XAudioSetSpeakerConfig_entry)
+
+// MEC (mic echo cancel) client: write handle 1, success; no audio is captured.
+REX_HOOK_RAW(__imp__XAudioRegisterRenderDriverMECClient) {
+  if (ctx.r4.u32) {
+    *rex::memory::GuestPtr<rex::be_u32*>(base, ctx.r4.u32) = 1;
+  }
+  ctx.r3.u64 = 0;
+}
+
+// Ducker floats travel in f1 (BO2 compares f1 right after the Get call); r3 stays 0.
+#define REX_DUCKER_FLOAT(Name, var)                                  \
+  REX_HOOK_RAW(__imp__XAudioGet##Name) {                             \
+    ctx.f1.f64 = rex::kernel::xboxkrnl::var.load();                  \
+    ctx.r3.u64 = 0;                                                  \
+  }                                                                  \
+  REX_HOOK_RAW(__imp__XAudioSet##Name) {                             \
+    rex::kernel::xboxkrnl::var = static_cast<float>(ctx.f1.f64);     \
+    ctx.r3.u64 = 0;                                                  \
+  }
+REX_DUCKER_FLOAT(DuckerLevel, ducker_level)
+REX_DUCKER_FLOAT(DuckerThreshold, ducker_threshold)
+REX_DUCKER_FLOAT(DuckerAttackTime, ducker_attack)
+REX_DUCKER_FLOAT(DuckerReleaseTime, ducker_release)
+REX_DUCKER_FLOAT(DuckerHoldTime, ducker_hold)
+#undef REX_DUCKER_FLOAT
+
+// Frame counter: one tick per 256-sample frame at 48 kHz (fh1 checks that it advances).
+REX_HOOK_RAW(__imp__XAudioGetRenderDriverTic) {
+  using namespace std::chrono;
+  const auto ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+  ctx.r3.u64 = static_cast<u32>(ms * 48000 / 256 / 1000);
+}
