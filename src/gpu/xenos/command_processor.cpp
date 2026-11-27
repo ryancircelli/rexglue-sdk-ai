@@ -951,6 +951,8 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
 
   bool matched = false;
   u32 attempts = 0;
+  const auto wait_start = std::chrono::steady_clock::now();
+  bool wait_logged = false;
   const auto back_off = [&attempts] {
     constexpr u32 kYields = 16;
     constexpr u32 kLongestSleepMicroseconds = 1000;
@@ -1006,6 +1008,15 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      // A wait that never ends hangs the guest silently; name what it waits on.
+      if (!wait_logged && std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(5)) {
+        wait_logged = true;
+        REXGPU_ERROR(
+            "WAIT_REG_MEM still waiting after 5 s: {} {:08X} func {} ref {:08X} mask {:08X} "
+            "value {:08X} wait {:X}",
+            is_memory ? "memory" : "register", poll_reg_addr, wait_function, ref, mask, value,
+            wait);
+      }
       if (wait >= 0x100) {
         PrepareForWait();
         if (!graphics_system_->IsVSyncEnabled()) {
