@@ -103,6 +103,7 @@ X_STATUS XMADecoder::Setup() {
 void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
   REXAPU_INFO("XMA Decoder: {}", rex::thread::SetThreadAudioPriority(
                                      GetRuntimeSettings().audio_thread_policy.Get()));
+  worker_loop_running_ = true;
   while (!stop.stop_requested()) {
     bool did_work = false;
     for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {
@@ -125,6 +126,7 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
     }
     rex::platform::Wait(work_event_.get(), false);
   }
+  worker_loop_running_ = false;
 }
 
 void XMADecoder::Shutdown() {
@@ -311,6 +313,10 @@ void XMADecoder::Pause() {
     return;
   }
   paused_ = true;
+  // No worker loop to park (not started yet, or already shut down): waiting would never return.
+  if (!worker_loop_running_) {
+    return;
+  }
 
   if (work_event_) {
     work_event_->Set();

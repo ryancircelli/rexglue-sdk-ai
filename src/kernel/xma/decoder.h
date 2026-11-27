@@ -110,6 +110,8 @@ class XMADecoder {
   std::jthread worker_;
 
   std::atomic<bool> paused_ = false;
+  /** WorkerThreadMain is inside its loop: only then can it park for Pause(). */
+  std::atomic<bool> worker_loop_running_ = false;
   rex::platform::Fence pause_fence_;  /**< Signaled when the worker paused */
   rex::platform::Fence resume_fence_; /**< Signaled when resume is requested */
 
