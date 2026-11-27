@@ -682,10 +682,13 @@ add_test(NAME script_live_pad_tests COMMAND script_live_pad_tests)
 if (APPLE AND REXGLUE_USE_METAL)
   set(_mp ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/graphics)
   add_executable(texture_util_tests gpu/texture_util_test.cpp ${_mp}/pipeline/texture/util.cpp
-                                    ${_mp}/pipeline/texture/info.cpp ${_mp}/pipeline/texture/info_formats.cpp)
+                                    ${_mp}/pipeline/texture/info.cpp ${_mp}/pipeline/texture/info_formats.cpp
+                                    ${_mp}/pipeline/texture/extent.cpp)
   add_executable(shader_parse_tests gpu/shader_parse_test.cpp ${_mp}/pipeline/shader/translator.cpp
                                     ${_mp}/pipeline/shader/translator_disasm.cpp ${_mp}/pipeline/shader/shader.cpp
-                                    ${_mp}/format/ucode.cpp ${_mp}/flags.cpp)
+                                    ${_mp}/format/ucode.cpp ${_mp}/flags.cpp
+                                    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/renderdoc_api.cpp
+                                    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/support/filesystem_posix.cpp)
   foreach(_t texture_util_tests shader_parse_tests)
     target_include_directories(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
     target_compile_definitions(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)

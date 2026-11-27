@@ -8,7 +8,7 @@
 
 #include <rex/graphics/pipeline/texture/util.h>
 
-using namespace rex::graphics;
+using namespace rex::gpu::v10;
 
 namespace {
 
