@@ -803,6 +803,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   Head head{};
   int tries = 0;
   std::string last_error;
+  const auto retry_start = Clock::now();
   auto analyze = [&]() -> std::string {
     recs.clear();
     kernel = {};
@@ -849,6 +850,12 @@ std::string WriteFile(const std::string& path, u32 frame) {
         }
         rec = {};
         error = AnalyzeThread(port, gp, neon, thread.GetThreadState()->GetContext(), exe, rec);
+      }
+      // A thread running game code (or woken in a native wait) has caller-saved registers with
+      // host pointers a load cannot move: wait for a moment where every thread sits in a kernel
+      // wait, and accept the rest after 15 s (by time: a game saving its profile stays busy).
+      if (error.empty() && rec.blocked != 1 && Clock::now() - retry_start < std::chrono::seconds(15)) {
+        error = rec.blocked ? "woken in a native wait" : "running in game code";
       }
       if (!error.empty()) {
         return std::format("thread {:08X} ({}): {}", thread.GetHandle(), thread.GetName(), error);
@@ -919,8 +926,9 @@ std::string WriteFile(const std::string& path, u32 frame) {
   };
   const auto t0 = Clock::now();
   Stats st;
-  // A thread caught between a wake-up and its return is in transit for microseconds: try again.
-  for (tries = 1; tries <= 40; ++tries) {
+  // A thread caught between a wake-up and its return is in transit for microseconds: try again,
+  // up to 20 s (the analysis accepts running threads after 15 s).
+  for (tries = 1; Clock::now() - retry_start < std::chrono::seconds(20); ++tries) {
     st = CaptureInProcess(analyze);
     if (st.ok || st.error.starts_with("busy") || st.error.starts_with("the title")) {
       if (st.ok || tries >= 10) {
