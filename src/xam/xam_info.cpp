@@ -527,7 +527,8 @@ void XamLoaderGetMediaInfo_entry(MappedU32 media_type, MappedU32 title_id) {
 u32 XamMediaVerificationVerify_entry([[maybe_unused]] u32 unk, [[maybe_unused]] u32 overlapped,
                                      u32 callback) {
   if (callback) {
-    if (auto* thread = dynamic_cast<kernel::KernelThread*>(CurrentTitle().threads.GetCallingThread())) {
+    // Through ICallingThread: XAM does not link the kernel library.
+    if (auto* thread = CurrentTitle().threads.GetCallingThread()) {
       thread->EnqueueAPC(callback & ~1u, 0, 0, 0);
     }
   }
