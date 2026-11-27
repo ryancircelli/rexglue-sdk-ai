@@ -731,30 +731,12 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
   if (trace_hooks_) { trace_hooks_->OnPrimaryBufferStart(primary_buffer_ptr_ + read_index * sizeof(uint32_t), 0); }
-
-  // Publish the read pointer while executing, not only after the batch: titles spin on it to
-  // find room in the ring, so a batch-end-only update makes guest and GPU take turns (the fork
-  // measured BO2's main thread spinning 70% of its time). At most every RB_BLKSZ, at least 0x20 words.
-  const uint32_t words_ring = primary_buffer_size_ / uint32_t(sizeof(uint32_t));
-  const uint32_t step = read_ptr_update_freq_ ? std::max(read_ptr_update_freq_, 0x20u) : 0x100u;
-  uint32_t published = read_index;
-
   do {
     if (!ExecutePacket(&reader)) {
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
-    }
-
-    if (read_ptr_writeback_ptr_) {
-      const uint32_t now = uint32_t(reader.read_offset() / sizeof(uint32_t));
-      // The ring size is a power of two, so the masked difference handles the wrap.
-      if (((now - published) & (words_ring - 1)) >= step) {
-        memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_), now);
-        fable2_ring_writeback_stored();
-        published = now;
-      }
     }
   } while (reader.read_count());
 
