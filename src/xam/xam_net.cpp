@@ -52,6 +52,7 @@
 #include "xam/stub_log.h"
 #include "xam/xam_bodies.h"
 #include "xam/xam_state.h"
+#include "xam/xhttp_url.h"
 
 #if REX_PLATFORM_WIN32
 // Must be included last, it expects windows.h to be included before it.
@@ -1451,6 +1452,156 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
   CurrentThread().SetLastError(error_code);
 }
 
+
+// ---- XHttp: URL crack/create per WinHttpCrackUrl / WinHttpCreateUrl, 32-bit guest URL_COMPONENTS.
+namespace {
+constexpr u32 kHttpInvalidUrl = 12005;
+constexpr u32 kInsufficientBuffer = 122;
+constexpr u32 kInvalidParameter = 87;
+// URL_COMPONENTS offsets: size, scheme(ptr,len), nScheme, host(ptr,len), port(u16), user, pass,
+// path, extra.
+constexpr u32 kOffScheme = 4, kOffNScheme = 12, kOffHost = 16, kOffPort = 24, kOffUser = 28,
+              kOffPass = 36, kOffPath = 44, kOffExtra = 52;
+
+u32 ReadU32(u8* base, u32 off) {
+  return memory::load_and_swap<u32>(base + off);
+}
+void WriteU32(u8* base, u32 off, u32 value) {
+  memory::store_and_swap<u32>(base + off, value);
+}
+
+template <typename C>
+std::string ReadUrlString(u32 guest, u32 len) {
+  std::string out;
+  if (!guest) {
+    return out;
+  }
+  const auto* p = CurrentTitle().membase.TranslateVirtual<const u8*>(guest);
+  for (u32 i = 0; len ? i < len : true; ++i) {
+    const C c = memory::load_and_swap<C>(p + i * sizeof(C));
+    if (!len && !c) {
+      break;
+    }
+    out.push_back(static_cast<char>(c));
+  }
+  return out;
+}
+
+template <typename C>
+void WriteUrlString(u32 guest, std::string_view text) {
+  auto* d = CurrentTitle().membase.TranslateVirtual<u8*>(guest);
+  for (size_t i = 0; i < text.size(); ++i) {
+    memory::store_and_swap<C>(d + i * sizeof(C), static_cast<C>(static_cast<u8>(text[i])));
+  }
+  memory::store_and_swap<C>(d + text.size() * sizeof(C), C{0});
+}
+
+// One component: a buffer gets a NUL-terminated copy; no buffer but a nonzero length points into
+// the source URL; neither leaves it untouched.
+template <typename C>
+bool CrackField(u8* comps, u32 off, std::string_view url, UrlSpan span, u32 url_guest) {
+  const u32 ptr = ReadU32(comps, off);
+  const u32 cap = ReadU32(comps, off + 4);
+  if (ptr) {
+    if (cap < span.len + 1) {
+      WriteU32(comps, off + 4, span.len + 1);
+      return false;
+    }
+    WriteUrlString<C>(ptr, url.substr(span.off, span.len));
+    WriteU32(comps, off + 4, span.len);
+  } else if (cap) {
+    // An absent component gets a null pointer: a pointer with length 0 reads as NUL-terminated
+    // in CreateUrl and would pick up the rest of the URL.
+    WriteU32(comps, off, span.len ? url_guest + span.off * sizeof(C) : 0);
+    WriteU32(comps, off + 4, span.len);
+  }
+  return true;
+}
+
+template <typename C>
+u32 CrackUrl(u32 url_guest, u32 len, u32 comps_guest) {
+  if (!url_guest || !comps_guest) {
+    CurrentThread().SetLastError(kInvalidParameter);
+    return 0;
+  }
+  const std::string url = ReadUrlString<C>(url_guest, len);
+  UrlParts parts;
+  if (!ParseUrl(url, parts)) {
+    CurrentThread().SetLastError(kHttpInvalidUrl);
+    return 0;
+  }
+  auto* c = CurrentTitle().membase.TranslateVirtual<u8*>(comps_guest);
+  const bool ok = CrackField<C>(c, kOffScheme, url, parts.scheme, url_guest) &&
+                  CrackField<C>(c, kOffHost, url, parts.host, url_guest) &&
+                  CrackField<C>(c, kOffUser, url, parts.user, url_guest) &&
+                  CrackField<C>(c, kOffPass, url, parts.pass, url_guest) &&
+                  CrackField<C>(c, kOffPath, url, parts.path, url_guest) &&
+                  CrackField<C>(c, kOffExtra, url, parts.extra, url_guest);
+  if (!ok) {
+    CurrentThread().SetLastError(kInsufficientBuffer);
+    return 0;
+  }
+  WriteU32(c, kOffNScheme, parts.scheme_id);
+  memory::store_and_swap<u16>(c + kOffPort, parts.port);
+  return 1;
+}
+
+template <typename C>
+u32 CreateUrl(u32 comps_guest, u32 out_guest, u32 len_guest) {
+  if (!comps_guest || !len_guest) {
+    CurrentThread().SetLastError(kInvalidParameter);
+    return 0;
+  }
+  auto* c = CurrentTitle().membase.TranslateVirtual<u8*>(comps_guest);
+  auto field = [&](u32 off) { return ReadUrlString<C>(ReadU32(c, off), ReadU32(c, off + 4)); };
+  const std::string url =
+      BuildUrl(ReadU32(c, kOffNScheme), field(kOffScheme), field(kOffHost),
+               memory::load_and_swap<u16>(c + kOffPort), field(kOffUser), field(kOffPass),
+               field(kOffPath), field(kOffExtra));
+  auto* len = CurrentTitle().membase.TranslateVirtual<u8*>(len_guest);
+  if (!out_guest || memory::load_and_swap<u32>(len) < url.size() + 1) {
+    memory::store_and_swap<u32>(len, static_cast<u32>(url.size() + 1));
+    CurrentThread().SetLastError(kInsufficientBuffer);
+    return 0;
+  }
+  WriteUrlString<C>(out_guest, url);
+  memory::store_and_swap<u32>(len, static_cast<u32>(url.size()));
+  return 1;
+}
+
+// Offline: no HTTP session layer (the title servers are gone), so requests refuse with
+// ERROR_WINHTTP_NAME_NOT_RESOLVED.
+u32 XHttpRefuse() {
+  CurrentThread().SetLastError(12007);
+  return 0;
+}
+}  // namespace
+
+u32 NetDll_XHttpCrackUrl_entry([[maybe_unused]] u32 caller, u32 url, u32 len,
+                               [[maybe_unused]] u32 flags, u32 comps) {
+  return CrackUrl<u8>(url, len, comps);
+}
+u32 NetDll_XHttpCrackUrlW_entry([[maybe_unused]] u32 caller, u32 url, u32 len,
+                                [[maybe_unused]] u32 flags, u32 comps) {
+  return CrackUrl<u16>(url, len, comps);
+}
+u32 NetDll_XHttpCreateUrl_entry([[maybe_unused]] u32 caller, u32 comps, [[maybe_unused]] u32 flags,
+                                u32 out, u32 len) {
+  return CreateUrl<u8>(comps, out, len);
+}
+u32 NetDll_XHttpCreateUrlW_entry([[maybe_unused]] u32 caller, u32 comps,
+                                 [[maybe_unused]] u32 flags, u32 out, u32 len) {
+  return CreateUrl<u16>(comps, out, len);
+}
+u32 NetDll_XHttpOpen_entry() { return XHttpRefuse(); }
+u32 NetDll_XHttpConnect_entry() { return XHttpRefuse(); }
+u32 NetDll_XHttpOpenRequest_entry() { return XHttpRefuse(); }
+u32 NetDll_XHttpSendRequest_entry() { return XHttpRefuse(); }
+u32 NetDll_XHttpReceiveResponse_entry() { return XHttpRefuse(); }
+u32 NetDll_XHttpQueryHeaders_entry() { return XHttpRefuse(); }
+u32 NetDll_XHttpReadData_entry() { return XHttpRefuse(); }
+u32 NetDll_XHttpWriteData_entry() { return XHttpRefuse(); }
+
 }  // namespace xam
 }  // namespace rex
 
@@ -1520,3 +1671,15 @@ REX_XAM_BODY(__imp__NetDll_XNetServerToInAddr, rex::xam::NetDll_XNetServerToInAd
 REX_XAM_BODY(__imp__NetDll_XNetTsAddrToInAddr, rex::xam::NetDll_XNetTsAddrToInAddr_entry)
 REX_XAM_BODY(__imp__NetDll_XNetInAddrToServer, rex::xam::NetDll_XNetInAddrToServer_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosGetListenStats, rex::xam::NetDll_XNetQosGetListenStats_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpCrackUrl, rex::xam::NetDll_XHttpCrackUrl_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpCrackUrlW, rex::xam::NetDll_XHttpCrackUrlW_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpCreateUrl, rex::xam::NetDll_XHttpCreateUrl_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpCreateUrlW, rex::xam::NetDll_XHttpCreateUrlW_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpOpen, rex::xam::NetDll_XHttpOpen_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpConnect, rex::xam::NetDll_XHttpConnect_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpOpenRequest, rex::xam::NetDll_XHttpOpenRequest_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpSendRequest, rex::xam::NetDll_XHttpSendRequest_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpReceiveResponse, rex::xam::NetDll_XHttpReceiveResponse_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpQueryHeaders, rex::xam::NetDll_XHttpQueryHeaders_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpReadData, rex::xam::NetDll_XHttpReadData_entry)
+REX_XAM_BODY(__imp__NetDll_XHttpWriteData, rex::xam::NetDll_XHttpWriteData_entry)
