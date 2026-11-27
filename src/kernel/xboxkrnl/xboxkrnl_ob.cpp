@@ -305,8 +305,10 @@ REX_EXPORT(__imp__NtQueryEvent, rex::kernel::xboxkrnl::NtQueryEvent_entry)
 REX_EXPORT_STUB_RETURN(__imp__ObCreateObject, 0xC0000001);
 REX_EXPORT_STUB(__imp__ObGetWaitableObject);
 REX_EXPORT_STUB_RETURN(__imp__ObInsertObject, 0xC0000001);
-REX_EXPORT_STUB_RETURN(__imp__ObIsTitleObject, 0);
-REX_EXPORT_STUB_RETURN(__imp__ObLookupAnyThreadByThreadId, 0);
+// Every object in this process is title-made; BO2 picks the title pool when this is 1.
+REX_EXPORT_STUB_RETURN(__imp__ObIsTitleObject, 1);
+// Same lookup; a bare success left callers (Halo 3) with a stack-garbage KTHREAD.
+REX_EXPORT(__imp__ObLookupAnyThreadByThreadId, rex::kernel::xboxkrnl::ObLookupThreadByThreadId_entry)
 REX_EXPORT_STUB(__imp__ObMakeTemporaryObject);
 REX_EXPORT_STUB_RETURN(__imp__ObTranslateSymbolicLink, 0xC0000002);
 REX_EXPORT_STUB_RETURN(__imp__NtCreateDirectoryObject, 0xC0000001);
