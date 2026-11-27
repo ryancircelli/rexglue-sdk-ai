@@ -228,7 +228,7 @@ bool Build<PPC_INST_MCRF>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_MFXER>(BuilderContext& ctx) {
-  ctx.Println("\t{}.u64 = ({}.so << 31) | ({}.ov << 30) | ({}.ca << 29);",
+  ctx.Println("\t{}.u64 = uint32_t(({}.so << 31) | ({}.ov << 30) | ({}.ca << 29));",
               ctx.R(ctx.insn.operands[0]), ctx.XER(), ctx.XER(), ctx.XER());
   return true;
 }
@@ -261,7 +261,9 @@ bool Build<PPC_INST_MFOCRF>(BuilderContext& ctx) {
     }
   }
   u32 base_shift = 28 - 4 * cr_field;
-  ctx.Println("\t{}.u64 = ({}.lt << {}) | ({}.gt << {}) | ({}.eq << {}) | ({}.so << {});",
+  // uint32_t: CR0.lt lands in bit 31 and must not sign-extend into the upper word.
+  ctx.Println("\t{}.u64 = uint32_t(({}.lt << {}) | ({}.gt << {}) | ({}.eq << {}) | "
+              "({}.so << {}));",
               ctx.R(ctx.insn.operands[0]), ctx.CR(cr_field), base_shift + 3, ctx.CR(cr_field),
               base_shift + 2, ctx.CR(cr_field), base_shift + 1, ctx.CR(cr_field), base_shift);
   return true;
