@@ -301,6 +301,11 @@ void UISystem::State::OpenWindow() {
   console_host = std::make_unique<ui::ConsoleDockHost>(owner);
   frame_stats = [this] { return graphics ? graphics->GetFrameStats() : rex::gpu::FrameStats{}; };
   glitch = std::make_unique<ui::GlitchReporter>(settings);
+  if (auto added = settings.Register(*glitch); added) {
+    glitch->StartCaptures();
+  } else {
+    REXUI_WARN("{}", added.error().message);
+  }
   auto report_glitch = [this] { glitch->Report(frame_stats().frame_count); };
   binds.Register("bind_glitch", KeyChord{VirtualKey::kF8},
                  "Report a glitch (screenshot, GPU frame, logs, input)", report_glitch);
@@ -374,7 +379,10 @@ void UISystem::State::CloseWindow() {
   watches.clear();
   ReleaseToast();
   achievements = nullptr;
-  if (glitch) binds.Unregister("bind_glitch");
+  if (glitch) {
+    binds.Unregister("bind_glitch");
+    if (registry) registry->Unregister(*glitch);
+  }
   glitch.reset();
   overlays.reset();
   overlay_context.reset();

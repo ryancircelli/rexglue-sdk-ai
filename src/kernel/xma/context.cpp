@@ -301,12 +301,8 @@ u32 XMAContext::GetNextPacketReadOffset(u8* buffer, u32 next_packet_index,
     if (packet_frame_offset <= kMaxFrameSizeInBits) {
       return (next_packet_index * kBitsPerPacket) + packet_frame_offset;
     }
-    // A packet with no frame start continues a split frame; its skip count leads to the next packet
-    // of the same stream, so interleaved streams are not merged (xenia-canary 7015473a7).
-    // shortcut: a chain that runs past this buffer restarts at the next buffer's first packet; port the
-    // fork's cross-buffer carry (bo2-360-nx 256f7c41) if a title still mixes streams there.
-    const u8 skip = xma::GetPacketSkipCount(next_packet);
-    next_packet_index = skip == 0xFF ? current_input_packet_count : next_packet_index + skip + 1;
+    next_packet_index =
+        xma::NextStreamPacket(next_packet, next_packet_index, current_input_packet_count);
   }
 
   return kBitsPerPacketHeader;

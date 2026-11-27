@@ -1071,7 +1071,8 @@ u32 ParsedTextureFetchInstruction::GetNonZeroResultComponents() const {
 }
 
 static void ParseAluInstructionOperand(const AluInstruction& op, u32 i, u32 swizzle_component_count,
-                                       InstructionOperand& out_op) {
+                                       InstructionOperand& out_op,
+                                       u32 scalar_second_component = 0) {
   out_op.is_negated = op.IsSrcNegated(i);
   u32 reg = op.GetSrcReg(i);
   if (op.IsSrcTemp(i)) {
@@ -1101,9 +1102,9 @@ static void ParseAluInstructionOperand(const AluInstruction& op, u32 i, u32 swiz
     // Scalar `a` (W).
     out_op.components[0] = GetSwizzledALUSourceComponent(swizzle, 3);
   } else if (swizzle_component_count == 2) {
-    // Scalar left `a` (W) and right `b` (X).
+    // Scalar left `a` (W) and right `b` (X, or Z when the vector operation uses source 3).
     out_op.components[0] = GetSwizzledALUSourceComponent(swizzle, 3);
-    out_op.components[1] = GetSwizzledALUSourceComponent(swizzle, 0);
+    out_op.components[1] = GetSwizzledALUSourceComponent(swizzle, scalar_second_component);
   } else if (swizzle_component_count == 3) {
     REX_ASSERT_ALWAYS();
   } else if (swizzle_component_count == 4) {
@@ -1263,8 +1264,11 @@ void ParseAluInstruction(const AluInstruction& op, xenos::ShaderType shader_type
   instr.scalar_operand_count = scalar_opcode_info.operand_count;
   if (instr.scalar_operand_count) {
     if (instr.scalar_operand_count == 1) {
+      // The scalar operation shares source 3 with the vector operation; if the vector operation
+      // uses source 3, the scalar `b` component is Z, otherwise X.
       ParseAluInstructionOperand(op, 3, scalar_opcode_info.single_operand_is_two_component ? 2 : 1,
-                                 instr.scalar_operands[0]);
+                                 instr.scalar_operands[0],
+                                 vector_opcode_info.GetOperandCount() == 3 ? 2 : 0);
     } else {
       bool src3_negate = op.IsSrcNegated(3);
       u32 src3_swizzle = op.GetSrcSwizzle(3);

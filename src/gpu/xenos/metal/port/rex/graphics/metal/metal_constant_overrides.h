@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <utility>
@@ -10,7 +12,7 @@
 #include <vector>
 
 namespace rex::gpu::v10::metal {
-// One scalar per line: ps|vs HEX_HASH REGISTER COMPONENT FLOAT.
+// One scalar per line (or per ';'): ps|vs HEX_HASH REGISTER COMPONENT FLOAT.
 // Parse transactionally: a bad edit leaves the previous set working.
 struct MetalConstantOverride {
   bool pixel;
@@ -21,7 +23,9 @@ struct MetalConstantOverride {
 inline bool ParseMetalConstantOverrides(
     const std::string& text, std::vector<MetalConstantOverride>& output) {
   std::vector<MetalConstantOverride> candidate;
-  std::istringstream lines(text);
+  std::string normalized = text;
+  std::replace(normalized.begin(), normalized.end(), ';', '\n');
+  std::istringstream lines(normalized);
   std::string line;
   while (std::getline(lines, line)) {
     line = line.substr(0, line.find('#'));
@@ -32,9 +36,9 @@ inline bool ParseMetalConstantOverrides(
     if (!(fields >> hash >> item.reg >> item.component >> item.value) ||
         (fields >> extra) || (stage != "ps" && stage != "vs") ||
         item.reg > 255 || item.component > 3 || !std::isfinite(item.value)) return false;
-    size_t used = 0;
-    try { item.hash = std::stoull(hash, &used, 16); } catch (...) { return false; }
-    if (used != hash.size() || hash.front() == '-') return false;
+    // from_chars, not stoull: no exceptions (builds that link the host allocator abort on throw).
+    const auto [end, ec] = std::from_chars(hash.data(), hash.data() + hash.size(), item.hash, 16);
+    if (ec != std::errc() || end != hash.data() + hash.size()) return false;
     item.pixel = stage == "ps";
     candidate.push_back(item);
     if (candidate.size() > 4096) return false;

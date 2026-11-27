@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <span>
 #include <utility>
 #include <vector>
@@ -274,7 +275,11 @@ u32 NetDll_XNetGetOpt_entry(u32 one, u32 option_id, MappedVoid buffer_ptr, Mappe
 }
 
 u32 NetDll_XNetRandom_entry([[maybe_unused]] u32 caller, MappedVoid buffer_ptr, u32 length) {
-  std::memset(buffer_ptr, 0xBB, length);
+  // Real random bytes: the game seeds nonces and keys from this, and a constant would give
+  // every copy of the game (and every console in a System Link match) the same values.
+  thread_local std::mt19937_64 gen{std::random_device{}()};
+  u8* bytes = buffer_ptr;
+  for (u32 i = 0; i < length; ++i) bytes[i] = static_cast<u8>(gen());
 
   return 0;
 }

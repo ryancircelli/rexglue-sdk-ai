@@ -42,6 +42,7 @@
 #include <rex/kernel/runtime_settings.h>
 #include <rex/thread_audio.h>
 #include "kernel/delay_observer.h"
+#include "kernel/thread_spin.h"
 #include "kernel/thread_registry.h"
 #include "kernel/guest_stack.h"
 #include "kernel/settings_access.h"
@@ -475,20 +476,21 @@ X_STATUS KernelThread::Create() {
 
     rex::platform::SetCallerThreadID(GetHandle());
 
-    // The creator may already be renaming the thread (SetThreadName right after create).
-    std::string name;
+    // Under thread_lock_: a guest SetName on another thread rewrites thread_name_ and the host
+    // thread name at the same time (double free of the name string).
+    std::string thread_name;
     {
       std::lock_guard<std::mutex> lock(thread_lock_);
-      name = thread_name_;
-      thread_->SetName(name);
+      thread_name = thread_name_;
+      thread_->SetName(thread_name);
     }
-    if (!guest_thread_ && IsHostAudioThread(name)) {
-      REXSYS_INFO("{}: {}", name,
+    if (!guest_thread_ && IsHostAudioThread(thread_name)) {
+      REXSYS_INFO("{}: {}", thread_name,
                   rex::thread::SetThreadAudioPriority(
                       GetRuntimeSettings().audio_thread_policy.Get()));
     }
 
-    REX_PROFILE_THREAD(name.c_str());
+    REX_PROFILE_THREAD(thread_name.c_str());
     REX_PERF_INC("active_threads");
 
     current_thread_tls = this;
@@ -640,7 +642,7 @@ void KernelThread::ReleaseReference() {
 
 int KernelThread::Execute() {
   REXSYS_DEV("Execute thid {} (handle={:08X}, '{}', native={:08X})", thread_id_, GetHandle(),
-             GetName(), thread_->GetSystemID());
+             thread_name_, thread_->GetSystemID());
 
   thread_state_->GetContext()->fpscr.InitHost();
   CheckStop();
@@ -1034,8 +1036,11 @@ X_STATUS KernelThread::Suspend(u32* out_suspend_count) {
   if (out_suspend_count) {
     *out_suspend_count = previous;
   }
+  if (previous == 0xFF) {
+    return X_STATUS_UNSUCCESSFUL;  // NT: STATUS_SUSPEND_COUNT_EXCEEDED; a wrap to 0 would strand the park
+  }
   guest_thread->suspend_count = static_cast<u8>(previous + 1);
-  if (previous > 0 || guest_thread->suspend_count == 0) {
+  if (previous > 0) {
     return X_STATUS_SUCCESS;
   }
   const auto in_recompiled_code = [](u64 pc, void*) { return rex::ppc::IsRecompiledCode(pc); };
@@ -1121,6 +1126,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
         rex::platform::SleepFor(std::chrono::microseconds(100));
       } else {
         rex::platform::MaybeYield();
+        NoteGuestPoll();
       }
     } else {
       rex::platform::MaybeYield();

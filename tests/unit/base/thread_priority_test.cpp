@@ -16,6 +16,10 @@
 #include <rex/platform/thread.h>
 #include <rex/types.h>
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
 REX_TEST_CASE("SetCurrentThreadPriority accepts every ThreadPriority value", "[base][thread]") {
   constexpr std::array<rex::i32, 5> kPriorities = {
       rex::platform::ThreadPriority::kLowest,  rex::platform::ThreadPriority::kBelowNormal,
@@ -33,3 +37,16 @@ REX_TEST_CASE("SetCurrentThreadPriority accepts every ThreadPriority value", "[b
   worker.join();
   CHECK(finished);
 }
+
+#if defined(__APPLE__)
+REX_TEST_CASE("Priority changes keep the user-interactive QoS class on macOS", "[base][thread][qos]") {
+  qos_class_t qos = QOS_CLASS_UNSPECIFIED;
+  std::thread worker([&] {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    rex::platform::SetCurrentThreadPriority(rex::platform::ThreadPriority::kAboveNormal);
+    pthread_get_qos_class_np(pthread_self(), &qos, nullptr);
+  });
+  worker.join();
+  CHECK(qos == QOS_CLASS_USER_INTERACTIVE);
+}
+#endif

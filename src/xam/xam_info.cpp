@@ -29,6 +29,7 @@
 #include <rex/kernel/heap.h>
 #include "xam/enumerator_object.h"
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_registry.h>
 #include <rex/kernel/types/status.h>
 #include "xam/stub_log.h"
 
@@ -36,8 +37,16 @@
 #include <windows.h>
 #endif
 
+#include <cstdlib>
+#include <atomic>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <mutex>
+
+#include <rex/filesystem/file_system.h>
+#include <rex/kernel/object/event_object.h>
+#include <rex/result.h>
 #include <format>
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/types/xex.h>
@@ -414,23 +423,116 @@ u32 XamLoaderGetDvdTrayState_entry(MappedU32 out_state) {
   return kernel::X_STATUS_SUCCESS;
 }
 
-// The title always runs from its game disc: report an Xbox 360 game disc and the running title.
-void XamLoaderGetMediaInfoEx_entry(MappedU32 media_type, MappedU32 title_id, MappedU32 unknown) {
-  if (media_type)
-    *media_type = 1;
-  if (title_id)
-    *title_id = XamGetCurrentTitleId_entry();
-  if (unknown)
-    *unknown = 0;
+namespace {
+// Disc swap (idea from xenia-canary XamSwapDisc, BSD-3): every disc is a folder next to the game
+// folder (data/game = boot disc, data/disc<N> = the others); a swap remounts game:/d:.
+constexpr std::string_view kGamePartition = "\\Device\\Harddisk0\\Partition1";
+std::mutex disc_mutex;
+u32 current_disc = 0;
+std::filesystem::path boot_root;  // the game folder mounted at start
+
+u32 BootDisc() {
+  auto module = CurrentTitle().objects.Get<kernel::ILoadedModule>(
+      CurrentTitle().modules.GetExecutable().value_or(0));
+  XEXOptExecutionInfo* info = nullptr;
+  if (module) {
+    module->OptHeader(XEXHeaderKey::kXEXHeaderExecutionInfo, &info);
+  }
+  return info && info->disc_number ? info->disc_number : 1;
+}
+
+// Host folder of disc `disc`: <game folder>/../disc<N> when it exists, else the game folder for
+// the boot disc. Empty when the disc is missing.
+std::filesystem::path DiscRoot(const std::filesystem::path& game_root, u32 disc, u32 boot_disc) {
+  std::error_code ec;
+  const auto base = game_root.has_filename() ? game_root : game_root.parent_path();
+  auto own = base.parent_path() / ("disc" + std::to_string(disc));
+  if (std::filesystem::is_directory(own, ec)) return own;
+  if (disc == boot_disc && std::filesystem::is_directory(base, ec)) return base;
+  return {};
+}
+
+u32 SwapDiscMedia(u32 disc_number) {
+  std::lock_guard lock(disc_mutex);
+  const u32 boot = BootDisc();
+  if (!current_disc) current_disc = boot;
+  if (disc_number == current_disc) return kernel::X_ERROR_SUCCESS;
+  auto& fs = CurrentTitle().file_system;
+  std::optional<filesystem::MountEntry> game;
+  for (auto& m : fs.GetMounts()) {
+    if (string::utf8_equal_case(m.path, kGamePartition)) game = m;
+  }
+  if (!game) {
+    REXXAM_ERROR("XamSwapDisc({}): no game mount", disc_number);
+    return kernel::X_ERROR_FUNCTION_FAILED;
+  }
+  if (boot_root.empty()) boot_root = game->source;
+  const auto root = DiscRoot(boot_root, disc_number, boot);
+  if (root.empty()) {
+    REXXAM_ERROR("XamSwapDisc({}): no disc{} folder next to {}", disc_number, disc_number,
+                 string::PathToUTF8(boot_root));
+    return kernel::X_ERROR_FUNCTION_FAILED;
+  }
+  game->source = root;
+  if (auto r = fs.Remount(*game); !r) {
+    REXXAM_ERROR("XamSwapDisc({}): could not mount {}: {}", disc_number,
+                 string::PathToUTF8(root), r.error().message);
+    return kernel::X_ERROR_FUNCTION_FAILED;
+  }
+  REXXAM_INFO("XamSwapDisc: disc {} -> disc {} ({})", current_disc, disc_number,
+              string::PathToUTF8(root));
+  current_disc = disc_number;
+  return kernel::X_ERROR_SUCCESS;
+}
+}  // namespace
+
+// `runq live exec S cmd xam.swap_disc N`: the same swap the title's XamSwapDisc runs.
+Result<void> RunSwapDiscCommand(std::string_view args) {
+  if (!FindCurrentXAM()) {
+    return Err(ErrorCategory::kRuntime, "no title is running");
+  }
+  const u32 disc = static_cast<u32>(std::strtoul(std::string(args).c_str(), nullptr, 10));
+  if (!disc || SwapDiscMedia(disc) != kernel::X_ERROR_SUCCESS) {
+    return Err(ErrorCategory::kRuntime, std::format("could not swap to disc '{}'", args));
+  }
+  return Ok();
+}
+
+// Every disc is already in the game folder, so no "insert disc" prompt; the completion event is
+// always set (also on failure) so a title waiting on it never hangs.
+u32 XamSwapDisc_entry(u32 disc_number, u32 completion_event,
+                      [[maybe_unused]] u32 error_message_ptr) {
+  const u32 result = SwapDiscMedia(disc_number);
+  // XAM does not link the kernel: set the guest KEVENT through the object table.
+  if (completion_event) {
+    if (auto event = CurrentTitle().objects.Resolve<kernel::IGuestEvent>(completion_event)) {
+      event->Set();
+    }
+  }
+  return result;
+}
+
+void XamLoaderGetMediaInfoEx_entry(MappedU32 media_type, MappedU32 title_id, MappedU32 unk) {
+  if (media_type) *media_type = 1;  // X_DVD_DISC_STATE XBOX_360_GAME_DISC
+  if (title_id) *title_id = XamGetCurrentTitleId_entry();
+  if (unk) *unk = 0;
 }
 
 void XamLoaderGetMediaInfo_entry(MappedU32 media_type, MappedU32 title_id) {
   XamLoaderGetMediaInfoEx_entry(media_type, title_id, MappedU32());
 }
 
-u32 XamSwapDisc_entry(u32 disc_number) {
-  REX_XAM_STUB("XamSwapDisc({})", static_cast<u32>(disc_number));
-  return kernel::X_STATUS_SUCCESS;
+// Xenia's behaviour: report the disc verified and fire the completion callback. As a stub, r3
+// kept the first argument, so BO2 saw a failure and re-ran the disc check every 2 s.
+u32 XamMediaVerificationVerify_entry([[maybe_unused]] u32 unk, [[maybe_unused]] u32 overlapped,
+                                     u32 callback) {
+  if (callback) {
+    // Through ICallingThread: XAM does not link the kernel library.
+    if (auto* thread = CurrentTitle().threads.GetCallingThread()) {
+      thread->EnqueueAPC(callback & ~1u, 0, 0, 0);
+    }
+  }
+  return kernel::X_ERROR_SUCCESS;
 }
 
 // No dashboard app is active: report an empty X_DASH_APP_INFO (three zero words).
@@ -438,6 +540,56 @@ void XamGetActiveDashAppInfo_entry(MappedVoid dash_app) {
   if (dash_app) {
     std::memset(dash_app.As<u8*>(), 0, 12);
   }
+}
+
+// Title id classes, adapted from xenia-canary title_id_utils.h (BSD-3).
+u32 XamIsSystemExperienceTitleId_entry(u32 id) {
+  const u32 publisher = id >> 16;
+  return publisher == 0x5848 || publisher == 0x584A || id == 0x584E07D1 || id == 0x584E07D2;
+}
+
+u32 XamIsSystemTitleId_entry(u32 id) {
+  if (!id) return 1;
+  if ((id >> 24) != 'X' || (id >> 16) == 0x5841) return (id >> 16) == 0xFFFE;
+  return 1;
+}
+
+u32 XamIsXbox1TitleId_entry(u32 id) {
+  if ((id >> 16) == 0xFFFE) return 1;
+  if ((id >> 24) == 0xFF) return 0;
+  return (id & 0x7FFF) < 0x7D0;
+}
+
+// 0xFFFE07D1 is the dashboard; titles here never run as the dash.
+u32 XamIsCurrentTitleDash_entry() {
+  return XamGetCurrentTitleId_entry() == 0xFFFE07D1u;
+}
+
+// A plain value; xenia also broadcasts a change notification nothing here listens to.
+static std::atomic<u32> dash_context{0};
+
+u32 XamSetDashContext_entry(u32 value) {
+  dash_context = value;
+  return 0;
+}
+
+u32 XamGetDashContext_entry() {
+  return dash_context;
+}
+
+// UTF-16 code units of a guest string, a surrogate pair counting as two.
+u32 lstrlenW_entry(MappedU16 string) {
+  if (!string) return 0;
+  u32 length = 0;
+  while (string[length] != 0) ++length;
+  return length;
+}
+
+// Relative 100 ns timeout for a wait: infinite (-1) gives a null pointer, else the written value.
+u32 XapiFormatTimeOut_entry(MappedU64 result, u32 milliseconds) {
+  if (milliseconds == 0xFFFFFFFFu || !result) return 0;
+  *result = static_cast<u64>(-10000ll * static_cast<i64>(milliseconds));
+  return result.GetGuestAddress();
 }
 
 }  // namespace xam
@@ -472,7 +624,16 @@ REX_XAM_BODY(__imp__XamAllocEx, rex::xam::XamAllocEx_entry)
 REX_XAM_BODY(__imp__XamFree, rex::xam::XamFree_entry)
 REX_XAM_BODY(__imp__XamQueryLiveHiveW, rex::xam::XamQueryLiveHiveW_entry)
 REX_XAM_BODY(__imp__XamLoaderGetDvdTrayState, rex::xam::XamLoaderGetDvdTrayState_entry)
+REX_XAM_BODY(__imp__XamSwapDisc, rex::xam::XamSwapDisc_entry)
 REX_XAM_BODY(__imp__XamLoaderGetMediaInfo, rex::xam::XamLoaderGetMediaInfo_entry)
 REX_XAM_BODY(__imp__XamLoaderGetMediaInfoEx, rex::xam::XamLoaderGetMediaInfoEx_entry)
-REX_XAM_BODY(__imp__XamSwapDisc, rex::xam::XamSwapDisc_entry)
 REX_XAM_BODY(__imp__XamGetActiveDashAppInfo, rex::xam::XamGetActiveDashAppInfo_entry)
+REX_XAM_BODY(__imp__XamMediaVerificationVerify, rex::xam::XamMediaVerificationVerify_entry)
+REX_XAM_BODY(__imp__XamIsSystemExperienceTitleId, rex::xam::XamIsSystemExperienceTitleId_entry)
+REX_XAM_BODY(__imp__XamIsSystemTitleId, rex::xam::XamIsSystemTitleId_entry)
+REX_XAM_BODY(__imp__XamIsXbox1TitleId, rex::xam::XamIsXbox1TitleId_entry)
+REX_XAM_BODY(__imp__XamIsCurrentTitleDash, rex::xam::XamIsCurrentTitleDash_entry)
+REX_XAM_BODY(__imp__XamSetDashContext, rex::xam::XamSetDashContext_entry)
+REX_XAM_BODY(__imp__XamGetDashContext, rex::xam::XamGetDashContext_entry)
+REX_XAM_BODY(__imp__lstrlenW, rex::xam::lstrlenW_entry)
+REX_XAM_BODY(__imp__XapiFormatTimeOut, rex::xam::XapiFormatTimeOut_entry)

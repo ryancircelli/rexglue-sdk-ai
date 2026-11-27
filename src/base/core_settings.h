@@ -11,6 +11,8 @@
 #pragma once
 
 #include <rex/path_settings.h>
+#include <rex/console_command.h>
+#include <rex/result.h>
 #include <rex/setting.h>
 
 namespace rex {
@@ -37,6 +39,12 @@ class ClockSettings final : public SettingOwner {
               "runs with wall time again until the next frame, so nothing waits forever on a stopped "
               "clock.",
               kStartupOnly);
+  // Call twice some wall seconds apart: tells a slow guest clock from a title that is waiting.
+  REX_COMMAND(status, "Log guest and host clock seconds (call twice to compare rates)",
+              [](std::string_view) { return LogStatus(); });
+
+ private:
+  static Result<void> LogStatus();
 };
 
 class PerfSettings final : public SettingOwner {

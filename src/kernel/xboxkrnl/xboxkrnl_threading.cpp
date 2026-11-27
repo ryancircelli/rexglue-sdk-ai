@@ -24,6 +24,7 @@
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/logging/log_category.h>
 #include "kernel/categories.h"
+#include "kernel/thread_spin.h"
 #include <rex/ppc/hook.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/kernel/thread_registry.h>
@@ -362,6 +363,7 @@ u32 NtYieldExecution_entry() {
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
   rex::platform::MaybeYield();
+  NoteGuestPoll();
   return X_STATUS_SUCCESS;
 }
 
@@ -1229,24 +1231,24 @@ u32 KfRaiseIrql_entry(u32 new_irql) {
                      static_cast<u8>(new_irql));
 }
 
-void NtQueueApcThread_entry(u32 thread_handle, MappedVoid apc_routine,
+u32 NtQueueApcThread_entry(u32 thread_handle, MappedVoid apc_routine,
                             MappedVoid apc_routine_context, MappedVoid arg1, MappedVoid arg2) {
   auto mem = kernel::GetCurrentState().GetAddressSpace();
   auto thread = kernel::GetCurrent().GetThreadRegistry().FindByHandle(thread_handle);
 
   if (!thread) {
     REXKRNL_ERROR("NtQueueApcThread: Incorrect thread handle! Might cause crash");
-    return;
+    return X_STATUS_INVALID_HANDLE;
   }
 
   if (!apc_routine) {
     REXKRNL_ERROR("NtQueueApcThread: Incorrect apc routine! Might cause crash");
-    return;
+    return X_STATUS_INVALID_PARAMETER;
   }
 
   u32 apc_ptr = mem->SystemHeapAlloc(XAPC::kSize);
   if (!apc_ptr) {
-    return;
+    return X_STATUS_NO_MEMORY;
   }
   XAPC* apc = mem->TranslateVirtual<XAPC*>(apc_ptr);
   // apc_mode 1 is user mode.
@@ -1256,10 +1258,12 @@ void NtQueueApcThread_entry(u32 thread_handle, MappedVoid apc_routine,
   if (!KeInsertQueueApc(*mem, apc, arg1.GetGuestAddress(), arg2.GetGuestAddress(), 0,
                         ThreadState::Get()->GetContext())) {
     mem->SystemHeapFree(apc_ptr);
-    return;
+    return X_STATUS_UNSUCCESSFUL;
   }
   // The callback is a wakeup hint and alertable wait handling delivers the APCs.
   thread->GetThread()->QueueUserCallback([]() {});
+  // NFSMW reads this as the QueueUserAPC result; a void export left the handle in r3.
+  return X_STATUS_SUCCESS;
 }
 
 void KeInitializeApc_entry(GuestPtrT<XAPC> apc, MappedVoid thread_ptr, MappedVoid kernel_routine,
@@ -1590,14 +1594,14 @@ u32 InterlockedFlushSList_entry(GuestPtrT<X_SLIST_HEADER> plist_ptr) {
   return first;
 }
 
-REX_EXPORT_STUB(__imp__KeInsertByKeyDeviceQueue);
-REX_EXPORT_STUB(__imp__KeInsertDeviceQueue);
-REX_EXPORT_STUB(__imp__KeInsertHeadQueue);
-REX_EXPORT_STUB(__imp__KeInsertQueue);
-REX_EXPORT_STUB(__imp__KeRemoveByKeyDeviceQueue);
-REX_EXPORT_STUB(__imp__KeRemoveDeviceQueue);
-REX_EXPORT_STUB(__imp__KeRemoveEntryDeviceQueue);
-REX_EXPORT_STUB(__imp__KeRemoveQueue);
+REX_EXPORT_STUB_RETURN(__imp__KeInsertByKeyDeviceQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeInsertDeviceQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeInsertHeadQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeInsertQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeRemoveByKeyDeviceQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeRemoveDeviceQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeRemoveEntryDeviceQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeRemoveQueue, 0);
 REX_EXPORT_STUB(__imp__KeSetEventBoostPriority);
 REX_EXPORT_STUB(__imp__KiApcNormalRoutineNop_);
 
@@ -1711,32 +1715,32 @@ REX_EXPORT(__imp__InterlockedPopEntrySList, rex::kernel::xboxkrnl::InterlockedPo
 REX_EXPORT(__imp__InterlockedFlushSList, rex::kernel::xboxkrnl::InterlockedFlushSList_entry)
 
 REX_EXPORT_STUB(__imp__KeAlertResumeThread);
-REX_EXPORT_STUB(__imp__KeAlertThread);
+REX_EXPORT_STUB_RETURN(__imp__KeAlertThread, 0);
 REX_EXPORT_STUB(__imp__KeBoostPriorityThread);
-REX_EXPORT_STUB(__imp__KeContextFromKframes);
-REX_EXPORT_STUB(__imp__KeContextToKframes);
+REX_EXPORT_STUB_RETURN(__imp__KeContextFromKframes, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeContextToKframes, 0);
 REX_EXPORT_STUB(__imp__KeFlushCacheRange);
 REX_EXPORT_STUB(__imp__KeFlushCurrentEntireTb);
 REX_EXPORT_STUB(__imp__KeFlushEntireTb);
 REX_EXPORT_STUB(__imp__KeFlushMultipleTb);
 REX_EXPORT_STUB(__imp__KeFlushUserModeCurrentTb);
 REX_EXPORT_STUB(__imp__KeFlushUserModeTb);
-REX_EXPORT_STUB(__imp__KeInitializeDeviceQueue);
-REX_EXPORT_STUB(__imp__KeInitializeQueue);
-REX_EXPORT_STUB(__imp__KeIpiGenericCall);
-REX_EXPORT_STUB(__imp__KeQueryBackgroundProcessors);
-REX_EXPORT_STUB(__imp__KeRegisterDriverNotification);
+REX_EXPORT_STUB_RETURN(__imp__KeInitializeDeviceQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeInitializeQueue, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeIpiGenericCall, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeQueryBackgroundProcessors, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeRegisterDriverNotification, 0);
 REX_EXPORT(__imp__KeRestoreFloatingPointState,
            rex::kernel::xboxkrnl::KeRestoreFloatingPointState_entry)
 REX_EXPORT(__imp__KeRestoreVectorUnitState, rex::kernel::xboxkrnl::KeRestoreVectorUnitState_entry)
-REX_EXPORT_STUB(__imp__KeRundownQueue);
+REX_EXPORT_STUB_RETURN(__imp__KeRundownQueue, 0);
 REX_EXPORT(__imp__KeSaveFloatingPointState, rex::kernel::xboxkrnl::KeSaveFloatingPointState_entry)
 REX_EXPORT(__imp__KeSaveVectorUnitState, rex::kernel::xboxkrnl::KeSaveVectorUnitState_entry)
 REX_EXPORT_STUB(__imp__KeSetBackgroundProcessors);
-REX_EXPORT_STUB(__imp__KeSetPriorityClassThread);
-REX_EXPORT_STUB(__imp__KeSetPriorityThread);
+REX_EXPORT_STUB_RETURN(__imp__KeSetPriorityClassThread, 0);
+REX_EXPORT_STUB_RETURN(__imp__KeSetPriorityThread, 0);
 REX_EXPORT_STUB(__imp__KeStallExecutionProcessor);
 REX_EXPORT_STUB(__imp__KeSweepDcacheRange);
 REX_EXPORT_STUB(__imp__KeSweepIcacheRange);
-REX_EXPORT_STUB(__imp__KeTestAlertThread);
+REX_EXPORT_STUB_RETURN(__imp__KeTestAlertThread, 0);
 REX_EXPORT(__imp__KfRaiseIrql, rex::kernel::xboxkrnl::KfRaiseIrql_entry)

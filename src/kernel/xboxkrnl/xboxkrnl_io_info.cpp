@@ -237,8 +237,9 @@ u32 NtSetInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_
     }
     case XFileRenameInformation: {
       auto info = info_ptr.As<X_FILE_RENAME_INFORMATION*>();
-      auto target_path = kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(),
-                                                   &info->ansi_string);
+      // XAPI MoveFile passes \??\savegame:\x; drop the DOS-devices prefix like NtCreateFile.
+      auto target_path = StripDosDevicePrefix(kernel::TranslateAnsiPath(
+          kernel::GetCurrentState().GetAddressSpace(), &info->ansi_string));
       if (!IsValidPath(target_path, PathUse::kNewName)) {
         return X_STATUS_OBJECT_NAME_INVALID;
       }

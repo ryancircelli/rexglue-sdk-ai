@@ -642,19 +642,19 @@ REX_EXPORT_STUB(__imp__RtlAppendUnicodeStringToString);
 REX_EXPORT_STUB(__imp__RtlAppendUnicodeToString);
 REX_EXPORT_STUB(__imp__RtlCompareUnicodeString);
 REX_EXPORT_STUB(__imp__RtlCompareUnicodeStringN);
-REX_EXPORT_STUB(__imp__RtlCompareUtf8ToUnicode);
+REX_EXPORT_STUB_RETURN(__imp__RtlCompareUtf8ToUnicode, 0xC0000002);
 REX_EXPORT_STUB(__imp__RtlCreateUnicodeString);
 REX_EXPORT_STUB(__imp__RtlGetCallersAddress);
 REX_EXPORT_STUB(__imp__RtlGetStackLimits);
-REX_EXPORT_STUB(__imp__RtlLookupFunctionEntry);
+REX_EXPORT_STUB_RETURN(__imp__RtlLookupFunctionEntry, 0);
 REX_EXPORT_STUB(__imp__RtlUnicodeToUtf8);
 REX_EXPORT_STUB(__imp__RtlUnicodeToUtf8Size);
 REX_EXPORT_STUB(__imp__RtlUnwind2);
-REX_EXPORT_STUB(__imp__RtlVirtualUnwind);
-REX_EXPORT_STUB(__imp__RtlImageDirectoryEntryToData);
+REX_EXPORT_STUB_RETURN(__imp__RtlVirtualUnwind, 0);
+REX_EXPORT_STUB_RETURN(__imp__RtlImageDirectoryEntryToData, 0);
 REX_EXPORT_STUB(__imp__RtlCaptureStackBackTrace);
-REX_EXPORT_STUB(__imp__RtlSetVectoredExceptionHandler);
-REX_EXPORT_STUB(__imp__RtlClearVectoredExceptionHandler);
+REX_EXPORT_STUB_RETURN(__imp__RtlSetVectoredExceptionHandler, 0);
+REX_EXPORT_STUB_RETURN(__imp__RtlClearVectoredExceptionHandler, 0);
 
 // Single UTF-16 code unit case mapping, as the NT routines do.
 u32 RtlUpcaseUnicodeChar_entry(u32 ch) {

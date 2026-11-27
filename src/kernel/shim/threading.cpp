@@ -117,13 +117,17 @@ u32 ResetThreadFiber(KernelThread* thread) {
 
   auto info = runtime.GetThreadRegistry().FindFiber(fiber_addr);
   if (info) {
-    info->host_fiber->Destroy();
+    if (info->is_thread_fiber) {
+      info->host_fiber->Destroy();
+      // Cleared after Destroy so ~KernelThread does not destroy it again.
+      thread->SetMainFiber(nullptr);
+    }
+    // else: a CreateFiber fiber converting or deleting itself still runs on its host stack.
+    // shortcut: that host stack (virtual, touched pages only) leaks; free it later if a title does this in a loop.
     runtime.GetThreadRegistry().UnregisterFiber(fiber_addr);
   }
 
   kthread->fiber_ptr = 0u;
-  // Cleared after Destroy so ~KernelThread does not destroy it again.
-  thread->SetMainFiber(nullptr);
   mem->SystemHeapFree(fiber_addr);
 
   return 1;
@@ -220,8 +224,8 @@ REX_SHIM_FN(CreateFiber, u32, u32 dwStackSize, u32 lpStartAddress, MappedVoid lp
   fiber->stack_limit = stack_bottom;
   fiber->sp_save = initial_sp;
 
-  size_t host_stack =
-      std::max(static_cast<size_t>(guest_stack_size), static_cast<size_t>(256u * 1024u));
+  // Recompiled code needs the same host stack on a fiber as on a thread (pages commit on touch).
+  const size_t host_stack = 16_MiB;
   auto args_owner = std::make_unique<FiberEntryData>(FiberEntryData{
       start_fn,
       buf_addr,

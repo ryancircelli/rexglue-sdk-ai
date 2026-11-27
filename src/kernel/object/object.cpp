@@ -30,6 +30,7 @@
 #include <rex/platform/sync.h>
 #include <rex/kernel/object/object_table.h>
 
+#include "kernel/thread_spin.h"
 #include "kernel/thread_wait.h"
 
 namespace rex::kernel {
@@ -118,7 +119,8 @@ std::chrono::milliseconds TimeoutOf(u64* opt_timeout) {
                      : std::chrono::milliseconds::max();
 }
 
-X_STATUS MapResult(rex::platform::WaitResult result) {
+// timeout zero = a poll, which feeds the spin-wait backoff.
+X_STATUS MapResult(rex::platform::WaitResult result, std::chrono::milliseconds timeout) {
   switch (result) {
     case rex::platform::WaitResult::kSuccess:
       return X_STATUS_SUCCESS;
@@ -126,6 +128,7 @@ X_STATUS MapResult(rex::platform::WaitResult result) {
       return X_STATUS_USER_APC;
     case rex::platform::WaitResult::kTimeout:
       rex::platform::MaybeYield();
+      if (timeout.count() == 0) NoteGuestPoll();
       return X_STATUS_TIMEOUT;
     default:
       return X_STATUS_ABANDONED_WAIT_0;
@@ -234,7 +237,7 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
       },
       IsCallback);
   KernelThread::CheckStop();
-  const X_STATUS status = MapResult(result);
+  const X_STATUS status = MapResult(result, timeout);
   if ((status == X_STATUS_SUCCESS || status == X_STATUS_ABANDONED_WAIT_0) && target.mutant &&
       target.mutant->OnAcquired(target.handle)) {
     return X_STATUS_ABANDONED_WAIT_0;
@@ -253,8 +256,9 @@ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
   bool signaled = !signal.handle;
+  const auto timeout = TimeoutOf(opt_timeout);
   auto result = WaitGuest(
-      alertable, TimeoutOf(opt_timeout),
+      alertable, timeout,
       [&](std::chrono::milliseconds left) {
         if (signaled) {
           return rex::platform::Wait(wait.handle, true, left);
@@ -264,7 +268,7 @@ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
       },
       IsCallback);
   KernelThread::CheckStop();
-  const X_STATUS status = MapResult(result);
+  const X_STATUS status = MapResult(result, timeout);
   if ((status == X_STATUS_SUCCESS || status == X_STATUS_ABANDONED_WAIT_0) && wait.mutant &&
       wait.mutant->OnAcquired(wait.handle)) {
     return X_STATUS_ABANDONED_WAIT_0;
@@ -324,6 +328,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
         return X_STATUS_USER_APC;
       case rex::platform::WaitResult::kTimeout:
         rex::platform::MaybeYield();
+        if (timeout.count() == 0) NoteGuestPoll();
         return X_STATUS_TIMEOUT;
       case rex::platform::WaitResult::kFailed:
         return X_STATUS_UNSUCCESSFUL;
@@ -355,6 +360,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
       return X_STATUS_USER_APC;
     case rex::platform::WaitResult::kTimeout:
       rex::platform::MaybeYield();
+      if (timeout.count() == 0) NoteGuestPoll();
       return X_STATUS_TIMEOUT;
     default:
       for (WaitTarget& target : targets) {

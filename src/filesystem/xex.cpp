@@ -1,6 +1,7 @@
 #include "filesystem/xex_image.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 #include <rex/logging/log_category.h>
@@ -507,7 +508,12 @@ Result<XEXImage> XEXImage::ApplyHeaderDeltaTo(const XEXImage& patch) const {
     std::fill(out.header_.begin() + target_size, out.header_.end(), u8{0});
   }
   const auto* info = reinterpret_cast<const u8*>(&descriptor->info);
-  const size_t info_size = size_t{descriptor->info.compressed_len} + 12;
+  // Every header delta record, not just the first: the descriptor's size covers them all.
+  constexpr u32 kInfoOffset = offsetof(kernel::XEXOptDeltaPatchDescriptor, info);
+  if (descriptor->size < kInfoOffset + 12) {
+    return FormatError<XEXImage>("XEX patch has no usable delta descriptor");
+  }
+  const size_t info_size = size_t{descriptor->size} - kInfoOffset;
   if (info + info_size > patch.header_.data() + patch.header_.size()) {
     return FormatError<XEXImage>("XEX header patch is out of range");
   }

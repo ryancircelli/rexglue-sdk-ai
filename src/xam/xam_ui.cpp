@@ -346,6 +346,16 @@ bool TextInputOpen() {
 }
 
 
+void FillKeyboardAnswer(char16_t* buffer, size_t buffer_length, std::u16string_view guest_default,
+                        std::string_view fallback_text) {
+  std::memset(buffer, 0, buffer_length * sizeof(char16_t));
+  if (!guest_default.empty()) {
+    rex::string::CopyTruncating(buffer, guest_default, buffer_length);
+  } else {
+    rex::string::CopyAndSwapTruncating(buffer, rex::string::ToUTF16(fallback_text), buffer_length);
+  }
+}
+
 u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, MappedWString default_text,
                             MappedWString title, MappedWString description, MappedWString buffer,
                             u32 buffer_length, MappedVoid overlapped) {
@@ -360,16 +370,12 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, MappedWString default_tex
 
   REX_ASSERT(overlapped.GetGuestAddress() != 0);
 
-  auto buffer_size = static_cast<size_t>(buffer_length) * 2;
-
   kernel::X_RESULT result;
   if (GetXAMSettings().headless->Get() || !HasWindow()) {
-    auto run = [default_text, buffer, buffer_length, buffer_size]() -> kernel::X_RESULT {
-      if (!default_text) {
-        std::memset(buffer, 0, buffer_size);
-      } else {
-        rex::string::CopyTruncating(buffer, default_text.GetValue(), buffer_length);
-      }
+    auto run = [user_index, default_text, buffer, buffer_length]() -> kernel::X_RESULT {
+      const auto* profile = CurrentXAM().SignedInProfile(user_index);
+      FillKeyboardAnswer(buffer, buffer_length, default_text.GetValue(),
+                         profile ? profile->GetName() : "Player");
       return kernel::X_ERROR_SUCCESS;
     };
     result = XAMDispatchHeadless(run, overlapped.GetGuestAddress());

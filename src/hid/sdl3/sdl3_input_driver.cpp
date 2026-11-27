@@ -162,7 +162,8 @@ struct SDL3InputDriver::State {
     PadDeviceID id = kInvalidPadDeviceID;
     PadState state;
     i32 xinput_slot = -1;
-    u32 sdl_buttons_down = 0;  // one bit per SDL gamepad button
+    // SDL buttons down (bit per SDL_GamepadButton): several share one XInput bit (paddles, misc, touchpad).
+    u32 sdl_buttons_down = 0;
   };
 
   IDriverContext* context = nullptr;
@@ -373,8 +374,7 @@ void SDL3InputDriver::State::OnButtonLocked(const SDL_Event& event) {
   } else {
     controller->sdl_buttons_down &= ~bit;
   }
-  // Rebuilt from every SDL button down, so letting go of a paddle does not release the face button it
-  // shares (bo2-360-nx 3ae601e3).
+  // Rebuilt from every SDL button down, so letting go of a paddle does not release the face button it shares.
   u16 buttons = 0;
   for (size_t i = 0; i < kButtonLookup.size(); ++i) {
     if (controller->sdl_buttons_down & (1u << i)) {

@@ -138,17 +138,17 @@ REX_EXPORT(__imp__KeBugCheckEx, rex::kernel::xboxkrnl::KeBugCheckEx_entry)
 REX_EXPORT(__imp__KeBugCheck, rex::kernel::xboxkrnl::KeBugCheck_entry)
 
 REX_EXPORT_STUB(__imp__DbgBreakPointWithStatus);
-REX_EXPORT_STUB(__imp__DbgPrompt);
+REX_EXPORT_STUB_RETURN(__imp__DbgPrompt, 0);
 REX_EXPORT_STUB(__imp__DbgLoadImageSymbols);
 REX_EXPORT_STUB(__imp__DbgUnLoadImageSymbols);
 REX_EXPORT_STUB(__imp__DmPrintData);
 
-REX_EXPORT_STUB(__imp__DumpGetRawDumpInfo);
-REX_EXPORT_STUB(__imp__DumpRegisterDedicatedDataBlock);
-REX_EXPORT_STUB(__imp__DumpSetCollectionFacility);
-REX_EXPORT_STUB(__imp__DumpUpdateDumpSettings);
-REX_EXPORT_STUB(__imp__DumpWriteDump);
-REX_EXPORT_STUB(__imp__DumpXitThread);
+REX_EXPORT_STUB_RETURN(__imp__DumpGetRawDumpInfo, 0xC0000002);
+REX_EXPORT_STUB_RETURN(__imp__DumpRegisterDedicatedDataBlock, 0);
+REX_EXPORT_STUB_RETURN(__imp__DumpSetCollectionFacility, 0);
+REX_EXPORT_STUB_RETURN(__imp__DumpUpdateDumpSettings, 0);
+REX_EXPORT_STUB_RETURN(__imp__DumpWriteDump, 0xC0000002);
+REX_EXPORT_STUB_RETURN(__imp__DumpXitThread, 0);
 REX_EXPORT_STUB(__imp__RtlAssert);
 REX_EXPORT_STUB(__imp__RtlRaiseStatus);
 REX_EXPORT_STUB(__imp__RtlRip);

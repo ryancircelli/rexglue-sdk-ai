@@ -874,6 +874,36 @@ u32 XamUserGetCachedUserFlags_entry([[maybe_unused]] u32 user_index) {
   return 0;
 }
 
+u32 XamUserGetOnlineLanguageFromXUID_entry([[maybe_unused]] u64 xuid) {
+  return static_cast<u32>(CurrentXAM().GetUserLanguage());
+}
+
+// Local profiles store no tenure: a signed-in user reports tenure 0 with no milestone.
+u32 XamUserGetUserTenure_entry(u32 user_index, MappedU32 tenure, MappedU32 milestone,
+                               MappedU64 milestone_date, [[maybe_unused]] u32 overlapped) {
+  if (!CurrentXAM().SignedInProfile(user_index)) {
+    return kernel::X_E_INVALIDARG;
+  }
+  if (tenure) *tenure = 0;
+  if (milestone) *milestone = 0;
+  if (milestone_date) *milestone_date = 0;
+  return kernel::X_E_SUCCESS;
+}
+
+// No Kinect binding: the first signed-in user is the one to sign in.
+u32 XamUserNuiGetUserIndexForSignin_entry(MappedU32 index) {
+  if (!index) {
+    return kernel::X_E_INVALIDARG;
+  }
+  for (u32 i = 0; i < 4; ++i) {
+    if (CurrentXAM().SignedInProfile(i)) {
+      *index = i;
+      return kernel::X_E_SUCCESS;
+    }
+  }
+  return kernel::X_ERROR_ACCESS_DENIED;
+}
+
 }  // namespace xam
 }  // namespace rex
 
@@ -913,3 +943,8 @@ REX_XAM_BODY(__imp__XamSessionCreateHandle, rex::xam::XamSessionCreateHandle_ent
 REX_XAM_BODY(__imp__XamSessionRefObjByHandle, rex::xam::XamSessionRefObjByHandle_entry)
 REX_XAM_BODY(__imp__XamShowSigninUIp, rex::xam::XamShowSigninUIp_entry)
 REX_XAM_BODY(__imp__XamUserGetCachedUserFlags, rex::xam::XamUserGetCachedUserFlags_entry)
+REX_XAM_BODY(__imp__XamUserGetOnlineLanguageFromXUID,
+             rex::xam::XamUserGetOnlineLanguageFromXUID_entry)
+REX_XAM_BODY(__imp__XamUserGetUserTenure, rex::xam::XamUserGetUserTenure_entry)
+REX_XAM_BODY(__imp__XamUserNuiGetUserIndexForSignin,
+             rex::xam::XamUserNuiGetUserIndexForSignin_entry)

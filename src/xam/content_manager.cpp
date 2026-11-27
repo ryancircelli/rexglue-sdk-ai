@@ -184,6 +184,10 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
       continue;
     }
     const std::filesystem::path name = child.path().filename();
+    const std::string name_utf8 = rex::string::PathToUTF8(name);
+    if (name_utf8.ends_with(".staging") || name_utf8.ends_with(".old")) {
+      continue;  // left by bo2-360-nx's reverted atomic-save build; may hold progress, never list
+    }
     if (!IsContentEnabled(title_id, content_type, rex::string::PathToUTF8(name))) {
       continue;
     }

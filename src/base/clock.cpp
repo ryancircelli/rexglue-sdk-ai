@@ -16,6 +16,7 @@
 #include <mutex>
 
 #include <rex/chrono.h>
+#include <rex/logging/log_category.h>
 #include <rex/math.h>
 #include <rex/settings_registry.h>
 
@@ -33,6 +34,16 @@ ClockSettings& GetClockSettings() {
     return owner;
   }();
   return settings;
+}
+
+Result<void> ClockSettings::LogStatus() {
+  const auto host_ms = Clock::QueryHostUptimeMillis();
+  REXLOG_INFO("[clock] guest_s={:.3f} host_s={:.3f} scalar={} guest_hz={} frame_lock={}",
+              static_cast<f64>(Clock::QueryGuestTickCount()) /
+                  static_cast<f64>(Clock::GetGuestTickFrequency()),
+              static_cast<f64>(host_ms) / 1000.0, Clock::GetGuestTimeScalar(),
+              Clock::GetGuestTickFrequency(), Clock::IsFrameLocked());
+  return Ok();
 }
 
 bool Clock::IsNoScaling() {

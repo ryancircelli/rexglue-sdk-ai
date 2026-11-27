@@ -214,6 +214,7 @@ add_executable(
   kernel/guest_global_test.cpp
   kernel/apu_test.cpp
   kernel/xma_decoder_test.cpp
+  kernel/thread_spin_test.cpp
   kernel/title_context_test.cpp
   kernel/recompiled_module_test.cpp
   ui/bind_test.cpp
@@ -665,7 +666,35 @@ add_executable(metal_readback_merge_tests gpu/metal_readback_merge_test.cpp)
 target_include_directories(metal_readback_merge_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(metal_readback_merge_tests PRIVATE rex::base)
+rexglue_link_host_allocator(metal_readback_merge_tests)
 add_test(NAME metal_readback_merge_tests COMMAND metal_readback_merge_tests)
+
+add_executable(script_live_pad_tests hid/script_live_pad_test.cpp
+                                     ${PROJECT_SOURCE_DIR}/src/hid/script/script_input_driver.cpp)
+target_include_directories(script_live_pad_tests PRIVATE ${PROJECT_SOURCE_DIR}/src
+                                                         ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(script_live_pad_tests PRIVATE rex::base Catch2::Catch2WithMain)
+rexglue_link_host_allocator(script_live_pad_tests)
+add_test(NAME script_live_pad_tests COMMAND script_live_pad_tests)
+
+# Metal port tree texture layout and shader parsing, compiled directly with the plugin's flags
+# (rexgpu-xenos-metal hides its symbols). Fork canary-gpu-delta-study tests.
+if (APPLE AND REXGLUE_USE_METAL)
+  set(_mp ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/graphics)
+  add_executable(texture_util_tests gpu/texture_util_test.cpp ${_mp}/pipeline/texture/util.cpp
+                                    ${_mp}/pipeline/texture/info.cpp ${_mp}/pipeline/texture/info_formats.cpp)
+  add_executable(shader_parse_tests gpu/shader_parse_test.cpp ${_mp}/pipeline/shader/translator.cpp
+                                    ${_mp}/pipeline/shader/translator_disasm.cpp ${_mp}/pipeline/shader/shader.cpp
+                                    ${_mp}/format/ucode.cpp ${_mp}/flags.cpp)
+  foreach(_t texture_util_tests shader_parse_tests)
+    target_include_directories(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
+    target_compile_options(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
+    target_link_libraries(${_t} PRIVATE rex::base xxHash::xxhash Catch2::Catch2WithMain)
+    rexglue_link_host_allocator(${_t})
+    add_test(NAME ${_t} COMMAND ${_t})
+  endforeach()
+endif ()
 
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.
 if (APPLE AND REXGLUE_USE_METAL)
@@ -699,7 +728,6 @@ target_compile_definitions(patch_test_lib_v3 PRIVATE PATCH_RET=3)
 add_test(NAME patch_loader_tests COMMAND patch_loader_tests $<TARGET_FILE:patch_test_lib_v2> $<TARGET_FILE:patch_test_lib_v3> ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt)
 target_link_libraries(metal_constant_overrides_tests PRIVATE rex::base)
 rexglue_link_host_allocator(metal_constant_overrides_tests)
-rexglue_link_host_allocator(metal_readback_merge_tests)
 rexglue_link_host_allocator(patch_loader_tests)
 if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_executable(patchable_all_tests patch/patchable_all_test.cpp)

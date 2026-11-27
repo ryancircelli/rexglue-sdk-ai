@@ -128,6 +128,12 @@ Bounds ScanForBounds(DecodedBinary& decoded, const Limits& limits, u32 bctr_addr
       "scanForBounds: bctr=0x{:08X} region=[0x{:08X}-0x{:08X}] funcStart=0x{:08X} expectedReg=r{}",
       bctr_addr, region.start, region.end, func_start, expected_reg);
 
+  // Bounds seen on other registers, nearest to the bctr first. MSVC often copies the index and
+  // compares the original: mr r30,r4 / cmplwi r4,9 / lbzx r0,r12,r30.
+  // shortcut: a write to the compared register between the mr and the compare is not checked;
+  // compiler switch preambles do not do that.
+  u32 other_bound[32] = {};
+
   u32 scan_addr = bctr_addr;
   for (int i = 0; i < backward_scan_limit && scan_addr >= scan_lower_bound + 4; i++) {
     scan_addr -= 4;
@@ -151,6 +157,26 @@ Bounds ScanForBounds(DecodedBinary& decoded, const Limits& limits, u32 bctr_addr
     if ((insn->opcode == Opcode::extsh || insn->opcode == Opcode::extsb) &&
         insn->X.RA == expected_reg)
       break;
+
+    if ((insn->opcode == Opcode::cmpli || insn->opcode == Opcode::cmpi) &&
+        insn->D.RA != expected_reg && insn->D.RA < 32 && !other_bound[insn->D.RA]) {
+      other_bound[insn->D.RA] = static_cast<u32>(insn->D.d) + 1;
+    }
+
+    // mr expected_reg, rS: the index is a copy of rS from here back.
+    if (insn->opcode == Opcode::mr && insn->X.RA == expected_reg) {
+      const u8 source = insn->X.RT;  // RS sits in the RT field of X form logical ops
+      if (source < 32 && other_bound[source]) {
+        result.max_entries = other_bound[source];
+        result.index_reg = expected_reg;
+        result.found = true;
+        REXCG_TRACE("scanForBounds: compare on copy source r{} maxEntries={}", source,
+                    result.max_entries);
+        return result;
+      }
+      expected_reg = source;
+      continue;
+    }
 
     if (insn->opcode == Opcode::cmpli) {
       REXCG_TRACE("scanForBounds: found cmpli at 0x{:08X} RA=r{} UIMM={} (expecting r{})",

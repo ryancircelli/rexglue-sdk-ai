@@ -728,7 +728,8 @@ inline u64 PackInteger(u32 bits, const PackRange& range, const PackField& lane, 
 inline u64 PackHalf(u32 bits) {
   const u32 sign = (bits >> 16) & 0x8000u;
   const u32 magnitude = bits & 0x7FFFFFFFu;
-  if (magnitude > 0x477FE000u) {
+  // Xenos halfs have no infinity: exponent 31 is finite, so 131008 is the largest (Xenia).
+  if (magnitude > 0x47FFE000u) {
     return sign | 0x7FFFu;
   }
   const u32 exponent = magnitude >> 23;

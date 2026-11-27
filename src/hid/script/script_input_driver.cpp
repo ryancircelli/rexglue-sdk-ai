@@ -95,6 +95,15 @@ bool Seconds(std::string_view text, double& out) {
   return end == copy.c_str() + copy.size() && std::isfinite(out) && out >= 0;
 }
 
+double LiveNow() {
+  static const auto start = std::chrono::steady_clock::now();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+bool LiveOn(double until, double now) {
+  return until < 0 || (until > 0 && now < until);
+}
+
 bool ControlBits(std::string_view names, u32& bits, bool& disconnect) {
   bits = 0;
   disconnect = false;
@@ -571,8 +580,9 @@ bool ScriptInputDriver::Update(size_t index) {
   if (!pad.connected) {
     return false;
   }
-  if (frame.controls != pad.controls) {
-    pad.controls = frame.controls;
+  const u32 controls = frame.controls | LiveControls(pad, LiveNow());
+  if (controls != pad.controls) {
+    pad.controls = controls;
     pad.packet++;
   }
   return true;
@@ -616,7 +626,150 @@ Result<PadState> ScriptInputDriver::GetDeviceState(PadDeviceID id) {
   }
   PadState state;
   ControlsToGamepad(pad->controls, look_percent_, &state);
+  ApplyLiveAnalog(*pad, LiveNow(), state);
   return state;
+}
+
+u32 ScriptInputDriver::LiveControls(Pad& pad, double now) {
+  std::erase_if(pad.live_taps, [&](const Pad::Tap& t) { return t.seen && now >= t.end; });
+  u32 bits = pad.live_held;
+  for (auto& t : pad.live_taps) {
+    if (now >= t.start) {
+      bits |= t.bits;
+      t.seen = true;
+    }
+  }
+  for (int i = 0; i < 2; i++) {
+    if (LiveOn(pad.live_trigger_until[i], now) && pad.live_trigger[i] >= 0x80) {
+      bits |= i ? kControlRT : kControlLT;  // keystroke for menus that read them
+    }
+  }
+  return bits;
+}
+
+void ScriptInputDriver::ApplyLiveAnalog(const Pad& pad, double now, PadState& state) const {
+  i16* axes[4] = {&state.thumb_lx, &state.thumb_ly, &state.thumb_rx, &state.thumb_ry};
+  for (int i = 0; i < 4; i++) {
+    if (LiveOn(pad.live_axis_until[i], now)) {
+      *axes[i] = pad.live_axis[i];
+    }
+  }
+  u8* triggers[2] = {&state.left_trigger, &state.right_trigger};
+  for (int i = 0; i < 2; i++) {
+    if (LiveOn(pad.live_trigger_until[i], now)) {
+      *triggers[i] = pad.live_trigger[i];
+    }
+  }
+}
+
+Result<void> ScriptInputDriver::Live(std::string_view verb, std::string_view args) {
+  std::vector<std::string> words;
+  size_t slot = 0;
+  for (std::string_view rest = Trim(args); !rest.empty(); rest = Trim(rest)) {
+    const size_t sp = std::min(rest.find_first_of(" \t"), rest.size());
+    std::string word = Lower(rest.substr(0, sp));
+    rest.remove_prefix(sp);
+    if (word.size() == 2 && word[0] == 'p' && word[1] >= '1' && word[1] <= '4') {
+      slot = static_cast<size_t>(word[1] - '1');
+    } else {
+      words.push_back(std::move(word));
+    }
+  }
+  const auto arg = [&](size_t i) {
+    return i < words.size() ? std::string_view(words[i]) : std::string_view();
+  };
+  u32 bits = 0;
+  bool disconnect = false;
+  const bool named = !arg(0).empty() && ControlBits(arg(0), bits, disconnect) && !disconnect;
+  if (verb == "press" && !named) {
+    // Not a pad control: the test channel's keyboard press may know it.
+    return Err(ErrorCategory::kNotFound, std::format("{} is not a pad control", arg(0)));
+  }
+  const auto number = [](std::string_view text, double lo, double hi, double& out) {
+    const std::string copy(text);
+    char* end = nullptr;
+    out = std::strtod(copy.c_str(), &end);
+    return !copy.empty() && end == copy.c_str() + copy.size() && out >= lo && out <= hi;
+  };
+  const auto usage = [](std::string_view text) {
+    return Err(ErrorCategory::kValidation, std::string(text));
+  };
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (slot >= pads_.size()) {
+    return Err(ErrorCategory::kValidation,
+               std::format("no script pad {} ({} in this game; set hid.script.pads)", slot + 1,
+                           pads_.size()));
+  }
+  Pad& p = pads_[slot];
+  const double now = LiveNow();
+  if (verb == "press") {
+    double ms = 150;
+    if (!arg(1).empty() && !number(arg(1), 20, 10000, ms)) {
+      return usage("usage: press NAMES [20..10000 ms] [pN]");
+    }
+    // Taps queue, with a release gap between.
+    const double start = p.live_queue_end < 0 ? now : std::max(now, p.live_queue_end + 0.06);
+    p.live_taps.push_back({start, start + ms / 1000.0, bits, false});
+    p.live_queue_end = start + ms / 1000.0;
+    return Ok();
+  }
+  if (verb == "hold") {
+    if (!named) return usage("usage: hold NAMES [pN]");
+    p.live_held |= bits;
+    return Ok();
+  }
+  if (verb == "release") {
+    if (arg(0) == "all") {
+      p.live_held = 0;
+      p.live_taps.clear();
+      p.live_queue_end = -1;
+      std::fill(std::begin(p.live_axis_until), std::end(p.live_axis_until), 0.0);
+      std::fill(std::begin(p.live_trigger_until), std::end(p.live_trigger_until), 0.0);
+      return Ok();
+    }
+    if (!named) return usage("usage: release NAMES|all [pN]");
+    p.live_held &= ~bits;
+    return Ok();
+  }
+  if (verb == "stick" || verb == "trigger") {
+    const bool stick = verb == "stick";
+    const int side = arg(0) == "l" ? 0 : arg(0) == "r" ? 1 : -1;
+    double x = 0, y = 0, ms = 0;
+    const size_t ms_at = stick ? 3 : 2;
+    const bool off = arg(1) == "off";
+    const bool ok = side >= 0 &&
+                    (off || (stick ? number(arg(1), -1, 1, x) && number(arg(2), -1, 1, y)
+                                   : number(arg(1), 0, 1, x))) &&
+                    (off || arg(ms_at).empty() || number(arg(ms_at), 20, 60000, ms));
+    if (!ok) {
+      return usage(stick ? "usage: stick l|r X Y [ms] [pN] (X, Y -1..1, up = +Y) | stick l|r off"
+                         : "usage: trigger l|r V [ms] [pN] (V 0..1) | trigger l|r off");
+    }
+    const double until = off ? 0 : ms > 0 ? now + ms / 1000.0 : -1;
+    if (stick) {
+      p.live_axis[side * 2] = static_cast<i16>(std::lround(x * 32767));
+      p.live_axis[side * 2 + 1] = static_cast<i16>(std::lround(y * 32767));
+      p.live_axis_until[side * 2] = p.live_axis_until[side * 2 + 1] = until;
+    } else {
+      p.live_trigger[side] = static_cast<u8>(std::lround(x * 255));
+      p.live_trigger_until[side] = until;
+    }
+    return Ok();
+  }
+  // pad: what the live layer applies now
+  std::string out = std::format("p{} of {} held 0x{:x} taps {}", slot + 1, pads_.size(),
+                                p.live_held, p.live_taps.size());
+  const char* names[] = {"lx", "ly", "rx", "ry"};
+  for (int i = 0; i < 4; i++) {
+    if (LiveOn(p.live_axis_until[i], now)) out += std::format(" {} {}", names[i], p.live_axis[i]);
+  }
+  for (int i = 0; i < 2; i++) {
+    if (LiveOn(p.live_trigger_until[i], now)) {
+      out += std::format(" {} {}", i ? "rt" : "lt", p.live_trigger[i]);
+    }
+  }
+  REXHID_INFO("[live pad] {}", out);
+  return Ok();
 }
 
 Result<PadCapabilities> ScriptInputDriver::GetDeviceCapabilities(PadDeviceID id) {

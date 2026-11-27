@@ -151,7 +151,11 @@ bool Build<PPC_INST_VEXPTEFP>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(true);
   if (ctx.GetConfig().vector_math.vexptefp == VectorMath::kFast) {
     ctx.Println("\t{{");
-    ctx.Println("\t\tsimde__m128 x = simde_mm_load_ps({}.f32);", ctx.V(ctx.insn.operands[1]));
+    // Clamp so x >= 128 gives +inf and x <= -127 gives 0 instead of a wrapped exponent.
+    ctx.Println("\t\tsimde__m128 x0 = simde_mm_load_ps({}.f32);", ctx.V(ctx.insn.operands[1]));
+    ctx.Println(
+        "\t\tsimde__m128 x = simde_mm_min_ps(simde_mm_max_ps(x0, simde_mm_set1_ps(-127.0f)), "
+        "simde_mm_set1_ps(128.0f));");
     ctx.Println(
         "\t\tsimde__m128 n = simde_mm_round_ps(x, "
         "SIMDE_MM_FROUND_TO_NEG_INF | SIMDE_MM_FROUND_NO_EXC);");
@@ -165,8 +169,11 @@ bool Build<PPC_INST_VEXPTEFP>(BuilderContext& ctx) {
     ctx.Println(
         "\t\tsimde__m128i e = simde_mm_slli_epi32(simde_mm_add_epi32(simde_mm_cvttps_epi32(n), "
         "simde_mm_set1_epi32(127)), 23);");
-    ctx.Println("\t\tsimde_mm_store_ps({}.f32, simde_mm_mul_ps(p, simde_mm_castsi128_ps(e)));",
-                ctx.V(ctx.insn.operands[0]));
+    // NaN input: the clamp swallowed it, so pass it through.
+    ctx.Println(
+        "\t\tsimde_mm_store_ps({}.f32, simde_mm_blendv_ps(simde_mm_mul_ps(p, "
+        "simde_mm_castsi128_ps(e)), x0, simde_mm_cmpunord_ps(x0, x0)));",
+        ctx.V(ctx.insn.operands[0]));
     ctx.Println("\t}}");
     return true;
   }

@@ -454,6 +454,7 @@ u32 NtRemoveIoCompletion_entry(u32 handle, MappedU32 key_context, MappedU32 apc_
 static Result<filesystem::FileStat> StatRelative(filesystem::IFile& root, std::string_view path) {
   REX_TRY(filesystem::Opened opened, kernel::GetCurrentState().GetFileSystem()->OpenRelative(
                                          root, path, filesystem::OpenOptions{}));
+  opened.file->Refresh();
   return opened.file->GetInfo();
 }
 
@@ -821,14 +822,14 @@ REX_EXPORT(__imp__StfsCreateDevice, rex::kernel::xboxkrnl::StfsCreateDevice_entr
 REX_EXPORT(__imp__StfsControlDevice, rex::kernel::xboxkrnl::StfsControlDevice_entry)
 
 REX_EXPORT_STUB(__imp__IoAcquireDeviceObjectLock);
-REX_EXPORT_STUB(__imp__IoAllocateIrp);
-REX_EXPORT_STUB(__imp__IoBuildAsynchronousFsdRequest);
-REX_EXPORT_STUB(__imp__IoBuildDeviceIoControlRequest);
-REX_EXPORT_STUB(__imp__IoBuildSynchronousFsdRequest);
-REX_EXPORT_STUB(__imp__IoCallDriver);
+REX_EXPORT_STUB_RETURN(__imp__IoAllocateIrp, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoBuildAsynchronousFsdRequest, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoBuildDeviceIoControlRequest, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoBuildSynchronousFsdRequest, 0);
+REX_EXPORT_STUB_RETURN(__imp__IoCallDriver, 0xC0000010);
 REX_EXPORT_STUB_RETURN(__imp__IoCheckShareAccess, 0);
 REX_EXPORT_STUB(__imp__IoCompleteRequest);
-REX_EXPORT_STUB(__imp__IoCreateFile);
+REX_EXPORT_STUB_RETURN(__imp__IoCreateFile, 0xC0000001);
 REX_EXPORT_STUB(__imp__IoDeleteDevice);
 REX_EXPORT_STUB_RETURN(__imp__IoDismountVolume, 0);
 REX_EXPORT_STUB(__imp__IoFreeIrp);
@@ -837,19 +838,19 @@ REX_EXPORT_STUB_RETURN(__imp__IoInvalidDeviceRequest, 0xC0000010);
 REX_EXPORT_STUB(__imp__IoQueueThreadIrp);
 REX_EXPORT_STUB(__imp__IoReleaseDeviceObjectLock);
 REX_EXPORT_STUB(__imp__IoRemoveShareAccess);
-REX_EXPORT_STUB(__imp__IoSetIoCompletion);
+REX_EXPORT_STUB_RETURN(__imp__IoSetIoCompletion, 0xC0000001);
 REX_EXPORT_STUB(__imp__IoSetShareAccess);
 REX_EXPORT_STUB(__imp__IoStartNextPacket);
 REX_EXPORT_STUB(__imp__IoStartNextPacketByKey);
 REX_EXPORT_STUB(__imp__IoStartPacket);
-REX_EXPORT_STUB(__imp__IoSynchronousFsdRequest);
-REX_EXPORT_STUB(__imp__NtDeleteFile);
-REX_EXPORT_STUB(__imp__NtSetSystemTime);
+REX_EXPORT_STUB_RETURN(__imp__IoSynchronousFsdRequest, 0xC0000010);
+REX_EXPORT_STUB_RETURN(__imp__NtDeleteFile, 0xC0000034);
+REX_EXPORT_STUB_RETURN(__imp__NtSetSystemTime, 0xC0000061);
 REX_EXPORT_STUB_RETURN(__imp__NtWriteFileGather, 0xC0000002);
-REX_EXPORT_STUB(__imp__IoAcquireCancelSpinLock);
+REX_EXPORT_STUB_RETURN(__imp__IoAcquireCancelSpinLock, 0);
 REX_EXPORT_STUB(__imp__IoReleaseCancelSpinLock);
 REX_EXPORT_STUB_RETURN(__imp__NtCancelIoFile, 0);
-REX_EXPORT_STUB(__imp__NtCancelIoFileEx);
-REX_EXPORT_STUB(__imp__SvodCreateDevice);
+REX_EXPORT_STUB_RETURN(__imp__NtCancelIoFileEx, 0xC0000225);
+REX_EXPORT_STUB_RETURN(__imp__SvodCreateDevice, 0xC0000001);
 
 REX_EXPORT_STUB(__imp__SataCdRomRecordReset);

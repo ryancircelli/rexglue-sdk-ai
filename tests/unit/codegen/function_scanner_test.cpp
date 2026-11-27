@@ -348,3 +348,9 @@ TEST_CASE("Switch bounds ignore a compare before the index is redefined", "[code
 TEST_CASE("Switch bounds ignore a compare before the index is loaded and extended", "[codegen][switch]") {
   CHECK(SwitchEntries({0x2B0B0000, 0xA16A001A, 0x7D6B0734}) == 8);  // cmplwi; lhz r11,26(r10); extsh r11,r11
 }
+
+TEST_CASE("Switch bounds follow an index copied from the compared register", "[codegen][switch]") {
+  // cmplwi cr6,r4,2 and mr r11,r4 in either order (MSVC, Forza Horizon 826B5D18 shape).
+  CHECK(SwitchEntries({0x2B040002, 0x7C8B2378}) == 3);
+  CHECK(SwitchEntries({0x7C8B2378, 0x2B040002}) == 3);
+}

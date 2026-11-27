@@ -136,6 +136,28 @@ std::filesystem::path GlitchReporter::Root() {
 GlitchReporter::~GlitchReporter() {
   stop_ = true;
   if (worker_.joinable()) worker_.join();
+  if (capture_.joinable()) capture_.join();
+}
+
+void GlitchReporter::StartCaptures() {
+  const int every = guest_capture_every_s.Get();
+  if (every <= 0 || capture_.joinable()) return;
+  capture_ = std::thread([this, every] {
+    const auto dir = Root().parent_path() / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    for (int n = 0, waited = 0; !stop_;) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      if (++waited < every) continue;
+      waited = 0;
+      auto* grab = REX_INTERFACE(rex::gpu::IFrameGrab);
+      GlitchImage img;
+      if (grab && grab->GrabGuestFrame(img.width, img.height, img.stride, img.rgba) && img.width &&
+          img.height) {
+        WriteGlitchPng(dir / std::format("guest-{:04d}.png", n++), img);
+      }
+    }
+  });
 }
 
 void GlitchReporter::Report(u64 frame) {

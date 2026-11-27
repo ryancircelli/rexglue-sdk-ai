@@ -29,6 +29,7 @@
 #include <rex/driver_registration.h>
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/console_command.h>
 #include <rex/setting.h>
 
 namespace rex::hid::script {
@@ -121,6 +122,22 @@ class ScriptInputDriver final : public IInputDriver, public SettingOwner {
               "route keeps its pace under a guest time scale",
               kStartupOnly);
 
+  // Live pad layer: what a running test adds on top of each script pad (test channel verbs, or
+  // `cmd hid.script.VERB ARGS`). NAMES as in scripts (a, down, lb+rb); pN picks pad N (default p1).
+  REX_COMMAND(press, "press NAMES [ms] [pN]: queued tap, default 150 ms",
+              [this](std::string_view args) { return Live("press", args); });
+  REX_COMMAND(hold, "hold NAMES [pN]: hold until released",
+              [this](std::string_view args) { return Live("hold", args); });
+  REX_COMMAND(release, "release NAMES|all [pN]",
+              [this](std::string_view args) { return Live("release", args); });
+  // Named *_command: a field called pad/stick would shadow the locals of the same name.
+  ::rex::ConsoleCommand stick_command{this, "stick", "stick l|r X Y [ms] [pN] (X, Y -1..1, up = +Y) | stick l|r off",
+              [this](std::string_view args) { return Live("stick", args); }};
+  REX_COMMAND(trigger, "trigger l|r V [ms] [pN] (V 0..1) | trigger l|r off",
+              [this](std::string_view args) { return Live("trigger", args); });
+  ::rex::ConsoleCommand pad_command{this, "pad", "pad [pN]: log what the live layer applies now",
+              [this](std::string_view args) { return Live("pad", args); }};
+
   ScriptInputDriver();
   /// For tests: scripts without a file.
   ScriptInputDriver(std::vector<std::vector<Step>> scripts, int look_percent, Clock clock = nullptr);
@@ -151,7 +168,23 @@ class ScriptInputDriver final : public IInputDriver, public SettingOwner {
     u32 controls = 0;
     u32 packet = 0;
     double last_seconds = -1;
+    // Live layer (Live): taps last until one poll saw them, so a slow frame never drops one.
+    struct Tap {
+      double start, end;
+      u32 bits;
+      bool seen;
+    };
+    u32 live_held = 0;
+    std::vector<Tap> live_taps;
+    double live_queue_end = -1;  // end of the last queued tap (none yet: the first is not delayed)
+    i16 live_axis[4] = {};       // lx ly rx ry
+    double live_axis_until[4] = {};  // 0 off, -1 until changed, else LiveNow() expiry
+    u8 live_trigger[2] = {};
+    double live_trigger_until[2] = {};
   };
+  Result<void> Live(std::string_view verb, std::string_view args);
+  u32 LiveControls(Pad& pad, double now);
+  void ApplyLiveAnalog(const Pad& pad, double now, PadState& state) const;
   void SetScripts(std::vector<std::vector<Step>> scripts);
   bool Update(size_t index);
   double Advance(size_t index, double now);

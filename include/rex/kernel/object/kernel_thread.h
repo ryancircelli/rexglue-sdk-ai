@@ -66,6 +66,9 @@ class ICallingThread {
 
   /** Reports whether this is the entry point thread. */
   virtual bool IsMainThread() const = 0;
+
+  /** Queues a user APC that runs the guest routine on this thread at its next alertable wait. */
+  virtual void EnqueueAPC(u32 normal_routine, u32 normal_context, u32 arg1, u32 arg2) = 0;
 };
 
 /** A guest thread or a host worker, owned by the thread registry. */
@@ -227,7 +230,7 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
    */
   bool HasPendingAPCs();
 
-  void EnqueueAPC(u32 normal_routine, u32 normal_context, u32 arg1, u32 arg2);
+  void EnqueueAPC(u32 normal_routine, u32 normal_context, u32 arg1, u32 arg2) override;
 
   i32 GetPriority() const { return priority_; }
 
