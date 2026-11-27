@@ -397,6 +397,13 @@ function (_rexglue_stage_modules out_var target_name)
     if (TARGET ${module})
       set(module_target ${module})
       add_dependencies(${target_name} ${module})
+      # A module-only rebuild does not relink the host, so its POST_BUILD copy would leave the old
+      # module next to it. Relinking on module change reruns the copy.
+      set_property(
+        TARGET ${target_name}
+        APPEND
+        PROPERTY LINK_DEPENDS "$<TARGET_FILE:${module}>"
+      )
     elseif (TARGET ${imported})
       set(module_target ${imported})
     else ()
