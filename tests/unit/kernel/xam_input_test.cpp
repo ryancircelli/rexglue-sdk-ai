@@ -150,3 +150,18 @@ REX_TEST_CASE("a keystroke query without the gamepad bit still returns a keyboar
   CHECK(user == 0);
   app.Shutdown();
 }
+
+REX_TEST_CASE("a split screen user with a connected pad has a device context",
+              "[kernel][xam][input]") {
+  using namespace rex::test_input;
+  Run("fake_a", [](rex::hid::IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0), MakePad(3, 2)};
+    CHECK(rex::xam::DeviceContextResult(&input, 0) == rex::kernel::X_E_SUCCESS);
+    CHECK(rex::xam::DeviceContextResult(&input, 0xFF) == rex::kernel::X_E_SUCCESS);
+    CHECK(rex::xam::DeviceContextResult(&input, 2) == rex::kernel::X_E_SUCCESS);
+    CHECK(rex::xam::DeviceContextResult(&input, 1) ==
+          static_cast<i32>(rex::kernel::X_E_DEVICE_NOT_CONNECTED));
+    CHECK(rex::xam::DeviceContextResult(nullptr, 2) ==
+          static_cast<i32>(rex::kernel::X_E_DEVICE_NOT_CONNECTED));
+  });
+}

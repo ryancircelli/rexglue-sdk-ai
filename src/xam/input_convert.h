@@ -135,4 +135,19 @@ inline kernel::X_RESULT ToInputResult(const Error& error) {
                                                     : kernel::X_ERROR_FUNCTION_FAILED;
 }
 
+/**
+ * XamUserGetDeviceContext result: user 0 and any-user always succeed (as before), and a later
+ * split-screen user succeeds when its pad is connected.
+ */
+inline i32 DeviceContextResult(rex::hid::IInputSystem* input, u32 user_index) {
+  if (!user_index || (user_index & 0xFF) == 0xFF) {
+    return kernel::X_E_SUCCESS;
+  }
+  if (input && user_index < rex::hid::IInputSystem::kMaxUsers &&
+      input->GetCapabilities(user_index)) {
+    return kernel::X_E_SUCCESS;
+  }
+  return static_cast<i32>(kernel::X_E_DEVICE_NOT_CONNECTED);
+}
+
 }  // namespace rex::xam
