@@ -278,6 +278,17 @@ class UserProfile {
 
   u64 GetXUID() const { return xuid_; }
 
+  /**
+   * Every console had the same offline XUIDs (0xB13EBABEBABEBABE + index), which System Link cannot tell
+   * apart and titles that key saves to the XUID (Forza Horizon's profile HMAC) see as another player's: the
+   * game sees one made from this console's 40-bit id instead (set before the profiles are made), while saves
+   * stay under the old XUID (StorageXuid). 0 keeps the old XUIDs.
+   */
+  REX_XAM_API static void SetConsoleId(u64 id);
+  REX_XAM_API static u64 StorageXuid(u64 xuid);
+  /** This console's id from console_id.txt in `root`, made at random and written there the first time. */
+  REX_XAM_API static u64 LoadConsoleId(const std::filesystem::path& root);
+
   std::string GetName() const {
     std::lock_guard lock(name_mutex_);
     return name_;

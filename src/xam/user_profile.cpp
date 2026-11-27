@@ -9,6 +9,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdlib>
+#include <random>
+#include <fstream>
+#include <atomic>
 #include <sstream>
 
 #include <format>
@@ -42,10 +46,51 @@ std::string UserProfile::SanitizeName(std::string_view name) {
   return sanitized;
 }
 
+namespace {
+constexpr u64 kStorageXuid = 0xB13EBABEBABEBABE;
+std::atomic<u64> g_console_id{0};  // 40 bits; 0 = the old shared XUIDs
+
+// A title rejects any XUID with bits 54 or 55 set (mask 0x00C0000000000000); 0xB13E keeps them clear.
+u64 PlayedXuid(u32 index) {
+  const u64 id = g_console_id.load();
+  return id ? 0xB13E000000000000ull | (id << 8) | index : kStorageXuid + index;
+}
+}  // namespace
+
+void UserProfile::SetConsoleId(u64 id) {
+  g_console_id = id & 0xFFFFFFFFFFull;
+}
+
+u64 UserProfile::StorageXuid(u64 xuid) {
+  for (u32 index = 0; g_console_id.load() && index < 4; ++index) {
+    if (xuid == PlayedXuid(index)) return kStorageXuid + index;
+  }
+  return xuid;
+}
+
+u64 UserProfile::LoadConsoleId(const std::filesystem::path& root) {
+  if (root.empty()) return 0;
+  std::error_code ec;
+  const auto path = std::filesystem::absolute(root, ec) / "console_id.txt";
+  u64 id = 0;
+  if (std::ifstream in(path); in) {
+    std::string text;
+    in >> text;
+    id = std::strtoull(text.c_str(), nullptr, 16) & 0xFFFFFFFFFFull;
+  }
+  if (id) return id;
+  std::random_device random;
+  id = ((u64(random()) << 32) | random()) & 0xFFFFFFFFFFull;
+  if (!id) id = 1;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::ofstream out(path);
+  if (!(out << std::format("{:010X}\n", id))) return 0;
+  return id;
+}
+
 UserProfile::UserProfile(u32 user_index, std::string_view name, bool signed_in)
     : user_index_(user_index), signed_in_(signed_in) {
-  // A title rejects any XUID with bits 54 or 55 set (mask 0x00C0000000000000).
-  xuid_ = 0xB13EBABEBABEBABE + user_index;
+  xuid_ = PlayedXuid(user_index);
   name_ = SanitizeName(name);
 
   // XPROFILE_GAMER_YAXIS_INVERSION
