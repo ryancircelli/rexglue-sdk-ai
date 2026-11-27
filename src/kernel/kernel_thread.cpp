@@ -476,14 +476,21 @@ X_STATUS KernelThread::Create() {
 
     rex::platform::SetCallerThreadID(GetHandle());
 
-    thread_->SetName(thread_name_);
-    if (!guest_thread_ && IsHostAudioThread(thread_name_)) {
-      REXSYS_INFO("{}: {}", thread_name_,
+    // Under thread_lock_: a guest SetName on another thread rewrites thread_name_ and the host
+    // thread name at the same time (double free of the name string).
+    std::string thread_name;
+    {
+      std::lock_guard<std::mutex> lock(thread_lock_);
+      thread_name = thread_name_;
+      thread_->SetName(thread_name);
+    }
+    if (!guest_thread_ && IsHostAudioThread(thread_name)) {
+      REXSYS_INFO("{}: {}", thread_name,
                   rex::thread::SetThreadAudioPriority(
                       GetRuntimeSettings().audio_thread_policy.Get()));
     }
 
-    REX_PROFILE_THREAD(thread_name_.c_str());
+    REX_PROFILE_THREAD(thread_name.c_str());
     REX_PERF_INC("active_threads");
 
     current_thread_tls = this;
