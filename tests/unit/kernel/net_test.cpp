@@ -1530,3 +1530,20 @@ REX_TEST_CASE("net: XNet keys, system-link port and offline lookups", "[kernel][
     CHECK(c.Load32(out) == 0);
   });
 }
+
+REX_TEST_CASE("net: party getters report no party", "[kernel][net]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 out = c.Alloc(4);
+    for (const char* name : {"XamPartyGetAccessLevel", "XamPartyGetFormation",
+                             "XamPartyGetJoinable", "XamPartyGetState"}) {
+      INFO(name);
+      c.Store32(out, 0xFFFFFFFF);
+      CHECK(c.XAM(name, {out}) == 0);
+      CHECK(c.Load32(out) == 0);
+    }
+    c.Store32(out, 0xFFFFFFFF);
+    CHECK(c.XAM("XamPartyGetUserListInternal", {4, out}) == 0x807D0003);
+    CHECK(c.Load32(out) == 0);
+  });
+}
