@@ -1387,7 +1387,7 @@ REX_EXPORT_STUB_RETURN(__imp__XamUserLookupDevice, 0x65B);
 REX_EXPORT_STUB_RETURN(__imp__XamUserNuiBind, 0x80004005);
 REX_EXPORT_STUB_RETURN(__imp__XamUserNuiEnableBiometric, 0x32);
 REX_EXPORT_STUB_RETURN(__imp__XamUserNuiGetEnrollmentIndex, 0x32);
-REX_EXPORT_STUB_RETURN(__imp__XamUserNuiGetUserIndex, 0x32);
+REX_EXPORT_STUB_RETURN(__imp__XamUserNuiGetUserIndex, 0x80070525);  // X_E_NO_SUCH_USER: no Kinect user
 REX_EXPORT_STUB_RETURN(__imp__XamUserNuiGetUserIndexForBind, 0x80004005);
 REX_EXPORT_STUB_RETURN(__imp__XamUserNuiIsBiometricEnabled, 0);
 REX_EXPORT_STUB_RETURN(__imp__XamUserNuiUnbind, 0x80004005);
