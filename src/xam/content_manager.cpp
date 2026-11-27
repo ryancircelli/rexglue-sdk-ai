@@ -120,7 +120,7 @@ std::filesystem::path ContentManager::ResolvePackageRoot(u64 xuid,
   if (title_id == kernel::kRunningTitleID) {
     title_id = this->GetTitleID();
   }
-  auto xuid_str = std::format("{:016X}", UserProfile::StorageXuid(xuid));
+  auto xuid_str = std::format("{:016X}", xuid);
   auto title_id_str = std::format("{:08X}", title_id);
   auto content_type_str = std::format("{:08X}", static_cast<u32>(content_type));
 
@@ -152,7 +152,7 @@ std::filesystem::path ContentManager::ResolvePackageHeaderPath(
     xuid = 0;
   }
 
-  auto xuid_str = std::format("{:016X}", UserProfile::StorageXuid(xuid));
+  auto xuid_str = std::format("{:016X}", xuid);
   auto title_id_str = std::format("{:08X}", title_id);
   auto content_type_str = std::format("{:08X}", static_cast<u32>(content_type));
   std::string final_name = std::string(file_name) + ".header";

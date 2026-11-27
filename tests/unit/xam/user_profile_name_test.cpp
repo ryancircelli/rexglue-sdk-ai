@@ -30,7 +30,6 @@ REX_TEST_CASE("Non-printable characters are dropped", "[xam][user_profile]") {
 
 REX_TEST_CASE("Each local profile has its own stable XUID and sign-in state",
               "[xam][user_profile]") {
-  UserProfile::SetConsoleId(0);  // the old shared XUIDs; a title fixture may have set a console id
   UserProfile first(0, "User", true);
   UserProfile second(1, "Player 2", false);
   CHECK(first.GetXUID() == 0xB13EBABEBABEBABEull);

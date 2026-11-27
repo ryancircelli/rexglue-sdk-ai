@@ -670,8 +670,7 @@ REX_TEST_CASE("files: XamContentCreate fails when the content header cannot be w
   fixture.RunOnGuestThread([&fixture](Caller& c) {
     constexpr u32 kTitleId = 0x52455831;
     const u64 xuid = rex::xam::CurrentXAM().GetUserProfile().GetXUID();
-    const u64 folder = rex::xam::UserProfile::StorageXuid(xuid);  // saves stay under the old XUID
-    const auto header_path = fixture.GetRoot() / std::format("{:016X}", folder) /
+    const auto header_path = fixture.GetRoot() / std::format("{:016X}", xuid) /
                              std::format("{:08X}", kTitleId) / "Headers" /
                              std::format("{:08X}", 1u) / "rexsave.header";
     std::filesystem::create_directories(header_path);
@@ -688,7 +687,7 @@ REX_TEST_CASE("files: XamContentCreate fails when the content header cannot be w
     host->title_id = kTitleId;
     const u32 root = c.AllocString("save");
 
-    const auto package_path = fixture.GetRoot() / std::format("{:016X}", folder) /
+    const auto package_path = fixture.GetRoot() / std::format("{:016X}", xuid) /
                               std::format("{:08X}", kTitleId) / std::format("{:08X}", 1u) /
                               "rexsave";
     REQUIRE_FALSE(std::filesystem::exists(package_path));

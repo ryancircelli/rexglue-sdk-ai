@@ -94,7 +94,6 @@ XAMState::XAMState(const XAMKernelInterfaces& title) : title_(title) {
   const auto& settings = GetXAMSettings();
   const u32 signed_in_count =
       settings.local_profile_count ? std::clamp<u32>(settings.local_profile_count->Get(), 1, 4) : 1;
-  rex::xam::UserProfile::SetConsoleId(rex::xam::UserProfile::LoadConsoleId(title_.user_data_root));
   for (u32 i = 0; i < user_profiles_.size(); ++i) {
     std::string name = "User";
     if (i > 0) {

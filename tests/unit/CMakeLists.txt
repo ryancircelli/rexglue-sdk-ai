@@ -189,7 +189,6 @@ add_executable(
   kernel/object_block_test.cpp
   kernel/module_object_test.cpp
   xam/achievement_manager_test.cpp
-  xam/console_xuid_test.cpp
   xam/content_package_test.cpp
   kernel/xcontent_test.cpp
   kernel/xdbf_test.cpp
