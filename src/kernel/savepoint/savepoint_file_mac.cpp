@@ -76,19 +76,35 @@ bool ImageUuid(const mach_header_64* h, u8 out[16]) {
   return false;
 }
 
+// The executable and every engine library beside it, read from the files: plugins load at
+// different times (the script pad library only with a route), so loaded images would not do.
 bool BuildUuid(u8 out[16]) {
   std::memset(out, 0, 16);
-  for (u32 i = 0; i < _dyld_image_count(); ++i) {
-    const std::string file = std::filesystem::path(_dyld_get_image_name(i)).filename().string();
-    if (i != 0 && file.rfind("librex", 0) != 0) {
+  u8 uuid[16];
+  if (!ImageUuid(reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0)), uuid)) {
+    return false;
+  }
+  for (int k = 0; k < 16; ++k) {
+    out[k] ^= uuid[k];
+  }
+  const auto dir = std::filesystem::path(_dyld_get_image_name(0)).parent_path();
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    const std::string file = entry.path().filename().string();
+    if (!file.starts_with("librex") || !file.ends_with(".dylib")) {
       continue;
     }
-    u8 uuid[16];
-    if (!ImageUuid(reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(i)), uuid)) {
-      if (i == 0) {
-        return false;
-      }
+    std::vector<u8> head(64 * 1024);
+    FILE* f = std::fopen(entry.path().c_str(), "rb");
+    if (!f) {
       continue;
+    }
+    head.resize(std::fread(head.data(), 1, head.size(), f));
+    std::fclose(f);
+    const auto* h = reinterpret_cast<const mach_header_64*>(head.data());
+    if (head.size() < sizeof(*h) || h->magic != MH_MAGIC_64 ||
+        sizeof(*h) + h->sizeofcmds > head.size() || !ImageUuid(h, uuid)) {
+      continue;  // not a thin arm64 Mach-O
     }
     for (int k = 0; k < 16; ++k) {
       out[k] ^= uuid[k];
