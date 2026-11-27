@@ -6,9 +6,9 @@
 # laid over the trunk skeleton; generated code is the v0.11 codegen output named by GATE_<GAME>_GENERATED.
 GATE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 OLD_GATE=/tmp/bo2/metal360-sdk-branch/gate
-TRUNK_REPO=${GATE_TRUNK_REPO:-$HOME/dev/bo2-360-nx}
+TRUNK_REPO=${GATE_TRUNK_REPO:-${HOME}/dev/bo2-360-nx}
 TRUNK_COMMIT=${GATE_TRUNK_COMMIT:-f5cf20c3a8a78f27e47d22511ec9a73046617c49}
-RUNQ_BIN=$HOME/Games/Xbox360/bo2-build/runq/bin
+RUNQ_BIN=${HOME}/Games/Xbox360/bo2-build/runq/bin
 BQ=$RUNQ_BIN/buildq
 RQ=$RUNQ_BIN/runq
 INPUTS=${GATE_INPUTS:-$OLD_GATE/inputs}

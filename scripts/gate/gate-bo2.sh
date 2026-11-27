@@ -34,7 +34,7 @@ else
       "-DCMAKE_C_FLAGS=-march=armv8-a" "-DCMAKE_CXX_FLAGS=-march=armv8-a" \
       -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
       -DCMAKE_BUILD_RPATH=@executable_path -DBO2ZM_GUEST_MEMORY_PLAIN=ON -DBO2ZM_DEBUG_LINES=OFF -DBO2ZM_DEVLINK=OFF \
-      "-DREXGLUE_VMA_INCLUDE_DIR=${GATE_VMA_INCLUDE_DIR:-$HOME/dev/metal360-deps/rexglue-sdk/thirdparty/vulkan-memory-allocator/include}" -DREXGLUE_USE_METAL=ON -DREXGLUE_ENABLE_TRACY=ON -DREXGLUE_ENABLE_PERF_COUNTERS=ON \
+      "-DREXGLUE_VMA_INCLUDE_DIR=${GATE_VMA_INCLUDE_DIR:-${HOME}/dev/metal360-deps/rexglue-sdk/thirdparty/vulkan-memory-allocator/include}" -DREXGLUE_USE_METAL=ON -DREXGLUE_ENABLE_TRACY=ON -DREXGLUE_ENABLE_PERF_COUNTERS=ON \
       -DREXGLUE_RECOMP_DEBUG_INFO=line-tables-only -DREXGLUE_BUILD_HOST_TOOLS=OFF -DREXGLUE_BUILD_TESTS=OFF \
       "-DREXGLUE_OUTPUT_DIR=$B/sdk-out" "-DREXSDK_DIR=$SDK" -DBO2ZM_BUILD_ID=mac-arm64-gate \
       "-DCMAKE_MAKE_PROGRAM=$NINJA" ) > "$OUT/configure.log" 2>&1 \
@@ -61,8 +61,8 @@ T1=$(date +%s); log "build"
 T2=$(date +%s); log "build done in $((T2 - T1)) s"
 rm -rf "$APP"
 python3 -I "$OUT/src/tools/mac/pack_app.py" --build "$B" --lib-dir "$B/sdk-out" \
-  --shaders $HOME/Games/Xbox360/bo2-build/shaders --data $HOME/Games/Xbox360/bo2-build/data \
-  --data-mode external --data-path $HOME/Games/Xbox360/bo2-build/data \
+  --shaders ${HOME}/Games/Xbox360/bo2-build/shaders --data ${HOME}/Games/Xbox360/bo2-build/data \
+  --data-mode external --data-path ${HOME}/Games/Xbox360/bo2-build/data \
   --name "BO2 Zombies" --out "$APP" > "$OUT/package.log" 2>&1 \
   || verdict bo2 FAIL "packaging failed ($OUT/package.log)"
 log "app $APP"
