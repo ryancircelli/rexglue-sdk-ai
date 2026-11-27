@@ -274,6 +274,8 @@ bool StillWaiting(mach_port_t port, const arm_thread_state64_t& gp) {
          info.run_state == TH_STATE_WAITING;
 }
 
+u64 LandingAddress();
+
 // Runs with every thread parked. Empty string = ok.
 std::string AnalyzeThread(mach_port_t port, const arm_thread_state64_t& gp,
                           const arm_neon_state64_t& neon, void* ctx, std::pair<u64, u64> exe,
@@ -395,8 +397,15 @@ std::string AnalyzeThread(mach_port_t port, const arm_thread_state64_t& gp,
   while (i1 + 1 < f.size() && in_exe(f[i1 + 1].pc)) {
     ++i1;
   }
-  if (i1 + 1 >= f.size() ||
-      Sym(f[i1 + 1].pc - 1).find("KernelThread7Execute") == std::string::npos) {
+  // A thread a load restored was entered from the park frame: its oldest record returns to the
+  // landing, and the game frames end at the park frame's sp (fp - 144, see rex_sp_park).
+  const u64* park_record = reinterpret_cast<const u64*>(f[i1].fp);
+  const bool restored = park_record && park_record[1] == LandingAddress();
+  if (restored) {
+    rec.record = f[i1].fp;
+    rec.band_top = park_record[0] - 144;
+  } else if (i1 + 1 >= f.size() ||
+             Sym(f[i1 + 1].pc - 1).find("KernelThread7Execute") == std::string::npos) {
     return "game frames not entered from KernelThread::Execute (" +
            Sym(f[std::min(i1 + 1, f.size() - 1)].pc - 1) + ")";
   }
@@ -405,14 +414,20 @@ std::string AnalyzeThread(mach_port_t port, const arm_thread_state64_t& gp,
       return "host code between game frames (" + Sym(f[i].pc) + ")";
     }
   }
-  rec.record = f[i1].fp;
-  if (rec.record < (arm_thread_state64_get_sp(rec.gp) & ~15ull) || rec.record + 16 > f[i1 + 1].sp) {
+  if (!restored) {
+    rec.record = f[i1].fp;
+    if (rec.record < (arm_thread_state64_get_sp(rec.gp) & ~15ull) ||
+        rec.record + 16 > f[i1 + 1].sp) {
+      return "oldest frame record outside the game frames";
+    }
+    if (reinterpret_cast<const u64*>(rec.record)[1] != f[i1 + 1].pc) {
+      return "oldest frame record not found";
+    }
+    rec.band_top = f[i1 + 1].sp;
+  } else if (rec.record < (arm_thread_state64_get_sp(rec.gp) & ~15ull) ||
+             rec.record + 16 > rec.band_top) {
     return "oldest frame record outside the game frames";
   }
-  if (reinterpret_cast<const u64*>(rec.record)[1] != f[i1 + 1].pc) {
-    return "oldest frame record not found";
-  }
-  rec.band_top = f[i1 + 1].sp;
   rec.band_lo = (arm_thread_state64_get_sp(rec.gp) - 256) & ~15ull;  // + red zone
   if (pthread_t pt = pthread_from_mach_thread_np(port)) {
     const u64 hi = reinterpret_cast<u64>(pthread_get_stackaddr_np(pt));
@@ -611,7 +626,8 @@ static_assert(offsetof(Parked, ready) == 8);
 }  // namespace
 }  // namespace rex::kernel::savepoint
 
-extern "C" int rex_sp_park(rex::kernel::savepoint::Parked* parked);
+// Returns the exit code (low 32 bits), or with nullptr the landing address.
+extern "C" u64 rex_sp_park(rex::kernel::savepoint::Parked* parked);
 extern "C" int rex_sp_exit_code() {
   return int(rex::kernel::KernelThread::GetCallingThread()->GetThreadState()->GetContext()->r3.u32);
 }
@@ -687,7 +703,7 @@ namespace rex::kernel::savepoint {
 namespace {
 
 u64 LandingAddress() {
-  return u64(rex_sp_park(nullptr));
+  return rex_sp_park(nullptr);
 }
 
 // Moves every 8-byte word that points into an old range by that range's delta.
@@ -979,7 +995,7 @@ int ParkRestored(KernelThread& self) {
     std::lock_guard lock(g_tls_mutex);
     g_tls[self.GetHandle()] = pk->tls;
   }
-  return rex_sp_park(pk);
+  return int(rex_sp_park(pk));
 }
 
 bool LoadError(const std::string& message) {
