@@ -414,6 +414,16 @@ std::string AnalyzeThread(mach_port_t port, const arm_thread_state64_t& gp,
   }
   rec.band_top = f[i1 + 1].sp;
   rec.band_lo = (arm_thread_state64_get_sp(rec.gp) - 256) & ~15ull;  // + red zone
+  if (pthread_t pt = pthread_from_mach_thread_np(port)) {
+    const u64 hi = reinterpret_cast<u64>(pthread_get_stackaddr_np(pt));
+    const u64 lo = hi - pthread_get_stacksize_np(pt);
+    if (rec.band_lo < lo || rec.band_top > hi || rec.band_lo >= rec.band_top) {
+      return std::format("game frames {:X}-{:X} outside the thread's stack {:X}-{:X} (sp {:X})",
+                         rec.band_lo, rec.band_top, lo, hi, arm_thread_state64_get_sp(rec.gp));
+    }
+  } else {
+    return "no pthread for the thread";
+  }
   rec.band.assign(reinterpret_cast<const u8*>(rec.band_lo),
                   reinterpret_cast<const u8*>(rec.band_top));
   rec.ctx = reinterpret_cast<u64>(ctx);
