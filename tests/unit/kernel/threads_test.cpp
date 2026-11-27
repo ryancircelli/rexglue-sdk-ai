@@ -735,6 +735,7 @@ REX_TEST_CASE("A thread name read while another thread renames it is always whol
   KernelFixture fixture;
   fixture.RunOnGuestThread([](Caller&) {
     auto* self = rex::kernel::KernelThread::GetCallingThread();
+    const std::string original = self->GetName();  // read until the renamer's first SetName lands
     std::atomic<bool> done{false};
     std::thread renamer([&] {
       for (int i = 0; i < 2000; ++i) {
@@ -746,7 +747,7 @@ REX_TEST_CASE("A thread name read while another thread renames it is always whol
     while (!done) {
       const std::string name = self->GetName();
       whole &= name.rfind("A much longer worker thread name (", 0) == 0 ||
-               name.rfind("W (", 0) == 0;
+               name.rfind("W (", 0) == 0 || name == original;
     }
     renamer.join();
     CHECK(whole);
