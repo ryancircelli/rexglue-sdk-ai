@@ -155,8 +155,8 @@ class REX_KERNEL_API FunctionDispatcher : public IFunctionRegistrar {
     u32 image_size;
     u32 next_thunk_address;
     u32 thunk_limit;
-    std::unordered_map<::PPCFunc*, u32> thunks;
-    std::vector<u32> free_thunks;
+    std::unordered_map<::PPCFunc*, u32> thunks{};
+    std::vector<u32> free_thunks{};
   };
 
   ModuleTable* FindModuleByAddress(u32 guest_address);

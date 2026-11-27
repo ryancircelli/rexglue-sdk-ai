@@ -38,6 +38,7 @@ namespace rex::ui::sdl3 {
 
 namespace {
 
+#if REX_PLATFORM_MAC  // headless is Mac-only (off-screen Metal layer)
 // headless setting: the window has no SDL window and takes this id, which SDL never assigns (ids count up from 1).
 constexpr SDL_WindowID kHeadlessWindowId = 0x7FFFFFF0u;
 
@@ -45,6 +46,7 @@ bool EnvHeadless() {
   const auto value = platform::GetEnvironmentValue("REX_HEADLESS");
   return value && (*value == "1" || *value == "true");
 }
+#endif
 
 std::unique_ptr<IDriver> CreateDriver() {
   return std::make_unique<SDL3UIDriver>();
