@@ -134,6 +134,7 @@ add_executable(
   app/cli_action_test.cpp
   base/cli_arg_list_test.cpp
   base/settings_test.cpp
+  base/launch_request_test.cpp
   base/current_log_file_test.cpp
   base/aliases_test.cpp
   base/settings_feed_test.cpp

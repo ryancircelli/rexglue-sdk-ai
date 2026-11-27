@@ -345,6 +345,12 @@ namespace detail {
 REX_APP_API int ReportEntryFailure(const char* what) noexcept;
 
 /**
+ * Becomes the package binary the title asked for with XamLoaderLaunchTitle, if it asked for one
+ * (GameInfo::launch_modules). Returns when it did not, or the hand-over failed.
+ */
+REX_APP_API void FinishHandover(char** argv);
+
+/**
  * Runs the body of an entry point and turns an escaping exception into a message on stderr.
  *
  * @tparam Fn Callable that takes no arguments and returns the exit code.
@@ -389,13 +395,17 @@ REX_APP_API CLIArgList GetWindowsCommandLine();
         [] { return fn(::rex::app::detail::GetWindowsCommandLine()); }); \
   }                                                                      \
   int main(int argc, char** argv) {                                      \
-    return ::rex::app::detail::RunGuarded(                               \
+    const int code = ::rex::app::detail::RunGuarded(                     \
         [&] { return fn(::rex::CLIArgList::Parse(argc, argv)); });       \
+    ::rex::app::detail::FinishHandover(argv);                            \
+    return code;                                                         \
   }
 #else
 #define REX_DETAIL_ENTRY_POINTS(fn)                                \
   int main(int argc, char** argv) {                                \
-    return ::rex::app::detail::RunGuarded(                         \
+    const int code = ::rex::app::detail::RunGuarded(               \
         [&] { return fn(::rex::CLIArgList::Parse(argc, argv)); }); \
+    ::rex::app::detail::FinishHandover(argv);                      \
+    return code;                                                   \
   }
 #endif

@@ -19,6 +19,7 @@ target_sources(
           input_source.cpp
           host_alloc.cpp
           key_chord.cpp
+          launch_request.cpp
           library_name.cpp
           lock_order.cpp
           log_file.cpp

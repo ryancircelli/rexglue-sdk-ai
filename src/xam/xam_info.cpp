@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/launch_request.h>
 #include "xam/xam_state.h"
 #include <rex/kernel/object/module_object.h>
 #include <rex/kernel/title_runtime.h>
@@ -296,6 +297,8 @@ void XamLoaderLaunchTitle_entry(MappedString raw_name_ptr, u32 flags) {
       }
       REXXAM_INFO("XamLoaderLaunchTitle: path '{}' flags {:#x}, data {} bytes", loader_data.launch_path, flags,
                   loader_data.launch_data.size());
+      // The app hands over to the package's binary for this executable, if it has one, once the title ended.
+      rex::RequestLaunch({loader_data.launch_path, flags, loader_data.launch_data_present, loader_data.launch_data});
     } else {
       REXXAM_INFO("The title exits to the dashboard");
     }

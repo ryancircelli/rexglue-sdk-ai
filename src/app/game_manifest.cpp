@@ -125,6 +125,21 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
     }
   }
 
+  if (const toml::node* modules_node = root.get("launch_modules")) {
+    const toml::array* modules = modules_node->as_array();
+    if (!modules) return Fail(error, "launch_modules must be an array of tables ([[launch_modules]])");
+    next.launch_modules.clear();
+    for (const toml::node& node : *modules) {
+      const toml::table* table = node.as_table();
+      const auto* file = table ? table->get_as<std::string>("file") : nullptr;
+      const auto* binary = table ? table->get_as<std::string>("binary") : nullptr;
+      if (!file || !binary || file->get().empty() || binary->get().empty()) {
+        return Fail(error, "each [[launch_modules]] entry needs file and binary strings");
+      }
+      next.launch_modules.emplace_back(file->get(), binary->get());
+    }
+  }
+
   if (const toml::node* renderer_node = root.get("renderer")) {
     const toml::table* renderer = renderer_node->as_table();
     if (!renderer) return Fail(error, "renderer must be a table");

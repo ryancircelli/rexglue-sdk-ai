@@ -54,6 +54,10 @@ struct GameInfo {
   /// Settings whose compiled-in default the title replaces, as title defaults: the
   /// player's config, the environment and the command line still win.
   std::vector<std::pair<std::string, std::string>> default_cvars;
+  /// Other title executables of the package, each recompiled into its own binary beside this one:
+  /// (guest file name such as "default_mp.xex", binary name such as "bo1_mp"). XamLoaderLaunchTitle of
+  /// one of them ends this process and starts that binary with the launch data (manifest [[launch_modules]]).
+  std::vector<std::pair<std::string, std::string>> launch_modules;
   RendererProfile renderer;
   /// First guest port the title's system link uses; the online relay carries
   /// three ports from here (the last one is the SDK's side channel).

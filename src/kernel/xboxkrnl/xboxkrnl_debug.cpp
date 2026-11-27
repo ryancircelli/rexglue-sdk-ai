@@ -83,6 +83,24 @@ void HandleCppException(GuestPtrT<X_EXCEPTION_RECORD> record) {
   REX_ASSERT(record->number_parameters == 3);
   REX_ASSERT(record->exception_information[0] == 0x19930520);
 
+  // Name the thrown type (MSVC ThrowInfo -> CatchableTypeArray -> first CatchableType -> TypeDescriptor),
+  // so a title dying on an uncaught throw says what it threw. Recompiled code cannot unwind to a catch.
+  auto* space = kernel::GetCurrentState().GetAddressSpace();
+  auto word = [&](u32 address) -> u32 {
+    return address ? u32(*space->TranslateVirtual<const be_u32*>(address)) : 0;
+  };
+  const u32 throw_info = record->exception_information[2];
+  const u32 types = word(throw_info + 12);
+  const u32 first = types && word(types) ? word(types + 4) : 0;
+  const u32 descriptor = first ? word(first + 4) : 0;
+  std::string type = "?";
+  if (descriptor) {
+    const char* name = space->TranslateVirtual<const char*>(descriptor + 8);
+    type.assign(name, strnlen(name, 128));
+  }
+  REXKRNL_ERROR("RtlRaiseException: uncaught C++ exception, type {}, object {:08X}, throw info {:08X}", type,
+                u32(record->exception_information[1]), throw_info);
+
   rex::platform::Break();
 }
 

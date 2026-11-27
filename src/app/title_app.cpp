@@ -14,6 +14,14 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/title_paths.h>
 #include <rex/kernel/title_exit.h>
+#include <rex/game_info.h>
+#include <rex/launch_request.h>
+#include <rex/platform/file.h>
+
+#include <algorithm>
+#include <cctype>
+#include <mutex>
+#include <optional>
 #include <rex/ui/ui_system.h>
 
 #include "app/lifecycle.h"
@@ -174,9 +182,46 @@ bool TitleApp::OnHoldModuleLaunch(std::function<void()>) {
   return false;
 }
 
+namespace {
+// The package binary the ended title asked for, run by FinishHandover once the app has shut down.
+std::mutex g_handover_mutex;
+std::optional<std::pair<std::filesystem::path, rex::LaunchRequest>> g_handover;
+
+std::string LowerFileName(std::string_view path) {
+  if (const size_t cut = path.find_last_of("\\/:"); cut != std::string_view::npos) path.remove_prefix(cut + 1);
+  std::string name(path);
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  return name;
+}
+}  // namespace
+
+namespace detail {
+void FinishHandover(char** argv) {
+  std::optional<std::pair<std::filesystem::path, rex::LaunchRequest>> next;
+  {
+    std::lock_guard lock(g_handover_mutex);
+    next.swap(g_handover);
+  }
+  if (next) rex::HandOver(next->first, next->second, argv);
+}
+}  // namespace detail
+
 void TitleApp::OnTitleExit(rex::kernel::TitleExitReason reason) {
   if (state_->unloading || state_->stopped) {
     return;
+  }
+  // XamLoaderLaunchTitle of another executable of this package: shut down, then become its binary.
+  if (auto request = rex::TakeLaunchRequest()) {
+    const std::string want = LowerFileName(request->path);
+    for (const auto& [file, binary] : rex::Game().launch_modules) {
+      if (LowerFileName(file) != want) continue;
+      {
+        std::lock_guard lock(g_handover_mutex);
+        g_handover.emplace(rex::platform::GetExecutableFolder() / binary, std::move(*request));
+      }
+      ::rex::app::RequestShutdown(0);
+      return;
+    }
   }
   if (IsShutdownRequested() || !GetUI().HasWindow()) {
     ::rex::app::RequestShutdown(0);

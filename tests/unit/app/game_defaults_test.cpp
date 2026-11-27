@@ -81,3 +81,17 @@ REX_TEST_CASE("game manifest: renderer settings become title defaults", "[app][g
   REQUIRE(info.renderer.settings.size() == 1);
   CHECK_FALSE(rex::LoadGameManifest("[renderer.settings]\nnot_gpu = 1\n", info, &error));
 }
+
+TEST_CASE("Manifest launch modules name the package's other executables", "[app][manifest]") {
+  rex::GameInfo info;
+  std::string error;
+  REQUIRE(rex::LoadGameManifest(
+      "[game]\nname = \"bo1\"\nexecutable = \"game:\\\\default.xex\"\n\n"
+      "[[launch_modules]]\nfile = \"default_mp.xex\"\nbinary = \"bo1_mp\"\n",
+      info, &error));
+  REQUIRE(info.launch_modules.size() == 1);
+  CHECK(info.launch_modules[0].first == "default_mp.xex");
+  CHECK(info.launch_modules[0].second == "bo1_mp");
+  rex::GameInfo bad;
+  CHECK_FALSE(rex::LoadGameManifest("[[launch_modules]]\nfile = \"default_mp.xex\"\n", bad, &error));
+}
