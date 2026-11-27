@@ -70,7 +70,7 @@ Snapshot g_start;
 u64 g_start_stalls = 0, g_start_gpu = 0;
 std::string g_reason;
 
-double MachToNs() {
+[[maybe_unused]] double MachToNs() {  // only Mac code calls it
 #if defined(__APPLE__)
   static const double r = [] {
     mach_timebase_info_data_t tb;
