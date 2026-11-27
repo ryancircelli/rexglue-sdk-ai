@@ -106,3 +106,51 @@ REX_TEST_CASE("stub backfill: KeSetEventBoostPriority signals and reports no boo
     c.Kernel("KeStallExecutionProcessor", {10});
   });
 }
+
+REX_TEST_CASE("krnl rest: mutant and completion port queries, Fsc count, symbolic link create",
+              "[kernel][stub_backfill]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    REQUIRE(c.Kernel("NtCreateMutant", {handle_ptr, 0, 1}) == 0);
+    const u32 mutant = c.Load32(handle_ptr);
+    const u32 info = c.Alloc(8);
+    REQUIRE(c.Kernel("NtQueryMutant", {mutant, info}) == 0);
+    CHECK(c.Load32(info) == 0);  // held once: 1 - 1
+    CHECK((c.Load32(info + 4) >> 24) == 1);
+    REQUIRE(c.Kernel("NtReleaseMutant", {mutant, 0}) == 0);
+    REQUIRE(c.Kernel("NtQueryMutant", {mutant, info}) == 0);
+    CHECK(c.Load32(info) == 1);
+    CHECK((c.Load32(info + 4) >> 24) == 0);
+    CHECK(c.Kernel("NtQueryMutant", {0xF8001230, info}) == 0xC0000008);
+
+    REQUIRE(c.Kernel("NtCreateIoCompletion", {handle_ptr, 0x1F0003, 0, 1}) == 0);
+    const u32 port = c.Load32(handle_ptr);
+    const u32 depth = c.Alloc(4);
+    REQUIRE(c.Kernel("NtQueryIoCompletion", {port, depth}) == 0);
+    CHECK(c.Load32(depth) == 0);
+    REQUIRE(c.Kernel("NtSetIoCompletion", {port, 11, 22, 0, 33}) == 0);
+    REQUIRE(c.Kernel("NtQueryIoCompletion", {port, depth}) == 0);
+    CHECK(c.Load32(depth) == 1);
+
+    c.Kernel("FscSetCacheElementCount", {0, 256});
+    CHECK(c.Kernel("FscGetCacheElementCount", {0}) == 256);
+
+    const u32 target = c.Alloc(8);
+    const std::string_view text = "game:";
+    c.Store32(target, static_cast<u32>(text.size() << 16 | (text.size() + 1)));
+    c.Store32(target + 4, c.AllocString(text));
+    REQUIRE(c.Kernel("NtCreateSymbolicLinkObject",
+                     {handle_ptr, c.AllocAttributes("\\??\\backfill:"), target}) == 0);
+    CHECK(c.Load32(handle_ptr) != 0);
+    CHECK(c.Kernel("NtCreateSymbolicLinkObject",
+                   {handle_ptr, c.AllocAttributes("\\??\\backfill:"), target}) == 0xC0000035);
+    CHECK(c.Kernel("NtOpenSymbolicLinkObject", {handle_ptr, c.AllocAttributes("backfill:")}) == 0);
+
+    const u32 returned = c.Alloc(4);
+    c.Store32(returned, 0xFFFFFFFF);
+    CHECK(c.Kernel("NtQueryDirectoryObject", {0, 0, 0, 0, 0, 0, returned}) == 0x8000001A);
+    CHECK(c.Load32(returned) == 0);
+    CHECK(c.Kernel("XexPcToFileHeader", {0, 0}) == 0);
+  });
+}

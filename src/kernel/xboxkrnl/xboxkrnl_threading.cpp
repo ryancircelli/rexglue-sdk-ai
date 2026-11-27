@@ -1198,6 +1198,16 @@ void KeEnterCriticalRegion_entry() {
 static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f0) == 31 * sizeof(PPCRegister));
 static_assert(offsetof(PPCContext, v127) - offsetof(PPCContext, v0) == 127 * sizeof(PPCVRegister));
 
+/**
+ * One processor is modelled: the routine runs once, on the calling thread, and its result is
+ * returned (NT runs it on every processor at IPI level and returns the current one's result).
+ */
+u32 KeIpiGenericCall_entry(u32 routine, u32 context) {
+  u64 args[] = {context};
+  return static_cast<u32>(kernel::GetCurrentState().GetFunctionDispatcher()->Execute(
+      ThreadState::Get(), routine, args, std::size(args)));
+}
+
 void KeSaveFloatingPointState_entry() {
   ThreadState* state = ThreadState::Get();
   PPCContext* ctx = state->GetContext();
@@ -1746,7 +1756,7 @@ REX_EXPORT_STUB(__imp__KeFlushUserModeCurrentTb);
 REX_EXPORT_STUB(__imp__KeFlushUserModeTb);
 REX_EXPORT_STUB_RETURN(__imp__KeInitializeDeviceQueue, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeInitializeQueue, 0);
-REX_EXPORT_STUB_RETURN(__imp__KeIpiGenericCall, 0);
+REX_EXPORT(__imp__KeIpiGenericCall, rex::kernel::xboxkrnl::KeIpiGenericCall_entry)
 REX_EXPORT_STUB_RETURN(__imp__KeQueryBackgroundProcessors, 0);
 REX_EXPORT_STUB_RETURN(__imp__KeRegisterDriverNotification, 0);
 REX_EXPORT(__imp__KeRestoreFloatingPointState,
