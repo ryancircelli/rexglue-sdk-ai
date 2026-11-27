@@ -323,17 +323,14 @@ bo2-360-nx fork (branch `metal360-v0.11-glue`). None of those commits are on thi
   `src/gpu/xenos/metal/licenses`. The unbuilt duplicate of `sdk-metal.patch` under `port/` now carries the
   fab3f318 rewrite too, so no copy of the patch keeps his context lines. Swap hook, precise vblank worker,
   write-watch invalidation, guest-output readback and the frame dump were added by Ryan Circelli.
-- **Internet play implemented** from the clean-room spec: join codes, relay wire format and STUN/MQTT codecs
-  (74ef29cc, written from the spec with unit tests), then the XAM layer (relay/STUN/MQTT workers, UPnP,
-  System Link bridge, text input; c7e6894d, 5d337084, 69564a20). The implementer worked from the spec only.
-  The public names and signatures (`rex::system::join_code`, `relay_wire`, `online_link`, `online_relay`,
-  `rex::kernel::xam::ShowTextInput`) match his because the fork's BO2 glue calls that interface; protocol
-  constants (UPnP service names, splitmix64) are public. Settings are `REX_NET_ONLINE_*` environment
-  variables.
-- **NFSMW glue** (`port-glue/nfsmw`, 3c99e677) is Ryan Circelli's. Comments and a CMake block that had been
-  copied from the BO2 glue were rewritten. Its `gaps.toml` comes from `tools/codegen_gaps.py` in the fork,
-  which is outside this repository.
-- **Other additions** (scripted pad driver, audio mute, launch data, macOS timed waits, gate scripts) are Ryan
+- **Internet play removed.** The internet-play layer (74ef29cc, c7e6894d, 5d337084, 69564a20: join codes,
+  relay wire, STUN/MQTT workers, UPnP, cross-machine System Link, text input) used names and structure that
+  follow the GPL BO2 port, so it is not on this line. It is kept unchanged on the private branch
+  `internet-play-gpl-derived`. System Link between copies on one Mac (f0461065) stays.
+- **NFSMW glue and the v0.11 gate scripts removed.** `port-glue/nfsmw` and `scripts/gate` were the hand-built
+  route before metal360; the NFSMW package and the gates now live in metal360 (`packages/nfsmw`,
+  `harness/gates`), which derives the missing function bounds on each build.
+- **Other additions** (scripted pad driver, audio mute, launch data, macOS timed waits) are Ryan
   Circelli's.
 
 A script checks every commit from 382e374c to the branch tip: no commit touches one of his files or the BO2
@@ -390,9 +387,16 @@ his code that had arrived by porting "fork fixes" whose fork version was his, no
   The upstream part of 375493c6 (invalidate entries ending inside the written range, rexglue 30eaa073) is kept.
 - Removed: the unused sdk-metal patch series (only `sdk-metal-resolve-uint.patch` is applied); its context lines
   held his fork's sources.
-- **Open:** internet play (`src/xam/online_link.cpp`, `online_relay.cpp`, `online_net.h`, `system_link*.cpp`,
-  `xam_ui.cpp` text input, `include/rex/xam/{join_code,relay_wire,online_link,online_relay,text_input}.h`). Its
-  internal names match his implementation one for one; the spec it was written from carried those names. It is not
-  clean-room and must be removed or re-implemented before this tree is published.
+- Removed: internet play (`src/xam/online_link.cpp`, `online_relay.cpp`, `online_net.h`, `system_link_socket.*`,
+  the `xam_ui.cpp` text input, `include/rex/xam/{join_code,relay_wire,online_link,online_relay,text_input}.h`). Its
+  internal names matched his implementation one for one. Kept on the private branch `internet-play-gpl-derived`.
+- Rewritten clean-room (from the symptom reports, the hardware register description and upstream
+  xenia-canary/rexglue only; neither his code nor the removed commits were read): the Metal port primitive
+  processor drops a conversion the guest wrote to mid-way and keys cached conversions on the reset index; the
+  shader interpreter shifts unsigned packed vertex components to their offset; the Metal command processor writes
+  the read pointer back every RB_BLKSZ block.
+- Guard: `tools/provenance/gplcheck.py` checks every file at a revision against hashes of his lines (lines also
+  found in upstream rexglue, xenia-canary, XeniOS or Fable II Recomp for macOS are not counted) and fails on any
+  hit not in the reviewed allowlist of generic lines.
 - This branch's history still contains his code (the commits above, 149be3df, the 11-10 mac-port merges). Publish a
   squashed tree, not this history.

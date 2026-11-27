@@ -1,6 +1,0 @@
-# NFSMW gate drive (v0.11): from the saved career in inputs/nfsmw-seed (owner profile copy, 2026-11-24): title, career
-# menus to the Safe House, then Yes to free roam and RT held to the end. Press spacing as the xbox-guide phase 7 NFS
-# route (race HUD ~77 s there), but each part waits on the game's own load line (FRONTB.LZC = front end,
-# CAREER_SAFEHOUSE.LZC = Safe House) so a slow or paused boot cannot eat or misplace the presses.
-players = 1
-pad1 = wait_log FRONTB.LZC 900, 14:start,19:a,26:a,33:a,40:a,47:a,54:a,61:a,68:a,75:a, until_log CAREER_SAFEHOUSE.LZC 600, 5:a,12:a,19:a,22:left,24:a,32-900:rt
