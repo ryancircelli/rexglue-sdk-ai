@@ -11,6 +11,7 @@
 #include "rex_test.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -428,6 +429,12 @@ REX_TEST_CASE("io completion: set remove and timeout", "[kernel][files]") {
     const u32 status_block = c.Alloc(8);
     CHECK(c.Kernel("NtRemoveIoCompletion", {port, key, context, status_block, c.AllocQuad(0)}) ==
           rex::kernel::X_STATUS_TIMEOUT);
+    // A relative 64-bit timeout must not be truncated into an absolute time in the past.
+    const auto before = std::chrono::steady_clock::now();
+    CHECK(c.Kernel("NtRemoveIoCompletion",
+                   {port, key, context, status_block, c.AllocQuad(-500000)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(std::chrono::steady_clock::now() - before >= std::chrono::milliseconds(25));
     CHECK(c.Kernel("NtSetIoCompletion", {port, 11, 22, 0, 33}) == 0);
     CHECK(c.Kernel("NtRemoveIoCompletion", {port, key, context, status_block, c.AllocQuad(0)}) ==
           0);
@@ -1113,7 +1120,7 @@ REX_TEST_CASE("files: an async read completes at once but returns pending", "[ke
   });
 }
 
-REX_TEST_CASE("files: an async read at end of file leaves its block and event alone",
+REX_TEST_CASE("files: an async read at end of file fills its block and sets its event",
               "[kernel][files]") {
   KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "e.bin", 8); });
   MountScratch(fixture);
@@ -1124,10 +1131,9 @@ REX_TEST_CASE("files: an async read at end of file leaves its block and event al
     const u32 buffer = c.Alloc(8);
     CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 8, c.AllocQuad(8)}) ==
           rex::kernel::X_STATUS_END_OF_FILE);
-    CHECK(c.Load32(block) == kPrefill);
-    CHECK(c.Load32(block + 4) == kPrefill);
-    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) ==
-          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(c.Load32(block) == rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Load32(block + 4) == 0);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
     CHECK(c.Kernel("NtClose", {event}) == 0);
     CHECK(c.Kernel("NtClose", {handle}) == 0);
   });

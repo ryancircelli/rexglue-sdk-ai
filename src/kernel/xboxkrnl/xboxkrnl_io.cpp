@@ -243,23 +243,26 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, MappedVoid apc_routine_p
                         byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1, &bytes_read,
                         apc_context.GetGuestAddress());
 
-    if (!IsErrorStatus(result)) {
-      if (io_status_block) {
-        io_status_block->status = result;
-        io_status_block->information = bytes_read;
-      }
-
-      apc_queued =
-          QueueCompletionAPC(static_cast<u32>(apc_routine_ptr), apc_context.GetGuestAddress(),
-                             io_status_block.GetGuestAddress(), result);
-
-      // Async handles report PENDING even though the read already completed (Xenia/fork
-      // behaviour); Forza Horizon re-issues the same read forever when it gets SUCCESS here.
-      if (!file->is_synchronous) result = X_STATUS_PENDING;
-
-      // Signal the event only after the info is written.
-      signal_event = true;
+    // A synchronous error leaves the IOSB and event alone (NT). On async handles errors
+    // (END_OF_FILE included) still fill the IOSB and set the event, as on the fork/Xenia:
+    // titles pre-store PENDING in the IOSB and wait on it/the event after an async read.
+    const bool complete = !IsErrorStatus(result) || !file->is_synchronous;
+    if (complete && io_status_block) {
+      io_status_block->status = result;
+      io_status_block->information = IsErrorStatus(result) ? 0 : bytes_read;
     }
+
+    apc_queued =
+        QueueCompletionAPC(static_cast<u32>(apc_routine_ptr), apc_context.GetGuestAddress(),
+                           io_status_block.GetGuestAddress(), result);
+
+    // Async handles report PENDING even though the read already completed (Xenia/fork
+    // behaviour); Forza Horizon re-issues the same read forever when it gets SUCCESS here.
+    // END_OF_FILE is returned as-is (fork behaviour).
+    if (!file->is_synchronous && result != X_STATUS_END_OF_FILE) result = X_STATUS_PENDING;
+
+    // Signal the event only after the info is written.
+    signal_event = complete;
   }
 
   if (ev && signal_event) {
@@ -306,19 +309,19 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, MappedVoid apc_ro
                                byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1,
                                &bytes_read, apc_context.GetGuestAddress());
 
-    if (!IsErrorStatus(result)) {
-      if (io_status_block) {
-        io_status_block->status = result;
-        io_status_block->information = bytes_read;
-      }
-
-      QueueCompletionAPC(static_cast<u32>(apc_routine_ptr), apc_context.GetGuestAddress(),
-                         io_status_block.GetGuestAddress(), result);
-      if (!file->is_synchronous) result = X_STATUS_PENDING;
-
-      // Signal the event only after the info is written.
-      signal_event = true;
+    // Async errors still fill the IOSB and set the event (fork behaviour, see NtReadFile).
+    const bool complete = !IsErrorStatus(result) || !file->is_synchronous;
+    if (complete && io_status_block) {
+      io_status_block->status = result;
+      io_status_block->information = IsErrorStatus(result) ? 0 : bytes_read;
     }
+
+    QueueCompletionAPC(static_cast<u32>(apc_routine_ptr), apc_context.GetGuestAddress(),
+                       io_status_block.GetGuestAddress(), result);
+    if (!file->is_synchronous) result = X_STATUS_PENDING;
+
+    // Signal the event only after the info is written.
+    signal_event = complete;
   }
 
   if (ev && signal_event) {
@@ -350,19 +353,19 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, Mapped
                          byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1, &bytes_written,
                          apc_context.GetGuestAddress());
 
-    if (!IsErrorStatus(result)) {
-      if (io_status_block) {
-        io_status_block->status = result;
-        io_status_block->information = bytes_written;
-      }
-
-      QueueCompletionAPC(apc_routine, apc_context.GetGuestAddress(),
-                         io_status_block.GetGuestAddress(), result);
-      if (!file->is_synchronous) result = X_STATUS_PENDING;
-
-      // Signal the event only after the info is written.
-      signal_event = true;
+    // Async errors still fill the IOSB and set the event (fork behaviour, see NtReadFile).
+    const bool complete = !IsErrorStatus(result) || !file->is_synchronous;
+    if (complete && io_status_block) {
+      io_status_block->status = result;
+      io_status_block->information = IsErrorStatus(result) ? 0 : bytes_written;
     }
+
+    QueueCompletionAPC(apc_routine, apc_context.GetGuestAddress(),
+                       io_status_block.GetGuestAddress(), result);
+    if (!file->is_synchronous) result = X_STATUS_PENDING;
+
+    // Signal the event only after the info is written.
+    signal_event = complete;
   }
 
   if (ev && signal_event) {
@@ -427,7 +430,7 @@ u32 NtRemoveIoCompletion_entry(u32 handle, MappedU32 key_context, MappedU32 apc_
   REX_KERNEL_LOOKUP(port, IOCompletionObject, handle);
 
   u64 timeout_ticks =
-      timeout ? static_cast<u32>(*timeout) : static_cast<u64>(std::numeric_limits<i64>::min());
+      timeout ? static_cast<u64>(*timeout) : static_cast<u64>(std::numeric_limits<i64>::min());
   IONotification notification;
   if (port->Wait(timeout_ticks, &notification)) {
     if (key_context) {
