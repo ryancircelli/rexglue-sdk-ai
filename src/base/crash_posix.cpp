@@ -46,7 +46,8 @@ constexpr size_t kAltStackSize = size_t{128} * 1024;
 constexpr int kBacktraceFrames = 32;
 constexpr u32 kMaxRepeatedFaults = 64;
 constexpr u32 kReportWatchdogSeconds = 10;
-constexpr std::array kReporterSignals = {SIGSEGV, SIGILL, SIGBUS, SIGFPE, SIGABRT};
+// SIGTRAP: generated code traps (__builtin_trap: switch case out of range, jump to null) died silently.
+constexpr std::array kReporterSignals = {SIGSEGV, SIGILL, SIGBUS, SIGFPE, SIGABRT, SIGTRAP};
 
 constexpr size_t kMaxModules = 512;
 constexpr size_t kModuleNameSize = 96;
