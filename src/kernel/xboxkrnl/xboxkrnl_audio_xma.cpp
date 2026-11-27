@@ -143,6 +143,12 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
   context.input_buffer_read_offset = context_init->input_buffer_read_offset;
   context.output_buffer_ptr = output_buffer_physical_address;
   context.output_buffer_block_count = context_init->output_buffer_block_count;
+  // Stored unchecked, as in xenia-canary b6d392d8f (BSD-3).
+  if (context_init->work_buffer_ptr) {
+    context.work_buffer_ptr =
+        kernel::GetCurrentState().GetAddressSpace()->GetPhysicalAddress(
+            context_init->work_buffer_ptr);
+  }
 
   context.subframe_decode_count = context_init->subframe_decode_count;
   context.is_stereo = context_init->channel_count >= 1;
@@ -304,16 +310,11 @@ u32 XMADisableContext_entry(MappedVoid context_ptr, u32 wait) {
 }
 
 u32 XMABlockWhileInUse_entry(MappedVoid context_ptr) {
-  do {
-    XMA_CONTEXT_DATA context(context_ptr);
-    if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {
-      break;
-    }
-    if (!context.work_buffer_ptr) {
-      break;
-    }
-    rex::kernel::KernelThread::SleepFor(std::chrono::milliseconds(1));
-  } while (true);
+  // Wait only for an in-flight decode (xenia-canary 057f66e57, BSD-3); polling the valid bits
+  // hangs once the work buffer is stored, since valid stays set while data is queued.
+  if (auto* xma_decoder = GetXMADecoder(kernel::GetCurrent())) {
+    xma_decoder->BlockOnContext(context_ptr.GetGuestAddress(), false);
+  }
   return 0;
 }
 
