@@ -454,6 +454,9 @@ const std::vector<ThreadCapture>& CapturedThreads() {
 const std::vector<u8>& CapturedObjects() {
   return g_snap.objects;
 }
+const std::vector<std::pair<BaseHeap*, BaseHeap::PageState>>& CapturedHeaps() {
+  return g_snap.heaps;
+}
 const std::vector<u8>& CapturedGraphicsState() {
   return g_snap.gfx_state;
 }
@@ -482,6 +485,15 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
     }
   }
   const auto t1 = Clock::now();
+  // The file writer looks at the parked threads first: a thread caught mid-wait means a retry,
+  // before anything is copied.
+  if (while_parked) {
+    if (std::string error = while_parked(); !error.empty()) {
+      ResumeAll(parked);
+      st.error = error;
+      return st;
+    }
+  }
   g_snap = Snapshot{};
   Writer objects;
   if (std::string error = Table().SaveState(objects, InProcessHooks()); !error.empty()) {
@@ -559,9 +571,6 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
     defer_free::BuildKeepSet(stacks);
   }
   defer_free::g_active.store(true);
-  if (while_parked) {
-    st.error = while_parked();
-  }
   const auto t2 = Clock::now();
   for (KernelThread* thread : g_snap.all_parked) {
     thread_resume(PortOf(*thread));

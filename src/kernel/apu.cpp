@@ -264,3 +264,40 @@ bool APU::TakeCredit(u32 index) {
 }
 
 }  // namespace rex::kernel
+
+namespace rex::kernel {
+
+std::vector<APU::ClientRecord> APU::SaveClients() {
+  std::lock_guard lock(mutex_);
+  std::vector<ClientRecord> out;
+  for (u32 i = 0; i < kMaxClients; ++i) {
+    if (clients_[i].in_use) {
+      out.push_back({i, clients_[i].callback, clients_[i].callback_arg,
+                     clients_[i].wrapped_callback_arg});
+    }
+  }
+  return out;
+}
+
+bool APU::RestoreClients(const std::vector<ClientRecord>& clients) {
+  if (!audio_ && !clients.empty()) {
+    return false;
+  }
+  std::lock_guard lock(mutex_);
+  for (const ClientRecord& record : clients) {
+    if (record.index >= kMaxClients || clients_[record.index].in_use) {
+      return false;
+    }
+    platform::Semaphore* semaphore = semaphores_[record.index].get();
+    auto stream = audio_->OpenStream([semaphore] { semaphore->Release(1, nullptr); });
+    if (!stream) {
+      return false;
+    }
+    semaphore->Release(static_cast<i32>(queued_frames_), nullptr);
+    clients_[record.index] = {*stream, record.callback, record.callback_arg,
+                              record.wrapped_callback_arg, true};
+  }
+  return true;
+}
+
+}  // namespace rex::kernel

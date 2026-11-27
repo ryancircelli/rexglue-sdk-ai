@@ -34,6 +34,7 @@
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/savepoint.h>
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 #include <rex/ppc/vec128.h>
@@ -505,6 +506,9 @@ X_STATUS KernelThread::CreateHostThread(u8 cpu_index) {
         main_fiber_ = rex::platform::Fiber::ConvertCurrentThread();
         exit_code = restore_park_(*this);
       } else {
+        if (guest_thread_) {
+          savepoint::NoteGuestThreadStart(handle_);
+        }
         exit_code = Execute();
       }
     } catch (const rex::ThreadStop& stop) {

@@ -34,6 +34,15 @@ class NotificationBroadcaster final : public INotificationBroadcaster {
   /** Forgets every listener. */
   void Shutdown();
 
+  /** Save point state: listener addresses, whether startup was notified, the sign-in mask. */
+  struct SavedState {
+    std::vector<u32> listeners;
+    bool has_notified_startup = false;
+    u32 signed_in_user_mask = 1;
+  };
+  SavedState Save();
+  void Restore(const SavedState& state);
+
  private:
   void RegisterNotifyListener(u32 address, NotifyListenerObject& listener);
 

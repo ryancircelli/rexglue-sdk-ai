@@ -94,6 +94,8 @@ class ObjectTable final : public IObjectTable {
      * first handle (the boot made it already); clear in.ok to fail the restore.
      */
     std::function<std::unique_ptr<KernelObject>(ObjectType type, savepoint::Reader& in)> restore;
+    /** A record restore leaves null and this process has no object for is left out, not an error. */
+    std::function<bool(ObjectType type)> drop_missing;
   };
 
   /**

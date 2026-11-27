@@ -428,3 +428,17 @@ std::vector<u32> ThreadRegistry::GetThreadNotifications() {
 }
 
 }  // namespace rex::kernel
+
+namespace rex::kernel {
+
+bool ThreadRegistry::HasGuestFibers() {
+  std::lock_guard lock(fiber_mutex_);
+  for (const auto& [address, fiber] : fiber_map_) {
+    if (!fiber.is_thread_fiber) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace rex::kernel

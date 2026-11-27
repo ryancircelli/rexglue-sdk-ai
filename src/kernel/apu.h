@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <vector>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -80,6 +81,17 @@ class APU : public NonCopyable {
    * @param index A slot index from RegisterClient.
    */
   void UnregisterClient(u32 index);
+
+  /** A registered client as a save point keeps it: slot, callback, argument, wrapped argument. */
+  struct ClientRecord {
+    u32 index, callback, callback_arg, wrapped_callback_arg;
+  };
+  std::vector<ClientRecord> SaveClients();
+  /**
+   * Registers the saved clients again in their slots (a fresh process has none); their wrapped
+   * argument blocks come back with guest memory. False when a slot is taken or a stream is refused.
+   */
+  bool RestoreClients(const std::vector<ClientRecord>& clients);
 
   /**
    * Submits a title frame of a client.

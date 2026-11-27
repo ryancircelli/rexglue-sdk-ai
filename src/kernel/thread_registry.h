@@ -90,6 +90,8 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
 
   /** Destroys the host fibers no title deleted and frees their guest stacks and context blocks. */
   void DestroyFibers();
+  /** True when the title made a fiber of its own (not a converted thread); save points refuse. */
+  bool HasGuestFibers();
 
   /** Returns a copy of the registered thread notifications, in registration order. */
   std::vector<u32> GetThreadNotifications();

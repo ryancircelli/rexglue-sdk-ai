@@ -185,6 +185,8 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   bool IsMainThread() const override { return main_thread_; }
 
   bool IsRunning() const { return running_; }
+  /** Set once the thread has begun to finish; it runs no guest code after. */
+  bool IsExiting() const { return exiting_; }
 
   u32 GetThreadID() const { return thread_id_; }
 

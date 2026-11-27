@@ -38,6 +38,11 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
   REX_SETTING(std::string, local_profile_4_name, "Player 4", "Gamertag of local profile 4",
               kUntilLaunch);
 
+  REX_SETTING(std::string, load_savepoint, "",
+              "Save point file the launch continues from instead of starting the title (macOS; "
+              "REX_LOAD_SAVEPOINT overrides)",
+              kUntilLaunch);
+
   KernelSettings();
 };
 

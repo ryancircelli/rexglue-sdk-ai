@@ -407,6 +407,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     u32 guest_ptr;
     bool owns_guest_block;
     bool workspace;
+    bool dropped = false;  // not rebuilt, and this process has no such object (drop_missing)
   };
   const u32 capacity = in.Get<u32>();
   const u32 last_free = in.Get<u32>();
@@ -468,6 +469,8 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
       Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front());
       if (slot && slot->object->GetType() == type) {
         record.kept = slot->object;
+      } else if (hooks.drop_missing && hooks.drop_missing(type)) {
+        record.dropped = true;
       } else {
         state.ok = false;
       }
@@ -512,6 +515,9 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     std::vector<KernelObject*> by_record(count);
     for (u32 i = 0; i < count; ++i) {
       Record& record = records[i];
+      if (record.dropped) {
+        continue;
+      }
       KernelObject* raw = record.kept;
       if (raw) {
         auto it = objects_.find(raw);
@@ -543,6 +549,9 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     objects_ = std::move(objects);
     slots_.assign(capacity, Slot{});
     for (KernelObject* raw : by_record) {
+      if (!raw) {
+        continue;
+      }
       for (X_HANDLE handle : raw->handles) {
         slots_[GetHandleSlot(handle)].object = raw;
       }
@@ -550,11 +559,15 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     last_free_slot_ = last_free;
     names_.clear();
     for (auto& [name, handle] : names) {
-      names_.insert({string::StringKeyIgnoreCase::Create(name), handle});
+      if (slots_[GetHandleSlot(handle)].object) {
+        names_.insert({string::StringKeyIgnoreCase::Create(name), handle});
+      }
     }
     block_objects_.clear();
     for (const auto& [address, record] : blocks) {
-      block_objects_.insert_or_assign(address, by_record[record]);
+      if (by_record[record]) {
+        block_objects_.insert_or_assign(address, by_record[record]);
+      }
     }
   }
   for (KernelObject* object : retired) {

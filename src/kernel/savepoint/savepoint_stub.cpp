@@ -14,6 +14,12 @@ void SetGraphicsHook(void*, GraphicsHook) {}
 
 void AtSafePoint(u32) {}
 
+void NoteGuestThreadStart(X_HANDLE) {}
+
+bool LoadAtLaunch(const std::string&) {
+  return false;
+}
+
 std::string Control(std::string_view, u32) {
   return "error savepoint is not in this engine build (macOS only)";
 }

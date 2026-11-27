@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include <rex/kernel/heap.h>
 #include <rex/kernel/savepoint.h>
 #include <rex/types.h>
 
@@ -60,8 +61,8 @@ struct ThreadCapture {
 };
 
 /**
- * Parks every kernel thread, captures the title into memory (kept for RewindInProcess) and, while
- * the threads are still parked, runs `while_parked`; a non-empty string it returns is the error.
+ * Parks every kernel thread, runs `while_parked` (a non-empty string it returns is the error and
+ * nothing is captured), then captures the title into memory, kept for RewindInProcess.
  */
 Stats CaptureInProcess(const std::function<std::string()>& while_parked = {});
 Stats RewindInProcess();
@@ -70,6 +71,7 @@ Stats RewindInProcess();
 const std::vector<Region>& CapturedRegions();
 const std::vector<ThreadCapture>& CapturedThreads();
 const std::vector<u8>& CapturedObjects();
+const std::vector<std::pair<BaseHeap*, BaseHeap::PageState>>& CapturedHeaps();
 const std::vector<u8>& CapturedGraphicsState();
 const std::vector<u8>& CapturedGraphicsPages();
 
