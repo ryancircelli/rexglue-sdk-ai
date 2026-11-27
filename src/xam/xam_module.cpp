@@ -13,7 +13,9 @@
 
 #include <format>
 
+#include <rex/console_command.h>
 #include <rex/logging/logger.h>
+#include <rex/result.h>
 
 #include "xam/xam_state.h"
 #include "xam/xam_ui.h"
@@ -25,9 +27,21 @@ namespace xam {
 
 using namespace rex::kernel;
 
+Result<void> RunSwapDiscCommand(std::string_view args);  // xam_info.cpp
+
 namespace {
 
 XAMSettings g_settings;
+
+class XAMCommands final : public SettingOwner {
+ public:
+  XAMCommands() : SettingOwner("xam") {}
+
+  REX_COMMAND(swap_disc, "Swap to disc N of a multi-disc game (data/disc<N> next to data/game)",
+              [](std::string_view args) { return RunSwapDiscCommand(args); });
+};
+
+XAMCommands g_commands;
 
 template <typename T>
 Result<Setting<T>*> FindSetting(ISettingsRegistry& settings, std::string_view name) {
@@ -106,10 +120,16 @@ Result<void> XAMModule::Init() {
     found.local_profile_names[i] = *name;
   }
   g_settings = found;
+  if (auto registered = settings_->Register(g_commands); !registered) {
+    return Err(registered.error());
+  }
   return {};
 }
 
 void XAMModule::Shutdown() {
+  if (settings_) {
+    settings_->Unregister(g_commands);
+  }
   g_settings = {};
 }
 

@@ -36,6 +36,7 @@
 #include <windows.h>
 #endif
 
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -43,6 +44,7 @@
 
 #include <rex/filesystem/file_system.h>
 #include <rex/kernel/xboxkrnl.h>
+#include <rex/result.h>
 #include <format>
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/types/xex.h>
@@ -481,6 +483,18 @@ u32 SwapDiscMedia(u32 disc_number) {
   return kernel::X_ERROR_SUCCESS;
 }
 }  // namespace
+
+// `runq live exec S cmd xam.swap_disc N`: the same swap the title's XamSwapDisc runs.
+Result<void> RunSwapDiscCommand(std::string_view args) {
+  if (!FindCurrentXAM()) {
+    return Err(ErrorCategory::kRuntime, "no title is running");
+  }
+  const u32 disc = static_cast<u32>(std::strtoul(std::string(args).c_str(), nullptr, 10));
+  if (!disc || SwapDiscMedia(disc) != kernel::X_ERROR_SUCCESS) {
+    return Err(ErrorCategory::kRuntime, std::format("could not swap to disc '{}'", args));
+  }
+  return Ok();
+}
 
 // Every disc is already in the game folder, so no "insert disc" prompt; the completion event is
 // always set (also on failure) so a title waiting on it never hangs.
