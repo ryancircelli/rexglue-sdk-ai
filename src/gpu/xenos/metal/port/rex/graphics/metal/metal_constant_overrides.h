@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <utility>
@@ -35,9 +36,9 @@ inline bool ParseMetalConstantOverrides(
     if (!(fields >> hash >> item.reg >> item.component >> item.value) ||
         (fields >> extra) || (stage != "ps" && stage != "vs") ||
         item.reg > 255 || item.component > 3 || !std::isfinite(item.value)) return false;
-    size_t used = 0;
-    try { item.hash = std::stoull(hash, &used, 16); } catch (...) { return false; }
-    if (used != hash.size() || hash.front() == '-') return false;
+    // from_chars, not stoull: no exceptions (builds that link the host allocator abort on throw).
+    const auto [end, ec] = std::from_chars(hash.data(), hash.data() + hash.size(), item.hash, 16);
+    if (ec != std::errc() || end != hash.data() + hash.size()) return false;
     item.pixel = stage == "ps";
     candidate.push_back(item);
     if (candidate.size() > 4096) return false;
