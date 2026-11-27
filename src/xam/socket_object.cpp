@@ -249,6 +249,50 @@ void DisableNagle(SocketObject& object) {
 
 }  // namespace
 
+namespace {
+struct SavedSocket {
+  u8 af, type, proto, secure, nonblocking;
+  u16 bound_port;
+};
+
+const bool kSocketRestoreRegistered = (kernel::RegisterXAMRestore(
+    SocketObject::kTag,
+    [](const std::vector<u8>& state) -> std::unique_ptr<kernel::IXAMObject> {
+      SavedSocket saved;
+      if (state.size() != sizeof(saved)) {
+        return nullptr;
+      }
+      std::memcpy(&saved, state.data(), sizeof(saved));
+      auto socket = std::make_unique<SocketObject>(SocketAddressFamily(saved.af),
+                                                   SocketType(saved.type),
+                                                   SocketProtocol(saved.proto));
+      if (kernel::XFAILED(socket->Initialize())) {
+        REXSYS_WARN("[savepoint] socket: no host socket again");
+        return socket;  // the title sees socket errors, as after a network loss
+      }
+      socket->secure = saved.secure;
+      socket->nonblocking = saved.nonblocking;
+      if (saved.bound_port) {
+        N_XSOCKADDR_IN name;
+        name.sin_family = saved.af;
+        name.sin_port = saved.bound_port;
+        name.sin_addr = 0;
+        std::memset(name.x_sin_zero, 0, sizeof(name.x_sin_zero));
+        if (kernel::XFAILED(socket->Bind(&name, sizeof(name)))) {
+          REXSYS_WARN("[savepoint] socket: port {} did not bind again", saved.bound_port);
+        }
+      }
+      return socket;
+    }), true);
+}  // namespace
+
+bool SocketObject::SaveState(std::vector<u8>& out) const {
+  const SavedSocket saved{u8(af), u8(type), u8(proto), u8(secure), u8(nonblocking), bound_port};
+  const auto* bytes = reinterpret_cast<const u8*>(&saved);
+  out.insert(out.end(), bytes, bytes + sizeof(saved));
+  return true;
+}
+
 SocketObject::SocketObject(SocketAddressFamily af_in, SocketType type_in, SocketProtocol proto_in)
     : af(af_in), type(type_in), proto(proto_in) {}
 

@@ -140,6 +140,11 @@ struct SocketObject final : kernel::IXAMObject {
   ~SocketObject() override;
 
   u32 GetTag() const override { return kTag; }
+  /**
+   * Save point: family, type, protocol, flags and bound port; the restore makes a new host socket
+   * bound to the same port. shortcut: socket options and queued data are not kept.
+   */
+  bool SaveState(std::vector<u8>& out) const override;
 
   SocketAddressFamily af;
   SocketType type;
