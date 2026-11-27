@@ -117,13 +117,17 @@ u32 ResetThreadFiber(KernelThread* thread) {
 
   auto info = runtime.GetThreadRegistry().FindFiber(fiber_addr);
   if (info) {
-    info->host_fiber->Destroy();
+    if (info->is_thread_fiber) {
+      info->host_fiber->Destroy();
+      // Cleared after Destroy so ~KernelThread does not destroy it again.
+      thread->SetMainFiber(nullptr);
+    }
+    // else: a CreateFiber fiber converting or deleting itself still runs on its host stack.
+    // shortcut: that host stack (virtual, touched pages only) leaks; free it later if a title does this in a loop.
     runtime.GetThreadRegistry().UnregisterFiber(fiber_addr);
   }
 
   kthread->fiber_ptr = 0u;
-  // Cleared after Destroy so ~KernelThread does not destroy it again.
-  thread->SetMainFiber(nullptr);
   mem->SystemHeapFree(fiber_addr);
 
   return 1;
