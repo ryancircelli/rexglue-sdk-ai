@@ -60,7 +60,10 @@ void Initialize() {
   std::call_once(once, [] {
     if (!REXCVAR_GET(metal_frame_logging)) return;
     auto& s = Get();
-    auto main_log = std::filesystem::path(REXCVAR_GET(log_file));
+    // The v0.11 logger owns the log path (log.file_name / app.log_root); the old log_file cvar is a
+    // compat shim that stays empty, which put the CSV under cwd/logs ("/logs" for Finder launches).
+    auto main_log = rex::CurrentLogFile();
+    if (main_log.empty()) main_log = std::filesystem::path(REXCVAR_GET(log_file));
     auto folder = main_log.empty() ? std::filesystem::current_path() / "logs" : main_log.parent_path();
     if (folder.empty()) folder = std::filesystem::current_path();
     std::error_code error;
