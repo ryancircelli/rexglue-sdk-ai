@@ -130,12 +130,13 @@ class ScriptInputDriver final : public IInputDriver, public SettingOwner {
               [this](std::string_view args) { return Live("hold", args); });
   REX_COMMAND(release, "release NAMES|all [pN]",
               [this](std::string_view args) { return Live("release", args); });
-  REX_COMMAND(stick, "stick l|r X Y [ms] [pN] (X, Y -1..1, up = +Y) | stick l|r off",
-              [this](std::string_view args) { return Live("stick", args); });
+  // Named *_command: a field called pad/stick would shadow the locals of the same name.
+  ::rex::ConsoleCommand stick_command{this, "stick", "stick l|r X Y [ms] [pN] (X, Y -1..1, up = +Y) | stick l|r off",
+              [this](std::string_view args) { return Live("stick", args); }};
   REX_COMMAND(trigger, "trigger l|r V [ms] [pN] (V 0..1) | trigger l|r off",
               [this](std::string_view args) { return Live("trigger", args); });
-  REX_COMMAND(pad, "pad [pN]: log what the live layer applies now",
-              [this](std::string_view args) { return Live("pad", args); });
+  ::rex::ConsoleCommand pad_command{this, "pad", "pad [pN]: log what the live layer applies now",
+              [this](std::string_view args) { return Live("pad", args); }};
 
   ScriptInputDriver();
   /// For tests: scripts without a file.

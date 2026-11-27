@@ -32,7 +32,7 @@ TEST_CASE("Live pad input lands on the script pad", "[hid][script][live]") {
 
   REQUIRE(d.hold.Run("lb+down"));
   CHECK(State(d).buttons == (kPadLeftShoulder | kPadDPadDown));
-  REQUIRE(d.stick.Run("l 0.5 -1"));
+  REQUIRE(d.stick_command.Run("l 0.5 -1"));
   REQUIRE(d.trigger.Run("r 1"));
   auto g = State(d);
   CHECK(g.thumb_lx == 16384);
@@ -48,5 +48,5 @@ TEST_CASE("Live pad input lands on the script pad", "[hid][script][live]") {
   REQUIRE_FALSE(key);
   CHECK(key.error().category == ErrorCategory::kNotFound);
   CHECK_FALSE(d.press.Run("a p2"));
-  CHECK_FALSE(d.stick.Run("l 2 0"));
+  CHECK_FALSE(d.stick_command.Run("l 2 0"));
 }

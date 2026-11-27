@@ -2,7 +2,7 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
-using namespace rex::graphics::metal;
+using namespace rex::gpu::v10::metal;
 #define CHECK(x) do { if (!(x)) { std::cerr << "failed line " << __LINE__ << '\n'; std::abort(); } } while (0)
 int main() {
   std::vector<MetalConstantOverride> values;

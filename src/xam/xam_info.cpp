@@ -43,7 +43,7 @@
 #include <mutex>
 
 #include <rex/filesystem/file_system.h>
-#include <rex/kernel/xboxkrnl.h>
+#include <rex/kernel/object/event_object.h>
 #include <rex/result.h>
 #include <format>
 #include <rex/kernel/thread_state.h>
@@ -501,8 +501,11 @@ Result<void> RunSwapDiscCommand(std::string_view args) {
 u32 XamSwapDisc_entry(u32 disc_number, u32 completion_event,
                       [[maybe_unused]] u32 error_message_ptr) {
   const u32 result = SwapDiscMedia(disc_number);
+  // XAM does not link the kernel: set the guest KEVENT through the object table.
   if (completion_event) {
-    kernel::xboxkrnl::KeSetEvent(completion_event, 1, 0);
+    if (auto event = CurrentTitle().objects.Resolve<kernel::IGuestEvent>(completion_event)) {
+      event->Set();
+    }
   }
   return result;
 }
