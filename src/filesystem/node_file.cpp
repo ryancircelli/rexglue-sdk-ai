@@ -91,6 +91,10 @@ std::optional<FileStat> NodeDirectory::Next() {
   if (!child) {
     return std::nullopt;
   }
+  // Writes do not update the tree; refresh sizes on writable mounts (saves), like Xenia.
+  if (!child->IsReadOnly()) {
+    child->Refresh();
+  }
   return child->GetInfo();
 }
 

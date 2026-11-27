@@ -398,6 +398,10 @@ Result<FileStat> FileSystem::Stat(std::string_view path) {
   std::lock_guard lock(mutex_);
   const auto mount_lock = LockMount(path);
   REX_TRY(Node * node, ResolveNode(path));
+  // Writes do not update the tree; refresh sizes on writable mounts (saves), like Xenia.
+  if (!node->IsReadOnly()) {
+    node->Refresh();
+  }
   return node->GetInfo();
 }
 

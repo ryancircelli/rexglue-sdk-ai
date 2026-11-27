@@ -382,3 +382,23 @@ REX_TEST_CASE("the game partition is read only", "[filesystem][mounts]") {
   CHECK_FALSE(created);
   CHECK_FALSE(std::filesystem::exists(fixture.GetTemp() / "game" / "new.txt"));
 }
+
+REX_TEST_CASE_METHOD(Fixture, "Stat and listings see a save grow after it was resolved",
+                     "[filesystem][saves]") {
+  WriteHost(GetTemp() / "save.dat", "ab");
+  MountTemp(kRoot);
+  auto before = GetFileSystem().Stat("\\Device\\Test\\save.dat");
+  REQUIRE(before);
+  REQUIRE(before->size == 2);
+
+  WriteHost(GetTemp() / "save.dat", "abcdef");
+
+  auto after = GetFileSystem().Stat("\\Device\\Test\\save.dat");
+  REQUIRE(after);
+  CHECK(after->size == 6);
+  auto list = GetFileSystem().List(kRoot, "save.dat");
+  REQUIRE(list);
+  auto entry = (*list)->Next();
+  REQUIRE(entry);
+  CHECK(entry->size == 6);
+}

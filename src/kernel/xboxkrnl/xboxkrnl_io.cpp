@@ -451,6 +451,7 @@ u32 NtRemoveIoCompletion_entry(u32 handle, MappedU32 key_context, MappedU32 apc_
 static Result<filesystem::FileStat> StatRelative(filesystem::IFile& root, std::string_view path) {
   REX_TRY(filesystem::Opened opened, kernel::GetCurrentState().GetFileSystem()->OpenRelative(
                                          root, path, filesystem::OpenOptions{}));
+  opened.file->Refresh();
   return opened.file->GetInfo();
 }
 
