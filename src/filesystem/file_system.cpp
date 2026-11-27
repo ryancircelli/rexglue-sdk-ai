@@ -280,6 +280,22 @@ Result<void> FileSystem::Mount(const MountEntry& entry) {
   return Ok();
 }
 
+Result<void> FileSystem::Remount(const MountEntry& entry) {
+  std::lock_guard lock(mutex_);
+  const auto it = std::ranges::find_if(providers_, [&](const auto& p) {
+    return string::utf8_equal_case(p->GetMountPath(), entry.path);
+  });
+  if (it == providers_.end()) {
+    return Err(
+        BuildError(FileSystemError::kNoMount, std::format("'{}' is not mounted", entry.path)));
+  }
+  REX_TRY(std::unique_ptr<Provider> provider, CreateProvider(entry));
+  // Open files hold a shared_ptr to the old provider, so they keep working.
+  *it = std::move(provider);
+  REXFS_INFO("remounted '{}' at '{}'", string::PathToUTF8(entry.source), entry.path);
+  return Ok();
+}
+
 Result<void> FileSystem::Unmount(std::string_view path) {
   std::lock_guard lock(mutex_);
   const auto it = std::ranges::find_if(

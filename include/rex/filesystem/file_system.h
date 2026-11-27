@@ -53,6 +53,14 @@ class IFileSystem : public NonCopyable {
    */
   [[nodiscard]] virtual Result<void> Unmount(std::string_view path) = 0;
 
+  /**
+   * Puts a new mount in place of the mount with the same path (disc swap). Files opened before
+   * keep reading the old one.
+   *
+   * @return kNoMount when no mount has the path, else the errors of Mount.
+   */
+  [[nodiscard]] virtual Result<void> Remount(const MountEntry& entry) = 0;
+
   [[nodiscard]] virtual std::vector<MountEntry> GetMounts() const = 0;
 
   /**

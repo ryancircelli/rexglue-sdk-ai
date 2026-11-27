@@ -33,6 +33,7 @@ class FileSystem final : public IFileSystem {
  public:
   [[nodiscard]] Result<void> Mount(const MountEntry& entry) override;
   [[nodiscard]] Result<void> Unmount(std::string_view path) override;
+  [[nodiscard]] Result<void> Remount(const MountEntry& entry) override;
   [[nodiscard]] std::vector<MountEntry> GetMounts() const override;
   [[nodiscard]] Result<void> Link(std::string_view link, std::string_view target) override;
   [[nodiscard]] Result<void> Unlink(std::string_view link) override;

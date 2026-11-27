@@ -402,3 +402,23 @@ REX_TEST_CASE_METHOD(Fixture, "Stat and listings see a save grow after it was re
   REQUIRE(entry);
   CHECK(entry->size == 6);
 }
+
+REX_TEST_CASE_METHOD(Fixture, "Remount swaps a mount in place and open files keep the old one",
+                     "[filesystem][mounts]") {
+  WriteHost(GetTemp() / "disc1" / "x.txt", "disc one");
+  WriteHost(GetTemp() / "disc2" / "x.txt", "disc two");
+  REQUIRE(GetFileSystem().Mount(
+      {"\\Device\\A", ProviderType::kHostDirectory, GetTemp() / "disc1", MountFlags::kNone, {}}));
+  auto before = Open("\\Device\\A\\x.txt");
+
+  REQUIRE(GetFileSystem().Remount(
+      {"\\DEVICE\\A", ProviderType::kHostDirectory, GetTemp() / "disc2", MountFlags::kNone, {}}));
+  CHECK(ReadText(*before.file) == "disc one");
+  CHECK(ReadText(*Open("\\Device\\A\\x.txt").file) == "disc two");
+  CHECK(GetFileSystem().GetMounts().size() == 1);
+
+  auto missing = GetFileSystem().Remount(
+      {"\\Device\\B", ProviderType::kHostDirectory, GetTemp() / "disc2", MountFlags::kNone, {}});
+  REQUIRE_FALSE(missing);
+  CHECK(CodeOf(missing.error()) == FileSystemError::kNoMount);
+}

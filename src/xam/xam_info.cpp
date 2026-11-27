@@ -38,6 +38,11 @@
 
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <mutex>
+
+#include <rex/filesystem/file_system.h>
+#include <rex/kernel/xboxkrnl.h>
 #include <format>
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/types/xex.h>
@@ -414,9 +419,88 @@ u32 XamLoaderGetDvdTrayState_entry(MappedU32 out_state) {
   return kernel::X_STATUS_SUCCESS;
 }
 
-u32 XamSwapDisc_entry(u32 disc_number) {
-  REX_XAM_STUB("XamSwapDisc({})", static_cast<u32>(disc_number));
-  return kernel::X_STATUS_SUCCESS;
+namespace {
+// Disc swap (idea from xenia-canary XamSwapDisc, BSD-3): every disc is a folder next to the game
+// folder (data/game = boot disc, data/disc<N> = the others); a swap remounts game:/d:.
+constexpr std::string_view kGamePartition = "\\Device\\Harddisk0\\Partition1";
+std::mutex disc_mutex;
+u32 current_disc = 0;
+std::filesystem::path boot_root;  // the game folder mounted at start
+
+u32 BootDisc() {
+  auto module = CurrentTitle().objects.Get<kernel::ILoadedModule>(
+      CurrentTitle().modules.GetExecutable().value_or(0));
+  XEXOptExecutionInfo* info = nullptr;
+  if (module) {
+    module->OptHeader(XEXHeaderKey::kXEXHeaderExecutionInfo, &info);
+  }
+  return info && info->disc_number ? info->disc_number : 1;
+}
+
+// Host folder of disc `disc`: <game folder>/../disc<N> when it exists, else the game folder for
+// the boot disc. Empty when the disc is missing.
+std::filesystem::path DiscRoot(const std::filesystem::path& game_root, u32 disc, u32 boot_disc) {
+  std::error_code ec;
+  const auto base = game_root.has_filename() ? game_root : game_root.parent_path();
+  auto own = base.parent_path() / ("disc" + std::to_string(disc));
+  if (std::filesystem::is_directory(own, ec)) return own;
+  if (disc == boot_disc && std::filesystem::is_directory(base, ec)) return base;
+  return {};
+}
+
+u32 SwapDiscMedia(u32 disc_number) {
+  std::lock_guard lock(disc_mutex);
+  const u32 boot = BootDisc();
+  if (!current_disc) current_disc = boot;
+  if (disc_number == current_disc) return kernel::X_ERROR_SUCCESS;
+  auto& fs = CurrentTitle().file_system;
+  std::optional<filesystem::MountEntry> game;
+  for (auto& m : fs.GetMounts()) {
+    if (string::utf8_equal_case(m.path, kGamePartition)) game = m;
+  }
+  if (!game) {
+    REXXAM_ERROR("XamSwapDisc({}): no game mount", disc_number);
+    return kernel::X_ERROR_FUNCTION_FAILED;
+  }
+  if (boot_root.empty()) boot_root = game->source;
+  const auto root = DiscRoot(boot_root, disc_number, boot);
+  if (root.empty()) {
+    REXXAM_ERROR("XamSwapDisc({}): no disc{} folder next to {}", disc_number, disc_number,
+                 string::PathToUTF8(boot_root));
+    return kernel::X_ERROR_FUNCTION_FAILED;
+  }
+  game->source = root;
+  if (auto r = fs.Remount(*game); !r) {
+    REXXAM_ERROR("XamSwapDisc({}): could not mount {}: {}", disc_number,
+                 string::PathToUTF8(root), r.error().message);
+    return kernel::X_ERROR_FUNCTION_FAILED;
+  }
+  REXXAM_INFO("XamSwapDisc: disc {} -> disc {} ({})", current_disc, disc_number,
+              string::PathToUTF8(root));
+  current_disc = disc_number;
+  return kernel::X_ERROR_SUCCESS;
+}
+}  // namespace
+
+// Every disc is already in the game folder, so no "insert disc" prompt; the completion event is
+// always set (also on failure) so a title waiting on it never hangs.
+u32 XamSwapDisc_entry(u32 disc_number, u32 completion_event,
+                      [[maybe_unused]] u32 error_message_ptr) {
+  const u32 result = SwapDiscMedia(disc_number);
+  if (completion_event) {
+    kernel::xboxkrnl::KeSetEvent(completion_event, 1, 0);
+  }
+  return result;
+}
+
+void XamLoaderGetMediaInfoEx_entry(MappedU32 media_type, MappedU32 title_id, MappedU32 unk) {
+  if (media_type) *media_type = 1;  // X_DVD_DISC_STATE XBOX_360_GAME_DISC
+  if (title_id) *title_id = XamGetCurrentTitleId_entry();
+  if (unk) *unk = 0;
+}
+
+void XamLoaderGetMediaInfo_entry(MappedU32 media_type, MappedU32 title_id) {
+  XamLoaderGetMediaInfoEx_entry(media_type, title_id, MappedU32());
 }
 
 // No dashboard app is active: report an empty X_DASH_APP_INFO (three zero words).
@@ -459,4 +543,6 @@ REX_XAM_BODY(__imp__XamFree, rex::xam::XamFree_entry)
 REX_XAM_BODY(__imp__XamQueryLiveHiveW, rex::xam::XamQueryLiveHiveW_entry)
 REX_XAM_BODY(__imp__XamLoaderGetDvdTrayState, rex::xam::XamLoaderGetDvdTrayState_entry)
 REX_XAM_BODY(__imp__XamSwapDisc, rex::xam::XamSwapDisc_entry)
+REX_XAM_BODY(__imp__XamLoaderGetMediaInfo, rex::xam::XamLoaderGetMediaInfo_entry)
+REX_XAM_BODY(__imp__XamLoaderGetMediaInfoEx, rex::xam::XamLoaderGetMediaInfoEx_entry)
 REX_XAM_BODY(__imp__XamGetActiveDashAppInfo, rex::xam::XamGetActiveDashAppInfo_entry)
