@@ -254,3 +254,36 @@ REX_TEST_CASE("OnContentChanged runs once per change", "[xam][content]") {
     CHECK(changes == 3);
   });
 }
+
+REX_TEST_CASE("ListContent hides .staging/.old save folders and delete keeps them", "[xam][content]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    rex::kernel::XCONTENT_AGGREGATE_DATA data{};
+    data.device_id = 1;
+    data.content_type = rex::kernel::XContentType::kSavedGame;
+    data.title_id = 0x12345678;
+    data.SetFileName("slot1");
+    data.SetDisplayName(u"Slot");
+    REQUIRE(manager.CreateContent("save", 0, data));
+    REQUIRE(manager.CloseContent("save"));
+    std::filesystem::path package;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(fixture.GetRoot())) {
+      if (entry.is_directory() && entry.path().filename() == "slot1") package = entry.path();
+    }
+    REQUIRE_FALSE(package.empty());
+    const auto staging = package.parent_path() / "slot1.staging";
+    const auto old = package.parent_path() / "slot1.old";
+    for (const auto& dir : {staging, old}) {
+      std::filesystem::create_directories(dir);
+      std::ofstream(dir / "progress.dat") << "unsaved";
+    }
+    const auto listed = manager.ListContent(1, 0, data.content_type, data.title_id);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].GetFileName() == "slot1");
+    REQUIRE(manager.DeleteContent(0, data));
+    // Never deleted: they may hold the only copy of progress.
+    CHECK(std::filesystem::exists(staging / "progress.dat"));
+    CHECK(std::filesystem::exists(old / "progress.dat"));
+  });
+}
