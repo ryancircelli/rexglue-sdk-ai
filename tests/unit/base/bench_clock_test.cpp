@@ -44,7 +44,7 @@ int main() {
     CHECK(now >= prev);  // never goes back
     prev = now;
   }
-  CHECK(prev - t0 >= 5 * step);
+  CHECK(prev - t0 + step / 10 >= 5 * step);  // t0 is read a few ticks after its frame began
   CHECK(prev - t0 <= 6 * step + step / 10);  // the last frame's step, plus the time since it began
   CHECK(Clock::GetFrameLockStalls() == 0);
   // A stall (no frame for longer than frame_lock_stall_ms) lets guest time run with wall time again.
