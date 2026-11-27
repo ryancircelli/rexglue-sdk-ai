@@ -1,6 +1,6 @@
 # NFSMW (USA default.xex) - manual declarations for the codegen.
-# Hints from the SpeedBreaker study (/tmp/bo2/speedbreaker-study/src/config/nfsmw.toml,
-# same USA xex sha256); regenerated/verified against our analyser as we go.
+# setjmp/longjmp addresses: facts first read from SpeedBreaker's NFSMW config (same USA xex);
+# no SpeedBreaker code is used. Verified against our analyser.
 
 # setjmp and longjmp addresses. These are top-level keys, so they come before [functions].
 # SpeedBreaker: longjmp restores r14-r31 from the jmp_buf and calls RtlUnwind;
