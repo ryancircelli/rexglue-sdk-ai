@@ -330,7 +330,7 @@ void MetalSharedMemory::ApplyCompletedMemexportReadbacks(
     if (e.snapshot.empty() || !cpu_wrote) {
       std::memcpy(guest + e.start, gpu + e.start, len);
     } else {
-      cpu_kept = MergeMemexportReadback(
+      cpu_kept = rex::graphics::metal::MergeMemexportReadback(
           reinterpret_cast<uint32_t*>(guest + e.start),
           reinterpret_cast<const uint32_t*>(gpu + e.start),
           e.snapshot.data(),
