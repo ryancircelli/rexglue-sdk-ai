@@ -475,14 +475,20 @@ X_STATUS KernelThread::Create() {
 
     rex::platform::SetCallerThreadID(GetHandle());
 
-    thread_->SetName(thread_name_);
-    if (!guest_thread_ && IsHostAudioThread(thread_name_)) {
-      REXSYS_INFO("{}: {}", thread_name_,
+    // The creator may already be renaming the thread (SetThreadName right after create).
+    std::string name;
+    {
+      std::lock_guard<std::mutex> lock(thread_lock_);
+      name = thread_name_;
+      thread_->SetName(name);
+    }
+    if (!guest_thread_ && IsHostAudioThread(name)) {
+      REXSYS_INFO("{}: {}", name,
                   rex::thread::SetThreadAudioPriority(
                       GetRuntimeSettings().audio_thread_policy.Get()));
     }
 
-    REX_PROFILE_THREAD(thread_name_.c_str());
+    REX_PROFILE_THREAD(name.c_str());
     REX_PERF_INC("active_threads");
 
     current_thread_tls = this;
@@ -634,7 +640,7 @@ void KernelThread::ReleaseReference() {
 
 int KernelThread::Execute() {
   REXSYS_DEV("Execute thid {} (handle={:08X}, '{}', native={:08X})", thread_id_, GetHandle(),
-             thread_name_, thread_->GetSystemID());
+             GetName(), thread_->GetSystemID());
 
   thread_state_->GetContext()->fpscr.InitHost();
   CheckStop();

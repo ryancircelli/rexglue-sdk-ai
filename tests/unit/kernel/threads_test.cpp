@@ -729,3 +729,26 @@ REX_TEST_CASE("A thread name without a terminator is cut at a fixed length",
     CHECK(applied.rfind(std::string(256, 'A') + " (", 0) == 0);
   });
 }
+
+REX_TEST_CASE("A thread name read while another thread renames it is always whole",
+              "[kernel][threads][name]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller&) {
+    auto* self = rex::kernel::KernelThread::GetCallingThread();
+    std::atomic<bool> done{false};
+    std::thread renamer([&] {
+      for (int i = 0; i < 2000; ++i) {
+        self->SetName(i % 2 ? "A much longer worker thread name" : "W");
+      }
+      done = true;
+    });
+    bool whole = true;
+    while (!done) {
+      const std::string name = self->GetName();
+      whole &= name.rfind("A much longer worker thread name (", 0) == 0 ||
+               name.rfind("W (", 0) == 0;
+    }
+    renamer.join();
+    CHECK(whole);
+  });
+}
