@@ -662,6 +662,13 @@ target_include_directories(metal_constant_overrides_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME metal_constant_overrides_tests COMMAND metal_constant_overrides_tests)
 
+add_executable(metal_readback_merge_tests gpu/metal_readback_merge_test.cpp)
+target_include_directories(metal_readback_merge_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(metal_readback_merge_tests PRIVATE rex::base)
+rexglue_link_host_allocator(metal_readback_merge_tests)
+add_test(NAME metal_readback_merge_tests COMMAND metal_readback_merge_tests)
+
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.
 if (APPLE AND REXGLUE_USE_METAL)
   add_executable(rexgpu-replay ${PROJECT_SOURCE_DIR}/tools/gputest/replay/replay_main.cpp)
