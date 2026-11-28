@@ -35,17 +35,21 @@ constexpr std::array<DriverRegistration, 1> kDrivers = {
 }  // namespace
 
 
-// The plugin's cvars (metal_*) live in a private table; this exposes each as a string setting
+// The plugin's cvars live in a private table; this exposes each as a string setting
 // gpu.metal.<name> so --gpu.metal.x, config files and the manifest's [renderer.settings] reach them.
-// The flat old names (metal_x) are aliases.
+// metal_x is gpu.metal.x; the plugin's other cvars (gpu_allow_invalid_fetch_constants,
+// readback_resolve, ...) keep their whole name. The flat old names are aliases unless a core
+// setting already owns that name.
 class MetalSettingsBridge final : public SettingOwner {
  public:
   MetalSettingsBridge() : SettingOwner("gpu.metal") {}
   void Build(ISettingsRegistry& registry) {
     for (rex::cvar::EntryBase* entry : rex::cvar::Entries()) {
       constexpr std::string_view kPrefix = "metal_";
-      if (!entry->name.starts_with(kPrefix)) continue;
-      const std::string short_name = entry->name.substr(kPrefix.size());
+      const std::string short_name =
+          entry->name.starts_with(kPrefix) ? entry->name.substr(kPrefix.size()) : entry->name;
+      const std::string full_name = "gpu.metal." + short_name;
+      if (registry.Find(full_name)) continue;  // registered twice in the table
       auto setting = std::make_unique<Setting<std::string>>(this, short_name, std::string(),
                                                             "Metal renderer option " + entry->name);
       auto* raw = setting.get();
@@ -54,7 +58,9 @@ class MetalSettingsBridge final : public SettingOwner {
       }));
       settings_.push_back(std::move(setting));
       pending_.push_back({entry, raw});
-      registry.AddAlias(entry->name, "gpu.metal." + short_name);
+      if (!registry.Find(entry->name) && !registry.IsAlias(entry->name)) {
+        registry.AddAlias(entry->name, full_name);
+      }
     }
   }
   // Values set before this owner registered (title layer, config, command line) are applied now.
