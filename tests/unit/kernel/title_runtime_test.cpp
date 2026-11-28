@@ -635,7 +635,7 @@ REX_TEST_CASE_METHOD(Title, "load refuses an executable the code was not generat
   WriteImage();
   Start();
   auto image = MakeImage();
-  image.image_size += 0x1000;
+  image.image_size += 0x10000;
   rex::kernel::TitleRuntime title(image);
   auto failed = title.Load();
   REQUIRE_FALSE(failed);

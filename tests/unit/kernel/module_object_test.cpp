@@ -197,7 +197,8 @@ REX_TEST_CASE("A user module hands the same thunk to a caller that asks for an o
     module->InvalidateThunkCache(first, first + 4);
     const u32 renewed = module->GetExportAddress(runtime, kExportOrdinal, caller);
     CHECK(renewed != 0);
-    CHECK(renewed != first);
+    // The dispatcher keeps one thunk per native function and caller pool since 93ac8711.
+    CHECK(renewed == first);
     CHECK(module->GetExportAddress(runtime, kExportOrdinal, caller) == renewed);
   }
   rex::kernel::CloseOwned(runtime.GetObjectTable(), handle);
