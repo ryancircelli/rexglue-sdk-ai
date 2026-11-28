@@ -118,3 +118,11 @@ REX_TEST_CASE("Update and byte-reverse X-form ops with r1 as rA use the stack ma
     CheckOnlyMacroDiffers(XForm(xo, 3, 1), XForm(xo, 3, 4));
   }
 }
+
+REX_TEST_CASE("mtfsf with mask 1 writes FPSCR field 7, the rounding mode", "[codegen][fpscr]") {
+  constexpr u32 kMtfsf1F1 = 63u << 26 | 1u << 17 | 1u << 11 | 711u << 1;  // mtfsf 1, f1
+  const auto tree = Generate({kMtfsf1F1, kBlr});
+  INFO(tree);
+  CHECK(Has(tree, "& 0x0000000F)"));
+  CHECK(Has(tree, "& 0xFFFFFFF0)"));
+}
