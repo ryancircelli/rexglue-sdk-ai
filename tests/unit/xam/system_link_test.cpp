@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Address and port rules for System Link between copies on one host.
+#include <cstdlib>
+
 #include "rex_test.h"
 
 #include "xam/system_link.h"
@@ -56,4 +58,15 @@ REX_TEST_CASE("Broadcast addresses", "[xam][system_link]") {
   CHECK(sl::IsBroadcastAddress(0xFFFFFFFFu));
   CHECK(sl::IsBroadcastAddress(0xC0A801FFu));
   CHECK_FALSE(sl::IsBroadcastAddress(0x7F000101u));
+}
+
+REX_TEST_CASE("A port offset moves a lone copy's System Link ports out of the way",
+              "[xam][system_link]") {
+  // The value is read once per process; no other test calls SoloHostPort.
+  setenv("REX_NET_SYSTEM_PORT_OFFSET", "60000", 1);
+  CHECK(rex::xam::system_link::SoloHostPort(3074) == 60016);
+  CHECK(rex::xam::system_link::SoloHostPort(1000) == 60008);
+  CHECK(rex::xam::system_link::SoloHostPort(5000) == 5000);  // not a mapped port
+  CHECK(rex::xam::system_link::SoloHostPort(0) == 0);        // any port stays any port
+  unsetenv("REX_NET_SYSTEM_PORT_OFFSET");
 }

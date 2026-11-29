@@ -37,6 +37,12 @@ REX_XAM_API bool IsMappedPort(uint16_t guest_port);
 // Host port that copy `instance` uses for `guest_port`. Ports that are not mapped stay the same.
 REX_XAM_API uint16_t HostPort(uint32_t instance, uint16_t guest_port);
 
+// Host port for `guest_port` in a process that is not a numbered copy. With REX_NET_SYSTEM_PORT_OFFSET
+// set (1024..65519) the mapped ports move into a 17-port block there (3074 -> offset + 16, a port
+// below 1024 -> offset + port % 16), so games started side by side (test runs) do not fight over
+// 3074; unset, every port stays the same.
+REX_XAM_API uint16_t SoloHostPort(uint16_t guest_port);
+
 struct GuestEndpoint {
   uint32_t instance;
   uint16_t port;

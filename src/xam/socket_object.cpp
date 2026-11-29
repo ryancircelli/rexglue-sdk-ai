@@ -577,6 +577,8 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
       host.sin_addr.s_addr = htonl(system_link::kLoopbackAddress);
     }
     host.sin_port = htons(system_link::HostPort(*instance, name->sin_port));
+  } else {
+    host.sin_port = htons(system_link::SoloHostPort(name->sin_port));
   }
   int ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
   if (ret < 0) {

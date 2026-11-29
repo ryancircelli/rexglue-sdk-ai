@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 #include <atomic>
+#include <cstdlib>
 
 #include <rex/instance_env.h>
 #include "xam/categories.h"
@@ -66,6 +67,19 @@ uint16_t HostPort(uint32_t instance, uint16_t guest_port) {
     return uint16_t(kPrivilegedPortBase + kPortsPerInstance * instance + slot);
   }
   return guest_port;
+}
+
+uint16_t SoloHostPort(uint16_t guest_port) {
+  static const uint32_t offset = [] {
+    const char* v = std::getenv("REX_NET_SYSTEM_PORT_OFFSET");
+    const long n = (v && *v) ? std::strtol(v, nullptr, 10) : 0;
+    return (n >= 1024 && n <= 65535 - kPortsPerInstance) ? uint32_t(n) : 0u;
+  }();
+  if (!offset || !IsMappedPort(guest_port)) {
+    return guest_port;
+  }
+  // shortcut: the title's own broadcasts to 3074 do not reach its moved socket; only test runs set this.
+  return uint16_t(offset + (guest_port == kSystemLinkPort ? kPortsPerInstance : guest_port % kPortsPerInstance));
 }
 
 std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {

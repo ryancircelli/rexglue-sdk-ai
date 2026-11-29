@@ -9,6 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <vector>
+#include <string>
+#include <chrono>
 #include <rex/launch_request.h>
 #include "xam/xam_state.h"
 #include <rex/kernel/object/module_object.h>
@@ -277,6 +280,39 @@ u32 XamLoaderGetLaunchData_entry(MappedVoid buffer_ptr, u32 buffer_size) {
   return kernel::X_ERROR_SUCCESS;
 }
 
+namespace {
+constexpr int kQuickRelaunchLimit = 5;
+constexpr long long kQuickRelaunchSeconds = 10;
+
+// Readable text in launch data (games put an error message there before restarting): runs of 8+ printable bytes.
+std::string LaunchDataText(const std::vector<u8>& data) {
+  std::string out, run;
+  auto flush = [&] {
+    if (run.size() >= 8) out += (out.empty() ? "" : " | ") + run;
+    run.clear();
+  };
+  for (u8 c : data) {
+    if (c >= 0x20 && c < 0x7F) run += static_cast<char>(c); else flush();
+  }
+  flush();
+  if (out.size() > 600) out.resize(600);
+  return out;
+}
+
+// Counts launches that come quickly one after another across hand-overs (the environment survives execv).
+bool QuickRelaunchLimitReached() {
+  const long long now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+  const char* last = std::getenv("REX_LAST_LAUNCH_REQUEST_AT");
+  const char* count = std::getenv("REX_QUICK_RELAUNCHES");
+  int n = 0;
+  if (last && now - std::atoll(last) <= kQuickRelaunchSeconds) n = (count ? std::atoi(count) : 0) + 1;
+  setenv("REX_LAST_LAUNCH_REQUEST_AT", std::to_string(now).c_str(), 1);
+  setenv("REX_QUICK_RELAUNCHES", std::to_string(n).c_str(), 1);
+  return n >= kQuickRelaunchLimit;
+}
+}  // namespace
+
 void XamLoaderLaunchTitle_entry(MappedString raw_name_ptr, u32 flags) {
   {
     auto& loader_data = CurrentXAM().GetLoaderState();
@@ -295,10 +331,16 @@ void XamLoaderLaunchTitle_entry(MappedString raw_name_ptr, u32 flags) {
         }
         loader_data.launch_path = path;
       }
-      REXXAM_INFO("XamLoaderLaunchTitle: path '{}' flags {:#x}, data {} bytes", loader_data.launch_path, flags,
-                  loader_data.launch_data.size());
-      // The app hands over to the package's binary for this executable, if it has one, once the title ended.
-      rex::RequestLaunch({loader_data.launch_path, flags, loader_data.launch_data_present, loader_data.launch_data});
+      REXXAM_INFO("XamLoaderLaunchTitle: path '{}' flags {:#x}, data {} bytes, text: '{}'", loader_data.launch_path,
+                  flags, loader_data.launch_data.size(), LaunchDataText(loader_data.launch_data));
+      if (QuickRelaunchLimitReached()) {
+        REXXAM_ERROR("XamLoaderLaunchTitle: the title restarted itself {} times, each within {} s of the last; "
+                     "stopping instead of starting it again. The game's own message: '{}'",
+                     kQuickRelaunchLimit, kQuickRelaunchSeconds, LaunchDataText(loader_data.launch_data));
+      } else {
+        // The app hands over to the package's binary for this executable, if it has one, once the title ended.
+        rex::RequestLaunch({loader_data.launch_path, flags, loader_data.launch_data_present, loader_data.launch_data});
+      }
     } else {
       REXXAM_INFO("The title exits to the dashboard");
     }
