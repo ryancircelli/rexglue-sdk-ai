@@ -23,6 +23,7 @@
 #include "kernel/kernel_control.h"
 #include "kernel/ppc_hooks.h"
 #include "kernel/title_state.h"
+#include <rex/kernel/game_patches.h>
 #include "kernel/settings_access.h"
 #include "kernel/xam/forward.h"
 #include "kernel/xbdm/forward.h"
@@ -145,6 +146,9 @@ void KernelModule::Shutdown() {
 IInterface* KernelModule::QueryInterface(std::string_view name, u32 version) {
   if (IInterface* found = FindModuleInterface<IKernelControl>(*this, name, version)) {
     return found;
+  }
+  if (name == patches::IGamePatches::kInterface.name && version == patches::IGamePatches::kInterface.version) {
+    return &patches::GamePatchesInterface();
   }
   return TitleState::FindServedInterface(name, version);
 }

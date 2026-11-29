@@ -131,6 +131,20 @@ struct RecompilerConfig {
    */
   std::string out_directory_path;
   std::string template_dir; /**< Optional template directory overriding the built in templates */
+  /**
+   * TOML key `patches_dir`, default empty. Folder of Xenia Canary game patch files, relative to the
+   * config file directory. Matched patches that change code are built in behind a switch the Guide
+   * toggles (rex/kernel/game_patches.h).
+   */
+  std::string patches_dir;
+  struct CodePatch {
+    std::string name;
+    u32 title_id = 0;
+    u64 module_hash = 0;
+  };
+  std::vector<CodePatch> code_patches; /**< Filled at load from patches_dir. */
+  /** Instruction address -> (index into code_patches, the patched instruction word). */
+  std::unordered_map<u32, std::vector<std::pair<u32, u32>>> code_patch_words;
 
   /**
    * Every TOML that fed this config, in load order. LoadFromTable() gets a parsed table, so a

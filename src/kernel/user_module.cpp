@@ -24,6 +24,7 @@
 #include <rex/kernel/object/module_object.h>
 #include <rex/kernel/object/file_object.h>
 #include <rex/filesystem/file_system_factory.h>
+#include <rex/kernel/game_patches.h>
 #include "kernel/rexkernel_module.h"
 #include "kernel/title_state.h"
 
@@ -43,6 +44,8 @@ X_STATUS LoadXEXContinue(TitleRuntime& runtime, ModuleObject& module) {
   if (!module.GetXEX()->LoadContinue()) {
     return X_STATUS_UNSUCCESSFUL;
   }
+  // Game patch files (rex/kernel/game_patches.h): hash the loaded image, apply enabled data patches.
+  patches::OnModuleLoaded(StateOf(runtime).GetAddressSpace(), *module.GetXEX(), module.GetTitleID());
 
   auto* memory = StateOf(runtime).GetAddressSpace();
   const auto& image = module.GetXEX()->GetImage();

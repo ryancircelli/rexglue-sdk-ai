@@ -123,6 +123,9 @@ bool ApplyTOML(const toml::table& root, RecompilerConfig& cfg, const std::string
   if (auto v = root["template_dir"].value<std::string>()) {
     MergeScalar(cfg.template_dir, *v, "template_dir");
   }
+  if (auto v = root["patches_dir"].value<std::string>()) {
+    MergeScalar(cfg.patches_dir, *v, "patches_dir");
+  }
 
   auto has_bool = [&](const char* key) -> bool { return root[key].is_boolean(); };
   MergeBool(cfg.skip_lr, root["skip_lr"].value_or(false), has_bool("skip_lr"), "skip_lr");

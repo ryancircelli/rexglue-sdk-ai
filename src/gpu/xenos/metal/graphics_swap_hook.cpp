@@ -5,6 +5,7 @@
 #include <rex/bench.h>
 #include <rex/graphics/metal_runtime.h>
 #include <rex/graphics/swap_hook.h>
+#include <rex/kernel/game_patches.h>
 #include <rex/kernel/patch.h>
 #include <rex/logging/log_category.h>
 #include "metal_flags.h"
@@ -36,6 +37,7 @@ void NotifySwap(uint32_t width, uint32_t height) {
   if (rex::patch::CommitPendingPatch()) {
     REXSYS_INFO("[patch-reload] version {} ok", rex::patch::CommittedPatchVersion());
   }
+  rex::patches::HoldEnabled();
   if (SwapHook hook = g_hook.load(std::memory_order_acquire)) hook(width, height);
 }
 void SetGuestWriteHook(GuestWriteHook hook) {
