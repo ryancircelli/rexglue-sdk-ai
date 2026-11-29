@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """replay-gate: picture-regression gate over saved GPU traces (no game boot).
 
-  gate.py check  BUILD_DIR [--only A,B] [--jobs N] [--direct]
+  gate.py check  BUILD_DIR [--only A,B] [--jobs N] [--direct | --per-trace]
   gate.py golden BUILD_DIR [--only A,B]        # (re)make goldens from this build
   gate.py accept RUN_DIR NAME...               # promote a run's output to golden
 
@@ -12,6 +12,11 @@ Verdicts: IDENTICAL (every draw hash equal), PASS (final images within
 tolerance, hashes drifted), CHANGED (expected.tsv lists it: not a failure),
 FAIL (final image out of tolerance, draw/readback counts changed, crash, timeout).
 Exit 0 unless some trace is FAIL.
+
+Queue use (queue-job-combining, 2026-11-28): by default the whole trace set runs as ONE
+runq harness job (one queue slot, ~3 min) that replays every trace inside it; each trace
+still gets its own verdict line, and a trace the job never finished is listed as FAIL
+without hiding the others. --per-trace keeps the old one-runq-job-per-trace form.
 """
 import glob, shlex, argparse, json, os, shutil, subprocess, sys, time, concurrent.futures as cf
 import numpy as np
@@ -55,7 +60,28 @@ def bindir(build, game):
             return c
     sys.exit(f"no rexgpu-replay in {build}")
 
-RUNQ = os.path.expanduser("~/Games/Xbox360/bo2-build/runq/bin/runq")
+RUNQ = os.environ.get("REPLAY_GATE_RUNQ") or os.path.expanduser("~/Games/Xbox360/bo2-build/runq/bin/runq")  # env: self-test stand-in
+JOB_TIMEOUT = 3600  # whole trace set in one job: ~185 s alone, minutes under load
+
+def combined(args, names, run):
+    """Run every trace in ONE runq harness job (this tool with --direct inside it) -> per-trace results."""
+    inner = [os.path.join(HERE, "replay-gate"), args.cmd, os.path.abspath(args.a), "--direct", "--inner",
+             "--run-dir", run, "--jobs", str(args.jobs), "--only", ",".join(names)]
+    if args.extra: inner += ["--extra", args.extra]
+    r = subprocess.run([RUNQ, "submit", "--class", "harness", "--no-solo", "--name", "replay-gate-all",
+                        "--owner", "replay-regression", "--out", os.path.join(run, "job"), "--timeout", str(JOB_TIMEOUT),
+                        "--wait", "--"] + inner, capture_output=True, stdin=subprocess.DEVNULL)
+    return collect(run, names, "combined runq job ended before this trace finished (rc=%d %s); rerun it alone: --per-trace --only NAME"
+                   % (r.returncode, (r.stdout + r.stderr).decode(errors="replace").strip()[-160:]))
+
+def collect(run, names, missing_why):
+    got = {}
+    p = os.path.join(run, "results.jsonl")
+    if os.path.exists(p):
+        for line in open(p):
+            try: d = json.loads(line); got[d["name"]] = d
+            except (ValueError, KeyError): pass
+    return [got.get(n) or {"name": n, "secs": 0.0, "verdict": "FAIL", "why": [missing_why], "info": {}} for n in names]
 
 def replay(build, name, trace, extra, game, out, direct):
     b = bindir(build, game)
@@ -188,6 +214,8 @@ def main():
     ap.add_argument("cmd", choices=["check", "golden", "accept"])
     ap.add_argument("a"); ap.add_argument("rest", nargs="*")
     ap.add_argument("--only"); ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--per-trace", action="store_true", help="old form: one runq job per trace (default: the whole set in one runq job)")
+    ap.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)  # set by the combined job itself
     ap.add_argument("--direct", action="store_true", help="run niced here, OUTSIDE runq (default submits runq harness jobs; direct runs can spoil solo speed runs - avoid)")
     ap.add_argument("--run-dir")
     ap.add_argument("--extra", default="", help="extra rexgpu-replay args for every trace, e.g. '--cvar k=v'")
@@ -203,8 +231,26 @@ def main():
     run = args.run_dir or os.path.join(GATE, "runs", time.strftime("%m%d-%H%M%S"))
     os.makedirs(run, exist_ok=True)
     t0 = time.time()
-    with cf.ThreadPoolExecutor(args.jobs) as ex:
-        res = list(ex.map(lambda n: one(args.cmd, os.path.abspath(args.a), n, allt[n], run, args.direct), names))
+    missing = [n for n in names if n not in allt]
+    if missing: sys.exit("unknown trace(s): " + ",".join(missing))
+    if os.environ.get("RUNQ_JOB") and not args.direct:
+        # already inside a runq job (someone wrapped replay-gate in `runq submit`): replay inline in THIS job; a nested
+        # submit would hold this slot at 0% CPU while the inner jobs wait in the queue (11-28: 29 h waits)
+        print(f"replay-gate: inside runq job {os.environ['RUNQ_JOB']}: replaying inline", file=sys.stderr)
+        args.direct = True
+    if not (args.direct or args.per_trace):
+        res = combined(args, names, run)
+    else:
+        lock = __import__("threading").Lock()
+        def go(n):
+            r = one(args.cmd, os.path.abspath(args.a), n, allt[n], run, args.direct)
+            with lock, open(os.path.join(run, "results.jsonl"), "a") as f:   # per trace as it lands: a killed job keeps what finished
+                f.write(json.dumps(r) + "\n")
+            return r
+        with cf.ThreadPoolExecutor(args.jobs) as ex:
+            res = list(ex.map(go, names))
+    if args.inner:
+        return 0   # the outer gate judges and prints
     exp = expected()
     fails = 0
     for r in res:
