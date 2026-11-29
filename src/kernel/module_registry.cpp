@@ -646,15 +646,14 @@ std::optional<ModuleRegistry::RecompiledModule> ModuleRegistry::FindRecompiledMo
   if (!requested) {
     return std::nullopt;
   }
-  std::string executable_directory;
+  // Without an executable (a runtime that only loads modules), manifest keys are relative to game:.
+  std::string executable_directory = "game:";
   if (auto executable = table_.Get<ModuleObject>(GetExecutable().value_or(0))) {
     executable_directory = rex::string::utf8_find_base_guest_path(executable->path);
   }
   for (const auto& info : modules) {
     auto entry = file_system->Stat(
-        executable_directory.empty()
-            ? info.guest_path
-            : rex::string::utf8_join_guest_paths(executable_directory, info.guest_path));
+        rex::string::utf8_join_guest_paths(executable_directory, info.guest_path));
     if (entry && rex::string::utf8_equal_case(entry->absolute_path, requested->absolute_path)) {
       return info;
     }

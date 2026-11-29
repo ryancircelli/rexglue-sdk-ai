@@ -80,11 +80,10 @@ function (_rexglue_stage_macos_vulkan_runtime out_var target_name)
 endfunction ()
 
 # rexglue_uses_large_code_model(<out_var>)
-# Sets <out_var> to ON where ReXGlue binaries use the large code model, which is Linux x86_64. The
-# object files of that model put each COMDAT function in its own .ltext.* section, and GNU ld keeps
-# each one as an output section. Past 65,280 sections GNU ld cannot write the dynamic symbol table
-# of a binary that exports symbols, and lld can, so the binaries link with lld (see
-# rexglue_link_flags).
+# Sets <out_var> to ON where ReXGlue binaries use the code model of rexglue_cpu_flags and link with
+# lld, which is Linux x86_64. Large recompiled executables link with lld because GNU ld cannot write
+# the dynamic symbol table of a binary that exports symbols past 65,280 output sections. The name
+# stays from when the model was large.
 function (rexglue_uses_large_code_model out_var)
   if (UNIX
       AND NOT APPLE
@@ -106,14 +105,17 @@ endfunction ()
 # The CPU floor flags of every ReXGlue binary, the only place they are defined. The SDK applies
 # them to its own targets with add_compile_options. Projects that use the SDK get them through
 # rexglue_apply_target_settings, since their presets carry no -march.
-# Large code model on Linux x86_64 for linking with large recompiled executables (35MB+). macOS
+# Medium code model on Linux x86_64 for linking with large recompiled executables (35MB+). macOS
 # uses the small model because the ld64 linker on macOS 15+ rejects text relocations produced by
 # -mcmodel=large, and macOS maps binaries in the low address space so +/-2GB is sufficient.
 function (rexglue_cpu_flags out_var)
   set(flags "")
   rexglue_uses_large_code_model(large_model)
   if (large_model)
-    list(APPEND flags -mcmodel=large)
+    # Medium, not large: with large, lld puts .ltext below .eh_frame_hdr and .text above it, and sorts
+    # the unwind table by unsigned offset where the unwinder searches it as signed, so C++ exceptions
+    # thrown from .ltext code are never caught (std::terminate). Medium keeps code in .text.
+    list(APPEND flags -mcmodel=medium)
   elseif (
     UNIX
     AND NOT APPLE
