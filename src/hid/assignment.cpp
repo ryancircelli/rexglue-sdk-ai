@@ -14,7 +14,28 @@
 
 namespace rex::hid::detail {
 
-void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& seen) {
+namespace {
+
+// The pad in `left` a returning pad takes the player of: its serial, or (for pads with no serial,
+// such as 360 wireless receiver pads) the oldest one of the same model.
+auto FindLeft(std::vector<Device>& left, const rex::hid::PadIdentity& pad) {
+  const auto by_serial = std::ranges::find_if(left, [&](const Device& gone) {
+    return !pad.serial.empty() && gone.pad.identity.serial == pad.serial &&
+           gone.pad.identity.vendor == pad.vendor && gone.pad.identity.product == pad.product;
+  });
+  if (by_serial != left.end() || !pad.serial.empty())
+    return by_serial;
+  return std::ranges::find_if(left, [&](const Device& gone) {
+    const auto& id = gone.pad.identity;
+    return id.serial.empty() && (id.vendor | id.product) != 0 && id.vendor == pad.vendor &&
+           id.product == pad.product;
+  });
+}
+
+}  // namespace
+
+void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& seen,
+                    std::vector<Device>& left, bool remember) {
   std::vector<bool> fresh(seen.size(), false);
   for (size_t i = 0; i < seen.size(); ++i) {
     const auto existing = std::ranges::find_if(
@@ -46,6 +67,21 @@ void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& se
     fresh[i] = false;
   }
 
+  // A pad that comes back takes the player it left, when nobody holds it.
+  for (size_t i = 0; i < seen.size(); ++i) {
+    if (!fresh[i] || seen[i].synthetic)
+      continue;
+    const auto gone = FindLeft(left, seen[i].pad.identity);
+    if (gone == left.end() || taken(gone->ordinal))
+      continue;
+    seen[i].ordinal = gone->ordinal;
+    fresh[i] = false;
+    left.erase(gone);
+  }
+
+  auto waited_for = [&](u32 candidate) {
+    return std::ranges::any_of(left, [&](const Device& gone) { return gone.ordinal == candidate; });
+  };
   for (size_t i = 0; i < seen.size(); ++i) {
     if (!fresh[i]) {
       continue;
@@ -53,14 +89,32 @@ void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& se
     if (seen[i].synthetic) {
       seen[i].ordinal = kSyntheticOrdinal;
     } else {
+      // The lowest free player no pad that left is waiting for, else the lowest free player.
       u32 ordinal = 0;
-      while (taken(ordinal)) {
+      while (taken(ordinal) || (ordinal < kMaxUsers && waited_for(ordinal))) {
         ++ordinal;
+      }
+      if (ordinal >= kMaxUsers) {
+        ordinal = 0;
+        while (taken(ordinal)) {
+          ++ordinal;
+        }
       }
       seen[i].ordinal = ordinal;
     }
     fresh[i] = false;
   }
+
+  for (const Device& old : previous) {
+    const auto& id = old.pad.identity;  // a pad with no serial and no model can never be matched
+    if (!remember || old.synthetic || old.ordinal >= kMaxUsers ||
+        (id.serial.empty() && (id.vendor | id.product) == 0) ||
+        std::ranges::any_of(seen, [&](const Device& device) { return device.key == old.key; }))
+      continue;
+    left.push_back(old);
+  }
+  // A player held by a pad now present is not waited for any more.
+  std::erase_if(left, [&](const Device& gone) { return taken(gone.ordinal); });
 
   std::ranges::stable_sort(seen,
                            [](const Device& a, const Device& b) { return a.ordinal < b.ordinal; });

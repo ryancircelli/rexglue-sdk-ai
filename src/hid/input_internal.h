@@ -111,7 +111,13 @@ class ActiveDeviceTracker {
  * @param previous The list from the last enumeration.
  * @param seen The enumerated list, ordered on return.
  */
-void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& seen);
+/**
+ * Gives each new pad a player. A pad that comes back gets the player it left (matched by serial,
+ * otherwise by an identical model, oldest first) when it is free; `left` holds the pads that left,
+ * oldest first, and gains this refresh's leavers when `remember` is on.
+ */
+void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& seen,
+                    std::vector<Device>& left, bool remember);
 
 /**
  * Assigns devices to users.

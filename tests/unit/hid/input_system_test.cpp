@@ -455,3 +455,43 @@ REX_TEST_CASE("a keyboard keystroke stays queued while only the pad is asked for
   CHECK_FALSE(input.GetKeystroke(0, kAllSources).has_value());
   app.Shutdown();
 }
+
+REX_TEST_CASE("a pad that reconnects gets its player back", "[hid]") {
+  Run("fake_a", [](rex::hid::IInputSystem& input) {
+    auto pad = [](u64 id, const char* serial) {
+      auto device = MakePad(id, -1);
+      device.identity.vendor = 0x045e;
+      device.identity.product = 0x028e;  // no serial: a 360 wireless receiver pad
+      device.identity.serial = serial;
+      return device;
+    };
+    auto set = [](std::vector<rex::hid::PadDevice> devices) {
+      g_fake[0].devices = std::move(devices);
+      g_fake[0].states.clear();
+      for (const auto& device : g_fake[0].devices) {
+        g_fake[0].states[device.id.value] = Buttons(static_cast<u16>(device.id.value));
+      }
+      g_fake[0].revision++;
+    };
+    auto user_of = [&](u16 id) {
+      for (u32 user = 0; user < 4; ++user) {
+        const auto state = input.GetState(user);
+        if (state && state->state.buttons == id) return static_cast<i32>(user);
+      }
+      return -1;
+    };
+    set({pad(1, "A"), pad(2, "B"), pad(4, "")});
+    REQUIRE(user_of(1) == 0);
+    REQUIRE(user_of(2) == 1);
+    REQUIRE(user_of(4) == 2);
+    set({pad(1, "A"), pad(4, "")});  // B leaves
+    REQUIRE(user_of(1) == 0);
+    set({pad(1, "A"), pad(4, ""), pad(8, "C")});  // a new pad skips the player B waits for
+    CHECK(user_of(8) == 3);
+    set({pad(1, "A"), pad(8, "C")});  // the receiver pad leaves
+    REQUIRE(user_of(8) == 3);
+    set({pad(1, "A"), pad(8, "C"), pad(32, ""), pad(16, "B")});  // both come back, new ids
+    CHECK(user_of(16) == 1);
+    CHECK(user_of(32) == 2);
+  });
+}

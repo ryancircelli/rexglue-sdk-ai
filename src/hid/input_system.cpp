@@ -72,6 +72,7 @@ struct InputSystem::State {
   std::vector<u64> revisions;
   bool stale = true;
   std::vector<detail::Device> devices;
+  std::vector<detail::Device> left;  // pads that disconnected, oldest first, for their reconnect
   std::array<std::vector<detail::DeviceKey>, detail::kMaxUsers> users;
   detail::ActiveDeviceTracker active;
   std::array<detail::KeystrokeSynth, detail::kMaxUsers> synth;
@@ -166,7 +167,7 @@ void InputSystem::State::RefreshDevicesLocked(std::vector<ConnectionEvent>& even
     }
   }
 
-  detail::AssignOrdinals(devices, seen);
+  detail::AssignOrdinals(devices, seen, left, owner.GetSettings().remember_slots.Get());
   for (const detail::Device& old : devices) {
     if (std::ranges::none_of(seen,
                              [&](const detail::Device& device) { return device.key == old.key; })) {
