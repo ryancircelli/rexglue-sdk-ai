@@ -191,6 +191,14 @@ struct RecompilerConfig {
    * of reading guest memory.
    */
   bool forward_stack_stores = false;
+  /**
+   * TOML key `store_order_fences`, default true. The Xbox 360 CPU makes one thread's stores visible
+   * in program order; Apple cores do not. Next to an lwsync, sync or eieio in a straight run of code
+   * (no label, branch or call between), every store that does not go through r1 after the first one
+   * past the barrier, and the last such store before it, gets a release fence, so another thread
+   * never sees a later store of the hand off before an earlier one.
+   */
+  bool store_order_fences = true;
   bool generate_exception_handlers = false;
 
   VectorMathConfig vector_math; /**< TOML table `[vector_math]`. */

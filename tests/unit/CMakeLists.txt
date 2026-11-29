@@ -247,6 +247,7 @@ add_executable(
   codegen/reserved_register_test.cpp
   codegen/restore_exit_test.cpp
   codegen/stack_access_test.cpp
+  codegen/store_order_test.cpp
   codegen/stack_slot_forwarding_test.cpp
   codegen/tail_call_test.cpp
   codegen/vector_pair_write_test.cpp
