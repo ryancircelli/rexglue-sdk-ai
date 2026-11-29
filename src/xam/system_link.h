@@ -43,6 +43,11 @@ REX_XAM_API uint16_t HostPort(uint32_t instance, uint16_t guest_port);
 // 3074; unset, every port stays the same.
 REX_XAM_API uint16_t SoloHostPort(uint16_t guest_port);
 
+// A bind that failed because another program holds the host port. The title's next self-restart is
+// stopped with an ERROR naming the port instead of looping (a second copy started by hand).
+REX_XAM_API void NoteBindClash(uint16_t host_port);
+REX_XAM_API uint16_t LastBindClash();
+
 struct GuestEndpoint {
   uint32_t instance;
   uint16_t port;

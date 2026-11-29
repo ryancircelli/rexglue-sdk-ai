@@ -27,6 +27,7 @@
 #include <rex/platform/socket.h>
 #include <rex/platform.h>
 #include "xam/socket_object.h"
+#include "xam/categories.h"
 #include "xam/system_link.h"
 
 #include <rex/kernel/title_runtime.h>
@@ -582,6 +583,22 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
   }
   int ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
   if (ret < 0) {
+#if REX_PLATFORM_WIN32
+    const bool in_use = WSAGetLastError() == WSAEADDRINUSE;
+#else
+    const bool in_use = errno == EADDRINUSE;
+#endif
+    if (in_use) {
+      const uint16_t port = ntohs(host.sin_port);
+      system_link::NoteBindClash(port);
+      REXXAM_ERROR("Network port {} is already in use by another program, probably another copy of this game; "
+                   "close it and start this game again", port);
+#if REX_PLATFORM_WIN32
+      WSASetLastError(WSAEADDRINUSE);  // the guest's error code is read from this
+#else
+      errno = EADDRINUSE;
+#endif
+    }
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
   bound_port = name->sin_port;

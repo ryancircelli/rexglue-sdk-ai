@@ -69,6 +69,18 @@ uint16_t HostPort(uint32_t instance, uint16_t guest_port) {
   return guest_port;
 }
 
+namespace {
+std::atomic<uint16_t> bind_clash_port{0};
+}  // namespace
+
+void NoteBindClash(uint16_t host_port) {
+  bind_clash_port.store(host_port, std::memory_order_relaxed);
+}
+
+uint16_t LastBindClash() {
+  return bind_clash_port.load(std::memory_order_relaxed);
+}
+
 uint16_t SoloHostPort(uint16_t guest_port) {
   static const uint32_t offset = [] {
     const char* v = std::getenv("REX_NET_SYSTEM_PORT_OFFSET");

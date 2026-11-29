@@ -19,6 +19,7 @@
 #include <rex/platform/thread.h>
 #include <rex/ppc/call.h>
 #include "xam/xam_ui.h"
+#include "xam/system_link.h"
 #include <rex/logging/log_category.h>
 #include "xam/categories.h"
 #include <rex/ppc/hook.h>
@@ -333,7 +334,11 @@ void XamLoaderLaunchTitle_entry(MappedString raw_name_ptr, u32 flags) {
       }
       REXXAM_INFO("XamLoaderLaunchTitle: path '{}' flags {:#x}, data {} bytes, text: '{}'", loader_data.launch_path,
                   flags, loader_data.launch_data.size(), LaunchDataText(loader_data.launch_data));
-      if (QuickRelaunchLimitReached()) {
+      if (const uint16_t port = system_link::LastBindClash()) {
+        REXXAM_ERROR("XamLoaderLaunchTitle: not restarting the title: network port {} is in use by another program, "
+                     "probably another copy of this game. Close it and start this game again. The game's own message: '{}'",
+                     port, LaunchDataText(loader_data.launch_data));
+      } else if (QuickRelaunchLimitReached()) {
         REXXAM_ERROR("XamLoaderLaunchTitle: the title restarted itself {} times, each within {} s of the last; "
                      "stopping instead of starting it again. The game's own message: '{}'",
                      kQuickRelaunchLimit, kQuickRelaunchSeconds, LaunchDataText(loader_data.launch_data));
