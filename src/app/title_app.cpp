@@ -222,6 +222,17 @@ void TitleApp::OnTitleExit(rex::kernel::TitleExitReason reason) {
       ::rex::app::RequestShutdown(0);
       return;
     }
+    // The title relaunching its own executable (BO2 switching to Zombies, BO1 back to the campaign): become this binary
+    // again, with the launch data.
+    const std::string& own = rex::Game().executable;
+    if (want == LowerFileName(own.empty() ? std::string_view("default.xex") : std::string_view(own))) {
+      {
+        std::lock_guard lock(g_handover_mutex);
+        g_handover.emplace(rex::platform::GetExecutablePath(), std::move(*request));
+      }
+      ::rex::app::RequestShutdown(0);
+      return;
+    }
   }
   if (IsShutdownRequested() || !GetUI().HasWindow()) {
     ::rex::app::RequestShutdown(0);
