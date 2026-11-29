@@ -218,6 +218,10 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     {"video_mode_height", "ui.video_mode_height"},
     {"resolution", "ui.resolution"},
     {"video_mode_refresh_rate", "ui.video_mode_refresh_rate"},
+    // Keys of the fork-era owner config files (<support>/<game>.toml) that the engine renamed or retired.
+    {"gpu_plugin", "gpu.driver"},
+    {"metal_fh1_blur_threshold", ""},  // replaced by the package's metal_shader_constants
+    {"input_remember_slots", "hid.remember_slots"},
 };
 
 }  // namespace

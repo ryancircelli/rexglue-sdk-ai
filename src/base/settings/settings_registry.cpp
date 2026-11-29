@@ -13,6 +13,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <set>
 
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -268,6 +269,28 @@ Result<void> SettingsRegistry::SetText(std::string_view name, std::string_view t
 void SettingsRegistry::AddAlias(std::string_view old_name, std::string_view new_name) {
   std::lock_guard lock(state_->mutex);
   state_->aliases[std::string(old_name)] = std::string(new_name);
+  // A value set under the old name before the alias existed (a plugin's flat metal_x / gpu_x from a
+  // manifest, config file or args.txt) moves to the new name instead of waiting there for ever.
+  auto waiting = state_->waiting.find(old_name);
+  if (waiting == state_->waiting.end())
+    return;
+  auto layers = std::move(waiting->second);
+  state_->waiting.erase(waiting);
+  if (auto it = state_->awaiting.find(old_name); it != state_->awaiting.end())
+    state_->awaiting.erase(it);
+  if (new_name.empty()) {
+    state_->notices.push_back(std::format("{} was removed and is ignored", old_name));
+    return;
+  }
+  state_->notices.push_back(std::format("{} is now {}", old_name, new_name));
+  const auto canonical = state_->waiting.find(new_name);
+  for (size_t i = 0; i < kSettingLayerCount; ++i) {
+    // The new name set at the same layer wins over the old one.
+    if (!layers[i] || (canonical != state_->waiting.end() && canonical->second[i]))
+      continue;
+    if (auto r = SetText(static_cast<SettingLayer>(i), new_name, *layers[i]); !r)
+      state_->notices.push_back(r.error().GetDescription());
+  }
 }
 
 bool SettingsRegistry::IsAlias(std::string_view name) const {
@@ -320,6 +343,24 @@ std::vector<UnknownSetting> SettingsRegistry::TakeUnknown() {
         break;
       }
     }
+  }
+  // A REX_<SCOPE>_... variable of a registered scope that names no setting or old name (a typo, a
+  // renamed setting) is dropped silently by the environment layer, so it is unknown too.
+  std::set<std::string, std::less<>> known;
+  std::vector<std::string> scopes;
+  for (const auto& [name, setting] : state_->settings) {
+    known.insert(ToUpperEnv(name));
+    if (const size_t dot = name.rfind('.'); dot != std::string::npos)
+      scopes.push_back(ToUpperEnv(name.substr(0, dot)) + "_");
+  }
+  for (const auto& [old_name, new_name] : state_->aliases)
+    known.insert(ToUpperEnv(old_name));
+  for (const auto& [key, value] : platform::EnumerateEnvironment()) {
+    // REX_GPU_TRACE_*: read directly by the GPU trace trigger, not settings.
+    if (known.contains(key) || key.starts_with("REX_GPU_TRACE_"))
+      continue;
+    if (std::ranges::any_of(scopes, [&](const std::string& s) { return key.starts_with(s); }))
+      out.push_back({key, SettingLayer::kEnvironment});
   }
   return out;
 }

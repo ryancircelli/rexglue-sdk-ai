@@ -754,7 +754,7 @@ REX_TEST_CASE_METHOD(Fixture, "an unknown setting on the command line fails Init
   CHECK(app.Shutdown() == 1);
 }
 
-REX_TEST_CASE_METHOD(Fixture, "an unknown setting from the config file is only a warning",
+REX_TEST_CASE_METHOD(Fixture, "an unknown setting from the config file is an error line, not a failure",
                      "[app][app]") {
   rex::test::TempFolder folder("rex_app_unknown_");
   const auto file = folder.path / "unknown.toml";
@@ -768,7 +768,7 @@ REX_TEST_CASE_METHOD(Fixture, "an unknown setting from the config file is only a
   std::vector<rex::log::CapturedMessage> entries;
   sink.CopySince(0, entries);
   CHECK(std::ranges::any_of(entries, [](const rex::log::CapturedMessage& entry) {
-    return entry.level == rex::log::Level::kWarn && entry.text.contains("nope.thing");
+    return entry.level == rex::log::Level::kError && entry.text.contains("nope.thing (Config)");
   }));
 }
 

@@ -162,7 +162,7 @@ REX_TEST_CASE("unknown name reported once", "[base][settings_feed]") {
   int unknown = 0;
   int known = 0;
   for (const auto& line : lines) {
-    if (line.text.find("unknown setting") == std::string::npos) {
+    if (line.text.find("matched no registered setting") == std::string::npos) {
       continue;
     }
     unknown += line.text.find("nope.name") != std::string::npos;
@@ -171,4 +171,43 @@ REX_TEST_CASE("unknown name reported once", "[base][settings_feed]") {
   }
   CHECK(unknown == 1);
   CHECK(known == 0);
+}
+
+REX_TEST_CASE("every source's unknown names are on one ERROR line", "[base][settings_feed]") {
+  HarnessApp app;
+  const auto arg = WriteFile(app, "[nope]\nfile_name = 1\n\n[log]\nlevel = \"debug\"\n");
+  EnvironmentValue typo("REX_LOG_NOPE_LEVEL", "1");          // a registered scope, no such setting
+  EnvironmentValue known("REX_LOG_LEVEL", "debug");          // a setting
+  EnvironmentValue other("REX_NOT_A_SCOPE_THING", "1");      // no registered scope: not a setting
+  EnvironmentValue trace("REX_GPU_TRACE_FRAME", "0");        // read directly by the GPU trace trigger
+  app.configure = [](rex::SettingsRegistry& settings) -> rex::Result<void> {
+    REX_TRY_VOID(settings.SetText(SettingLayer::kTitle, "nope.title_name", "1"));
+    REX_TRY_VOID(settings.SetText(SettingLayer::kTitle, "nope_flat_alias", "1"));
+    settings.AddAlias("nope_flat_alias", "log.level");  // moved: not unknown
+    return rex::Ok();
+  };
+  rex::log::LogCaptureSink sink;
+  auto sink_guard = REX_LOGGER().AddSink(sink);
+  REQUIRE(app.Start({arg}));
+  app.Finish();
+  sink_guard.Reset();
+  std::vector<rex::log::CapturedMessage> lines;
+  sink.CopySince(0, lines);
+  std::vector<std::string> errors;
+  for (const auto& line : lines) {
+    if (line.text.find("matched no registered setting") != std::string::npos) {
+      CHECK(line.level == rex::log::Level::kError);
+      errors.push_back(line.text);
+    }
+  }
+  REQUIRE(errors.size() == 1);
+  const std::string& error = errors[0];
+  CHECK(error.find("nope.file_name (Config)") != std::string::npos);
+  CHECK(error.find("nope.title_name (Title)") != std::string::npos);
+  CHECK(error.find("REX_LOG_NOPE_LEVEL (Environment)") != std::string::npos);
+  CHECK(error.find("REX_LOG_LEVEL") == std::string::npos);
+  CHECK(error.find("REX_NOT_A_SCOPE") == std::string::npos);
+  CHECK(error.find("REX_GPU_TRACE") == std::string::npos);
+  CHECK(error.find("nope_flat_alias") == std::string::npos);
+  CHECK(error.find("log.level") == std::string::npos);
 }

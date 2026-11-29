@@ -35,7 +35,7 @@ constexpr std::array<DriverRegistration, 1> kDrivers = {
 }  // namespace
 
 
-// The plugin's cvars (metal_*) live in a private table; this exposes each as a string setting
+// The plugin's cvars (metal_*, gpu_*) live in a private table; this exposes each as a string setting
 // gpu.metal.<name> so --gpu.metal.x, config files and the manifest's [renderer.settings] reach them.
 // The flat old names (metal_x) are aliases.
 class MetalSettingsBridge final : public SettingOwner {
@@ -43,9 +43,11 @@ class MetalSettingsBridge final : public SettingOwner {
   MetalSettingsBridge() : SettingOwner("gpu.metal") {}
   void Build(ISettingsRegistry& registry) {
     for (rex::cvar::EntryBase* entry : rex::cvar::Entries()) {
-      constexpr std::string_view kPrefix = "metal_";
-      if (!entry->name.starts_with(kPrefix)) continue;
-      const std::string short_name = entry->name.substr(kPrefix.size());
+      // metal_x -> gpu.metal.x; the port's gpu_x options (gpu_allow_invalid_fetch_constants) -> gpu.metal.gpu_x
+      const bool metal = entry->name.starts_with("metal_");
+      if (!metal && !entry->name.starts_with("gpu_")) continue;
+      if (!metal && registry.IsAlias(entry->name)) continue;  // a core setting already owns the flat name
+      const std::string short_name = metal ? entry->name.substr(6) : entry->name;
       auto setting = std::make_unique<Setting<std::string>>(this, short_name, std::string(),
                                                             "Metal renderer option " + entry->name);
       auto* raw = setting.get();

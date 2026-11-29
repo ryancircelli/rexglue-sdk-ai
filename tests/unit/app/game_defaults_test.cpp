@@ -95,3 +95,31 @@ TEST_CASE("Manifest launch modules name the package's other executables", "[app]
   rex::GameInfo bad;
   CHECK_FALSE(rex::LoadGameManifest("[[launch_modules]]\nfile = \"default_mp.xex\"\n", bad, &error));
 }
+
+namespace {
+class PluginOwner final : public rex::SettingOwner {
+ public:
+  PluginOwner() : SettingOwner("gpu.metal") {}
+  REX_SETTING(std::string, shader_constants, std::string(), "Metal option");
+  REX_SETTING(std::string, gpu_allow_invalid_fetch_constants, std::string(), "Port gpu_ option");
+};
+}  // namespace
+
+REX_TEST_CASE("game manifest: flat GPU plugin defaults wait for the plugin's gpu.metal settings",
+              "[app][game_defaults]") {
+  RunInInit([] {
+    rex::GameInfo info;
+    REQUIRE(rex::LoadGameManifest(
+        "[defaults]\nmetal_shader_constants = \"ps A 1 2 0.5\"\ngpu_allow_invalid_fetch_constants = true\n", info));
+    rex::ApplyGameDefaults(info, REX_SETTINGS());
+    // The GPU plugin loads after the defaults: it adds its flat-name aliases, then registers.
+    REX_SETTINGS().AddAlias("metal_shader_constants", "gpu.metal.shader_constants");
+    REX_SETTINGS().AddAlias("gpu_allow_invalid_fetch_constants",
+                            "gpu.metal.gpu_allow_invalid_fetch_constants");
+    PluginOwner plugin;
+    REQUIRE(REX_SETTINGS().Register(plugin));
+    CHECK(rex::UnknownGameDefaults(info, REX_SETTINGS()).empty());
+    CHECK(plugin.shader_constants.Get() == "ps A 1 2 0.5");
+    CHECK(plugin.gpu_allow_invalid_fetch_constants.Get() == "true");
+  });
+}

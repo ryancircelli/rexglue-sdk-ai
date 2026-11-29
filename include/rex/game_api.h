@@ -166,10 +166,7 @@ class GameApp : public app::TitleApp {
   Result<void> OnInit() override {
     REX_TRY_VOID(TitleApp::OnInit());
     for (auto& fn : api_->post_init_logging_) fn(*this);
-    // Every module registered its settings by now: name the defaults that match none.
-    for (const std::string& key : UnknownGameDefaults(Game(), REX_SETTINGS())) {
-      REXLOG_WARN("Manifest default '{}' names no known setting", key);
-    }
+    // A [defaults] key that matches no setting is on App's "matched no registered setting" ERROR line.
     // The manifest's game.executable, then the title's hooks, pick the module to launch.
     auto& entry = Paths().entry;
     const std::string current = "game:\\" + entry.Get();

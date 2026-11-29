@@ -473,17 +473,23 @@ Result<void> App::Init(const CLIArgList& args) {
 }
 
 Result<void> App::ReportUnknownSettings() {
+  // Every value a source set that reached no setting is listed on one ERROR line (gates fail on it);
+  // the command line also fails Init.
+  constexpr std::string_view kSource[] = {"Default",     "Title",       "Config", "Environment",
+                                          "CommandLine", "Runtime",     "Lock"};
+  std::string all;
   std::string hard;
   for (const UnknownSetting& unknown :
        state_->private_host->Get<ISettingsRegistryControl>()->TakeUnknown()) {
+    const std::string_view source = kSource[static_cast<size_t>(unknown.layer)];
+    all += std::format("{}{} ({})", all.empty() ? "" : ", ", unknown.name, source);
     if (unknown.layer == SettingLayer::kCommandLine) {
       hard += std::format("{}unknown setting '{}' from CommandLine", hard.empty() ? "" : ", ",
                           unknown.name);
-    } else if (unknown.layer == SettingLayer::kFile ||
-               unknown.layer == SettingLayer::kEnvironment) {
-      REXLOG_WARN("unknown setting '{}' from {}", unknown.name,
-                  unknown.layer == SettingLayer::kFile ? "Config" : "Environment");
     }
+  }
+  if (!all.empty()) {
+    REXLOG_ERROR("settings matched no registered setting: {}", all);
   }
   if (!hard.empty()) {
     return Fail("command line", Error(ErrorCategory::kConfig, std::move(hard)));

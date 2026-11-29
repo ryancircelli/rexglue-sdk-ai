@@ -113,6 +113,47 @@ REX_TEST_CASE("settings: an old name still works in the environment", "[base][se
   });
 }
 
+REX_TEST_CASE("settings: a value waiting under a flat name moves when the alias is added",
+              "[base][settings]") {
+  // A plugin adds its flat-name aliases (metal_x -> gpu.metal.x) only when it loads, after the
+  // manifest, config file and command line set values under the flat name.
+  for (const SettingLayer layer :
+       {SettingLayer::kTitle, SettingLayer::kFile, SettingLayer::kCommandLine}) {
+    RunInInit([layer] {
+      REQUIRE(REX_SETTINGS().SetText(layer, "apu_flat_gain", "0.75"));
+      AudioOwner audio;
+      REX_SETTINGS().AddAlias("apu_flat_gain", "audio.gain");
+      REQUIRE(REX_SETTINGS().Register(audio));
+      CHECK(audio.gain.Get() == 0.75);
+      CHECK(audio.gain.GetLayer() == layer);
+    });
+  }
+}
+
+REX_TEST_CASE("settings: the new name beats a moved flat name at the same layer",
+              "[base][settings]") {
+  RunInInit([] {
+    REQUIRE(REX_SETTINGS().SetText(SettingLayer::kFile, "audio.gain", "0.5"));
+    REQUIRE(REX_SETTINGS().SetText(SettingLayer::kFile, "apu_flat_gain", "0.75"));
+    REQUIRE(REX_SETTINGS().SetText(SettingLayer::kCommandLine, "apu_flat_gain", "0.25"));
+    REX_SETTINGS().AddAlias("apu_flat_gain", "audio.gain");
+    AudioOwner audio;
+    REQUIRE(REX_SETTINGS().Register(audio));
+    CHECK(audio.gain.Get() == 0.25);  // the higher layer still wins
+  });
+}
+
+REX_TEST_CASE("settings: a flat name moves to an owner that registered first",
+              "[base][settings]") {
+  RunInInit([] {
+    AudioOwner audio;
+    REQUIRE(REX_SETTINGS().Register(audio));
+    REQUIRE(REX_SETTINGS().SetText(SettingLayer::kTitle, "apu_flat_gain", "0.75"));
+    REX_SETTINGS().AddAlias("apu_flat_gain", "audio.gain");
+    CHECK(audio.gain.Get() == 0.75);
+  });
+}
+
 REX_TEST_CASE("a setting cannot take a name that is an alias", "[base][settings]") {
   RunInInit([] {
     AliasNamed named;
