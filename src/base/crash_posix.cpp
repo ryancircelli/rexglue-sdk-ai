@@ -8,6 +8,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <dlfcn.h>
 #include <rex/platform/process.h>
 
 #include <rex/platform.h>
@@ -347,7 +348,21 @@ std::string_view DescribeCode(u64 address, std::span<char> out) {
     return address >= module.start && address < module.end;
   });
   if (found == modules.end()) {
+#if REX_PLATFORM_MAC
+    // No /proc maps on macOS: name the image and its offset so `atos -o <image> -l 0 <offset>` finds the line.
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(address), &info) == 0 || !info.dli_fname) {
+      return {};
+    }
+    std::string_view image = info.dli_fname;
+    image.remove_prefix(image.rfind('/') + 1);
+    const auto mac = std::format_to_n(out.data(), static_cast<std::ptrdiff_t>(out.size()), "{}+{:#x} {}", image,
+                                      address - reinterpret_cast<u64>(info.dli_fbase),
+                                      info.dli_sname ? info.dli_sname : "");
+    return {out.data(), std::min(static_cast<size_t>(mac.size), out.size())};
+#else
     return {};
+#endif
   }
   const auto result =
       std::format_to_n(out.data(), static_cast<std::ptrdiff_t>(out.size()), "{}+{:#010x}",
