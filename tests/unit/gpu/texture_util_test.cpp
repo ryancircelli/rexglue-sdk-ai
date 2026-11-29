@@ -49,6 +49,10 @@ TEST_CASE("packed level 0 tail uses the base address", "[texture_util]") {
   // Not packed at level 0 (64x64 packs from level 2): separate mip page kept.
   Pages(Fetch2D(64, 64, 0x100, 0x200, 0, 6, true), base_page, mip_page, mip_min, mip_max);
   CHECK(mip_page == 0x200);
+  // A zero mip address keeps the texture to its base level.
+  Pages(Fetch2D(8, 8, 0x100, 0, 0, 3, true), base_page, mip_page, mip_min, mip_max);
+  CHECK(mip_page == 0);
+  CHECK(mip_max == 0);
 }
 
 // Canary 4a863a0e1: a nonzero mip_min_level is sampler state and keeps a
