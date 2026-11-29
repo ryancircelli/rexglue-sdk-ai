@@ -98,6 +98,8 @@ class MetalPresenter : public Presenter {
   };
   bool CaptureGuestOutput(RawImage& image_out);
   bool CaptureGuestOutput(RawImage& image_out, CaptureTiming* timing);
+  // Captures only while `presenter` is still the live one; holds the destructor off meanwhile.
+  static bool CaptureIfLive(MetalPresenter* presenter, RawImage& image_out, CaptureTiming* timing);
   // Test control `capture screen`: the presented drawable after the ImGui overlay (turbo notice,
   // F3 overlay, menus), RGBA8 at window pixel size. Only while a request is pending does the
   // layer switch to framebufferOnly = NO (restored right after), so it costs nothing otherwise.

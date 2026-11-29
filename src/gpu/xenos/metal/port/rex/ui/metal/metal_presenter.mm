@@ -130,6 +130,11 @@ std::mutex g_live_presenter_mutex;
 MetalPresenter* g_live_presenter = nullptr;
 }  // namespace
 
+bool MetalPresenter::CaptureIfLive(MetalPresenter* presenter, RawImage& image_out, CaptureTiming* timing) {
+  std::lock_guard<std::mutex> lock(g_live_presenter_mutex);
+  return presenter && presenter == g_live_presenter && presenter->CaptureGuestOutput(image_out, timing);
+}
+
 bool CaptureGuestOutputRgba(uint32_t& width, uint32_t& height, uint32_t& stride, std::vector<uint8_t>& data) {
   std::lock_guard<std::mutex> lock(g_live_presenter_mutex);
   if (!g_live_presenter) {

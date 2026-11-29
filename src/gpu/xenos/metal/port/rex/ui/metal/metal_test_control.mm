@@ -436,7 +436,8 @@ void StartMetalTestControl(Presenter* presenter) {
             } else {
               context->CallInUIThreadSynchronous([&] {
                 started = MonotonicUs();
-                captured = static_cast<MetalPresenter*>(presenter)->CaptureGuestOutput(image, &timing);
+                // the presenter may be gone at quit; capturing a destroyed one aborted bo1_mp
+                captured = MetalPresenter::CaptureIfLive(static_cast<MetalPresenter*>(presenter), image, &timing);
                 completed = MonotonicUs();
               });
             }
