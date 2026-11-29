@@ -34,7 +34,6 @@
 #include <toml++/toml.hpp>
 #include <xxhash.h>
 
-#include <rex/logging.h>
 #include <rex/filesystem/xex.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/module.h>
@@ -339,7 +338,7 @@ void LoadFiles() {
     std::error_code ec;
     std::vector<std::filesystem::path> paths;
     for (const auto& e : std::filesystem::directory_iterator(dir, ec)) paths.push_back(e.path());
-    std::sort(paths.begin(), paths.end());
+    std::ranges::sort(paths);
     for (const auto& path : paths) {
       if (!IsPatchFileName(path.filename().string())) continue;
       std::ifstream in(path, std::ios::binary);
