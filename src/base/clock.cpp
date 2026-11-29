@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cmath>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -271,6 +272,15 @@ u64 Clock::GetFrameLockStalls() {
   return g_frame_lock.stalls.load(std::memory_order_relaxed);
 }
 
+namespace {
+// Guest clocks run `scalar` times host time, so a guest wait of d lasts d / scalar on the host. Rounded away from zero
+// so a real wait never becomes a spin.
+f64 HostLength(f64 guest_length, f64 scalar) {
+  const f64 v = guest_length / scalar;
+  return v < 0 ? std::floor(v) : std::ceil(v);
+}
+}  // namespace
+
 u32 Clock::ScaleGuestDurationMillis(u32 guest_ms) {
   if (GetClockSettings().no_scaling.Get()) {
     return guest_ms;
@@ -283,7 +293,7 @@ u32 Clock::ScaleGuestDurationMillis(u32 guest_ms) {
   } else if (!guest_ms) {
     return 0;
   }
-  u64 scaled_ms = static_cast<u64>(static_cast<f64>(guest_ms) * GetGuestTimeScalar());
+  u64 scaled_ms = static_cast<u64>(HostLength(static_cast<f64>(guest_ms), GetGuestTimeScalar()));
   return static_cast<u32>(std::min(scaled_ms, kMax));
 }
 
@@ -298,11 +308,11 @@ i64 Clock::ScaleGuestDurationFileTime(i64 guest_file_time) {
     const auto lock = LockAndUpdateGuestClock();
     const u64 guest_time = GuestSystemTimeBaseLocked() + GuestSystemTimeOffsetLocked();
     i64 relative_time = guest_file_time - static_cast<i64>(guest_time);
-    i64 scaled_time = static_cast<i64>(static_cast<f64>(relative_time) * g_guest_time_scalar);
+    i64 scaled_time = static_cast<i64>(HostLength(static_cast<f64>(relative_time), g_guest_time_scalar));
     return static_cast<i64>(guest_time) + scaled_time;
   } else {
     const i64 scaled_file_time =
-        static_cast<i64>(static_cast<f64>(guest_file_time) * GetGuestTimeScalar());
+        static_cast<i64>(HostLength(static_cast<f64>(guest_file_time), GetGuestTimeScalar()));
     return scaled_file_time;
   }
 }
@@ -314,7 +324,7 @@ void Clock::ScaleGuestDurationTimeval(i32* tv_sec, i32* tv_usec) {
 
   constexpr i64 kMicrosPerSecond = 1'000'000;
   const i64 total = i64{*tv_sec} * kMicrosPerSecond + i64{*tv_usec};
-  const i64 scaled = static_cast<i64>(static_cast<f64>(total) * GetGuestTimeScalar());
+  const i64 scaled = static_cast<i64>(HostLength(static_cast<f64>(total), GetGuestTimeScalar()));
   i64 scaled_sec = scaled / kMicrosPerSecond;
   i64 scaled_usec = scaled % kMicrosPerSecond;
   if (scaled_usec < 0) {
