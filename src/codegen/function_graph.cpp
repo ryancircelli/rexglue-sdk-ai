@@ -32,6 +32,31 @@
 using rex::codegen::detail::Disassemble;
 using rex::codegen::detail::ResolveID;
 
+namespace {
+
+// A store another thread can see: any st* except the reservation stores and the ones whose base is
+// r1 (the stack). Indexed forms carry an x in their name and take the base from rA, or from rB when
+// rA is r0.
+bool IsSharedStore(const ppc_insn& insn) {
+  const std::string_view name = insn.opcode->name;
+  if (!name.starts_with("st") || name.ends_with("cx.")) {
+    return false;
+  }
+  const bool indexed = name.find('x') != std::string_view::npos;
+  const u32 base = indexed ? (insn.operands[1] != 0 ? insn.operands[1] : insn.operands[2])
+                           : insn.operands[2];
+  return base != 1;
+}
+
+bool EndsStraightRun(const ppc_insn& insn) {
+  const std::string_view name = insn.opcode->name;
+  return name.starts_with('b') || name == "sc" || name == "rfi";
+}
+
+constexpr std::string_view kReleaseFence = "\tstd::atomic_thread_fence(std::memory_order_release);\n";
+
+}  // namespace
+
 namespace rex::codegen {
 
 const char* AuthorityName(FunctionAuthority auth) {
@@ -576,6 +601,34 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
     csr_state = CSRState::kUnknown;
     bool prev_falls_through = false;
     u32 prev_end = 0;
+    // config.store_order_fences: the barrier seen in this straight run, the shared stores after
+    // it, and where the last shared store before any barrier starts in body.
+    bool order_barrier = false;
+    int order_stores = 0;
+    size_t order_last = std::string::npos;
+    const auto order_reset = [&] {
+      order_barrier = false;
+      order_stores = 0;
+      order_last = std::string::npos;
+    };
+    const auto order_step = [&](const ppc_insn& in, size_t at) {
+      const int in_id = ResolveID(in);
+      if (in_id == PPC_INST_SYNC || in_id == PPC_INST_LWSYNC || in_id == PPC_INST_EIEIO) {
+        if (!order_barrier && order_last != std::string::npos) {
+          body.insert(order_last, kReleaseFence);
+        }
+        order_reset();
+        order_barrier = true;
+      } else if (EndsStraightRun(in)) {
+        order_reset();
+      } else if (IsSharedStore(in)) {
+        if (!order_barrier) {
+          order_last = at;
+        } else if (order_stores++ > 0) {
+          body.insert(at, kReleaseFence);
+        }
+      }
+    };
 
     for (const auto& block : GetBlocks()) {
       if (restart) {
@@ -584,6 +637,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
       auto block_base = block.base;
       prev_falls_through = prev_falls_through && block.base == prev_end;
       forwarding.Invalidate();
+      order_reset();
       auto block_end = block.GetEnd();
       auto* data = reinterpret_cast<const u32*>(ctx.binary.Translate(block.base));
       if (!data) {
@@ -616,6 +670,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
           csr_state = entry;
           label_entries[block_base] = entry;
           forwarding.Invalidate();
+          order_reset();
         }
         const size_t text_mark = body.size();
 
@@ -700,6 +755,17 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
             }
           } else {
             pending_entries.emplace(target, csr_state);
+          }
+        }
+
+        if (ctx.config.store_order_fences) {
+          if (insn.opcode == nullptr) {
+            order_reset();
+          } else {
+            order_step(insn, text_mark);
+            if (consumed == 2) {
+              order_step(next_insn, text_mark);  // a fused pair is one statement: fence goes before it
+            }
           }
         }
 
