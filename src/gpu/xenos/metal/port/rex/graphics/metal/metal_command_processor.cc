@@ -2969,13 +2969,10 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   if (shared_memory_ && MetalSharedMemory::UploadStatsEnabled()) {
     shared_memory_->UploadStatsFrameEnd();
   }
-  // metal_cmdcost_all: do not drop the valid bit of
-  // CPU-uploaded pages at frame end. They stay valid while their guest write
-  // watch is armed, so unchanged pages are not re-copied every frame. GPU-
-  // written pages (resolve/memexport) are unaffected either way. Risk: a CPU
-  // write that bypasses the watch is no longer repaired by the frame refresh.
-  if (shared_memory_ && REXCVAR_GET(clear_memory_page_state) &&
-      !cmdcost_all_active_) {
+  // Drop the valid bit of CPU-uploaded pages every frame, cmdcost on or off:
+  // the page write watch misses some guest writes (Forza Horizon vertex
+  // buffers), and without this refresh those pages stay stale on the GPU.
+  if (shared_memory_ && REXCVAR_GET(clear_memory_page_state)) {
     shared_memory_->SetSystemPageBlocksValidWithGpuDataWritten();
   }
 
