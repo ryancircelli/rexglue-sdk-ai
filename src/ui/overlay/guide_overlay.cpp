@@ -36,6 +36,7 @@
 #include <mutex>
 
 #include <imgui.h>
+#include <imgui_internal.h>  // RegisterUserTexture (Save States thumbnails)
 
 #include <rex/hid/input_system.h>
 #include <rex/hid/pad.h>
