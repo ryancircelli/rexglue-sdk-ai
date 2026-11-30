@@ -8,6 +8,8 @@
 
 #include <ui/overlay/guide_overlay.h>
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,7 +24,6 @@
 
 #include <rex/gpu/frame_grab.h>
 #include <rex/instance_env.h>
-#include <rex/kernel/savepoint.h>
 #include <rex/logging/log_category.h>
 #include <rex/module.h>
 #include <rex/path_settings.h>
@@ -31,6 +32,16 @@
 
 namespace rex::ui {
 namespace {
+
+// The kernel's save points, looked up at run time: rexui may only link rexbase.
+std::string Savepoint(const char* op, const std::string& arg, unsigned timeout_ms = 0) {
+  using Fn = void (*)(const char*, const char*, unsigned, std::string*);
+  static const auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "rex_savepoint_call"));
+  if (!fn) return std::string(op) == "check" ? "save points are not in this engine build" : "error no save points";
+  std::string out;
+  fn(op, arg.c_str(), timeout_ms, &out);
+  return out;
+}
 
 struct Slot {
   const char* id;
@@ -90,7 +101,7 @@ std::string SaveTo(const Slot& s) {
   auto* grab = REX_INTERFACE(rex::gpu::IFrameGrab);
   const bool shot = grab && grab->GrabGuestFrame(img.width, img.height, img.stride, img.rgba) && img.width &&
                     img.height;
-  const std::string reply = kernel::savepoint::Control("file " + StateOf(s).string(), 30000);
+  const std::string reply = Savepoint("control", "file " + StateOf(s).string(), 30000);
   if (!reply.starts_with("ok")) return reply;
   if (shot) {
     WriteGlitchPng(dir / "thumb.png", Thumbnail(img, 320));
@@ -114,7 +125,7 @@ std::string Check(const Slot& s) {
   const auto t = std::filesystem::last_write_time(sp, ec);
   if (ec) return "empty";
   auto& c = g_checks[sp.string()];
-  if (c.first != t.time_since_epoch().count()) c = {t.time_since_epoch().count(), kernel::savepoint::Check(sp.string())};
+  if (c.first != t.time_since_epoch().count()) c = {t.time_since_epoch().count(), Savepoint("check", sp.string())};
   return c.second;
 }
 
@@ -185,7 +196,7 @@ void RegisterSaveStatesPage() {
                           [s, undo] {
                             Start([s, undo] {
                               const std::string sp = StateOf(s).string();
-                              if (const std::string bad = kernel::savepoint::Check(sp); !bad.empty()) {
+                              if (const std::string bad = Savepoint("check", sp); !bad.empty()) {
                                 SetStatus(std::format("{} not loaded: {}", s.name, bad));
                                 return;
                               }
@@ -197,7 +208,7 @@ void RegisterSaveStatesPage() {
                                 }
                               }
                               SetStatus(std::format("loading {}...", s.name));
-                              const std::string reply = kernel::savepoint::Control("load " + sp, 60000);
+                              const std::string reply = Savepoint("control", "load " + sp, 60000);
                               SetStatus(reply.starts_with("ok") ? std::format("loaded {}", s.name)
                                                                 : std::format("load of {} failed: {}", s.name, reply));
                             });

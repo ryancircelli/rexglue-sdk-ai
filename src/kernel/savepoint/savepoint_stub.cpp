@@ -29,3 +29,11 @@ std::string Control(std::string_view, u32) {
 }
 
 }  // namespace rex::kernel::savepoint
+
+// For the Guide (rexui may not link the kernel): it finds this by name at run time.
+// op "check" runs Check(arg), anything else runs Control(arg).
+extern "C" REX_KERNEL_API void rex_savepoint_call(const char* op, const char* arg, unsigned timeout_ms,
+                                                  std::string* out) {
+  *out = std::string_view(op) == "check" ? rex::kernel::savepoint::Check(arg)
+                                         : rex::kernel::savepoint::Control(arg, timeout_ms);
+}

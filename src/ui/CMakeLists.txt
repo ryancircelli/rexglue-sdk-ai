@@ -31,7 +31,6 @@ add_library(rexui SHARED module_entry.cpp $<TARGET_OBJECTS:rexui-objects>)
 add_library(rex::ui ALIAS rexui)
 rex_target_headers(rexui DIRS ui)
 rexglue_link_host_allocator(rexui)
-target_link_libraries(rexui PRIVATE rex::kernel)  # Guide > Save States calls the kernel save points
 set_target_properties(rexui PROPERTIES EXPORT_NAME ui)
 foreach (ui_target rexui-objects rexui)
   set_target_properties(
