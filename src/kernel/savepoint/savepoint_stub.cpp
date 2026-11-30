@@ -16,6 +16,10 @@ void AtSafePoint(u32) {}
 
 void NoteGuestThreadStart(X_HANDLE) {}
 
+std::string Check(const std::string&) {
+  return "save points are not in this engine build (macOS only)";
+}
+
 bool LoadAtLaunch(const std::string&) {
   return false;
 }

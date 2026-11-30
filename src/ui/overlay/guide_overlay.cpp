@@ -29,7 +29,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 
@@ -41,6 +43,7 @@
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 
+#include "ui/overlay/image_decode.h"
 #include "ui/overlay/overlay_context.h"
 
 namespace rex::ui {
@@ -362,8 +365,36 @@ GuideDialog::GuideDialog(const ModuleOverlayContext& context) : context_(context
 }
 
 GuideDialog::~GuideDialog() {
+  if (ImGui::GetCurrentContext()) {
+    for (auto& [path, entry] : images_) {
+      if (entry.second) ImGui::UnregisterUserTexture(entry.second.get());
+    }
+  }
   std::lock_guard lock(g_targets_mutex);
   g_targets.clear();
+}
+
+ImTextureData* GuideDialog::Image(const std::string& path) {
+  if (path.empty()) return nullptr;
+  std::error_code ec;
+  const auto t = std::filesystem::last_write_time(path, ec);
+  if (ec) return nullptr;
+  const int64_t stamp = t.time_since_epoch().count();
+  auto& slot = images_[path];
+  if (slot.second && slot.first == stamp) return slot.second.get();
+  if (slot.second) ImGui::UnregisterUserTexture(slot.second.get());
+  slot = {stamp, nullptr};
+  std::ifstream in(path, std::ios::binary);
+  std::vector<u8> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  int w = 0, h = 0;
+  std::vector<u8> rgba = DecodeImageRGBA(bytes.data(), bytes.size(), w, h);
+  if (rgba.empty() || w <= 0 || h <= 0) return nullptr;
+  slot.second = std::make_unique<ImTextureData>();
+  slot.second->Create(ImTextureFormat_RGBA32, w, h);
+  std::memcpy(slot.second->GetPixels(), rgba.data(), rgba.size());
+  slot.second->UseColors = true;
+  ImGui::RegisterUserTexture(slot.second.get());
+  return slot.second.get();
 }
 
 void GuideDialog::OnShow() {
@@ -491,6 +522,7 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
              }),
   };
   RegisterPage(std::move(leave));
+  RegisterSaveStatesPage();
 }
 
 void GuideDialog::SelectBlade(std::string_view name) {
@@ -1568,6 +1600,13 @@ void GuideDialog::DrawContent(ImDrawList* dl, float x0, float y0, float x1, floa
   const float wrap = dx1 - dx0;
   Text(dl, Head(), fs_body, ImVec2(dx0, ty), kText, title, wrap);
   ty += TextSize(Head(), fs_body, title, wrap).y + 8 * s;
+  if (level_ == 1) {
+    if (ImTextureData* tex = Image(items[static_cast<size_t>(sel)].image); tex && tex->Width > 0) {
+      const float ih = wrap * float(tex->Height) / float(tex->Width);
+      dl->AddImage(ImTextureRef(tex), ImVec2(dx0, ty), ImVec2(dx1, ty + ih));
+      ty += ih + 8 * s;
+    }
+  }
   if (!now.empty()) {
     Text(dl, Body(), fs_small, ImVec2(dx0, ty), accent, now, wrap);
     ty += TextSize(Body(), fs_small, now, wrap).y + 8 * s;

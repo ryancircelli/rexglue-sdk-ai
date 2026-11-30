@@ -293,6 +293,9 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
   if (path.empty() || ::access(path.c_str(), R_OK) != 0) {
     return "error no savepoint (send savepoint save first)";
   }
+  if (std::string why = Check(path); !why.empty()) {
+    return "error " + why;  // before parking: a bad file must leave the game running
+  }
   const auto t0 = Clock::now();
   bool busy = false;
   std::vector<ThreadPin> parked = ParkThreads(&busy);
@@ -344,7 +347,7 @@ void AtSafePoint(u32 frame) {
       reply.replace(0, 7, "ok save");
     }
   } else {
-    reply = LoadInProcess(own, frame);
+    reply = LoadInProcess(path.empty() ? own : path, frame);
   }
   {
     std::lock_guard lock(g_mutex);
@@ -362,11 +365,14 @@ std::string Control(std::string_view op, u32 timeout_ms) {
     code = 1;
   } else if (op == "load") {
     code = 2;
+  } else if (op.starts_with("load ")) {  // a save point file of this build, loaded in place
+    code = 2;
+    path = std::string(op.substr(5));
   } else if (op.starts_with("file ") || op.starts_with("save ")) {  // gate.py save sends "save PATH"
     code = 3;
     path = std::string(op.substr(5));
   } else {
-    return "error usage: savepoint save|load|file PATH|save PATH (a file loads at launch: "
+    return "error usage: savepoint save|load|load PATH|file PATH|save PATH (a file loads at launch: "
            "--kernel.load_savepoint)";
   }
   if (!TitleState::GetActive()) {

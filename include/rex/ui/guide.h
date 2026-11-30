@@ -48,6 +48,8 @@ struct Item {
   std::string label;
   // Shown in the description pane when the item is highlighted.
   std::string description;
+  // Optional: a picture (PNG path) shown above the description when the item is highlighted.
+  std::string image;
   // Items of one page with the same group are listed under that group's own
   // entry in the blade (e.g. "Cheats"). Empty: the page title.
   std::string group;
