@@ -159,15 +159,17 @@ void RegisterSaveStatesPage() {
       std::lock_guard lock(g_mutex);
       status = g_status;
     }
-    auto describe = [&](std::string text) {
+    // The Guide shows no group headings, so each row says what it does and the pane shows the slot.
+    auto describe = [&](const Slot& s, std::string text) {
       if (!blocked.empty()) return blocked;
+      text = "Slot: " + When(s) + "\n\n" + text;
       if (!status.empty()) text += "\n\nLast: " + status;
       return text;
     };
     const std::string root = Root().string();
     for (const Slot& s : kSlots) {
       items.push_back(Action(
-                          s.name,
+                          std::string("Save to ") + s.name,
                           [s] {
                             Start([s] {
                               SetStatus(std::format("saving to {}...", s.name));
@@ -176,7 +178,7 @@ void RegisterSaveStatesPage() {
                                                     : std::format("save to {} failed: {}", s.name, err));
                             });
                           },
-                          describe("Save the game as it is now into this slot (replaces what the slot holds)."))
+                          describe(s, "Save the game as it is now into this slot (replaces what the slot holds)."))
                           .InGroup("Save State")
                           .EnabledWhen([blocked, busy] { return blocked.empty() && !busy; }));
       items.back().text = [s] { return When(s); };
@@ -192,7 +194,7 @@ void RegisterSaveStatesPage() {
                                 "game's own save files on disk are not changed by the load.";
       if (!why.empty() && why != "empty") text = "Cannot load: " + why + ".";
       items.push_back(Action(
-                          s.name,
+                          std::string(undo ? "" : "Load ") + s.name,
                           [s, undo] {
                             Start([s, undo] {
                               const std::string sp = StateOf(s).string();
@@ -213,7 +215,7 @@ void RegisterSaveStatesPage() {
                                                                 : std::format("load of {} failed: {}", s.name, reply));
                             });
                           },
-                          describe(text))
+                          describe(s, text))
                           .InGroup("Load State")
                           .EnabledWhen([blocked, busy, why] { return blocked.empty() && !busy && why.empty(); }));
       items.back().text = [s] { return When(s); };
@@ -221,14 +223,14 @@ void RegisterSaveStatesPage() {
     }
     for (const Slot& s : loads) {
       items.push_back(Action(
-                          s.name,
+                          std::string("Delete ") + s.name,
                           [s] {
                             std::error_code ec;
                             std::filesystem::remove_all(Root() / s.id, ec);
                             g_checks.erase(StateOf(s).string());
                             SetStatus(std::format("deleted {}", s.name));
                           },
-                          describe("Delete this slot's saved state from disk."))
+                          describe(s, "Delete this slot's saved state from disk."))
                           .InGroup("Delete State")
                           .EnabledWhen([busy, s] { return !busy && std::filesystem::exists(StateOf(s)); }));
       items.back().text = [s] { return When(s); };
