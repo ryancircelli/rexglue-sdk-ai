@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
 #include "gpu/xenos/xenos_export.h"
@@ -75,7 +76,11 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
 
   void Present();
 
-  void RequestPaint() override {}
+  // Called when the presenter wants a UI-thread paint (each guest frame while the overlay is up).
+  void SetPaintRequestHandler(std::function<void()> handler) { paint_request_ = std::move(handler); }
+  void RequestPaint() override {
+    if (paint_request_) paint_request_();
+  }
   void OnPresenterDetached() override {}
   void Draw(OverlayDrawContext& context) override;
 
@@ -88,6 +93,7 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
   std::unique_ptr<ImGuiOverlay> overlay_;
   ImDrawData* draw_data_ = nullptr;
   bool attached_ = false;
+  std::function<void()> paint_request_;
 };
 
 }  // namespace rex::gpu

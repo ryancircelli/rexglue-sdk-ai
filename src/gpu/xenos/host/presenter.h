@@ -135,6 +135,9 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   }
   void OnSurfaceResize() override { OnSurfaceResizeFromUIThread(); }
   void Paint(bool force) override { PaintFromUIThread(force); }
+  // UI thread: whether the overlay has something to draw this paint (an open dialog). Guest-thread painting
+  // has no overlay pass, so a presenter that prefers it hands painting to the UI thread meanwhile.
+  void SetOverlayActive(bool active) { overlay_active_ = active; }
 
   /**
    * Refreshes the guest output image through the refresher callback.
@@ -465,6 +468,8 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
    *
    * @return True when host_->RequestPaint() was called.
    */
+  bool overlay_active_ = false;
+
   bool RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_paint_tick);
 
   /**

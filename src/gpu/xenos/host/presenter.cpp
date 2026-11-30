@@ -611,7 +611,7 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
   if (!is_paintable) {
     return PaintMode::kNone;
   }
-  if (PrefersGuestOutputThreadPaint()) {
+  if (PrefersGuestOutputThreadPaint() && !overlay_active_) {
     // The Metal presenter paces itself (vsync phase lock) and presents from the guest output
     // thread; the UI thread tick would cap it well below the guest frame rate.
     return PaintMode::kGuestOutputThreadImmediately;
@@ -621,6 +621,7 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
     return PaintMode::kUIThreadOnRequest;
   }
   if (!overlay_layers_.empty()) {
+    // The overlay can be drawn only by the UI thread, so while it has something to draw, paint there.
     return PaintMode::kUIThreadOnRequest;
   }
   return PaintMode::kGuestOutputThreadImmediately;

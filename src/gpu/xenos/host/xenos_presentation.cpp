@@ -62,10 +62,12 @@ bool XenosPresentation::ConnectToWindow() {
 
 void XenosPresentation::SetOverlays(ImDrawData& draw_data) {
   overlay_->UpdateTextures(draw_data);
-  draw_data_ = &draw_data;
+  // A registered but hidden dialog draws nothing; only real overlay geometry moves painting to the UI thread.
+  draw_data_ = draw_data.TotalVtxCount > 0 ? &draw_data : nullptr;
 }
 
 void XenosPresentation::Present() {
+  presenter_->SetOverlayActive(draw_data_ != nullptr);
   presenter_->Paint(true);
   draw_data_ = nullptr;
 }

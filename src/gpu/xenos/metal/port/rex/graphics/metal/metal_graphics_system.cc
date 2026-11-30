@@ -170,6 +170,8 @@ Result<void> MetalGraphicsSystem::SetSurface(const NativeWindow& window) {
     provider_.reset();
     return Err(ErrorCategory::kRuntime, "Unable to create Metal presenter");
   }
+  // Wake the present loop for each requested paint (it otherwise waits up to 100 ms for a swap).
+  presentation_->SetPaintRequestHandler([this] { NotifySwap(); });
   return Ok();
 }
 
