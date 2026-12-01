@@ -587,6 +587,21 @@ bool GuestAddressSpace::AccessViolationCallback(void* host_address, bool is_writ
     return false;
   }
 
+  // Read watch: GPU output must land before the guest touches the page (reads and writes alike).
+  // The callback waits for the GPU, so it runs without the watch lock.
+  u32 read_watch_start, read_watch_length;
+  if (heap->GetHeapType() == kernel::HeapType::kGuestPhysical &&
+      read_watch_callback_.load(std::memory_order_acquire) &&
+      static_cast<PhysicalHeap*>(heap)->ReadWatchedSpanOf(virtual_address, &read_watch_start,
+                                                          &read_watch_length)) {
+    lock.unlock();
+    if (auto callback = read_watch_callback_.load(std::memory_order_acquire)) {
+      callback(read_watch_context_.load(std::memory_order_acquire), read_watch_start,
+               read_watch_length);
+    }
+    return true;
+  }
+
   // The heap decides the host access. A page it allows has stale host protection.
   if (heap->ReapplyHostPageAccess(host_address, is_write)) {
     g_recovered_protect_count.fetch_add(1, std::memory_order_relaxed);
@@ -661,6 +676,52 @@ void GuestAddressSpace::EnablePhysicalMemoryAccessCallbacks(u32 physical_address
                                          enable_invalidation_notifications, enable_data_providers);
   heaps_.ve0000000.EnableAccessCallbacks(physical_address, length,
                                          enable_invalidation_notifications, enable_data_providers);
+}
+
+void GuestAddressSpace::SetPhysicalReadWatchCallback(PhysicalReadWatchCallback callback,
+                                                     void* context) {
+  read_watch_context_.store(context, std::memory_order_release);
+  read_watch_callback_.store(callback, std::memory_order_release);
+}
+
+void GuestAddressSpace::WatchPhysicalReads(u32 physical_address, u32 length, bool watch) {
+  physical_address &= 0x1FFFFFFF;
+  if (!length) {
+    return;
+  }
+  const u32 first = physical_address >> 12;
+  const u32 last =
+      static_cast<u32>(std::min<u64>(u64(physical_address) + length - 1, 0x1FFFFFFF) >> 12);
+  bool changed = false;
+  for (u32 i = first; i <= last; ++i) {
+    const u64 bit = u64(1) << (i & 63);
+    const u64 before = watch ? read_watch_bits_[i >> 6].fetch_or(bit, std::memory_order_acq_rel)
+                             : read_watch_bits_[i >> 6].fetch_and(~bit, std::memory_order_acq_rel);
+    changed |= bool(before & bit) != watch;
+  }
+  if (!changed) {
+    return;  // re-arming a range nobody touched costs only this scan
+  }
+  const u32 start = first << 12;
+  const u32 span = (last - first + 1) << 12;
+  heaps_.va0000000.UpdateReadWatchProtection(start, span);
+  heaps_.vc0000000.UpdateReadWatchProtection(start, span);
+  heaps_.ve0000000.UpdateReadWatchProtection(start, span);
+}
+
+bool GuestAddressSpace::IsPhysicalReadWatched(u32 physical_address, u32 length) const {
+  if (!length || physical_address >= 0x20000000) {
+    return false;
+  }
+  const u32 first = physical_address >> 12;
+  const u32 last =
+      static_cast<u32>(std::min<u64>(u64(physical_address) + length - 1, 0x1FFFFFFF) >> 12);
+  for (u32 i = first; i <= last; ++i) {
+    if (read_watch_bits_[i >> 6].load(std::memory_order_acquire) & (u64(1) << (i & 63))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 u32 GuestAddressSpace::SystemHeapAlloc(u32 size, u32 alignment, u32 system_heap_flags) {
@@ -967,6 +1028,10 @@ rex::memory::PageAccess BaseHeap::GetHostPageAccess(u32 host_page_number) const 
   // A write watched page stays read only so the watch can fire.
   if (access == rex::memory::PageAccess::kReadWrite && IsHostPageWriteWatched(host_page_number)) {
     access = rex::memory::PageAccess::kReadOnly;
+  }
+  // A read watched page stays no-access until the GPU output in it is copied to guest RAM.
+  if (access != rex::memory::PageAccess::kNoAccess && IsHostPageReadWatched(host_page_number)) {
+    access = rex::memory::PageAccess::kNoAccess;
   }
   return access;
 }
@@ -2049,7 +2114,7 @@ void PhysicalHeap::EnableAccessCallbacks(u32 physical_address, u32 length,
       if (enable_invalidation_notifications) {
         if (current_page_access != rex::memory::PageAccess::kReadOnly &&
             (page_flags_block.notify_on_invalidation & page_flags_bit) == 0) {
-          protect_system_page = true;
+          protect_system_page = !IsHostPageReadWatched(i);  // no-access already
           page_flags_block.notify_on_invalidation |= page_flags_bit;
         }
       }
@@ -2190,7 +2255,7 @@ bool PhysicalHeap::TriggerCallbacksLocked(u32 virtual_address, u32 length, bool 
             page_size_ < system_page_size_
                 ? GetHostPageGuestAccess(i)
                 : ToPageAccess(page_table_[guest_page_number].current_protect);
-        if (guest_access != rex::memory::PageAccess::kReadWrite) {
+        if (guest_access != rex::memory::PageAccess::kReadWrite || IsHostPageReadWatched(i)) {
           unprotect_page = false;
         }
       }
@@ -2238,6 +2303,75 @@ std::unique_lock<rex::platform::RankedMutex> PhysicalHeap::AcquireHostPageReconc
     lock = std::unique_lock(memory_->watch_mutex_);
   }
   return lock;
+}
+
+void PhysicalHeap::HostPagePhysicalSpan(u32 host_page, u32* start, u32* end) const {
+  // Same mapping as TriggerCallbacksLocked.
+  const u32 physical_address_offset = GetPhysicalAddress(heap_base_);
+  *start = rex::SatSub(host_page * system_page_size_, GetHostAddressOffset()) +
+           physical_address_offset;
+  *end = std::min(rex::SatSub((host_page + 1) * system_page_size_, GetHostAddressOffset()),
+                  heap_size_) +
+         physical_address_offset;
+}
+
+bool PhysicalHeap::IsHostPageReadWatched(u32 host_page_number) const {
+  if (host_page_number >= system_page_count_) {
+    return false;
+  }
+  u32 start, end;
+  HostPagePhysicalSpan(host_page_number, &start, &end);
+  return end > start && memory_->IsPhysicalReadWatched(start, end - start);
+}
+
+bool PhysicalHeap::ReadWatchedSpanOf(u32 virtual_address, u32* physical_start,
+                                     u32* physical_length) const {
+  if (virtual_address < heap_base_ || virtual_address - heap_base_ >= heap_size_) {
+    return false;
+  }
+  const u32 host_page = (virtual_address - heap_base_ + GetHostAddressOffset()) / system_page_size_;
+  if (!IsHostPageReadWatched(host_page)) {
+    return false;
+  }
+  u32 end;
+  HostPagePhysicalSpan(host_page, physical_start, &end);
+  *physical_length = end - *physical_start;
+  return true;
+}
+
+void PhysicalHeap::UpdateReadWatchProtection(u32 physical_address, u32 length) {
+  const u32 physical_address_offset = GetPhysicalAddress(heap_base_);
+  if (physical_address < physical_address_offset) {
+    if (physical_address_offset - physical_address >= length) {
+      return;
+    }
+    length -= physical_address_offset - physical_address;
+    physical_address = physical_address_offset;
+  }
+  const u32 relative = physical_address - physical_address_offset;
+  if (relative >= heap_size_ || !length) {
+    return;
+  }
+  length = std::min(length, heap_size_ - relative);
+  const u32 page_first = (relative + GetHostAddressOffset()) / system_page_size_;
+  const u32 page_last = std::min((relative + length - 1 + GetHostAddressOffset()) / system_page_size_,
+                                 system_page_count_ - 1);
+  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  u8* protect_base = membase_ + heap_base_;
+  u32 run_first = page_first;
+  // GetHostPageAccess folds in guest protection, write watch and read watch.
+  rex::memory::PageAccess run_access = GetHostPageAccess(page_first);
+  for (u32 i = page_first + 1; i <= page_last + 1; ++i) {
+    const bool end = i > page_last;
+    const rex::memory::PageAccess access = end ? run_access : GetHostPageAccess(i);
+    if (end || access != run_access) {
+      rex::memory::Protect(protect_base + static_cast<size_t>(run_first) * system_page_size_,
+                           static_cast<size_t>(i - run_first) * system_page_size_, run_access,
+                           nullptr);
+      run_first = i;
+      run_access = access;
+    }
+  }
 }
 
 bool PhysicalHeap::IsHostPageWriteWatched(u32 host_page_number) const {

@@ -460,6 +460,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   // the autorelease pool is drained, preventing hangs from deferred
   // deallocation.
   void PrepareForWait() override;
+  void BeforeGuestFenceWrite() override;
   void ReturnFromWait() override;  // [gpu-time-trace] idle-wait timing only
 
   // Use base class WriteRegister - don't override with empty implementation!
@@ -1095,6 +1096,10 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool CanEndSubmissionImmediately();
   void WaitForPendingCompletionHandlers();
   void ProcessCompletedSubmissions();
+  // A memexport draw was issued since the last guest fence write (CP thread).
+  bool memexport_since_fence_ = false;
+  // [fence-readback] guest fence writes / those that waited, logged every 600 frames.
+  uint64_t fence_writes_ = 0, fence_waits_ = 0, fence_log_frame_ = 0;
   void WaitForFrameSlotSubmission(uint64_t awaited_submission);
   void OpenFrameLifetime();
   void InvalidateFrameTransientBindings();
@@ -1276,7 +1281,39 @@ class MetalCommandProcessor final : public CommandProcessor {
   // into a CPU-visible buffer, then copied to guest RAM.
   bool MorphReadbackScaled(uint32_t written_address, uint32_t written_length,
                            uint32_t bits_per_pixel,
-                           const char* diag_dump_path = nullptr);
+                           const char* diag_dump_path = nullptr,
+                           MTL::Buffer* encode_into = nullptr,
+                           bool* encoded = nullptr);
+  // [read-watch] metal_resolve_read_watch: resolve destinations stay no-access to the guest until
+  // their submission completes; the first guest access waits for it and copies the bytes back.
+  struct ReadWatchRange {
+    uint32_t start;
+    uint32_t end;
+    uint64_t submission;
+    // Scaled resolves: the 1x bytes, downscaled on the GPU at resolve time (owned).
+    MTL::Buffer* scaled;
+  };
+  void ArmReadWatch(uint32_t start, uint32_t length, MTL::Buffer* scaled);
+  // A later GPU write (memexport) into watched memory: wait for it too.
+  void BumpReadWatch(uint32_t start, uint32_t length);
+  void ServeReadWatch(uint32_t start, uint32_t length);
+  static void ServeReadWatchThunk(void* context, uint32_t start, uint32_t length) {
+    static_cast<MetalCommandProcessor*>(context)->ServeReadWatch(start, length);
+  }
+  // Copies ranges whose submission <= completed (if copy), drops them, unwatches pages no range
+  // still covers. Caller holds read_watch_mutex_.
+  void ReadWatchRetireLocked(uint32_t start, uint32_t end, uint64_t completed, bool copy);
+  // Save points: before a capture GPU output must reach guest RAM (discard false); after a
+  // rewind it is dropped (true).
+  void SyncGpuOutputToGuest(bool discard);
+  std::mutex read_watch_mutex_;
+  std::vector<ReadWatchRange> read_watch_ranges_;
+  std::atomic<bool> read_watch_active_{false};
+  std::atomic<uint32_t> read_watch_timeouts_{0};
+  std::atomic<uint64_t> read_watch_serves_{0};
+  std::atomic<uint64_t> read_watch_waits_{0};
+  std::atomic<uint64_t> read_watch_wait_us_{0};
+  std::atomic<uint64_t> read_watch_copied_bytes_{0};
   // Diagnostic (FABLE2_DIAG_RESOLVE_DUMP=<dir>, FABLE2_DIAG_RESOLVE_RANGE=
   // <lo>-<hi>): writes each resolve into the range to <dir> as 1x bytes
   // (downscaled at scale > 1). Guest RAM is not written.

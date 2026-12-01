@@ -48,6 +48,8 @@ class TitleContext final : public IPhysicalMemory,
   [[nodiscard]] ScopeGuard AddWriteListener(IPhysicalWriteListener& listener) override;
   void WatchPhysicalWrites(PhysicalRange range) override;
   [[nodiscard]] ScopeGuard LockWriteWatches() override;
+  void SetReadWatchHandler(ReadWatchHandler handler, void* context) override;
+  void WatchPhysicalReads(PhysicalRange range, bool watch) override;
   [[nodiscard]] Result<void> RaiseGraphicsInterrupt(u32 source, u32 cpu) override;
   [[nodiscard]] Result<ScopeGuard> StartHostThread(
       std::string_view name, MoveOnlyFunction<void(std::stop_token)> fn) override;

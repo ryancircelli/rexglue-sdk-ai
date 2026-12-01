@@ -174,6 +174,17 @@ void TitleContext::WatchPhysicalWrites(PhysicalRange range) {
       range.address, range.length, true, false);
 }
 
+void TitleContext::SetReadWatchHandler(ReadWatchHandler handler, void* context) {
+  StateOf(runtime_).GetAddressSpace()->SetPhysicalReadWatchCallback(handler, context);
+}
+
+void TitleContext::WatchPhysicalReads(PhysicalRange range, bool watch) {
+  if (!InPhysical(range.address, range.length)) {
+    return;
+  }
+  StateOf(runtime_).GetAddressSpace()->WatchPhysicalReads(range.address, range.length, watch);
+}
+
 ScopeGuard TitleContext::LockWriteWatches() {
   return ScopeGuard(
       [lock = StateOf(runtime_).GetAddressSpace()->LockWatches()]() mutable { lock.unlock(); });

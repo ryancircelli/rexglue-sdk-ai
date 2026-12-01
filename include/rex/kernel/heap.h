@@ -414,6 +414,9 @@ class REX_KERNEL_API BaseHeap {
    */
   virtual bool IsHostPageWriteWatched([[maybe_unused]] u32 host_page_number) const { return false; }
 
+  /** Whether a host page holds physical memory under a read watch; such a page stays no-access. */
+  virtual bool IsHostPageReadWatched([[maybe_unused]] u32 host_page_number) const { return false; }
+
   /**
    * Counts a page as committed and reports it to the profiler memory pool of the heap.
    */
@@ -570,8 +573,15 @@ class REX_KERNEL_API PhysicalHeap : public BaseHeap {
    */
   u32 GetPhysicalAddress(u32 address) const;
 
+  /** If the host page holding virtual_address is read watched, gives the physical range it covers. */
+  bool ReadWatchedSpanOf(u32 virtual_address, u32* physical_start, u32* physical_length) const;
+  /** Re-applies host protection to the host pages over a physical range after its read watch changed. */
+  void UpdateReadWatchProtection(u32 physical_address, u32 length);
+
  protected:
   bool IsHostPageWriteWatched(u32 host_page_number) const override;
+  bool IsHostPageReadWatched(u32 host_page_number) const override;
+  void HostPagePhysicalSpan(u32 host_page, u32* start, u32* end) const;
 
   /**
    * Takes the memory watch lock when this heap or its parent has guest pages smaller than host
@@ -743,6 +753,18 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
                                            bool enable_data_providers);
 
   /**
+   * Read watch: physical ranges the GPU wrote that the guest has not seen yet. Every host page of
+   * the 0xA/0xC/0xE views holding a watched 4 KB physical page is no-access; a guest access faults,
+   * calls the callback (no lock held) with that host page's physical range, then retries. The
+   * callback must bring the memory up to date and unwatch it, or the access faults again.
+   */
+  using PhysicalReadWatchCallback = void (*)(void* context, u32 physical_address, u32 length);
+  void SetPhysicalReadWatchCallback(PhysicalReadWatchCallback callback, void* context);
+  /** Watches or unwatches the 4 KB physical pages overlapping the range. */
+  void WatchPhysicalReads(u32 physical_address, u32 length, bool watch);
+  bool IsPhysicalReadWatched(u32 physical_address, u32 length) const;
+
+  /**
    * Allocates virtual memory from the system heap, kept apart from title memory but reachable with
    * normal guest virtual addresses.
    *
@@ -905,6 +927,10 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
 
   friend class PhysicalHeap;
   rex::platform::RankedMutex watch_mutex_{rex::platform::LockRank::kLeaf};
+  // One bit per 4 KB physical page (lock-free reads; protection is reapplied after a change).
+  std::unique_ptr<std::atomic<u64>[]> read_watch_bits_{new std::atomic<u64>[0x20000000 >> 12 >> 6]{}};
+  std::atomic<PhysicalReadWatchCallback> read_watch_callback_{nullptr};
+  std::atomic<void*> read_watch_context_{nullptr};
   std::vector<std::unique_ptr<std::pair<PhysicalMemoryInvalidationCallback, void*>>>
       physical_memory_invalidation_callbacks_;
   std::atomic<u32> title_pages_{0};

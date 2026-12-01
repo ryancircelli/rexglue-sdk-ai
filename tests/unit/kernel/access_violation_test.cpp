@@ -166,6 +166,59 @@ REX_TEST_CASE("A physical alias allocated read only leaves the raw physical view
   }
 }
 
+namespace {
+
+struct ReadWatchServe {
+  rex::kernel::GuestAddressSpace* memory = nullptr;
+  std::atomic<int> calls{0};
+  rex::u32 start = 0;
+  rex::u32 length = 0;
+};
+
+void ServeReadWatch(void* context, rex::u32 start, rex::u32 length) {
+  auto* serve = static_cast<ReadWatchServe*>(context);
+  serve->calls.fetch_add(1);
+  serve->start = start;
+  serve->length = length;
+  // Stands in for the GPU copy: the bytes land, then the page opens.
+  *serve->memory->TranslatePhysical<rex::u32*>(start) = 0xCAFEF00D;
+  serve->memory->WatchPhysicalReads(start, length, false);
+}
+
+}  // namespace
+
+REX_TEST_CASE("A read of a read watched physical page runs the handler first and sees its bytes",
+              "[kernel][mmio]") {
+  auto& memory = rex::test::GetTestMemory();
+  const auto host_page = static_cast<rex::u32>(rex::memory::GetPageSize());
+  const rex::u32 address =
+      memory.SystemHeapAlloc(host_page, host_page, rex::kernel::kSystemHeapPhysical);
+  REQUIRE(address != 0);
+  const rex::u32 physical = memory.GetPhysicalAddress(address);
+  REQUIRE(physical != UINT32_MAX);
+  *memory.TranslateVirtual<volatile rex::u32*>(address) = 0x11111111;
+  ReadWatchServe serve;
+  serve.memory = &memory;
+  memory.SetPhysicalReadWatchCallback(ServeReadWatch, &serve);
+  memory.WatchPhysicalReads(physical, 0x1000, true);
+  CHECK(memory.IsPhysicalReadWatched(physical, 4));
+  size_t length = host_page;
+  rex::memory::PageAccess access = rex::memory::PageAccess::kReadWrite;
+  REQUIRE(rex::memory::QueryProtect(memory.TranslateVirtual(address), length, access));
+  CHECK(access == rex::memory::PageAccess::kNoAccess);
+
+  const rex::u32 value = *memory.TranslateVirtual<volatile rex::u32*>(address);
+  CHECK(serve.calls.load() == 1);
+  CHECK(serve.start == physical);
+  CHECK(value == 0xCAFEF00Du);
+  CHECK_FALSE(memory.IsPhysicalReadWatched(physical, 4));
+  // Unwatched: the next read does not call the handler again.
+  (void)*memory.TranslateVirtual<volatile rex::u32*>(address);
+  CHECK(serve.calls.load() == 1);
+  memory.SetPhysicalReadWatchCallback(nullptr, nullptr);
+  memory.SystemHeapFree(address);
+}
+
 #if REX_PLATFORM_WIN32
 
 namespace {

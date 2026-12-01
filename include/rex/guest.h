@@ -121,6 +121,19 @@ class IPhysicalWriteWatch {
    * @return The guard, destroyed to release the lock. Listeners run under it.
    */
   [[nodiscard]] virtual ScopeGuard LockWriteWatches() = 0;
+
+  /** Called (no lock held) when the guest touches a read watched range; must unwatch it. */
+  using ReadWatchHandler = void (*)(void* context, u32 physical_address, u32 length);
+
+  /** Sets the handler for read watch faults, or clears it with nullptr. */
+  virtual void SetReadWatchHandler([[maybe_unused]] ReadWatchHandler handler,
+                                   [[maybe_unused]] void* context) {}
+
+  /**
+   * Makes a range, snapped to 4 KB pages, no-access to the guest (watch) or accessible again.
+   * A guest access to a watched page calls the read watch handler first.
+   */
+  virtual void WatchPhysicalReads([[maybe_unused]] PhysicalRange range, [[maybe_unused]] bool watch) {}
 };
 
 /** Raises graphics interrupts into the title from host threads. */

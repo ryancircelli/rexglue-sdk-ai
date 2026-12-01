@@ -121,6 +121,12 @@ class Memory final : public IPhysicalWriteListener {
   void EnablePhysicalMemoryAccessCallbacks(uint32_t start, uint32_t length, bool, bool) {
     if (write_watch_) write_watch_->WatchPhysicalWrites({start, length});
   }
+  void SetPhysicalReadWatchCallback(IPhysicalWriteWatch::ReadWatchHandler handler, void* context) {
+    if (write_watch_) write_watch_->SetReadWatchHandler(handler, context);
+  }
+  void WatchPhysicalReads(uint32_t start, uint32_t length, bool watch) {
+    if (write_watch_) write_watch_->WatchPhysicalReads({start, length}, watch);
+  }
 
   ~Memory() {
     std::lock_guard<std::mutex> lock(MetalDeferredMutex());

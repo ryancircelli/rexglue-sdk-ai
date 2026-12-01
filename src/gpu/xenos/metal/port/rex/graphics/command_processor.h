@@ -200,6 +200,8 @@ class CommandProcessor {
 
   virtual void MakeCoherent();
   virtual void PrepareForWait();
+  // Before the CP stores a value the guest may treat as "GPU work done" (fences).
+  virtual void BeforeGuestFenceWrite() {}
   virtual void ReturnFromWait();
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);

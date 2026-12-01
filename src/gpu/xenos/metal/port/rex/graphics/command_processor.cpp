@@ -1349,6 +1349,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(ringv10::RingBuffer* reader
 bool CommandProcessor::ExecutePacketType3_MEM_WRITE(ringv10::RingBuffer* reader, uint32_t packet,
                                                     uint32_t count) {
   uint32_t write_addr = reader->ReadAndSwap<uint32_t>();
+  BeforeGuestFenceWrite();
   for (uint32_t i = 0; i < count - 1; i++) {
     uint32_t write_data = reader->ReadAndSwap<uint32_t>();
 
@@ -1461,6 +1462,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(ringv10::RingBuffer* r
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
   data_value = GpuSwap(data_value, endianness);
+  BeforeGuestFenceWrite();
   memory::store(memory_->TranslatePhysical(address), data_value);
   // Guest threads polling this word (D3D fences) can wake now.
   NotifyGuestWrite();
