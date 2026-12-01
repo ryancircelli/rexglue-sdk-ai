@@ -9,9 +9,16 @@
 #include <ui/overlay/guide_overlay.h>
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -34,6 +41,32 @@ namespace rex::ui {
 namespace {
 
 // The kernel's save points, looked up at run time: rexui may only link rexbase.
+// Loads by starting the game again with REX_LOAD_SAVEPOINT (the launch-time load). An in-process load restores the
+// state but the title can stall after it (BO1 Kino, 12-01; BO2 too per the gate notes). Returns only on failure.
+// Drawing a thumbnail crashed BO1 in MetalImmediateDrawer::Draw (setFragmentTexture on a bad texture) the frame
+// the new thumbnail appeared (12-01, engine e8b8e793 + 56908a9d). The PNG is still written next to each state.
+constexpr bool kShowThumbs = false;
+
+std::string Relaunch(const std::string& state) {
+#if !defined(__APPLE__)
+  return "save states load only on macOS";
+#else
+  char path[4096];
+  uint32_t size = sizeof path;
+  if (_NSGetExecutablePath(path, &size) != 0) return "cannot find this executable";
+  setenv("REX_LOAD_SAVEPOINT", state.c_str(), 1);
+  for (int fd = 3; fd < static_cast<int>(sysconf(_SC_OPEN_MAX)) && fd < 65536; ++fd) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);  // sockets and locks must not survive into the new game
+  }
+  REXUI_INFO("[save states] restarting the game to load {}", state);
+  rex::log::Flush();
+  execv(path, *_NSGetArgv());
+  const std::string err = std::strerror(errno);
+  unsetenv("REX_LOAD_SAVEPOINT");
+  return "restart failed: " + err;
+#endif
+}
+
 std::string Savepoint(const char* op, const std::string& arg, unsigned timeout_ms = 0) {
   using Fn = void (*)(const char*, const char*, unsigned, std::string*);
   static const auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "rex_savepoint_call"));
@@ -182,7 +215,7 @@ void RegisterSaveStatesPage() {
                           .InGroup("Save State")
                           .EnabledWhen([blocked, busy] { return blocked.empty() && !busy; }));
       items.back().text = [s] { return When(s); };
-      items.back().image = root + "/" + s.id + "/thumb.png";
+      if (kShowThumbs) items.back().image = root + "/" + s.id + "/thumb.png";
     }
     std::vector<Slot> loads(std::begin(kSlots), std::end(kSlots));
     loads.push_back(kUndo);
@@ -210,16 +243,14 @@ void RegisterSaveStatesPage() {
                                 }
                               }
                               SetStatus(std::format("loading {}...", s.name));
-                              const std::string reply = Savepoint("control", "load " + sp, 60000);
-                              SetStatus(reply.starts_with("ok") ? std::format("loaded {}", s.name)
-                                                                : std::format("load of {} failed: {}", s.name, reply));
+                              SetStatus(std::format("load of {} failed: {}", s.name, Relaunch(sp)));
                             });
                           },
                           describe(s, text))
                           .InGroup("Load State")
                           .EnabledWhen([blocked, busy, why] { return blocked.empty() && !busy && why.empty(); }));
       items.back().text = [s] { return When(s); };
-      items.back().image = root + "/" + s.id + "/thumb.png";
+      if (kShowThumbs) items.back().image = root + "/" + s.id + "/thumb.png";
     }
     for (const Slot& s : loads) {
       items.push_back(Action(
