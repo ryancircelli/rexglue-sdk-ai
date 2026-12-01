@@ -93,6 +93,19 @@ Result<void> SettingsRegistry::Register(SettingOwner& owner) {
 
   for (SettingBase* setting : owner.state_->settings) {
     const std::string& name = setting->GetName();
+    // A value set under an old name before its alias existed waits under that old name.
+    for (const auto& [old_name, new_name] : state_->aliases) {
+      if (new_name != name) continue;
+      auto old = state_->waiting.find(old_name);
+      if (old == state_->waiting.end()) continue;
+      auto& merged = state_->waiting[name];
+      for (size_t i = 0; i < kSettingLayerCount; ++i) {
+        if (old->second[i] && !merged[i]) merged[i] = old->second[i];
+      }
+      state_->waiting.erase(old);
+      state_->awaiting.erase(old_name);
+      state_->awaiting.insert(name);
+    }
     if (auto waiting = state_->waiting.find(name); waiting != state_->waiting.end()) {
       auto layers = waiting->second;
       state_->waiting.erase(waiting);
