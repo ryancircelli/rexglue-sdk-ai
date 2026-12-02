@@ -133,6 +133,8 @@ Bounds ScanForBounds(DecodedBinary& decoded, const Limits& limits, u32 bctr_addr
   // shortcut: a write to the compared register between the mr and the compare is not checked;
   // compiler switch preambles do not do that.
   u32 other_bound[32] = {};
+  i32 slot = -1;       // stack slot (offset from r1) holding the index
+  u32 slot_bound = 0;  // bound compared on the register reloaded from that slot
 
   u32 scan_addr = bctr_addr;
   for (int i = 0; i < backward_scan_limit && scan_addr >= scan_lower_bound + 4; i++) {
@@ -145,6 +147,47 @@ Bounds ScanForBounds(DecodedBinary& decoded, const Limits& limits, u32 bctr_addr
       break;
 
     using namespace rex::codegen::detail;
+
+    // Some unoptimised switches reload the checked index from its stack slot after the compare.
+    // Tie that compare to the table index only when the earlier store used the same r1-relative
+    // slot: lwz r11,S(r1) / cmplwi r11,N / ... / stw r11,S(r1).
+    if (insn->opcode == Opcode::lwz && insn->D.RT == expected_reg && insn->D.RA == 1) {
+      if (slot_bound && static_cast<i32>(insn->D.d) == slot) {
+        result.max_entries = slot_bound;
+        result.index_reg = expected_reg;
+        result.found = true;
+        REXCG_TRACE("scanForBounds: bound {} via stack slot {}(r1)", slot_bound, slot);
+        return result;
+      }
+      if (slot < 0 && !slot_bound) {
+        slot = static_cast<i32>(insn->D.d);
+        continue;
+      }
+      break;
+    }
+    if (slot >= 0 &&
+        (insn->opcode == Opcode::stwu ||
+         (insn->opcode == Opcode::kOther && insn->D.primary_opcode == 36)) &&
+        insn->D.RA == 1 && static_cast<i32>(insn->D.d) == slot) {
+      if (slot_bound && insn->D.RT == expected_reg) {
+        result.max_entries = slot_bound;
+        result.index_reg = expected_reg;
+        result.found = true;
+        REXCG_TRACE("scanForBounds: bound {} via stack slot {}(r1)", slot_bound, slot);
+        return result;
+      }
+      break;
+    }
+    if (slot >= 0 && (insn->opcode == Opcode::cmpli || insn->opcode == Opcode::cmpi) &&
+        insn->D.RA == expected_reg) {
+      if (slot_bound)
+        break;
+      slot_bound = static_cast<u32>(insn->D.d) + 1;
+      continue;
+    }
+    if (slot >= 0 && ((insn->opcode == Opcode::mr && insn->X.RA == expected_reg) ||
+                      (insn->opcode == Opcode::rlwinm && insn->M.RA == expected_reg)))
+      break;
 
     // A redefinition (arithmetic, load or sign-extension) starts a new index value; a compare before it
     // bounds the old value, so stop and let table validation find the extent.

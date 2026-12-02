@@ -354,3 +354,15 @@ TEST_CASE("Switch bounds follow an index copied from the compared register", "[c
   CHECK(SwitchEntries({0x2B040002, 0x7C8B2378}) == 3);
   CHECK(SwitchEntries({0x7C8B2378, 0x2B040002}) == 3);
 }
+
+TEST_CASE("Switch bounds follow an index reloaded from its stack slot", "[codegen][switch]") {
+  // Gears shape: load index from slot, compare it, reload it for the table lookup, then
+  // store through the same slot before the compare. The second case reloads another slot.
+  constexpr u32 kLoad104 = 0x81610068;
+  constexpr u32 kLoad108 = 0x8161006C;
+  constexpr u32 kCmplwiR11Two = 0x2B0B0002;
+  constexpr u32 kBgt = 0x4199003C;
+  constexpr u32 kStore104 = 0x91610068;
+  CHECK(SwitchEntries({kLoad104, kCmplwiR11Two, kBgt, kLoad104, kStore104}) == 3);
+  CHECK(SwitchEntries({kLoad104, kCmplwiR11Two, kBgt, kLoad108, kStore104}) == 8);
+}
