@@ -42,6 +42,7 @@ add_executable(
   gpu/tessellation_glsl_test.cpp
   kernel/be_ptr_test.cpp
   kernel/exit_title_test.cpp
+  kernel/live_peek_test.cpp
   kernel/xam_input_test.cpp
   kernel/object_table_test.cpp
   kernel/savepoint_objects_test.cpp

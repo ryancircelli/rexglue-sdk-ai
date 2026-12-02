@@ -15,6 +15,8 @@
 #include <rex/kernel/savepoint.h>
 #include <rex/settings_registry.h>
 
+#include "kernel/title_state.h"
+
 namespace rex::kernel {
 namespace {
 
@@ -108,6 +110,31 @@ std::string Timescale(const std::string& args) {
   return out.str();
 }
 
+// peek HEXADDR [N]: N (1..256, default 4) bytes of guest virtual memory as hex, as the game sees them.
+std::string Peek(const std::string& args) {
+  auto [a, n] = Split(args);
+  char* end = nullptr;
+  const unsigned long addr = std::strtoul(a.c_str(), &end, 16);
+  const unsigned long size = n.empty() ? 4 : std::strtoul(n.c_str(), nullptr, 10);
+  if (a.empty() || (end && *end) || !size || size > 256 || addr + size > 0x100000000ull) {
+    return "error usage: peek HEXADDR [N]";
+  }
+  const TitleRuntime* runtime = TitleState::GetActive();
+  if (!runtime) return "error no game running";
+  const GuestAddressSpace& memory = *StateOf(*runtime).GetAddressSpace();
+  const u8* first = memory.TryTranslateVirtual<const u8*>(u32(addr));
+  const u8* last = memory.TryTranslateVirtual<const u8*>(u32(addr + size - 1));
+  if (!first || !last) return "error not mapped";
+  static const char* hex = "0123456789abcdef";
+  std::string out = "ok ";
+  for (unsigned long i = 0; i < size; ++i) {
+    const u8 b = first[i];
+    out += hex[b >> 4];
+    out += hex[b & 15];
+  }
+  return out;
+}
+
 }  // namespace
 
 std::string LiveControlCommand(const std::string& command, const std::string& args) {
@@ -116,6 +143,7 @@ std::string LiveControlCommand(const std::string& command, const std::string& ar
   if (command == "patch") return Patch(args);
   if (command == "slots") return Slots(args);
   if (command == "timescale") return Timescale(args);
+  if (command == "peek") return Peek(args);
   if (command == "savepoint") return savepoint::Control(Trim(args));
   return {};
 }
