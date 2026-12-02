@@ -44,6 +44,7 @@ constexpr std::array kBinaryKeys = {
     KeySpec{"non_volatile_as_local", Type::kBoolean},
     KeySpec{"forward_stack_stores", Type::kBoolean},
     KeySpec{"store_order_fences", Type::kBoolean},
+    KeySpec{"store_order_counter_fences", Type::kBoolean},
     KeySpec{"generate_exception_handlers", Type::kBoolean},
     KeySpec{"is_dll", Type::kBoolean},
     KeySpec{"analysis", Type::kTable},

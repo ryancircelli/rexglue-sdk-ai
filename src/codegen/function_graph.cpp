@@ -7,6 +7,7 @@
 #include "stack_forwarding.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <iterator>
@@ -611,11 +612,17 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
       order_stores = 0;
       order_last = std::string::npos;
     };
+    // Both rules may pick the same store; it gets one fence.
+    const auto insert_fence = [&](size_t at) {
+      if (body.compare(at, kReleaseFence.size(), kReleaseFence) != 0) {
+        body.insert(at, kReleaseFence);
+      }
+    };
     const auto order_step = [&](const ppc_insn& in, size_t at) {
       const int in_id = ResolveID(in);
       if (in_id == PPC_INST_SYNC || in_id == PPC_INST_LWSYNC || in_id == PPC_INST_EIEIO) {
         if (!order_barrier && order_last != std::string::npos) {
-          body.insert(order_last, kReleaseFence);
+          insert_fence(order_last);
         }
         order_reset();
         order_barrier = true;
@@ -625,8 +632,60 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         if (!order_barrier) {
           order_last = at;
         } else if (order_stores++ > 0) {
-          body.insert(at, kReleaseFence);
+          insert_fence(at);
         }
+      }
+    };
+    // config.store_order_counter_fences: in this straight run, which register holds a word loaded
+    // from D(rB) (lwz) or that word plus a constant (addi/addic), and how many shared stores ran.
+    struct CounterSource {
+      u32 base = 0;  // 0 = none (r0 is never a load base)
+      u32 disp = 0;
+    };
+    std::array<CounterSource, 32> counter_loaded{}, counter_bumped{};
+    int counter_stores = 0;
+    const auto counter_reset = [&] {
+      counter_loaded.fill({});
+      counter_bumped.fill({});
+      counter_stores = 0;
+    };
+    const auto counter_step = [&](const ppc_insn& in, u32 address, const u32* word, size_t at) {
+      if (EndsStraightRun(in)) {
+        counter_reset();
+        return;
+      }
+      const std::string_view name = in.opcode->name;
+      if (IsSharedStore(in)) {
+        const CounterSource& bumped = counter_bumped[in.operands[0] & 31];
+        if (name == "stw" && counter_stores > 0 && bumped.base == in.operands[2] &&
+            bumped.disp == in.operands[1]) {
+          insert_fence(at);  // the count goes out after the stores before it
+        }
+        ++counter_stores;
+      }
+      const u32 rd = in.operands[0] & 31;
+      CounterSource bump{};  // read before this instruction's own write clears its source (addi r11,r11,1)
+      if ((name == "addi" || name == "addic") && in.operands[1] != 0) {
+        bump = counter_loaded[in.operands[1] & 31];
+      }
+      const u32 defs = rex::codegen::detail::GetRegisterEffects(
+                           rex::codegen::detail::DecodeInstruction(address, memory::load<be_u32>(word)))
+                           .gpr_def;
+      if (defs != 0) {
+        for (u32 r = 0; r < 32; ++r) {
+          const bool written = (defs >> r) & 1;
+          if (written || (counter_loaded[r].base && (defs >> counter_loaded[r].base) & 1)) {
+            counter_loaded[r] = {};
+          }
+          if (written || (counter_bumped[r].base && (defs >> counter_bumped[r].base) & 1)) {
+            counter_bumped[r] = {};
+          }
+        }
+      }
+      if (name == "lwz" && in.operands[2] != 0 && in.operands[2] != rd) {
+        counter_loaded[rd] = {in.operands[2], in.operands[1]};
+      } else if (bump.base != 0 && bump.base != rd) {
+        counter_bumped[rd] = bump;
       }
     };
 
@@ -638,6 +697,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
       prev_falls_through = prev_falls_through && block.base == prev_end;
       forwarding.Invalidate();
       order_reset();
+      counter_reset();
       auto block_end = block.GetEnd();
       auto* data = reinterpret_cast<const u32*>(ctx.binary.Translate(block.base));
       if (!data) {
@@ -671,6 +731,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
           label_entries[block_base] = entry;
           forwarding.Invalidate();
           order_reset();
+          counter_reset();
         }
         const size_t text_mark = body.size();
 
@@ -765,6 +826,16 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
             order_step(insn, text_mark);
             if (consumed == 2) {
               order_step(next_insn, text_mark);  // a fused pair is one statement: fence goes before it
+            }
+          }
+        }
+        if (ctx.config.store_order_counter_fences) {
+          if (insn.opcode == nullptr) {
+            counter_reset();
+          } else {
+            counter_step(insn, block_base, data, text_mark);
+            if (consumed == 2) {
+              counter_step(next_insn, block_base + 4, data + 1, text_mark);
             }
           }
         }

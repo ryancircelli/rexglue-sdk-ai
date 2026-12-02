@@ -199,6 +199,13 @@ struct RecompilerConfig {
    * never sees a later store of the hand off before an earlier one.
    */
   bool store_order_fences = true;
+  /**
+   * TOML key `store_order_counter_fences`, default true. A counter publish with no barrier: in a
+   * straight run of code, `lwz rY,D(rB)`, `addi rX,rY,n`, `stw rX,D(rB)` after another non-stack
+   * store. The count store gets a release fence so another thread that reads the new count also
+   * sees the stores before it (NFSMW's deferred-job ring at 0x82909650 crashed without it).
+   */
+  bool store_order_counter_fences = true;
   bool generate_exception_handlers = false;
 
   VectorMathConfig vector_math; /**< TOML table `[vector_math]`. */

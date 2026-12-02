@@ -1,7 +1,8 @@
 /**
  * @file        tests/unit/codegen/store_order_test.cpp
  *
- * @brief       Release fences next to lwsync/sync/eieio (RecompilerConfig::store_order_fences).
+ * @brief       Release fences next to lwsync/sync/eieio (RecompilerConfig::store_order_fences) and
+ *              before counter publishes (RecompilerConfig::store_order_counter_fences).
  *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
@@ -42,8 +43,11 @@ constexpr u32 StoreX(u32 xo, u32 rs, u32 ra, u32 rb) {
 constexpr u32 Stwx(u32 rs, u32 ra, u32 rb) { return StoreX(151, rs, ra, rb); }
 constexpr u32 Stbx(u32 rs, u32 ra, u32 rb) { return StoreX(215, rs, ra, rb); }
 constexpr u32 kSkipOne = 0x48000008;  // b +8
+constexpr u32 Lwz(u32 rd, u32 ra, u32 d) { return (32u << 26) | (rd << 21) | (ra << 16) | (d & 0xFFFF); }
+constexpr u32 Addi(u32 rd, u32 ra, u32 imm) { return (14u << 26) | (rd << 21) | (ra << 16) | (imm & 0xFFFF); }
 
-std::string Emit(std::string_view name, std::initializer_list<u32> words, bool fences = true) {
+std::string Emit(std::string_view name, std::initializer_list<u32> words, bool fences = true,
+                 bool counter_fences = true) {
   const rex::test::TempFolder folder(std::string("rexglue_store_order_") + std::string(name) + "_");
   const fs::path& root = folder.path;
   const std::vector<u8> data = Encode(words);
@@ -55,6 +59,7 @@ std::string Emit(std::string_view name, std::initializer_list<u32> words, bool f
   config.project_name = "testproj";
   config.out_directory_path = "generated";
   config.store_order_fences = fences;
+  config.store_order_counter_fences = counter_fences;
   CodegenContext ctx = CodegenContext::Create(BinaryView::FromModule(module), std::move(config));
   ctx.SetConfigDir(root);
   ctx.GetAnalysisState().format = "xex";
@@ -116,4 +121,37 @@ REX_TEST_CASE("stores with no barrier, or past a branch, are not fenced", "[code
 REX_TEST_CASE("store_order_fences = false emits no fences", "[codegen][store-order]") {
   CHECK(Fences(Emit("off", {kLwsync, Stw(31, 11, 24), Stw(23, 10, 2096), kBlr}, false)) == 0);
   CHECK(Fences(Emit("off_before", {Stwx(21, 29, 9), Stbx(21, 29, 8), kLwsync, kBlr}, false)) == 0);
+}
+
+// NFSMW's deferred-job ring append (sub_823C8210): callback, size, write end, then count = count + 1.
+REX_TEST_CASE("a counter publish is fenced from the stores before it", "[codegen][store-order]") {
+  const std::string code = Emit("ring", {Stw(28, 30, 0), Stw(29, 30, 4), Stw(11, 31, 20), Lwz(11, 31, 0),
+                                         Addi(6, 11, 1), Stw(6, 31, 0), kBlr});
+  REQUIRE(Fences(code) == 1);
+  const size_t fence = code.find(kFence);
+  CHECK(code.find("+ 20,") < fence);
+  CHECK(code.rfind("REX_STORE_U32") > fence);
+  CHECK(Fences(Emit("in_place", {Stw(3, 30, 8), Lwz(11, 31, 0), Addi(11, 11, 1), Stw(11, 31, 0), kBlr})) == 1);
+  CHECK(Fences(Emit("down", {Stw(3, 30, 8), Lwz(11, 31, 16), Addi(11, 11, 0xFFFF), Stw(11, 31, 16), kBlr})) == 1);
+}
+
+REX_TEST_CASE("counter stores that publish nothing, or another word, are not fenced", "[codegen][store-order]") {
+  CHECK(Fences(Emit("alone", {Lwz(11, 31, 0), Addi(11, 11, 1), Stw(11, 31, 0), kBlr})) == 0);
+  CHECK(Fences(Emit("stack_before", {Stw(3, 1, 8), Lwz(11, 31, 0), Addi(11, 11, 1), Stw(11, 31, 0), kBlr})) == 0);
+  CHECK(Fences(Emit("other_word", {Stw(3, 30, 8), Lwz(11, 31, 0), Addi(11, 11, 1), Stw(11, 31, 4), kBlr})) == 0);
+  CHECK(Fences(Emit("base_moved", {Stw(3, 30, 8), Lwz(11, 31, 0), Addi(31, 31, 4), Addi(11, 11, 1),
+                                   Stw(11, 31, 0), kBlr})) == 0);
+  CHECK(Fences(Emit("value_replaced", {Stw(3, 30, 8), Lwz(11, 31, 0), Addi(11, 11, 1), Lwz(11, 30, 0),
+                                       Stw(11, 31, 0), kBlr})) == 0);
+  CHECK(Fences(Emit("branch", {Stw(3, 30, 8), Lwz(11, 31, 0), Addi(11, 11, 1), kSkipOne, 0x60000000,
+                               Stw(11, 31, 0), kBlr})) == 0);
+}
+
+REX_TEST_CASE("a store both rules pick gets one fence", "[codegen][store-order]") {
+  CHECK(Fences(Emit("both", {kLwsync, Stw(3, 30, 8), Lwz(11, 31, 0), Addi(11, 11, 1), Stw(11, 31, 0), kBlr})) == 1);
+}
+
+REX_TEST_CASE("store_order_counter_fences = false emits no counter fences", "[codegen][store-order]") {
+  CHECK(Fences(Emit("counter_off", {Stw(3, 30, 8), Lwz(11, 31, 0), Addi(11, 11, 1), Stw(11, 31, 0), kBlr}, true,
+                    false)) == 0);
 }

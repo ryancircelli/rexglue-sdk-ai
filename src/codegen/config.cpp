@@ -145,6 +145,8 @@ bool ApplyTOML(const toml::table& root, RecompilerConfig& cfg, const std::string
             has_bool("forward_stack_stores"), "forward_stack_stores");
   MergeBool(cfg.store_order_fences, root["store_order_fences"].value_or(true),
             has_bool("store_order_fences"), "store_order_fences");
+  MergeBool(cfg.store_order_counter_fences, root["store_order_counter_fences"].value_or(true),
+            has_bool("store_order_counter_fences"), "store_order_counter_fences");
   MergeBool(cfg.generate_exception_handlers, root["generate_exception_handlers"].value_or(false),
             has_bool("generate_exception_handlers"), "generate_exception_handlers");
   if (has_bool("is_dll")) {
