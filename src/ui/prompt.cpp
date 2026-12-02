@@ -98,7 +98,11 @@ bool PromptDialog::Draw(ImGuiIO& io) {
     return false;
   }
   if (!config_.body.empty()) {
-    ImGui::TextWrapped("%s", config_.body.c_str());
+    // TextWrapped wraps at the window width, which an auto-resizing window takes from its
+    // contents, so long text collapsed to one character per line: wrap at a fixed width.
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
+    ImGui::TextUnformatted(config_.body.c_str());
+    ImGui::PopTextWrapPos();
   }
   if (first_draw) {
     ImGui::SetKeyboardFocusHere();
