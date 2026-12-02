@@ -152,16 +152,21 @@ void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<Completi
     }
   }
   XOverlappedSetContext(ptr, KernelThread::GetCurrentThreadHandle());
+  // The delay runs from the call, not from when the single dispatch thread gets to it: calls queued
+  // back to back used to complete one 100 ms step apart (N calls = N x 100 ms of loading).
+  const auto due = std::chrono::steady_clock::now() + std::chrono::milliseconds(kDeferredOverlappedDelayMillis);
   std::lock_guard lock(dispatch_mutex_);
   dispatch_queue_.push_back([this, work = std::move(work), overlapped, pre = std::move(pre),
-                             post = std::move(post)]() mutable {
+                             post = std::move(post), due]() mutable {
     REXSYS_DEBUG("Deferred overlapped {:08X}: running pre", overlapped);
     if (pre) {
       pre();
     }
-    REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping {}ms", overlapped,
-                 kDeferredOverlappedDelayMillis);
-    rex::platform::SleepFor(std::chrono::milliseconds(kDeferredOverlappedDelayMillis));
+    const auto left = due - std::chrono::steady_clock::now();
+    if (left > std::chrono::steady_clock::duration::zero()) {
+      REXSYS_DEBUG("Deferred overlapped {:08X}: sleeping until due", overlapped);
+      rex::platform::SleepFor(std::chrono::ceil<std::chrono::milliseconds>(left));
+    }
     REXSYS_DEBUG("Deferred overlapped {:08X}: running completion", overlapped);
     const CompletionOptions options = work();
     REXSYS_DEBUG("Deferred overlapped {:08X}: completing with result {:08X}", overlapped,
