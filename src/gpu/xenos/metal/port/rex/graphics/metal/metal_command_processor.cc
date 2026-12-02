@@ -4415,6 +4415,21 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   }
   bool memexport_used_pixel =
       pixel_shader && (pixel_shader->memexport_eM_written() != 0);
+  // A draw that writes no colour, tests no depth/stencil and exports nothing
+  // has no effect (the XDK emits 24 such point draws after each clear), so it
+  // is skipped before any primitive processing; unless a real occlusion query
+  // is open, which counts its samples.
+  if (!memexport_used_vertex && !memexport_used_pixel &&
+      !(zpd_real_ && zpd_active_report_)) {
+    const auto noop_depth_control = draw_util::GetNormalizedDepthControl(regs);
+    if (!noop_depth_control.z_enable && !noop_depth_control.stencil_enable &&
+        !(pixel_shader && draw_util::GetNormalizedColorMask(
+                              regs, pixel_shader->writes_color_targets()))) {
+      ++UploadTrace().ac_noop;
+      draw_skip_reason_ = "ds_alias_noop";
+      return true;
+    }
+  }
   memexport_ranges_.clear();
   if (memexport_used_vertex) {
     draw_util::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
@@ -4525,18 +4540,6 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         pixel_shader ? draw_util::GetNormalizedColorMask(
                            regs, pixel_shader->writes_color_targets())
                      : 0;
-    const bool ac_depth_used = normalized_depth_control.z_enable ||
-                               normalized_depth_control.stencil_enable;
-    // A draw that binds, writes and exports nothing has no effect: the
-    // render target cache would bind nothing for it either, and occlusion
-    // queries do not count host samples (fixed sample count). The XDK emits
-    // 24 such point draws after each clear.
-    if (!memexport_used_vertex && !memexport_used_pixel && !ac_color_mask &&
-        !ac_depth_used) {
-      ++UploadTrace().ac_noop;
-      draw_skip_reason_ = "ds_alias_noop";
-      return true;
-    }
     if (TryAliasClearDraw(primitive_type, index_count, index_buffer_info,
                           *vertex_shader, pixel_shader, normalized_depth_control,
                           ac_color_mask, memexport_used_vertex ||
