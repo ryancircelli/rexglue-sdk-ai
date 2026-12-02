@@ -67,3 +67,16 @@ REX_TEST_CASE("SetFlushMode does not write the host word when the mode is alread
   fpscr.SetFlushMode(true);
   CHECK(fpscr.csr == stale);
 }
+
+REX_TEST_CASE("SetCSR masks host exceptions while preserving guest control bits", "[ppc][fpscr]") {
+  const RestoreCSR restore;
+  rex::ppc::FPSCRRegister fpscr{};
+  const u32 unsafe = fpscr.GetCSR() ^ rex::ppc::FPSCRRegister::Platform::kExceptionMask;
+  const u32 guest_bits = unsafe & rex::ppc::FPSCRRegister::kGuestMask;
+
+  fpscr.SetCSR(unsafe);
+
+  CHECK((fpscr.GetCSR() & rex::ppc::FPSCRRegister::Platform::kExceptionMask) ==
+        rex::ppc::FPSCRRegister::Platform::kExceptionsMasked);
+  CHECK((fpscr.GetCSR() & rex::ppc::FPSCRRegister::kGuestMask) == guest_bits);
+}
