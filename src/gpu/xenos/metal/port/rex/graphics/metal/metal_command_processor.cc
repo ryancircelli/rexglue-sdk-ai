@@ -4222,6 +4222,13 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
                                       IndexBufferInfo* index_buffer_info,
                                       bool major_mode_explicit) {
   rex::gpu::v10::GetPerfStats().draws.fetch_add(1, std::memory_order_relaxed);
+  // A guest thread waits on a read-watched resolve in the open submission:
+  // hand that submission to the GPU now instead of at the end of the frame.
+  if (read_watch_kick_.load(std::memory_order_relaxed) &&
+      read_watch_kick_.exchange(false, std::memory_order_acq_rel) &&
+      current_command_buffer_) {
+    EndCommandBuffer();
+  }
   if (hle_census::Enabled()) {
     census_draw_site_ = hle_census::CurrentSite();
     if (hle_census::TilingTraceActive(frame_log::CurrentFrame())) {
@@ -10873,6 +10880,7 @@ void MetalCommandProcessor::ServeReadWatch(uint32_t start, uint32_t length) {
   bool waited_ok = true;
   if (need > GetCompletedSubmission()) {
     ++read_watch_waits_;
+    read_watch_kick_.store(true, std::memory_order_release);
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(completion_mutex_);
     waited_ok = completion_cond_.wait_for(

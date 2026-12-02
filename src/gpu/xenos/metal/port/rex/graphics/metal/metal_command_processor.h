@@ -1310,6 +1310,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   std::vector<ReadWatchRange> read_watch_ranges_;
   std::atomic<bool> read_watch_active_{false};
   std::atomic<uint32_t> read_watch_timeouts_{0};
+  std::atomic<bool> read_watch_kick_{false};  // a reader waits: commit at the next draw
   std::atomic<uint64_t> read_watch_serves_{0};
   std::atomic<uint64_t> read_watch_waits_{0};
   std::atomic<uint64_t> read_watch_wait_us_{0};
