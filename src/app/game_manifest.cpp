@@ -40,11 +40,6 @@ bool IsKnownSetting(SettingsRegistry& settings, std::string_view name) {
 
 }  // namespace
 
-GameInfo& Game() {
-  static GameInfo info;
-  return info;
-}
-
 // A TOML scalar as setting text.
 static bool ScalarText(const toml::node& node, std::string& out) {
   if (const auto* s = node.as_string()) {
@@ -169,6 +164,56 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
           return Fail(error, "renderer.settings." + name + " must be a string, boolean or number");
         }
         next.renderer.settings.emplace_back(std::move(name), std::move(value));
+      }
+    }
+  }
+
+  if (const toml::node* guide_node = root.get("guide")) {
+    const toml::table* guide = guide_node->as_table();
+    if (!guide) return Fail(error, "guide must be a table");
+    if (const toml::node* pages_node = guide->get("pages")) {
+      const toml::array* pages = pages_node->as_array();
+      if (!pages) return Fail(error, "guide.pages must be an array of tables");
+      next.guide_pages.clear();
+      for (size_t pi = 0; pi < pages->size(); ++pi) {
+        const toml::table* page = (*pages)[pi].as_table();
+        const auto* title = page ? page->get_as<std::string>("title") : nullptr;
+        const auto* description = page ? page->get_as<std::string>("description") : nullptr;
+        if (!title || title->get().empty())
+          return Fail(error, "each guide.pages entry needs a title string");
+        GuidePageInfo page_info;
+        page_info.title = title->get();
+        if (description) page_info.description = description->get();
+        if (const toml::node* settings_node = page->get("settings")) {
+          const toml::array* settings = settings_node->as_array();
+          if (!settings) return Fail(error, "guide.pages.settings must be an array of tables");
+          for (const toml::node& setting_node : *settings) {
+            const toml::table* setting = setting_node.as_table();
+            const auto* label = setting ? setting->get_as<std::string>("label") : nullptr;
+            const auto* cvar = setting ? setting->get_as<std::string>("cvar") : nullptr;
+            const auto* type = setting ? setting->get_as<std::string>("type") : nullptr;
+            const auto* row_description = setting ? setting->get_as<std::string>("description") : nullptr;
+            if (!label || label->get().empty() || !cvar || cvar->get().empty() || !type)
+              return Fail(error, "each guide setting needs label, cvar and type strings");
+            GuideSetting row{label->get(), cvar->get(), type->get(), {},
+                             row_description ? row_description->get() : std::string()};
+            if (row.type == "choice") {
+              const toml::array* choices = setting->get_as<toml::array>("choices");
+              if (!choices || choices->empty())
+                return Fail(error, "choice guide settings need a non-empty choices array");
+              for (const toml::node& choice : *choices) {
+                const auto* value = choice.as_string();
+                if (!value || value->get().empty())
+                  return Fail(error, "guide choices must be non-empty strings");
+                row.choices.push_back(value->get());
+              }
+            } else if (row.type != "toggle") {
+              return Fail(error, "guide setting type must be toggle or choice");
+            }
+            page_info.settings.push_back(std::move(row));
+          }
+        }
+        next.guide_pages.push_back(std::move(page_info));
       }
     }
   }

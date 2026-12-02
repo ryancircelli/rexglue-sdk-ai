@@ -96,6 +96,29 @@ TEST_CASE("Manifest launch modules name the package's other executables", "[app]
   CHECK_FALSE(rex::LoadGameManifest("[[launch_modules]]\nfile = \"default_mp.xex\"\n", bad, &error));
 }
 
+TEST_CASE("game manifest declares editable Guide settings", "[app][manifest][guide]") {
+  rex::GameInfo info;
+  std::string error;
+  REQUIRE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"Example\"\ndescription = \"Page description\"\n"
+      "[[guide.pages.settings]]\nlabel = \"Enabled\"\ncvar = \"demo.enabled\"\ntype = \"toggle\"\n"
+      "[[guide.pages.settings]]\nlabel = \"Mode\"\ncvar = \"demo.mode\"\ntype = \"choice\"\n"
+      "choices = [\"fast\", \"accurate\"]\n",
+      info, &error));
+  REQUIRE(info.guide_pages.size() == 1);
+  CHECK(info.guide_pages[0].title == "Example");
+  REQUIRE(info.guide_pages[0].settings.size() == 2);
+  CHECK(info.guide_pages[0].settings[0].type == "toggle");
+  CHECK(info.guide_pages[0].settings[0].cvar == "demo.enabled");
+  CHECK(info.guide_pages[0].settings[1].choices == std::vector<std::string>{"fast", "accurate"});
+
+  rex::GameInfo invalid;
+  CHECK_FALSE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"Example\"\n[[guide.pages.settings]]\n"
+      "label = \"Mode\"\ncvar = \"demo.mode\"\ntype = \"choice\"\n",
+      invalid, &error));
+}
+
 namespace {
 class PluginOwner final : public rex::SettingOwner {
  public:

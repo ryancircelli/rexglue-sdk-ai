@@ -246,6 +246,23 @@
 #endif
 
 /**
+ * Marks a declaration that rexbase exports.
+ *
+ * @code
+ * REX_BASE_API std::string_view Version();
+ * @endcode
+ */
+#if REX_PLATFORM_WIN32
+#if defined(REX_BUILDING_BASE)
+#define REX_BASE_API __declspec(dllexport)
+#else
+#define REX_BASE_API __declspec(dllimport)
+#endif
+#else
+#define REX_BASE_API __attribute__((visibility("default")))
+#endif
+
+/**
  * Marks a declaration that rexui exports.
  *
  * @code

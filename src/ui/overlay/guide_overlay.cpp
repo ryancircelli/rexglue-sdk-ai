@@ -24,6 +24,7 @@
 #include <ui/overlay/guide_overlay.h>
 
 #include <algorithm>
+#include <rex/game_info.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -491,6 +492,25 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
              }),
   };
   RegisterPage(std::move(leave));
+
+  // Package settings are data, not title-specific native code. The generated
+  // game manifest supplies row definitions; edits use the shared settings API.
+  const GameInfo& game = Game();
+  for (size_t page_index = 0; page_index < game.guide_pages.size(); ++page_index) {
+    const GuidePageInfo& declared = game.guide_pages[page_index];
+    Page page;
+    page.id = game.short_name + ".settings." + std::to_string(page_index);
+    page.title = declared.title;
+    page.description = declared.description;
+    page.order = 20 + static_cast<int>(page_index);
+    for (const GuideSetting& row : declared.settings) {
+      Item item = row.type == "toggle"
+                      ? CvarToggle(row.cvar, row.label, row.description)
+                      : CvarChoice(row.cvar, row.choices, row.choices, row.label, row.description);
+      page.items.push_back(std::move(item));
+    }
+    RegisterPage(std::move(page));
+  }
 }
 
 void GuideDialog::SelectBlade(std::string_view name) {

@@ -33,6 +33,7 @@ target_sources(
           script_events.cpp
           driver_context.cpp
           driver_select.cpp
+          game_info.cpp
           platform/file.cpp
           process_lifecycle.cpp
           ring_buffer.cpp
