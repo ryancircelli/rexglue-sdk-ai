@@ -197,6 +197,17 @@ REX_TEST_CASE("A thread leaving through Thread::Exit leaves the registry",
   REQUIRE(rex::platform::detail::GetThreadCount() == before);
 }
 
+REX_TEST_CASE("A ThreadStop thrown in another image ends the thread at its entry",
+              "[base][thread_registry]") {
+  // Thrown from the test binary and caught in librexbase, as a stop thrown by a host-call thunk in
+  // librexxam or the game is caught at the guest thread's entry. A type_info per image aborted here.
+  const rex::u64 before = rex::platform::detail::GetThreadCount();
+  auto thread = rex::platform::Thread::Create({}, [] { throw rex::ThreadStop{3}; });
+  REQUIRE(thread != nullptr);
+  REQUIRE(rex::platform::Wait(thread.get(), false) == rex::platform::WaitResult::kSuccess);
+  REQUIRE(rex::platform::detail::GetThreadCount() == before);
+}
+
 REX_TEST_CASE("A thread asked to stop leaves the registry", "[base][thread_registry]") {
   const rex::u64 before = rex::platform::detail::GetThreadCount();
   std::latch started(1);

@@ -63,6 +63,7 @@
 // musttail thunk so `name` stays overridable by hooks and lowers to a `jmp`.
 #define DEFINE_REX_FUNC(name)                                            \
   extern "C" void __imp__##name(PPCContext& __restrict, u8*);            \
+  REX_RECOMPILED_CODE_SECTION                                            \
   __attribute__((weak, noinline)) extern "C" void name(                  \
       PPCContext& __restrict ctx, u8* base) {                            \
     REX_MUSTTAIL return __imp__##name(ctx, base);                        \

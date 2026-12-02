@@ -66,8 +66,11 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
 // single `jmp` (no stack frame, no call/return), stays weak so hooks can replace
 // it, and keeps __imp__##name as the always-original entry point. This is a thin
 // thunk, not a same-address alias: &name != &__imp__##name by design.
+// The thunk sits in the recompiled code section too: LTO inlines __imp__##name
+// into it, and a stop may redirect a thread only inside that section.
 #define DEFINE_REX_FUNC(name)                                                       \
   extern "C" void __imp__##name(PPCContext& __restrict, u8*);                       \
+  REX_RECOMPILED_CODE_SECTION                                                       \
   __attribute__((weak, noinline)) extern "C" void name(                             \
       PPCContext& __restrict ctx, u8* base) {                                       \
     REX_MUSTTAIL return __imp__##name(ctx, base);                                   \
