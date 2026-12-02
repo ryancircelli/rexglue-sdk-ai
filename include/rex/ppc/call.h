@@ -29,6 +29,7 @@
 #include <rex/assert.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory/mapped_ptr.h>
+#include <rex/platform/code_scope.h>
 #include <rex/ppc/seh.h>
 #include <rex/ppc/context.h>
 #include <rex/types.h>
@@ -703,6 +704,7 @@ __attribute__((noinline)) void GuestToHostThunk(PPCContext& ctx, u8* base) {
 #if !REX_PLATFORM_WIN32
   const rex::platform::HostCallDepth host_call_depth;
 #endif
+  const rex::platform::HostCodeScope host_code;
   const u32 hidden_pointer = ctx.r3.u32;
   auto args = FunctionArgs(Func);
   TranslateArgsToHost<Func>(ctx, base, args);
@@ -867,7 +869,10 @@ R Call(PPCContext& ctx, u8* base, PPCFunc& fn, Args... args) {
     std::get<0>(tpl) = result_storage;
   }
   TranslateArgsToGuest(ctx, base, tpl);
-  fn(ctx, base);
+  {
+    const rex::platform::GameCodeScope game_code;
+    fn(ctx, base);
+  }
   const PPCRegister r3 = ctx.r3;
   const PPCRegister f1 = ctx.f1;
   const PPCVRegister v1 = ctx.v1;

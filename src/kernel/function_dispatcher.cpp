@@ -4,6 +4,7 @@
 #include <thread>
 #include <unordered_set>
 
+#include <rex/platform/code_scope.h>
 #include <rex/assert.h>
 #include <rex/math.h>
 #include <rex/utility.h>
@@ -63,7 +64,10 @@ bool FunctionDispatcher::Run(ThreadState* thread_state, u32 address, std::span<c
     }
   }
 
-  fn(*ctx, memory_->GetVirtualMembase());
+  {
+    const rex::platform::GameCodeScope game_code;
+    fn(*ctx, memory_->GetVirtualMembase());
+  }
 
   ctx->lr = previous_lr;
   ctx->r1.u64 = caller_r1;

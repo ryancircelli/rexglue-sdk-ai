@@ -9,6 +9,7 @@
  */
 
 #include <rex/platform.h>
+#include <rex/platform/code_scope.h>
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 #include <rex/platform/timer.h>
@@ -704,6 +705,12 @@ Thread* Thread::GetCallingThread() {
 void Thread::Exit(int exit_code) {
   ExitThread(exit_code);
 }
+
+// Windows suspends through SuspendThread, which has no safe point to defer to; the marks do nothing.
+HostCodeScope::HostCodeScope() = default;
+HostCodeScope::~HostCodeScope() = default;
+GameCodeScope::GameCodeScope() : host_depth_(0) {}
+GameCodeScope::~GameCodeScope() = default;
 
 }  // namespace rex::platform
 

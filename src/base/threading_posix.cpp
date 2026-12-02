@@ -11,6 +11,7 @@
 #include <rex/platform/socket.h>
 #include <rex/platform.h>
 #include <rex/platform/exception_handler.h>
+#include <rex/platform/code_scope.h>
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 
@@ -233,6 +234,11 @@ std::array<std::atomic<bool>, static_cast<size_t>(SignalType::kCount)> g_signal_
     {};
 
 static void SignalHandler(int signal, siginfo_t* info, void* context);
+
+// Host code frames (HostCodeScope) open on this thread; a suspend signal arriving while it is nonzero
+// is held back in t_park_held. Both are touched by the signal handler, hence volatile.
+thread_local volatile u32 t_host_code_depth = 0;
+thread_local volatile bool t_park_held = false;
 
 void InstallSignalHandler(SignalType type) {
   bool expected = false;
@@ -1606,7 +1612,21 @@ class PosixCondition<Thread> : public PosixConditionBase {
       return;
     }
     if (park_requests_.load(std::memory_order_acquire) > 0) {
-      park_requests_.fetch_sub(1, std::memory_order_acq_rel);
+      if (t_host_code_depth) {
+        t_park_held = true;
+        return;
+      }
+      ParkIfRequested();
+    }
+  }
+
+  /** Takes one outstanding park request and parks on it; nothing when none is left. */
+  void ParkIfRequested() {
+    u32 requests = park_requests_.load(std::memory_order_acquire);
+    while (requests && !park_requests_.compare_exchange_weak(requests, requests - 1,
+                                                             std::memory_order_acq_rel)) {
+    }
+    if (requests) {
       WaitSuspended();
     }
   }
@@ -2189,6 +2209,8 @@ class PosixThread : public PosixConditionHandle<Thread> {
 
   void HandleSuspend(void* signal_context) { handle_.HandleSuspend(signal_context); }
 
+  void ParkIfRequested() { handle_.ParkIfRequested(); }
+
   void HandleRedirect(int signal, void* signal_context) {
     handle_.HandleRedirect(signal, signal_context);
   }
@@ -2332,6 +2354,36 @@ void SetCurrentThreadName(const std::string_view name) {
 
 void SetCurrentThreadPriority(i32 priority) {
   ApplyThreadPriority(pthread_self(), priority);
+}
+
+// Parks on a suspend that arrived in host code, now that the thread is back in game code.
+static void ParkIfHeld() {
+  if (t_park_held) {
+    t_park_held = false;
+    if (g_current_thread) {
+      g_current_thread->ParkIfRequested();
+    }
+  }
+}
+
+HostCodeScope::HostCodeScope() {
+  t_host_code_depth = t_host_code_depth + 1;
+}
+
+HostCodeScope::~HostCodeScope() {
+  t_host_code_depth = t_host_code_depth - 1;
+  if (!t_host_code_depth) {
+    ParkIfHeld();
+  }
+}
+
+GameCodeScope::GameCodeScope() : host_depth_(t_host_code_depth) {
+  t_host_code_depth = 0;
+  ParkIfHeld();
+}
+
+GameCodeScope::~GameCodeScope() {
+  t_host_code_depth = host_depth_;
 }
 
 static void SignalHandler(int signal, siginfo_t* /*info*/, void* context) {

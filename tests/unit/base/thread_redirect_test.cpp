@@ -16,6 +16,7 @@
 #include <span>
 #include <thread>
 
+#include <rex/platform/code_scope.h>
 #include <rex/platform/thread.h>
 #include <rex/platform/sync.h>
 #include <rex/ppc/recompiled_code.h>
@@ -334,3 +335,66 @@ REX_TEST_CASE("A thread created suspended stops when it is suspended after its f
   REQUIRE(thread->Resume());
   CHECK(rex::platform::Wait(thread.get(), false, 1s) == rex::platform::WaitResult::kSuccess);
 }
+
+#if !REX_PLATFORM_WIN32
+REX_TEST_CASE("A thread suspended in host code parks when it returns to game code", "[base][thread]") {
+  std::atomic<bool> leave_host{false};
+  std::atomic<bool> stop{false};
+  std::atomic<rex::u64> host_count{0};
+  std::atomic<rex::u64> game_count{0};
+  auto thread = rex::platform::Thread::Create({}, [&] {
+    {
+      const rex::platform::HostCodeScope host;
+      while (!leave_host.load()) {
+        host_count.fetch_add(1);
+      }
+    }
+    while (!stop.load()) {
+      game_count.fetch_add(1);
+    }
+  });
+  while (host_count.load() == 0) {
+    std::this_thread::yield();
+  }
+  REQUIRE(thread->Suspend());
+  std::this_thread::sleep_for(20ms);
+  const rex::u64 host_before = host_count.load();
+  std::this_thread::sleep_for(30ms);
+  CHECK(host_count.load() > host_before);  // still running its host code, not parked in it
+  leave_host = true;
+  std::this_thread::sleep_for(30ms);
+  CHECK(game_count.load() == 0);  // parked on the way back to game code
+  stop = true;
+  REQUIRE(thread->Resume());
+  CHECK(rex::platform::Wait(thread.get(), false, 1s) == rex::platform::WaitResult::kSuccess);
+}
+
+REX_TEST_CASE("A suspend held in host code parks when the host code calls game code",
+              "[base][thread]") {
+  std::atomic<bool> call_game{false};
+  std::atomic<bool> stop{false};
+  std::atomic<rex::u64> host_count{0};
+  std::atomic<rex::u64> game_count{0};
+  auto thread = rex::platform::Thread::Create({}, [&] {
+    const rex::platform::HostCodeScope host;
+    while (!call_game.load()) {
+      host_count.fetch_add(1);
+    }
+    const rex::platform::GameCodeScope game;
+    while (!stop.load()) {
+      game_count.fetch_add(1);
+    }
+  });
+  while (host_count.load() == 0) {
+    std::this_thread::yield();
+  }
+  REQUIRE(thread->Suspend());
+  std::this_thread::sleep_for(20ms);
+  call_game = true;
+  std::this_thread::sleep_for(30ms);
+  CHECK(game_count.load() == 0);
+  stop = true;
+  REQUIRE(thread->Resume());
+  CHECK(rex::platform::Wait(thread.get(), false, 1s) == rex::platform::WaitResult::kSuccess);
+}
+#endif
