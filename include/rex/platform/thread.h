@@ -370,8 +370,14 @@ struct REX_API Fiber {
 
 namespace rex {
 
-/** Unwinds a thread that runs recompiled code to its entry when it stops or exits. */
-struct ThreadStop {
+/**
+ * Unwinds a thread that runs recompiled code to its entry when it stops or exits.
+ *
+ * Exported so every image shares one type: with hidden visibility each dylib (and the game) had its own
+ * type_info, compared by address on Apple arm64, and a stop thrown in librexxam missed the catch in
+ * librexkernel/librexbase (std::terminate when Halo 3 quit inside XamInputSetState).
+ */
+struct REX_API ThreadStop {
   i32 exit_code = 0;
 };
 
