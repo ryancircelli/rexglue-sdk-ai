@@ -72,8 +72,9 @@ void GetSubresourcesFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch
   uint32_t mip_page = fetch.mip_address & 0x1FFFF;
 
   // If level 0 is packed, the whole tail uses base_address, even if
-  // mip_address is nonzero.
-  if (base_page != 0 && fetch.packed_mips && fetch.dimension != xenos::DataDimension::k1D &&
+  // mip_address is nonzero. A zero mip_address still means no mips (BO2 town4
+  // 8x8 decals: the CPU reference samples level 0 only).
+  if (base_page != 0 && mip_page != 0 && fetch.packed_mips && fetch.dimension != xenos::DataDimension::k1D &&
       GetPackedMipLevel(width_minus_1 + 1, height_minus_1 + 1) == 0) {
     mip_page = base_page;
   }
