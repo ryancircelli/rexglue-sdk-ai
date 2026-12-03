@@ -33,6 +33,8 @@
 
 #include <chrono>
 
+#include <rex/kernel/game_patches.h>
+
 #include "codegen_tag.h"
 #include "file_io.h"
 #include "tool_runtime.h"
@@ -65,6 +67,12 @@ std::vector<std::filesystem::path> CollectModuleInputs(const RecompilerConfig& c
   inputs.push_back(manifest_path);
   for (const auto& loaded : cfg.loaded_files) {
     inputs.emplace_back(loaded);
+  }
+  if (!cfg.patches_dir.empty()) {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(config_dir / cfg.patches_dir, ec))
+      if (rex::patches::IsPatchFileName(entry.path().filename().string()))
+        inputs.push_back(entry.path());
   }
   if (!cfg.template_dir.empty()) {
     std::error_code ec;
@@ -358,6 +366,9 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
 
   std::string entry_rel_str = entry_rel.string();
   std::replace(entry_rel_str.begin(), entry_rel_str.end(), '/', '\\');
+  if (!targeted[0].config.patches_dir.empty()) {
+    rex::patches::Configure({config_dir / targeted[0].config.patches_dir}, {}, /*apply=*/false);
+  }
   auto tool = opts.tools->Open(game_root, entry_rel_str, imports);
   if (!tool) {
     return Err<void>(ErrorCategory::kIO,
@@ -466,6 +477,19 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
     RecompilerConfig cfg = std::move(targeted[0].config);
     if (auto merged = merge_shared(cfg, bv); !merged) {
       return merged;
+    }
+    if (!cfg.patches_dir.empty()) {
+      for (auto& p : rex::patches::CodePatchesForBuild()) {
+        const auto index = u32(cfg.code_patches.size());
+        size_t used = 0;
+        for (const auto& [addr, word] : p.words) {
+          if (!bv.IsExecutable(addr)) continue;
+          cfg.code_patch_words[addr].emplace_back(index, word);
+          ++used;
+        }
+        REXCG_INFO("[patches] building in '{}' ({} instructions)", p.name, used);
+        cfg.code_patches.push_back({std::move(p.name), p.title_id, p.module_hash});
+      }
     }
 
     auto ctx = CodegenContext::Create(std::move(bv), std::move(cfg));

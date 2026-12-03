@@ -45,6 +45,11 @@ class REX_KERNEL_API RuntimeSettings final : public SettingOwner {
   REX_SETTING(bool, patch_reload, false,
               "Watch patch_library and swap in a rebuilt one at the next frame boundary",
               kUntilLaunch);
+  REX_SETTING(bool, apply_patches, true,
+              "Load game patch files (<TITLEID> - name.patch.toml, Xenia Canary format) from the app's "
+              "Resources/patches, <user data>/patches and patches_dir",
+              kUntilLaunch);
+  REX_SETTING(std::string, patches_dir, "", "Extra folder of game patch files", kUntilLaunch);
   REX_SETTING(bool, ffmpeg_verbose, false, "Log FFmpeg messages for XMA decoding");
   REX_SETTING(u32, terminate_timeout_ms, 2000, "Time Unload waits for guest threads to exit",
               Range{0, 60000});

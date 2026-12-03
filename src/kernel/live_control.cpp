@@ -11,6 +11,7 @@
 #include <thread>
 
 #include <rex/chrono.h>
+#include <rex/kernel/game_patches.h>
 #include <rex/kernel/patch.h>
 #include <rex/kernel/savepoint.h>
 #include <rex/settings_registry.h>
@@ -110,6 +111,27 @@ std::string Timescale(const std::string& args) {
   return out.str();
 }
 
+// gamepatch [list] | on N | off N: the patch-file entries the Guide's Patches / Cheats page shows.
+std::string GamePatch(const std::string& args) {
+  auto [verb, rest] = Split(args);
+  const auto list = patches::List();
+  if (verb.empty() || verb == "list") {
+    std::ostringstream out;
+    out << "ok " << list.size() << " patches;";
+    for (const auto& e : list)
+      out << " [" << e.id << (e.on ? " on" : " off") << (e.available ? "" : " n/a") << "] " << e.title << ";";
+    return out.str();
+  }
+  if (verb != "on" && verb != "off") return "error usage: gamepatch [list] | on N | off N";
+  char* end = nullptr;
+  const unsigned long id = std::strtoul(rest.c_str(), &end, 10);
+  if (rest.empty() || (end && *end)) return "error usage: gamepatch on|off N";
+  std::string why;
+  if (!patches::SetEnabled(id, verb == "on", &why))
+    return "error " + (why.empty() ? std::string("no patch ") + rest : why);
+  return "ok " + verb + " " + rest;
+}
+
 // peek HEXADDR [N]: N (1..256, default 4) bytes of guest virtual memory as hex, as the game sees them.
 std::string Peek(const std::string& args) {
   auto [a, n] = Split(args);
@@ -141,6 +163,7 @@ std::string LiveControlCommand(const std::string& command, const std::string& ar
   if (command == "cvar") return Setting(args);
   if (command == "cmd") return Cmd(args);
   if (command == "patch") return Patch(args);
+  if (command == "gamepatch") return GamePatch(args);
   if (command == "slots") return Slots(args);
   if (command == "timescale") return Timescale(args);
   if (command == "peek") return Peek(args);

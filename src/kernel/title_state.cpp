@@ -20,6 +20,8 @@
 #include <rex/kernel/object/module_object.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/title_paths.h>
+#include <rex/kernel/game_patches.h>
+#include <rex/platform/file.h>
 #include <rex/kernel/runtime_settings.h>
 #include <rex/kernel/kernel_settings.h>
 #include <rex/kernel/title_exit.h>
@@ -677,6 +679,14 @@ Result<void> TitleState::Load() {
   };
 
   tool_mode_ = image_.code_size == 0;
+  // Game patch files: packs bundled with the app, the player's folder, and patches_dir.
+  if (const auto& rs = GetRuntimeSettings(); !tool_mode_ && rs.apply_patches.Get()) {
+    const auto user_patches = std::filesystem::absolute(user_data_root_) / "patches";
+    std::vector<std::filesystem::path> dirs{
+        rex::platform::GetExecutableFolder() / ".." / "Resources" / "patches", user_patches};
+    if (!rs.patches_dir.Get().empty()) dirs.emplace_back(rs.patches_dir.Get());
+    patches::Configure(std::move(dirs), user_patches / "enabled");
+  }
   if (auto loaded = LoadKernel(); !loaded) {
     return fail(std::format("runtime load failed, {}", loaded.error().message));
   }

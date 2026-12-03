@@ -32,6 +32,7 @@ constexpr std::array kBinaryKeys = {
     KeySpec{"file_path", Type::kString},
     KeySpec{"out_directory_path", Type::kString},
     KeySpec{"template_dir", Type::kString},
+    KeySpec{"patches_dir", Type::kString},
     KeySpec{"longjmp_address", Type::kInteger},
     KeySpec{"setjmp_address", Type::kInteger},
     KeySpec{"skip_lr", Type::kBoolean},

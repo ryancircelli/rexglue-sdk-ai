@@ -38,6 +38,7 @@
 
 #include <rex/hid/input_system.h>
 #include <rex/hid/pad.h>
+#include <rex/kernel/game_patches.h>
 #include <rex/logging/log_category.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -471,6 +472,60 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
     return items;
   };
   RegisterPage(std::move(connected));
+
+  // Game patch files (any game; Xenia Canary .patch.toml), served by the kernel.
+  Page patches;
+  patches.id = "rex.game.patches";
+  patches.title = "Patches / Cheats";
+  patches.blade = std::string(kBladeGame);
+  patches.order = 900;
+  patches.description = "Xenia-style patch files for this game: cheats, field of view, HUD and fixes.";
+  patches.build = [] {
+    std::vector<Item> items;
+    auto* gp = REX_INTERFACE(rex::patches::IGamePatches);
+    if (!gp) return items;
+    const auto list = gp->ListPatches();
+    if (list.empty()) {
+      items.push_back(Info(
+          "No patches", [] { return std::string("Add files"); },
+          "Put Xenia Canary patch files (\"<TITLE ID> - <name>.patch.toml\") in " + gp->UserFolder().string() +
+              " and restart the game."));
+    }
+    for (const auto& e : list) {
+      std::string about = e.desc;
+      if (!e.author.empty()) about += (about.empty() ? "By " : " By ") + e.author + ".";
+      if (e.available) {
+        about += e.kind == rex::patches::Kind::kCode
+                     ? " Changes game code (built into this app)."
+                     : " Changes game data; applied right away. Some only take effect after a restart or a new level.";
+        about += " File: " + e.file;
+        const size_t id = e.id;
+        items.push_back(Toggle(
+            e.title,
+            [gp, id] {
+              for (const auto& x : gp->ListPatches())
+                if (x.id == id) return x.on;
+              return false;
+            },
+            [gp, id, label = e.title](bool on) {
+              std::string why;
+              LogChange(label, gp->SetPatchEnabled(id, on, &why) ? (on ? "On" : "Off") : "failed: " + why);
+            },
+            about));
+      } else {
+        const char* state = e.reason.starts_with("Made for another")     ? "Other version"
+                            : e.reason.starts_with("Changes game code") ? "Needs rebuild"
+                                                                         : "Unavailable";
+        items.push_back(Info(e.title, [state] { return std::string(state); },
+                             e.reason + (about.empty() ? "" : " " + about) + " File: " + e.file));
+      }
+    }
+    for (const auto& m : gp->LoadedModules())
+      items.push_back(Info("Game module", [m] { return m; },
+                           "Name, title id and module hash that patch files are matched against."));
+    return items;
+  };
+  RegisterPage(std::move(patches));
 
   Page leave;
   leave.id = "rex.leave";

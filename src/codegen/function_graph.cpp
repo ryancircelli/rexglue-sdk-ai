@@ -10,6 +10,7 @@
 #include <array>
 #include <cassert>
 #include <charconv>
+#include <cstring>
 #include <iterator>
 #include <optional>
 #include <span>
@@ -476,6 +477,35 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         }
       }
 
+      // Game patch files built in (config.code_patch_words): branch labels of the new instructions, and one
+      // switch per patch, defined once per output file and registered with the Guide's patch list.
+      if (auto cp = ctx.config.code_patch_words.find(static_cast<u32>(addr));
+          cp != ctx.config.code_patch_words.end()) {
+        for (const auto& [index, word] : cp->second) {
+          if (!PPC_BL(word)) {
+            if (PPC_OP(word) == PPC_OP_B && !(word & 2)) {
+              labels.emplace(addr + PPC_BI(word));
+              unknown_labels.insert(static_cast<u32>(addr + PPC_BI(word)));
+            } else if (PPC_OP(word) == PPC_OP_BC && !(word & 2)) {
+              labels.emplace(addr + PPC_BD(word));
+              unknown_labels.insert(static_cast<u32>(addr + PPC_BD(word)));
+            }
+          }
+          const auto& patch = ctx.config.code_patches[index];
+          std::string name;
+          for (char c : patch.name) {
+            if (c == '"' || c == '\\') name += '\\';
+            name += (c == '\n' || c == '\r') ? ' ' : c;
+          }
+          EmitPrintln(out,
+                      "#ifndef REX_CODE_PATCH_{0}\n#define REX_CODE_PATCH_{0}\n#include <rex/kernel/game_patches.h>\n"
+                      "inline std::atomic<bool> rex_code_patch_{0}{{false}};\n"
+                      "[[maybe_unused]] static const bool rex_code_patch_{0}_registered = "
+                      "(rex::patches::RegisterBuiltIn(0x{1:08X}, 0x{2:016X}ull, \"{3}\", &rex_code_patch_{0}), true);\n#endif",
+                      index, patch.title_id, patch.module_hash, name);
+        }
+      }
+
       auto hook_it = ctx.config.mid_asm_hooks.find(static_cast<u32>(addr));
       if (hook_it != ctx.config.mid_asm_hooks.end()) {
         const bool returns_bool =
@@ -749,7 +779,9 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
                               !labels.contains(next_address) &&
                               !ctx.config.mid_asm_hooks.contains(block_base) &&
                               !ctx.config.mid_asm_hooks.contains(next_address) &&
-                              !ctx.config.switch_tables.contains(next_address);
+                              !ctx.config.switch_tables.contains(next_address) &&
+                              !ctx.config.code_patch_words.contains(block_base) &&
+                              !ctx.config.code_patch_words.contains(next_address);
         if (can_peek) {
           Disassemble(data + 1, 4, next_address, next_insn);
         }
@@ -781,10 +813,51 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
             builder_ctx.EmitMidAsmHook();
           }
 
-          forwarding.OnInstruction(insn, id);
+          // A built-in game patch: the patched instruction behind its switch, else the original.
+          const auto patch_it = ctx.config.code_patch_words.find(block_base);
+          const bool patched = patch_it != ctx.config.code_patch_words.end();
+          if (patched) {
+            forwarding.Invalidate();
+            bool first = true;
+            for (const auto& [index, word] : patch_it->second) {
+              EmitPrintln(body, "\t{}if (rex_code_patch_{}.load(std::memory_order_relaxed)) {{",
+                          first ? "" : "} else ", index);
+              first = false;
+              // Neighbours stay the image's (some builders look back for a pattern); only this word changes.
+              u32 window[8];
+              std::memcpy(window, data - 3, sizeof(window));
+              window[3] = rex::byte_swap(word);
+              ppc_insn patched_insn;
+              Disassemble(&window[3], 4, block_base, patched_insn);
+              if (!patched_insn.opcode) {
+                REXCG_WARN("Patch word {:08X} at 0x{:X} does not decode", word, block_base);
+                EmitPrintln(body, "\t// undecodable patched word {:08X}", word);
+                continue;
+              }
+              EmitPrintln(body, "\t// patched: {} {}", patched_insn.opcode->name,
+                          std::string_view{patched_insn.op_str});
+              CSRState patched_csr = csr_state;
+              BuilderContext patched_ctx{body,       ctx,       *this,           patched_insn,
+                                         block_base, &window[3], local_variables, patched_csr,
+                                         active_jt,  &mmio};
+              patched_ctx.seh_scoped = generate_seh;
+              if (!DispatchInstruction(ResolveID(patched_insn), patched_ctx)) {
+                REXCG_WARN("Unrecognized patched instruction at 0x{:X}: {}", block_base,
+                           patched_insn.opcode->name);
+              }
+            }
+            EmitPrintln(body, "\t}} else {{");
+          } else {
+            forwarding.OnInstruction(insn, id);
+          }
 
           if (!DispatchInstruction(id, builder_ctx)) {
             REXCG_WARN("Unrecognized instruction at 0x{:X}: {}", block_base, insn.opcode->name);
+          }
+          if (patched) {
+            EmitPrintln(body, "\t}}");
+            csr_state = CSRState::kUnknown;
+            forwarding.Invalidate();
           }
 
           if (hook_it != ctx.config.mid_asm_hooks.end() && hook_it->second.after_instruction) {
