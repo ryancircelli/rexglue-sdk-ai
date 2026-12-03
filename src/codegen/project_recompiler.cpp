@@ -45,7 +45,7 @@ namespace {
 [[maybe_unused]] const bool kTagNamed = (memory::SetTagName(kCodegen, "Codegen"), true);
 
 /** Revision of the emitted code, part of the module fingerprint. */
-constexpr u32 kEmitterRevision = 10;
+constexpr u32 kEmitterRevision = 11;
 
 std::string DeriveTargetNameFromFilePath(const std::string& file_path) {
   std::filesystem::path p(file_path);
