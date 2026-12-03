@@ -34,6 +34,22 @@ struct RendererProfile {
   std::vector<std::pair<std::string, std::string>> settings;
 };
 
+/// A Guide row declared by a package. Values are setting values; choice labels
+/// currently use those same strings so manifests remain portable and simple.
+struct GuideSetting {
+  std::string label;
+  std::string cvar;
+  std::string type;
+  std::vector<std::string> choices;
+  std::string description;
+};
+
+struct GuidePageInfo {
+  std::string title;
+  std::string description;
+  std::vector<GuideSetting> settings;
+};
+
 struct GameInfo {
   /// Short id: config file stem, Switch folder (sdmc:/switch/<short_name>).
   std::string short_name = "rex";
@@ -59,19 +75,23 @@ struct GameInfo {
   /// one of them ends this process and starts that binary with the launch data (manifest [[launch_modules]]).
   std::vector<std::pair<std::string, std::string>> launch_modules;
   RendererProfile renderer;
+  /// Optional per-title Guide pages, from [guide] in the game manifest.
+  std::vector<GuidePageInfo> guide_pages;
   /// First guest port the title's system link uses; the online relay carries
   /// three ports from here (the last one is the SDK's side channel).
   uint16_t first_link_port = 1000;
 };
 
 /// The process-wide title facts, set by RegisterGame() before setup. One instance for the
-/// process, owned by rexapp.
-REX_APP_API GameInfo& Game();
+/// process, owned by rexbase.
+REX_BASE_API GameInfo& Game();
 
 /// Reads a title manifest (TOML) into `info`. Keys:
 ///   [game] name, title_ids = ["415608C3"], executable, data_root,
 ///          shader_pack, pipeline_list, first_link_port
 ///   [defaults] cvar = value  (strings, booleans or numbers)
+///   [[guide.pages]] title, description; [[guide.pages.settings]] label,
+///     cvar, type (toggle or choice), choices (choice only), description
 /// Keys a manifest leaves out keep their current value. Returns false and
 /// fills `error` on a syntax error or a key of the wrong type.
 REX_APP_API bool LoadGameManifest(std::string_view toml_text, GameInfo& info,
