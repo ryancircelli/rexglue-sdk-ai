@@ -36,7 +36,7 @@ constexpr std::array<DriverRegistration, 1> kDrivers = {
 
 
 // The plugin's cvars live in a private table; this exposes each as a string setting
-// gpu.metal.<name> so --gpu.metal.x, config files and the manifest's [renderer.settings] reach them.
+// gpu.metal.<name> (starting at the flag's own value, so the Guide shows it) so --gpu.metal.x, config files and the manifest's [renderer.settings] reach them.
 // metal_x is gpu.metal.x; the plugin's other cvars (gpu_allow_invalid_fetch_constants,
 // readback_resolve, ...) keep their whole name. The flat old names are aliases unless a core
 // setting already owns that name.
@@ -50,7 +50,7 @@ class MetalSettingsBridge final : public SettingOwner {
           entry->name.starts_with(kPrefix) ? entry->name.substr(kPrefix.size()) : entry->name;
       const std::string full_name = "gpu.metal." + short_name;
       if (registry.Find(full_name)) continue;  // registered twice in the table
-      auto setting = std::make_unique<Setting<std::string>>(this, short_name, std::string(),
+      auto setting = std::make_unique<Setting<std::string>>(this, short_name, entry->GetText(),
                                                             "Metal renderer option " + entry->name);
       auto* raw = setting.get();
       guards_.push_back(raw->OnChange([entry](const std::string& v) {
@@ -67,7 +67,7 @@ class MetalSettingsBridge final : public SettingOwner {
   void ApplyCurrent() {
     for (auto& [entry, setting] : pending_) {
       const std::string v = setting->Get();
-      if (!v.empty() && entry->SetText(v)) entry->source = rex::cvar::Source::kCommandLine;
+      if (!v.empty() && v != entry->GetText() && entry->SetText(v)) entry->source = rex::cvar::Source::kCommandLine;
     }
   }
 

@@ -20,6 +20,7 @@ class EntryBase {
   std::string name;
   Source source = Source::kDefault;
   virtual bool SetText(std::string_view text) = 0;
+  virtual std::string GetText() const = 0;
 };
 
 inline std::vector<EntryBase*>& Entries() {
@@ -89,6 +90,16 @@ class MetalCvarRef final : public rex::cvar::EntryBase {
   const T& Get() const { return value; }
   operator T&() { return value; }
   operator const T&() const { return value; }
+
+  std::string GetText() const override {
+    if constexpr (std::is_same_v<T, bool>) {
+      return value ? "true" : "false";
+    } else if constexpr (std::is_same_v<T, std::string>) {
+      return value;
+    } else {
+      return std::to_string(value);
+    }
+  }
 
   bool SetText(std::string_view text) override {
     if constexpr (std::is_same_v<T, bool>) {

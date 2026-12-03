@@ -195,7 +195,7 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
             const auto* row_description = setting ? setting->get_as<std::string>("description") : nullptr;
             if (!label || label->get().empty() || !cvar || cvar->get().empty() || !type)
               return Fail(error, "each guide setting needs label, cvar and type strings");
-            GuideSetting row{label->get(), cvar->get(), type->get(), {},
+            GuideSetting row{label->get(), cvar->get(), type->get(), {}, {},
                              row_description ? row_description->get() : std::string()};
             if (row.type == "choice") {
               const toml::array* choices = setting->get_as<toml::array>("choices");
@@ -206,6 +206,16 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
                 if (!value || value->get().empty())
                   return Fail(error, "guide choices must be non-empty strings");
                 row.choices.push_back(value->get());
+              }
+              if (const toml::array* labels = setting->get_as<toml::array>("labels")) {
+                for (const toml::node& shown : *labels) {
+                  const auto* value = shown.as_string();
+                  if (!value || value->get().empty())
+                    return Fail(error, "guide labels must be non-empty strings");
+                  row.labels.push_back(value->get());
+                }
+                if (row.labels.size() != row.choices.size())
+                  return Fail(error, "guide labels need one entry per choice");
               }
             } else if (row.type != "toggle") {
               return Fail(error, "guide setting type must be toggle or choice");

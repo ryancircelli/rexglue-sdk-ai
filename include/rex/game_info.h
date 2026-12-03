@@ -41,6 +41,7 @@ struct GuideSetting {
   std::string cvar;
   std::string type;
   std::vector<std::string> choices;
+  std::vector<std::string> labels;  // shown instead of the choice values; empty = show the values
   std::string description;
 };
 

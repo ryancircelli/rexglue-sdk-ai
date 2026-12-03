@@ -103,7 +103,7 @@ TEST_CASE("game manifest declares editable Guide settings", "[app][manifest][gui
       "[[guide.pages]]\ntitle = \"Example\"\ndescription = \"Page description\"\n"
       "[[guide.pages.settings]]\nlabel = \"Enabled\"\ncvar = \"demo.enabled\"\ntype = \"toggle\"\n"
       "[[guide.pages.settings]]\nlabel = \"Mode\"\ncvar = \"demo.mode\"\ntype = \"choice\"\n"
-      "choices = [\"fast\", \"accurate\"]\n",
+      "choices = [\"fast\", \"accurate\"]\nlabels = [\"Fast\", \"Accurate\"]\n",
       info, &error));
   REQUIRE(info.guide_pages.size() == 1);
   CHECK(info.guide_pages[0].title == "Example");
@@ -111,11 +111,18 @@ TEST_CASE("game manifest declares editable Guide settings", "[app][manifest][gui
   CHECK(info.guide_pages[0].settings[0].type == "toggle");
   CHECK(info.guide_pages[0].settings[0].cvar == "demo.enabled");
   CHECK(info.guide_pages[0].settings[1].choices == std::vector<std::string>{"fast", "accurate"});
+  CHECK(info.guide_pages[0].settings[1].labels == std::vector<std::string>{"Fast", "Accurate"});
+  CHECK(info.guide_pages[0].settings[0].labels.empty());
 
   rex::GameInfo invalid;
   CHECK_FALSE(rex::LoadGameManifest(
       "[[guide.pages]]\ntitle = \"Example\"\n[[guide.pages.settings]]\n"
       "label = \"Mode\"\ncvar = \"demo.mode\"\ntype = \"choice\"\n",
+      invalid, &error));
+  CHECK_FALSE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"Example\"\n[[guide.pages.settings]]\n"
+      "label = \"Mode\"\ncvar = \"demo.mode\"\ntype = \"choice\"\n"
+      "choices = [\"a\", \"b\"]\nlabels = [\"A\"]\n",
       invalid, &error));
 }
 
