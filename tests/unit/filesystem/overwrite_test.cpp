@@ -15,6 +15,7 @@
 #include "rex_test.h"
 
 #include "filesystem/fixture.h"
+#include "filesystem/node_file.h"
 
 namespace {
 
@@ -88,4 +89,34 @@ REX_TEST_CASE_METHOD(ScopedRoot, "Supersede of a file held open by a reader keep
   reader.file.reset();
 
   CHECK(std::filesystem::exists(GetHostPath()));
+}
+
+REX_TEST_CASE_METHOD(ScopedRoot, "An open file handle survives overwrite and rename",
+                     "[filesystem][overwrite][rename]") {
+  auto reader = Open(kPath, {.disposition = Disposition::kOpen, .access = Access::kReadAccess});
+  auto& node = static_cast<rex::filesystem::NodeFile&>(*reader.file).GetNode();
+  CHECK(node.GetOpenCount() == 1);
+
+  auto writer =
+      Open(kPath, {.disposition = Disposition::kOverwriteIf, .access = Access::kWriteAccess});
+  CHECK(writer.action == OpenAction::kOverwritten);
+  CHECK(&static_cast<rex::filesystem::NodeFile&>(*writer.file).GetNode() == &node);
+  CHECK(node.GetOpenCount() == 2);
+
+  const std::array<u8, 2> payload{'B', 'C'};
+  auto written = writer.file->Write(payload, 0);
+  REQUIRE(written);
+  CHECK(*written == payload.size());
+
+  REQUIRE(GetFileSystem().Rename(*reader.file, "renamed.dat", false));
+  CHECK(reader.file->GetInfo().absolute_path == "\\TestRoot\\renamed.dat");
+  CHECK(writer.file->GetInfo().absolute_path == "\\TestRoot\\renamed.dat");
+
+  std::array<u8, 8> buffer{};
+  auto read = reader.file->Read(buffer, 0);
+  REQUIRE(read);
+  CHECK(*read == payload.size());
+  CHECK(buffer[0] == 'B');
+  CHECK(buffer[1] == 'C');
+  CHECK(std::filesystem::exists(GetTemp() / "renamed.dat"));
 }
