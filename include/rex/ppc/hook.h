@@ -421,6 +421,7 @@ __attribute__((noinline)) void RunDetour(PPCContext& ctx, u8* base, const char* 
 #if !REX_PLATFORM_WIN32
   const rex::platform::HostCallDepth host_call_depth;
 #endif
+  const rex::platform::HostCodeScope host_code;
   typename Traits::Args args;
   detail::ReadDetourArgs<typename Traits::Guest>(
       ctx, base, args, std::make_index_sequence<std::tuple_size_v<typename Traits::Args>>());

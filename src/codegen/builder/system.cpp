@@ -364,7 +364,7 @@ bool Build<PPC_INST_MTFSF>(BuilderContext& ctx) {
   u32 fm = ctx.insn.operands[0];
   u32 mask = 0;
   for (int j = 0; j < 8; j++) {
-    if (fm & (1 << (7 - j)))
+    if (fm & (1 << j))  // FM low bit selects FPSCR field 7, the low nibble (rounding mode)
       mask |= 0xF << (4 * j);
   }
   if (mask == 0xFFFFFFFF) {
