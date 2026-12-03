@@ -92,8 +92,9 @@ void Dispatcher::CompleteOverlappedEx(u32 overlapped, X_RESULT result, u32 exten
     XOverlappedSetExtendedError(ptr, extended_error);
     XOverlappedSetLength(ptr, length);
     XOverlappedSetResult(ptr, result);
+    // A call with a completion routine reports through the APC alone; its event stays unsignaled.
     X_HANDLE event_handle = XOverlappedGetEvent(ptr);
-    if (event_handle) {
+    if (event_handle && !XOverlappedGetCompletionRoutine(ptr)) {
       auto ev = runtime_.GetObjectTable().Get<EventObject>(event_handle);
       REX_ASSERT(static_cast<bool>(ev));
       if (ev) {

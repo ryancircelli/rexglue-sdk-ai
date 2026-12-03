@@ -177,6 +177,22 @@ REX_TEST_CASE("Starting a deferred call clears the caller's event", "[kernel]") 
   });
 }
 
+REX_TEST_CASE("A call with a completion routine leaves its event unsignaled", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    REQUIRE(c.Kernel("NtCreateEvent", {handle_ptr, 0, 0, 0}) == 0);
+    const u32 event = c.Load32(handle_ptr);
+    const u32 overlapped = c.Alloc(sizeof(XOVERLAPPED));
+    const u32 poll = c.AllocQuad(0);
+    c.Store32(overlapped + offsetof(XOVERLAPPED, event), event);
+    // Never runs: the APC waits for an alertable wait this thread does not make.
+    c.Store32(overlapped + offsetof(XOVERLAPPED, completion_routine), overlapped);
+    StateOf(c.GetRuntime()).GetOverlappedDispatcher().Complete(overlapped, {.result = 0, .length = 0});
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, poll}) == 0x102);  // STATUS_TIMEOUT
+  });
+}
+
 REX_TEST_CASE("Deferred calls queued together each complete about 100 ms after their own call", "[kernel]") {
   KernelFixture fixture;
   fixture.RunOnGuestThread([](Caller& c) {
