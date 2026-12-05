@@ -993,6 +993,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const bool has_cache_root = !State().GetUserDataRoot().empty();
   Head head{};
   int tries = 0;
+  int forced = 0;  // threads saved while running game code (retries ran out): their load may fail
   std::string last_error;
   const auto retry_start = Clock::now();
   APU* apu = State().GetAPU();
@@ -1058,6 +1059,12 @@ std::string WriteFile(const std::string& path, u32 frame) {
       }
       if (!error.empty()) {
         return std::format("thread {:08X} ({}): {}", thread.GetHandle(), thread.GetName(), error);
+      }
+      if (!settled) {
+        ++forced;
+        REXSYS_WARN("[savepoint] save: thread {:08X} ({}) saved while {} after {} tries; this save may not load",
+                    thread.GetHandle(), thread.GetName(),
+                    rec.blocked ? "woken in a native wait" : "running in game code", tries);
       }
       rec.handle = thread.GetHandle();
       {
@@ -1158,6 +1165,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   bool tried_late = false;
   for (tries = 1; Clock::now() - retry_start < std::chrono::seconds(20) || !tried_late; ++tries) {
     tried_late = Clock::now() - retry_start >= std::chrono::seconds(15);
+    forced = 0;
     st = CaptureInProcess(analyze);
     if (st.ok || st.error.starts_with("busy") || st.error.starts_with("the title")) {
       if (st.ok || tries >= 10) {
@@ -1243,11 +1251,11 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const auto t2 = Clock::now();
   return std::format(
       "ok file frame={} mb={} gpu_pages_kb={} capture_ms={:.1f} write_ms={:.1f} threads={} "
-      "guest_threads={} kernel_kb={} tries={}",
+      "guest_threads={} kernel_kb={} tries={} forced={}",
       frame, bytes >> 20, gfx_pages.size() >> 10,
       std::chrono::duration<double, std::milli>(t1 - t0).count(),
       std::chrono::duration<double, std::milli>(t2 - t1).count(), st.threads, recs.size(),
-      kernel.bytes.size() >> 10, tries);
+      kernel.bytes.size() >> 10, tries, forced);
 }
 
 namespace {

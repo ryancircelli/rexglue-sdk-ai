@@ -126,6 +126,9 @@ GlitchImage Thumbnail(const GlitchImage& img, u32 width) {
 
 // Saves the running game into `s`: thumbnail first (the guest's own frame, without the Guide), then the save point
 // at the next safe point (the kernel writes a temporary file and renames it over the old one).
+// The last save had to keep a thread that was running game code: its load may fail.
+std::atomic<bool> g_last_save_forced{false};
+
 std::string SaveTo(const Slot& s) {
   const auto dir = SaveStatesDir() / s.id;
   std::error_code ec;
@@ -144,6 +147,7 @@ std::string SaveTo(const Slot& s) {
   }
   REXUI_INFO("[save states] save point reply: {}", reply);
   if (!reply.starts_with("ok")) return reply;
+  g_last_save_forced = reply.find(" forced=0") == std::string::npos;
   if (shot) {
     WriteGlitchPng(dir / "thumb.png", Thumbnail(img, 320));
   } else {
@@ -215,8 +219,11 @@ void RegisterSaveStatesPage() {
                             Start([s] {
                               SetStatus(std::format("saving to {}...", s.name));
                               const std::string err = SaveTo(s);
-                              SetStatus(err.empty() ? std::format("saved to {}", s.name)
-                                                    : std::format("save to {} failed: {}", s.name, err));
+                              SetStatus(!err.empty() ? std::format("save to {} failed: {}", s.name, err)
+                                        : g_last_save_forced
+                                            ? std::format("saved to {}, but the game was busy: if loading it fails, "
+                                                          "save again", s.name)
+                                            : std::format("saved to {}", s.name));
                             });
                           },
                           describe(s, "Save the game as it is now into this slot (replaces what the slot holds)."))
