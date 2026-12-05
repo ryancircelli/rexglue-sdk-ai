@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <rex/app/app.h>
+#include <rex/logging/log_category.h>
 #include <rex/platform/process.h>
 #include <rex/platform/thread.h>
 #include <rex/utility.h>
@@ -18,6 +19,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <string.h>
 
 #include <memory>
 #endif
@@ -57,23 +59,27 @@ void ResetTeardown() {
   g_teardown_done = false;
 }
 #else
-struct sigaction g_old_int{};
-struct sigaction g_old_term{};
+// Signals that end the game, sent from outside (Terminal, launchd, another program, resource limits). Each one
+// is logged with the sender's pid and turned into a clean shutdown, so a game that quits this way says why.
+constexpr int kShutdownSignals[] = {SIGINT, SIGTERM, SIGHUP, SIGXCPU, SIGXFSZ, SIGALRM};
+struct sigaction g_old_actions[std::size(kShutdownSignals)]{};
+struct sigaction g_old_pipe{};
 std::jthread g_signal_thread;
 std::shared_ptr<std::atomic<bool>> g_signal_stop;
 std::atomic<bool> g_forwarding{false};
 std::atomic<i32> g_forwarders{0};
+std::atomic<i32> g_sender_pid{0};  // sender of the last signal, set by the handler before it wakes the thread
 
 sigset_t ShutdownSignals() {
   sigset_t set;
   sigemptyset(&set);
-  sigaddset(&set, SIGINT);
-  sigaddset(&set, SIGTERM);
+  for (int signal_number : kShutdownSignals) sigaddset(&set, signal_number);
   return set;
 }
 
-void ForwardSignal(int received) {
+void ForwardSignal(int received, siginfo_t* info, void*) {
   g_forwarders.fetch_add(1);
+  g_sender_pid.store(info ? static_cast<i32>(info->si_pid) : 0);
   if (g_forwarding.load()) {
     pthread_kill(g_signal_thread.native_handle(), received);
   }
@@ -133,6 +139,8 @@ void InstallSignalHandlers() {
       if (sigwait(&set, &received) != 0 || stop->load()) {
         return;
       }
+      REXLOG_WARN("received signal {} ({}) from process {}; shutting down", received, strsignal(received),
+                  g_sender_pid.exchange(0));
       RequestShutdown(0);
     }
   });
@@ -140,16 +148,23 @@ void InstallSignalHandlers() {
   g_forwarding.store(true);
   pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
   struct sigaction action{};
-  action.sa_handler = ForwardSignal;
+  action.sa_sigaction = ForwardSignal;
   sigemptyset(&action.sa_mask);
-  action.sa_flags = SA_ONSTACK;
-  sigaction(SIGINT, &action, &g_old_int);
-  sigaction(SIGTERM, &action, &g_old_term);
+  action.sa_flags = SA_ONSTACK | SA_SIGINFO;
+  for (size_t i = 0; i < std::size(kShutdownSignals); ++i) {
+    sigaction(kShutdownSignals[i], &action, &g_old_actions[i]);
+  }
+  // A write to a closed pipe or socket returns EPIPE instead of killing the game.
+  struct sigaction ignore{};
+  ignore.sa_handler = SIG_IGN;
+  sigaction(SIGPIPE, &ignore, &g_old_pipe);
 }
 
 void RemoveSignalHandlers() {
-  sigaction(SIGINT, &g_old_int, nullptr);
-  sigaction(SIGTERM, &g_old_term, nullptr);
+  for (size_t i = 0; i < std::size(kShutdownSignals); ++i) {
+    sigaction(kShutdownSignals[i], &g_old_actions[i], nullptr);
+  }
+  sigaction(SIGPIPE, &g_old_pipe, nullptr);
   g_forwarding.store(false);
   while (g_forwarders.load() != 0) {
     std::this_thread::yield();

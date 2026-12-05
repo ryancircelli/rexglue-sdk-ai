@@ -12,6 +12,8 @@
 #include "object_app.h"
 
 #include <algorithm>
+#include <csignal>
+#include <format>
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -21,6 +23,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if !REX_PLATFORM_WIN32
+#include <unistd.h>
+#endif
 
 #include <rex/app/app.h>
 #include <rex/path_settings.h>
@@ -434,6 +439,29 @@ REX_TEST_CASE_METHOD(Fixture, "RequestShutdown from another thread sets the exit
   app.Run();
   REQUIRE(app.Shutdown() == 7);
 }
+
+#if !REX_PLATFORM_WIN32
+REX_TEST_CASE_METHOD(Fixture, "A hangup from another program is logged with its sender and ends the run",
+                     "[app][app]") {
+  TestApp app;
+  app.poll = true;
+  REQUIRE(app.Init(Args()));
+  rex::Logger* logger = &REX_LOGGER();
+  rex::log::LogCaptureSink sink;
+  auto sink_guard = logger->AddSink(sink);
+  std::jthread sender([] { ::kill(::getpid(), SIGHUP); });
+  app.Run();
+  REQUIRE(::signal(SIGPIPE, SIG_DFL) == SIG_IGN);  // ignored while the app runs
+  REQUIRE(app.Shutdown() == 0);
+  std::vector<rex::log::CapturedMessage> entries;
+  sink.CopySince(0, entries);
+  sink_guard.Reset();
+  const std::string from = std::format("from process {}", ::getpid());
+  REQUIRE(std::ranges::any_of(entries, [&](const rex::log::CapturedMessage& entry) {
+    return entry.text.find("received signal 1 ") != std::string::npos && entry.text.find(from) != std::string::npos;
+  }));
+}
+#endif
 
 REX_TEST_CASE_METHOD(Fixture,
                      "single_instance held elsewhere fails Init before the providers connect",
