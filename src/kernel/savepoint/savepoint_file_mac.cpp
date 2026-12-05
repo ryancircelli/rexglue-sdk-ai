@@ -1149,8 +1149,11 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const auto t0 = Clock::now();
   Stats st;
   // A thread caught between a wake-up and its return is in transit for microseconds: try again,
-  // up to 20 s (the analysis accepts running threads after 15 s).
-  for (tries = 1; Clock::now() - retry_start < std::chrono::seconds(20); ++tries) {
+  // up to 20 s (the analysis accepts running threads after 15 s). At least one try runs after the
+  // 15 s mark: a process stopped from outside (SIGSTOP) can jump past 20 s between two tries.
+  bool tried_late = false;
+  for (tries = 1; Clock::now() - retry_start < std::chrono::seconds(20) || !tried_late; ++tries) {
+    tried_late = Clock::now() - retry_start >= std::chrono::seconds(15);
     st = CaptureInProcess(analyze);
     if (st.ok || st.error.starts_with("busy") || st.error.starts_with("the title")) {
       if (st.ok || tries >= 10) {
