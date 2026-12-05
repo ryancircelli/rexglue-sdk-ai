@@ -13,6 +13,7 @@
 
 #include <format>
 
+#include <rex/instance_env.h>
 #include <rex/logging/log_category.h>
 #include <rex/platform/file.h>
 #include <rex/string/text.h>
@@ -45,7 +46,10 @@ std::string UserProfile::SanitizeName(std::string_view name) {
 UserProfile::UserProfile(u32 user_index, std::string_view name, bool signed_in)
     : user_index_(user_index), signed_in_(signed_in) {
   // A title rejects any XUID with bits 54 or 55 set (mask 0x00C0000000000000).
-  xuid_ = 0xB13EBABEBABEBABE + user_index;
+  // Copies of the game on one machine (REX_INSTANCE) each get their own players: a System Link host drops a joiner
+  // whose XUID it already has. Copy n adds n to the second byte (0xBA + 15 cannot carry); copy 0 keeps the old XUIDs.
+  const int copy = rex::InstanceIndex();
+  xuid_ = 0xB13EBABEBABEBABE + user_index + (copy > 0 ? u64(copy) << 8 : 0);
   name_ = SanitizeName(name);
 
   // XPROFILE_GAMER_YAXIS_INVERSION
