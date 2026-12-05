@@ -66,14 +66,40 @@ bool IsMappedPort(uint16_t guest_port) {
   return guest_port == kSystemLinkPort || (guest_port > 0 && guest_port < 1024);
 }
 
+namespace {
+// REX_NET_SYSTEM_PORT_OFFSET moves the copies' port blocks too, so two copy groups (two test jobs) never share ports.
+uint32_t CopyBlocksOffset() {
+  static const uint32_t offset = [] {
+    const char* v = std::getenv("REX_NET_SYSTEM_PORT_OFFSET");
+    const long n = (v && *v) ? std::strtol(v, nullptr, 10) : 0;
+    return (n >= 1024 && n <= 65535 - 2 * kPortsPerInstance * kMaxInstances) ? uint32_t(n) : 0u;
+  }();
+  return offset;
+}
+uint32_t SystemLinkBase(uint32_t offset) {
+  return offset ? offset : kSystemLinkPort;
+}
+uint32_t PrivilegedBase(uint32_t offset) {
+  return offset ? offset + kPortsPerInstance * kMaxInstances : kPrivilegedPortBase;
+}
+}  // namespace
+
 uint16_t HostPort(uint32_t instance, uint16_t guest_port) {
+  return HostPortAt(CopyBlocksOffset(), instance, guest_port);
+}
+
+std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
+  return GuestEndpointAt(CopyBlocksOffset(), host_port);
+}
+
+uint16_t HostPortAt(uint32_t offset, uint32_t instance, uint16_t guest_port) {
   if (guest_port == kSystemLinkPort) {
-    return uint16_t(kSystemLinkPort + kPortsPerInstance * instance);
+    return uint16_t(SystemLinkBase(offset) + kPortsPerInstance * instance);
   }
   if (IsMappedPort(guest_port)) {
     const uint16_t slot = guest_port % kPortsPerInstance;
     privileged_slot_ports[slot].store(guest_port, std::memory_order_relaxed);
-    return uint16_t(kPrivilegedPortBase + kPortsPerInstance * instance + slot);
+    return uint16_t(PrivilegedBase(offset) + kPortsPerInstance * instance + slot);
   }
   return guest_port;
 }
@@ -103,20 +129,19 @@ uint16_t SoloHostPort(uint16_t guest_port) {
   return uint16_t(offset + (guest_port == kSystemLinkPort ? kPortsPerInstance : guest_port % kPortsPerInstance));
 }
 
-std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
-  if (host_port >= kSystemLinkPort &&
-      host_port < kSystemLinkPort + kPortsPerInstance * kMaxInstances &&
-      (host_port - kSystemLinkPort) % kPortsPerInstance == 0) {
-    return GuestEndpoint{uint32_t(host_port - kSystemLinkPort) / kPortsPerInstance,
-                         kSystemLinkPort};
+std::optional<GuestEndpoint> GuestEndpointAt(uint32_t offset, uint16_t host_port) {
+  const uint32_t link_base = SystemLinkBase(offset), privileged_base = PrivilegedBase(offset);
+  if (host_port >= link_base && host_port < link_base + kPortsPerInstance * kMaxInstances &&
+      (host_port - link_base) % kPortsPerInstance == 0) {
+    return GuestEndpoint{uint32_t(host_port - link_base) / kPortsPerInstance, kSystemLinkPort};
   }
-  if (host_port >= kPrivilegedPortBase &&
-      host_port < kPrivilegedPortBase + kPortsPerInstance * kMaxInstances) {
-    const uint32_t offset = host_port - kPrivilegedPortBase;
+  if (host_port >= privileged_base &&
+      host_port < privileged_base + kPortsPerInstance * kMaxInstances) {
+    const uint32_t index = host_port - privileged_base;
     const uint16_t guest_port =
-        privileged_slot_ports[offset % kPortsPerInstance].load(std::memory_order_relaxed);
+        privileged_slot_ports[index % kPortsPerInstance].load(std::memory_order_relaxed);
     // A slot this process never used: the host port itself still reaches that socket.
-    return GuestEndpoint{offset / kPortsPerInstance, guest_port ? guest_port : host_port};
+    return GuestEndpoint{index / kPortsPerInstance, guest_port ? guest_port : host_port};
   }
   return std::nullopt;
 }

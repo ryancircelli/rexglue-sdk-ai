@@ -67,6 +67,9 @@ struct GuestEndpoint {
 };
 // The copy and guest port behind a mapped host port, if it is one.
 REX_XAM_API std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port);
+// The same mappings for a given REX_NET_SYSTEM_PORT_OFFSET (0 = none): copies' blocks start at the offset.
+REX_XAM_API uint16_t HostPortAt(uint32_t offset, uint32_t instance, uint16_t guest_port);
+REX_XAM_API std::optional<GuestEndpoint> GuestEndpointAt(uint32_t offset, uint16_t host_port);
 
 // 255.255.255.255 or a subnet broadcast address (host byte order).
 REX_XAM_API bool IsBroadcastAddress(uint32_t address);

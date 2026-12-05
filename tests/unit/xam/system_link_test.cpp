@@ -82,3 +82,20 @@ REX_TEST_CASE("A copy's title address has a stand-in that maps back", "[xam][sys
   CHECK(sl::PeerAddress(0x00000111u) == 0x00000111u);
   CHECK(sl::PeerAddress(0xC0A80105u) == 0xC0A80105u);
 }
+
+REX_TEST_CASE("A port offset moves every copy's port block, so two copy groups never share ports",
+              "[xam][system_link]") {
+  CHECK(sl::HostPortAt(0, 1, 3074) == sl::HostPort(1, 3074));  // no offset: the fixed blocks
+  CHECK(sl::HostPortAt(41000, 0, 3074) == 41000);
+  CHECK(sl::HostPortAt(41000, 1, 3074) == 41016);
+  CHECK(sl::HostPortAt(41000, 1, 1000) == 41000 + 256 + 16 + 1000 % 16);
+  CHECK(sl::HostPortAt(41000, 1, 5000) == 5000);  // not a mapped port
+  auto link = sl::GuestEndpointAt(41000, 41016);
+  REQUIRE(link);
+  CHECK(link->instance == 1);
+  CHECK(link->port == 3074);
+  auto privileged = sl::GuestEndpointAt(41000, uint16_t(41000 + 256 + 16 + 1000 % 16));
+  REQUIRE(privileged);
+  CHECK(privileged->instance == 1);
+  CHECK_FALSE(sl::GuestEndpointAt(41000, 3074 + 16));  // the fixed block is not ours with an offset
+}
