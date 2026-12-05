@@ -20,6 +20,7 @@
 #include <rex/ui/ui_event.h>
 #include <rex/platform.h>
 #include <rex/settings_registry.h>
+#include <rex/instance_env.h>
 
 #include "ui/sdl3/message_box.h"
 #include "ui/sdl3/sdl_helper.h"
@@ -138,6 +139,29 @@ SDL_SystemCursor ToSystemCursor(CursorShape shape) {
       return SDL_SYSTEM_CURSOR_NOT_ALLOWED;
   }
   return SDL_SYSTEM_CURSOR_DEFAULT;
+}
+
+// Copy i of REX_INSTANCE_COUNT copies on this machine opens borderless in tile i of the main display's usable area
+// (below the menu bar), so the copies share the screen as one grid (rex/instance_env.h). False when not a copy.
+bool TileInstanceWindow(SDL_Window* window) {
+  const int index = rex::InstanceIndex();
+  const int count = rex::InstanceCount();
+  if (index < 0 || count < 0 || index >= count) {
+    return false;
+  }
+  const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+  SDL_Rect area{};
+  if (!display || !SDL_GetDisplayUsableBounds(display, &area) || area.w <= 0 || area.h <= 0) {
+    REXUI_WARN("copy {} of {}: no main display bounds to tile on: {}", index, count, SDL_GetError());
+    return false;
+  }
+  const rex::InstanceRect tile = rex::InstanceTile({area.x, area.y, area.w, area.h}, index, count);
+  SDL_SetWindowBordered(window, false);
+  SDL_SetWindowSize(window, tile.w, tile.h);
+  SDL_SetWindowPosition(window, tile.x, tile.y);
+  REXUI_INFO("[instance] copy {} of {} tiled at {},{} {}x{} on the main display", index, count, tile.x, tile.y,
+             tile.w, tile.h);
+  return true;
 }
 
 #if REX_PLATFORM_MAC
@@ -602,8 +626,9 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   s.monitor = config.monitor;
   SetLimits(config.min_width, config.min_height, config.aspect_ratio);
   s.CenterOnMonitor();
+  const bool tiled = TileInstanceWindow(s.window);
   // A fullscreen window takes over the screen whether or not it is activated.
-  if (s.fullscreen && !minimized) {
+  if (s.fullscreen && !minimized && !tiled) {
     s.ApplyFullscreenMode();
     SDL_SetWindowFullscreen(s.window, true);
   }
