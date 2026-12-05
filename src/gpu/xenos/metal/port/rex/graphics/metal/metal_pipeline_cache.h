@@ -635,6 +635,9 @@ class MetalPipelineCache {
     // pipelines found in older segments and is saved as a ".full" segment
     // that supersedes them.
     bool compacting = false;
+    // Pipelines added to `archive` since it was created; it is saved and
+    // replaced at kArchiveSegmentRollAdds so no segment passes the size cap.
+    uint32_t adds = 0;
   };
   // [2] pipelines with a specialized pixel shader (".ns2", FABLE2_NS_SPECIALIZE).
   static constexpr size_t kArchiveSetCount = 3;

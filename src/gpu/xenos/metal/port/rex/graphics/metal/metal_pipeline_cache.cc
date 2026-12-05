@@ -224,6 +224,10 @@ uint64_t ThreadCpuUs() {
 std::atomic<MetalPipelineCache*> g_archive_flush_cache{nullptr};
 
 constexpr uint64_t kMaxArchiveSegmentBytes = 64ULL * 1024 * 1024;
+// Save and replace a segment after this many adds: BO2 pipelines serialize to
+// about 125 KB each, so a 1,500-pipeline warm-up in one segment (187 MB) was
+// over the cap and thrown away every launch.
+constexpr uint32_t kArchiveSegmentRollAdds = 300;
 
 // ".../X.seg000007.binarchive" or ".seg000007.full.binarchive" ->
 // ".../X.seg000008.binarchive" (never ".full": a fresh segment after a failed
@@ -2161,6 +2165,7 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
       MTL::BinaryArchiveDescriptor::alloc()->init();
   NS::Error* error = nullptr;
   set.archive = device_->newBinaryArchive(desc, &error);
+  set.adds = 0;
   desc->release();
   if (!set.archive) {
     REXLOG_WARN("Metal binary archive init failed: {}",
@@ -2268,6 +2273,7 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
         set.path = next;
         set.compacting = false;
         set.dirty = false;
+        set.adds = 0;
         REXLOG_WARN(
             "[archive-safe-save] save failed; new pipelines now go to {} "
             "(the failed segment's unsaved pipelines compile again next "
@@ -2307,6 +2313,7 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
       if (fresh && set.archive == archive) {
         set.archive->release();
         set.archive = fresh;
+        set.adds = 0;
         // Keep `compacting`: after a ".full" save, pipelines found in the
         // older segments (deleted next launch) must still be recorded.
         set.path = NextArchiveSegmentPath(path);
@@ -5517,13 +5524,18 @@ MTL::RenderPipelineState* MetalPipelineCache::CreatePipelineFromHandle(
     archive_add_ms_total_.fetch_add(
         ElapsedMs(add_start, std::chrono::steady_clock::now()),
         std::memory_order_relaxed);
+    bool roll = false;
     if (added) {
       std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
       archive_set.dirty = true;
+      roll = archive_set.archive == archive && ++archive_set.adds == kArchiveSegmentRollAdds;
       if (fragment_override) {
         ns2_last_add_ns_.store(SteadyNs(), std::memory_order_relaxed);
       }
-    } else {
+    }
+    if (roll) {
+      SerializeArchiveSet(static_cast<size_t>(&archive_set - archive_sets_));
+    } else if (!added) {
       REXLOG_WARN("Metal binary archive: add failed: {}",
                   archive_error
                       ? archive_error->localizedDescription()->utf8String()
@@ -6865,10 +6877,15 @@ MTL::RenderPipelineState* MetalPipelineCache::NewNativeGeomPipelineState(
           pipeline_binary_archive_write_mutex_);
       added = archive->addRenderPipelineFunctions(desc, &archive_error);
     }
+    bool roll = false;
     if (added) {
       std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
       archive_set.dirty = true;
-    } else {
+      roll = archive_set.archive == archive && ++archive_set.adds == kArchiveSegmentRollAdds;
+    }
+    if (roll) {
+      SerializeArchiveSet(0);
+    } else if (!added) {
       REXLOG_WARN("[native-geom-persist] binary archive add failed: {}",
                   archive_error
                       ? archive_error->localizedDescription()->utf8String()
