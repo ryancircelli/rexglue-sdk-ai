@@ -1,5 +1,6 @@
 #include <rex/app/app.h>
 #include <rex/path_settings.h>
+#include <rex/instance_env.h>
 
 #include <atomic>
 #include <chrono>
@@ -48,6 +49,73 @@ namespace rex::app {
 namespace {
 
 constexpr u32 kFrameWaitMs = 16;
+
+// Several copies of one game on this machine (REX_INSTANCE, rex/instance_env.h). Runs after the command line, so it
+// moves the launcher's own paths too: copy i keeps its profile, saves, settings, caches and log under
+// <user>/instances/<i>; the first start seeds its settings from the main file and its shader cache from the main
+// cache. With REX_INSTANCE_COUNT the copies tile the display, so none starts full screen.
+Result<void> ApplyInstance(SettingsRegistry& settings, std::string_view app_name) {
+  if (!InstanceEnv() && !InstanceCountEnv()) return Ok();
+  const int index = InstanceIndex();
+  if (index < 0) {
+    return Err(ErrorCategory::kConfig, std::format("REX_INSTANCE must be a number from 0 to {}, not '{}'",
+                                                   kMaxInstanceIndex, InstanceEnv() ? InstanceEnv() : ""));
+  }
+  const int count = InstanceCountEnv() ? InstanceCount() : 0;
+  if (count < 0 || (count && index >= count)) {
+    return Err(ErrorCategory::kConfig,
+               std::format("REX_INSTANCE_COUNT must be a number from 2 to {} above REX_INSTANCE ({}), not '{}'",
+                           kMaxInstanceCount, index, InstanceCountEnv()));
+  }
+  PathSettings& paths = REX_PATHS();
+  const std::filesystem::path main_user = paths.user_root.Get();
+  const std::filesystem::path main_cache = paths.cache_root.Get();
+  const std::filesystem::path main_config = paths.config_file.Get();
+  const std::filesystem::path user = InstanceFolder(main_user, index);
+  const bool default_cache = main_cache == main_user / "cache";
+  const std::filesystem::path cache =
+      main_cache.empty() ? main_cache : default_cache ? user / "cache" : InstanceFolder(main_cache, index);
+  const std::filesystem::path config =
+      main_config.parent_path() == user ? main_config : user / main_config.filename();
+  std::error_code ec;
+  std::filesystem::create_directories(user, ec);
+  if (ec) return Err(ErrorCategory::kIO, std::format("cannot create {}: {}", user.string(), ec.message()));
+  if (config != main_config && !std::filesystem::exists(config, ec) && std::filesystem::exists(main_config, ec)) {
+    std::filesystem::copy_file(main_config, config, ec);
+    if (ec) REXLOG_WARN("copy {}: settings not seeded from {}: {}", index, main_config.string(), ec.message());
+  }
+  // Only the default layout: a custom cache root already holds the copies' folders inside itself.
+  if (default_cache && !std::filesystem::exists(cache, ec) && std::filesystem::is_directory(main_cache, ec)) {
+    // shortcut: a plain recursive copy (APFS copies files lazily only through clonefile); a failed seed only costs
+    // shader compile time.
+    std::filesystem::copy(main_cache, cache, std::filesystem::copy_options::recursive, ec);
+  }
+  const auto set = [&settings](std::string_view name, const std::string& value) -> Result<void> {
+    if (auto done = settings.SetText(SettingLayer::kCommandLine, name, value); !done) return done;
+    return Ok();
+  };
+  REX_TRY_VOID(set("app.user_root", user.string()));
+  if (!cache.empty()) REX_TRY_VOID(set("app.cache_root", cache.string()));
+  REX_TRY_VOID(set("app.config_file", config.string()));
+  // Copies started in one second would share the launcher's time-stamped log file.
+  const std::string copy = "-copy" + std::to_string(index);
+  if (auto log_name = settings.Find("log.file_name"); log_name) {
+    const std::filesystem::path name = (*log_name)->GetText();
+    if (name.empty()) {
+      REX_TRY_VOID(set("log.file_name", std::string(app_name) + copy));
+    } else if (name.stem().string().find(copy) == std::string::npos) {
+      REX_TRY_VOID(set("log.file_name", (name.parent_path() / (name.stem().string() + copy)).string() +
+                                            name.extension().string()));
+    }
+  }
+  if (auto lock = settings.Find("app.single_instance"); lock && !(*lock)->GetText().empty()) {
+    REX_TRY_VOID(set("app.single_instance", (*lock)->GetText() + copy));
+  }
+  if (count) REX_TRY_VOID(set("ui.fullscreen", "false"));
+  REXLOG_INFO("copy {}{}: user folder {}", index, count ? std::format(" of {}", count) : std::string(),
+              user.string());
+  return Ok();
+}
 
 std::string DescribeLimit(u64 value) {
   return value == std::numeric_limits<u64>::max() ? "unlimited" : std::to_string(value);
@@ -387,6 +455,9 @@ Result<void> App::Init(const CLIArgList& args) {
       if (auto handled = OnAction(hit); !handled) {
         return failed("command line action", handled.error());
       }
+    }
+    if (auto copy = ApplyInstance(settings, state.name); !copy) {
+      return failed("copy settings", copy.error());
     }
     if (!single_instance.Get().empty()) {
       auto lock = platform::InstanceLock::Acquire(single_instance.Get());

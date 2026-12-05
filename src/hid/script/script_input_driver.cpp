@@ -613,6 +613,7 @@ void ScriptInputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
     device.info.type = PadType::kX360;
     device.identity.xinput_slot = static_cast<i32>(i);
     device.identity.serial = std::format("script-pad-{}", i + 1);
+    device.identity.local = true;
     out.push_back(std::move(device));
   }
 }

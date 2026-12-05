@@ -70,3 +70,15 @@ REX_TEST_CASE("A port offset moves a lone copy's System Link ports out of the wa
   CHECK(rex::xam::system_link::SoloHostPort(0) == 0);        // any port stays any port
   unsetenv("REX_NET_SYSTEM_PORT_OFFSET");
 }
+
+REX_TEST_CASE("A copy's title address has a stand-in that maps back", "[xam][system_link]") {
+  CHECK(sl::StandInAddress(0x7F000102u) == 0x00000102u);
+  CHECK(sl::PeerAddress(0x00000102u) == 0x7F000102u);
+  CHECK(sl::PeerAddress(sl::StandInAddress(sl::InstanceAddress(15))) == sl::InstanceAddress(15));
+  // Not a copy: unchanged both ways.
+  CHECK(sl::StandInAddress(0xC0A80105u) == 0xC0A80105u);
+  CHECK(sl::StandInAddress(0x7F000001u) == 0x7F000001u);
+  CHECK(sl::PeerAddress(0x00000001u) == 0x00000001u);
+  CHECK(sl::PeerAddress(0x00000111u) == 0x00000111u);
+  CHECK(sl::PeerAddress(0xC0A80105u) == 0xC0A80105u);
+}

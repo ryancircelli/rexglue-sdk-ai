@@ -53,6 +53,15 @@ std::optional<uint32_t> InstanceOfAddress(uint32_t address) {
   return std::nullopt;
 }
 
+uint32_t StandInAddress(uint32_t address) {
+  return InstanceOfAddress(address) ? address & 0x00FFFFFFu : address;
+}
+
+uint32_t PeerAddress(uint32_t address) {
+  const uint32_t title = address | (kLoopbackAddress & 0xFF000000u);
+  return !(address >> 24) && InstanceOfAddress(title) ? title : address;
+}
+
 bool IsMappedPort(uint16_t guest_port) {
   return guest_port == kSystemLinkPort || (guest_port > 0 && guest_port < 1024);
 }

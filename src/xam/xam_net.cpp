@@ -13,12 +13,15 @@
 #include <atomic>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <random>
 #include <set>
 #include <span>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -729,10 +732,11 @@ void NetDll_XNetInAddrToString_entry([[maybe_unused]] u32 caller, u32 in_addr,
 
 u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> xn_addr,
                                     [[maybe_unused]] MappedVoid xid, MappedVoid in_addr) {
-  // System Link copies on this host are reached at their title address.
+  // System Link copies on this host are reached at the stand-in of their title address.
   if (system_link::LocalInstance() && xn_addr && in_addr &&
       system_link::InstanceOfAddress(ntohl(xn_addr->ina.s_addr))) {
-    std::memcpy(static_cast<void*>(in_addr), &xn_addr->ina.s_addr, sizeof(xn_addr->ina.s_addr));
+    const u32 stand_in = htonl(system_link::StandInAddress(ntohl(xn_addr->ina.s_addr)));
+    std::memcpy(static_cast<void*>(in_addr), &stand_in, sizeof(stand_in));
     return 0;
   }
   return 1;
@@ -740,9 +744,14 @@ u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADD
 
 // The IN_ADDR is passed by value.
 u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller, u32 in_addr,
-                                    GuestPtrT<XNADDR> xn_addr, [[maybe_unused]] MappedVoid xid) {
+                                    GuestPtrT<XNADDR> xn_addr, MappedVoid xid) {
+  // The key id of the peer's security association: System Link copies have none, so zero rather than whatever the
+  // title's buffer held (BO2's host asks for it when a player joins and keeps it with the player).
+  if (xid) {
+    std::memset(static_cast<void*>(xid), 0, 8);
+  }
   if (system_link::LocalInstance() && xn_addr) {
-    if (auto instance = system_link::InstanceOfAddress(in_addr)) {
+    if (auto instance = system_link::InstanceOfAddress(system_link::PeerAddress(in_addr))) {
       FillInstanceXnAddr(xn_addr, *instance);
       return 0;
     }
@@ -872,8 +881,48 @@ struct XEthernetStatus {
   static const u32 kXNetEthernetLinkHalfDuplex = 0x10;
 };
 
+bool TraceXamCalls() noexcept {
+  static const bool on = [] {
+    const char* value = std::getenv("REX_NET_SYSTEM_LINK_TRACE");
+    return value && (std::strcmp(value, "true") == 0 || std::strcmp(value, "1") == 0);
+  }();
+  return on;
+}
+
+void TraceXamCall(std::string_view name, const u64 (&in)[4], u64 out) noexcept {
+  static constexpr std::string_view kTraced[] = {"XNet", "XSession", "XLive", "Session", "XamUser", "XNotify",
+                                                 "NetDll_recv", "NetDll_send", "NetDll_connect", "NetDll_accept",
+                                                 "NetDll_bind", "NetDll_listen", "NetDll_socket", "NetDll_select", "XMsg"};
+  if (std::ranges::none_of(kTraced, [&](std::string_view part) { return name.find(part) != name.npos; })) {
+    return;
+  }
+  static std::mutex mutex;
+  static std::unordered_map<std::string_view, int> counts;
+  {
+    std::lock_guard lock(mutex);
+    if (++counts[name] > 150) {
+      return;
+    }
+  }
+  REXXAM_INFO("[xam call] {}({:X}, {:X}, {:X}, {:X}) -> {:X}", name, in[0], in[1], in[2], in[3], out);
+}
+
 u32 NetDll_XNetGetEthernetLinkStatus_entry([[maybe_unused]] u32 caller) {
+  // Cable in, 100 Mbit, full duplex (XNET_ETHERNET_LINK_ACTIVE | _100MBPS | _FULL_DUPLEX). With 0 ("no cable") BO2's
+  // SYSTEM LINK answers "You must have an active network connection" before any lobby opens.
+  return 0x01 | 0x02 | 0x08;
+}
+
+// Starts the (secure) connection to a peer; 0 = started. System Link datagrams need no handshake, so it is done at once
+// (XNetGetConnectStatus answers connected). A stub left r3 as it was, an error, so BO2's JOIN GAME fell back to the menu.
+u32 NetDll_XNetConnect_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 address) {
   return 0;
+}
+
+// XNET_CONNECT_STATUS_CONNECTED: datagram System Link has no secure channel to wait for; a stub (or IDLE) leaves BO2's
+// game list polling forever after JOIN GAME.
+u32 NetDll_XNetGetConnectStatus_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 address) {
+  return 2;
 }
 
 u32 NetDll_XNetDnsLookup_entry([[maybe_unused]] u32 caller, [[maybe_unused]] MappedString host,
@@ -1617,6 +1666,8 @@ REX_XAM_BODY(__imp__NetDll_XNetInAddrToXnAddr, rex::xam::NetDll_XNetInAddrToXnAd
 REX_XAM_BODY(__imp__NetDll_XNetSetSystemLinkPort, rex::xam::NetDll_XNetSetSystemLinkPort_entry)
 REX_XAM_BODY(__imp__NetDll_XNetGetEthernetLinkStatus,
              rex::xam::NetDll_XNetGetEthernetLinkStatus_entry)
+REX_XAM_BODY(__imp__NetDll_XNetConnect, rex::xam::NetDll_XNetConnect_entry)
+REX_XAM_BODY(__imp__NetDll_XNetGetConnectStatus, rex::xam::NetDll_XNetGetConnectStatus_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsLookup, rex::xam::NetDll_XNetDnsLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsRelease, rex::xam::NetDll_XNetDnsRelease_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosServiceLookup, rex::xam::NetDll_XNetQosServiceLookup_entry)

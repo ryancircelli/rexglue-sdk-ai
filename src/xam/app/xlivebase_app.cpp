@@ -61,6 +61,12 @@ kernel::X_HRESULT XLiveBaseApp::DispatchMessageSync(u32 message, u32 buffer_ptr,
       REX_XAM_STUB("XLiveBaseUnk58046({:08X}, {:08X})", buffer_ptr, buffer_length);
       return kernel::X_E_SUCCESS;
     }
+    case 0x0005800E: {
+      // Sent while joining a System Link game (BO2 polls it, its buffer holding a peer address); what it asks is not
+      // known (polled, so logged at debug only). Its error sent BO2's JOIN GAME back to the menu; success lets the join go on.
+      REXXAM_DEBUG("XLiveBaseUnk5800E({:08X}, {:08X})", buffer_ptr, buffer_length);
+      return kernel::X_E_SUCCESS;
+    }
     case 0x00058037: {
       REXXAM_DEBUG("XPresenceInitialize({:08X}, {:08X})", buffer_ptr, buffer_length);
       return kernel::X_E_SUCCESS;

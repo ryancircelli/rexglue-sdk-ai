@@ -16,6 +16,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <format>
+#include <string>
 #include <limits>
 #include <optional>
 #include <stop_token>
@@ -170,15 +173,33 @@ sockaddr_in ToHost(const N_XSOCKADDR& name) {
   return host;
 }
 
+// REX_NET_SYSTEM_LINK_TRACE=true logs the first 600 datagrams (sent and received) at info, for System Link debugging.
+bool TraceDatagram() {
+  static const bool on = [] {
+    const char* value = std::getenv("REX_NET_SYSTEM_LINK_TRACE");
+    return value && (std::strcmp(value, "true") == 0 || std::strcmp(value, "1") == 0);
+  }();
+  static std::atomic<int> left{600};
+  return on && left.fetch_sub(1, std::memory_order_relaxed) > 0;
+}
+
+std::string Endpoint(u32 address, u16 port) {
+  return std::format("{}.{}.{}.{}:{}", address >> 24, (address >> 16) & 0xFF, (address >> 8) & 0xFF, address & 0xFF,
+                     port);
+}
+
 // With REX_INSTANCE set, a datagram from another copy on this host arrives from 127.0.0.1 and that
 // copy's host port; report the copy's title address and the guest port it used instead.
 void ToGuestSource(u32& address, u16& port) {
-  if (!system_link::LocalInstance() || address != system_link::kLoopbackAddress) {
-    return;
+  const std::string host = TraceDatagram() ? Endpoint(address, port) : std::string();
+  if (system_link::LocalInstance() && address == system_link::kLoopbackAddress) {
+    if (auto source = system_link::GuestEndpointOfHostPort(port)) {
+      address = system_link::StandInAddress(system_link::InstanceAddress(source->instance));
+      port = source->port;
+    }
   }
-  if (auto source = system_link::GuestEndpointOfHostPort(port)) {
-    address = system_link::InstanceAddress(source->instance);
-    port = source->port;
+  if (!host.empty()) {
+    REXXAM_INFO("[system link] received from {} (title sees {})", host, Endpoint(address, port));
   }
 }
 
@@ -557,7 +578,17 @@ kernel::X_STATUS SocketObject::Connect(N_XSOCKADDR* name, u32 name_len) const {
   if (name_len < sizeof(XSOCKADDR_IN) || name_len > kMaxSocketLength) {
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
-  const sockaddr_in host = ToHost(*name);
+  sockaddr_in host = ToHost(*name);
+  if (auto instance = system_link::LocalInstance()) {
+    // Another copy (or this one, 127.0.0.1) at its title address or its stand-in: its moved port on 127.0.0.1.
+    const u32 address = system_link::PeerAddress(ntohl(host.sin_addr.s_addr));
+    std::optional<u32> target = system_link::InstanceOfAddress(address);
+    if (!target && address == system_link::kLoopbackAddress) target = instance;
+    if (target) {
+      host.sin_addr.s_addr = htonl(system_link::kLoopbackAddress);
+      host.sin_port = htons(system_link::HostPort(*target, ntohs(host.sin_port)));
+    }
+  }
   int ret = socket.Connect(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
   if (ret < 0 && (nonblocking || !rex::platform::IsSocketWouldBlock() || !WaitConnected(*this))) {
     return kernel::X_STATUS_UNSUCCESSFUL;
@@ -581,7 +612,26 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
   } else {
     host.sin_port = htons(system_link::SoloHostPort(name->sin_port));
   }
-  int ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+  u16 guest_port = name->sin_port;
+  int ret = -1;
+  if (auto instance = system_link::LocalInstance(); instance && type == kXSockDgram && !guest_port) {
+    // An OS-picked port would reach the other copies from 127.0.0.1, which they read as themselves (Gears' game
+    // socket): take a free port of this copy's block instead.
+    sockaddr_in moved = host;
+    for (u16 port = system_link::kFirstAnyPort; port >= system_link::kLastAnyPort && ret < 0; --port) {
+      // HostPort records which guest port a slot carries: only for the port this socket gets.
+      moved.sin_port = htons(u16(system_link::kPrivilegedPortBase + system_link::kPortsPerInstance * *instance +
+                                 port % system_link::kPortsPerInstance));
+      if (socket.Bind(reinterpret_cast<const sockaddr*>(&moved), sizeof(moved)) == 0) {
+        ret = 0;
+        guest_port = port;
+        system_link::HostPort(*instance, port);
+      }
+    }
+  }
+  if (ret < 0) {
+    ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+  }
   if (ret < 0) {
 #if REX_PLATFORM_WIN32
     const bool in_use = WSAGetLastError() == WSAEADDRINUSE;
@@ -601,7 +651,7 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
     }
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
-  bound_port = name->sin_port;
+  bound_port = guest_port;
 
   return kernel::X_STATUS_SUCCESS;
 }
@@ -614,6 +664,10 @@ kernel::X_STATUS SocketObject::GetName(N_XSOCKADDR* name) const {
   }
   if (host.sin_port == 0) {
     return kernel::X_STATUS_INVALID_PARAMETER_1;
+  }
+  // The port the title bound (or this copy picked for port 0), not the host port it was moved to.
+  if (bound_port) {
+    host.sin_port = htons(bound_port);
   }
   host.sin_addr.s_addr = 0;
   FromHost(host, *name);
@@ -816,6 +870,11 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
                           reinterpret_cast<const sockaddr*>(nto),
                           nto ? static_cast<i32>(sizeof(*nto)) : 0);
     } while (ret == -1 && WaitToRetry(*this, SocketReady::kWrite));
+    if (TraceDatagram()) {
+      REXXAM_INFO("[system link] socket of guest port {} sent {} bytes to {} (title asked {}): {}", bound_port, buf_len,
+                  nto ? Endpoint(ntohl(nto->sin_addr.s_addr), ntohs(nto->sin_port)) : std::string("its peer"),
+                  to ? Endpoint(to->sin_addr, to->sin_port) : std::string("-"), ret);
+    }
     return ret;
   };
   auto send_to = [&](u32 address, u16 port) {
@@ -834,7 +893,7 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
     const sockaddr_in nto = ToHost(*to);
     ret = send(&nto);
   } else {
-    const u32 address = to->sin_addr;
+    const u32 address = system_link::PeerAddress(to->sin_addr);
     const u16 port = to->sin_port;
     std::optional<u32> target = system_link::InstanceOfAddress(address);
     if (!target && address == system_link::kLoopbackAddress) {
