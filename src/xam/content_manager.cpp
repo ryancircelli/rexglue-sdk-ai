@@ -493,8 +493,16 @@ std::filesystem::path ContentManager::ResolveGameUserContentPath() {
 
 std::filesystem::path ContentManager::ResolveGameUserContentPath(std::string_view user_name) {
   auto title_id = std::format("{:08X}", this->GetTitleID());
+  const auto profile_root = root_path_ / title_id / kGameUserContentDirName;
+  const auto named_path = profile_root / rex::string::to_path(user_name);
+  if (std::filesystem::exists(named_path) || user_name != user_profile_.GetName()) {
+    return named_path;
+  }
 
-  return root_path_ / title_id / kGameUserContentDirName / rex::string::to_path(user_name);
+  // Older forks stored title profile blobs by XUID. Keep the current human-readable profile name
+  // as the primary layout, but reuse an existing XUID directory when that named profile is absent.
+  const auto xuid_path = profile_root / std::format("{:016X}", user_profile_.GetXUID());
+  return std::filesystem::exists(xuid_path) ? xuid_path : named_path;
 }
 
 std::unique_ptr<ContentPackage> ContentManager::DetachPackage(const std::string_view root_name) {
