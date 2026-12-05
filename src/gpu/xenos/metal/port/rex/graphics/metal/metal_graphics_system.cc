@@ -66,7 +66,7 @@ bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& g
     }
     return true;
   }
-  if (op != 1) {
+  if (op != 1 && op != 2) {
     return false;
   }
   // Before guest threads run again: ring state and register file, GPU-only pages, then the saved
@@ -79,9 +79,11 @@ bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& g
   if (state.size() != 4 + size_t(ring_len) + sizeof(regs) + kSwapBytes) {
     return false;
   }
+  const bool launch_load = op == 2;
   // A load in the same process runs on the worker thread at its safe point: no pause needed.
   const bool on_worker = cp->OnWorkerThread();
-  if (on_worker ? !cp->DrainForCheckpoint() : !cp->PauseForCheckpoint()) {
+  if (on_worker ? !cp->DrainForCheckpoint()
+                : !cp->PauseForCheckpoint(!launch_load)) {
     return false;
   }
   ::rex::stream::ByteStream ring_stream(state.data() + 4, ring_len);

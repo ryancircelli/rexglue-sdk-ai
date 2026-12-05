@@ -14,6 +14,8 @@ void SetGraphicsHook(void*, GraphicsHook) {}
 
 void AtSafePoint(u32) {}
 
+void VdSwapSafePoint(X_HANDLE) {}
+
 void NoteGuestThreadStart(X_HANDLE) {}
 
 std::string Check(const std::string&) {

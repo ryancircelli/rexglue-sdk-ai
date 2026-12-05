@@ -85,6 +85,11 @@ const std::vector<u8>& CapturedGraphicsPages();
 
 bool CallGraphicsHook(int op, std::vector<u8>& state, std::vector<u8>& pages);
 
+/** Holds guest VdSwap callers until the current file capture completes. */
+void RequestVdSwapSafePoint();
+void ReleaseVdSwapSafePoint();
+bool IsAtVdSwapSafePoint(X_HANDLE thread_handle);
+
 /** With the title parked: no parked thread holds a lock the capture needs (probe thread, 25 ms). */
 bool ParkedLocksFree();
 
@@ -94,6 +99,6 @@ std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
                                    std::chrono::milliseconds timeout);
 
 std::string WriteFile(const std::string& path, u32 frame);
-bool LoadFile(const std::string& path);
+bool LoadFile(const std::string& path, bool launch = false);
 
 }  // namespace rex::kernel::savepoint

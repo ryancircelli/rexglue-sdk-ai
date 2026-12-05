@@ -31,6 +31,9 @@ REX_KERNEL_API void SetGraphicsHook(void* gfx, GraphicsHook hook);
 /** The command processor calls this between packets; a pending request runs here. */
 REX_KERNEL_API void AtSafePoint(u32 frame);
 
+/** A guest VdSwap call may park here while a save point snapshots a render thread. */
+REX_KERNEL_API void VdSwapSafePoint(X_HANDLE thread_handle);
+
 /**
  * Live control: "save" and "load" keep a save point in memory and go back to it; "file PATH"
  * writes a save point file that a fresh launch loads with --kernel.load_savepoint. Waits up to

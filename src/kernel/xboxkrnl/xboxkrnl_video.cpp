@@ -14,6 +14,8 @@
 #include <string>
 
 #include <rex/kernel/types/memory.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/savepoint.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/title.h>
 #include <rex/xenos/texture.h>
@@ -378,6 +380,7 @@ void VdSwap_entry(MappedVoid buffer_ptr, MappedVoid fetch_ptr, [[maybe_unused]] 
                   [[maybe_unused]] MappedVoid unk3, [[maybe_unused]] MappedVoid unk4,
                   MappedU32 frontbuffer_ptr, MappedU32 texture_format_ptr,
                   MappedU32 color_space_ptr, MappedU32 width, MappedU32 height) {
+  savepoint::VdSwapSafePoint(KernelThread::GetCurrentThreadHandle());
   assert(buffer_ptr);
   assert(fetch_ptr);
   assert(frontbuffer_ptr);
