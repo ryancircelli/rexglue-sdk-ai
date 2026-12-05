@@ -267,7 +267,8 @@ bool WriteFile(const std::filesystem::path& path, const uint8_t* data,
 }
 
 // posix_spawn + wait with a timeout; stdout/stderr go to /dev/null.
-bool Run(const std::vector<std::string>& args, std::string* error) {
+bool Run(const std::vector<std::string>& args, std::string* error,
+         qos_class_t qos = QOS_CLASS_UTILITY) {
   std::vector<char*> argv;
   for (const std::string& a : args) {
     argv.push_back(const_cast<char*>(a.c_str()));
@@ -277,10 +278,11 @@ bool Run(const std::vector<std::string>& args, std::string* error) {
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
-  // The tools run at utility QoS so they never compete with the game threads.
+  // Background tools run at utility QoS so they never compete with the game
+  // threads; a compile someone is waiting for runs at the caller's QoS.
   posix_spawnattr_t attr;
   posix_spawnattr_init(&attr);
-  posix_spawnattr_set_qos_class_np(&attr, QOS_CLASS_UTILITY);
+  posix_spawnattr_set_qos_class_np(&attr, qos);
   pid_t pid = 0;
   int rc = posix_spawn(&pid, argv[0], &actions, &attr, argv.data(), environ);
   posix_spawn_file_actions_destroy(&actions);
@@ -809,7 +811,11 @@ bool CompileMslWithToolchain(const std::string& source,
     args.push_back("-fpreserve-invariance");
   }
   args.insert(args.end(), {in.string(), "-o", lib.string()});
-  ok = ok && Run(args, error);
+  // The caller waits for this library (as it would for newLibrary(source)):
+  // at utility QoS a loaded game starved it to 8x the runtime compile's time.
+  const qos_class_t qos = qos_class_self();
+  ok = ok && Run(args, error,
+                 qos == QOS_CLASS_UNSPECIFIED ? QOS_CLASS_DEFAULT : qos);
   std::vector<uint8_t> result;
   ok = ok && ReadFile(lib, result);
   {
