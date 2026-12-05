@@ -234,7 +234,7 @@ Result<void> TitleState::LoadKernel() {
   user_language_ = ResolveUserLanguage(GetKernelSettings().user_language.Get(), ui_);
 
   memory_ = std::make_unique<kernel::GuestAddressSpace>();
-  if (!memory_->Initialize()) {
+  if (!memory_->Initialize(image_.codegen_flags.no_phys_alias)) {
     return fail(X_STATUS_UNSUCCESSFUL, "memory init failed");
   }
   memory_->SetBudget(rex::kernel::GetRuntimeSettings().title_memory_mb.Get());
@@ -419,9 +419,10 @@ Result<void> TitleState::InstallImage() {
   const auto& flags = image_info.codegen_flags;
   REXSYS_DEBUG(
       "Codegen config skip_lr={} skip_msr={} ctr={} xer={} cr={} reserved={} "
-      "non_argument={} non_volatile={}",
+      "non_argument={} non_volatile={} no_phys_alias={}",
       flags.skip_lr, flags.skip_msr, flags.ctr_as_local, flags.xer_as_local, flags.cr_as_local,
-      flags.reserved_as_local, flags.non_argument_as_local, flags.non_volatile_as_local);
+      flags.reserved_as_local, flags.non_argument_as_local, flags.non_volatile_as_local,
+      flags.no_phys_alias);
 
   return Ok();
 }

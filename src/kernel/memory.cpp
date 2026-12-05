@@ -221,7 +221,8 @@ GuestAddressSpace::~GuestAddressSpace() {
   physical_membase_ = nullptr;
 }
 
-bool GuestAddressSpace::Initialize() {
+bool GuestAddressSpace::Initialize(bool no_phys_alias) {
+  no_phys_alias_ = no_phys_alias;
   if ((system_page_size_ > 0x1000) != rex::memory::detail::kPhysicalOffsetInCode) {
     REXSYS_ERROR(
         "The host page size is 0x{:X}, which does not match how this build applies the 0xE0000000 "
@@ -292,9 +293,20 @@ bool GuestAddressSpace::Initialize() {
   heaps_.va0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical, 0xA0000000,
                               0x20000000, kPageSize64KiB, &heaps_.physical);
   heaps_.vc0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical, 0xC0000000,
-                              0x20000000, kPageSize16MiB, &heaps_.physical);
+                              0x20000000, no_phys_alias_ ? kPageSize4KiB : kPageSize16MiB,
+                              &heaps_.physical);
   heaps_.ve0000000.Initialize(this, virtual_membase_, kernel::HeapType::kGuestPhysical, 0xE0000000,
                               0x1FD00000, kPageSize4KiB, &heaps_.physical);
+  if (no_phys_alias_) {
+    // Nothing is allocated at 0xE0000000 in this layout: a stray use (an address the game made
+    // itself, or code built without no_phys_alias) faults here instead of reading 4K off.
+    if (!rex::memory::Protect(virtual_membase_ + 0xE0000000ull, 0x1FD00000,
+                              rex::memory::PageAccess::kNoAccess, nullptr)) {
+      REXSYS_ERROR("no_phys_alias: could not make the 0xE0000000 view no-access");
+      return false;
+    }
+    REXSYS_INFO("no_phys_alias: 4K physical pages at 0xC0000000, 0xE0000000 view no-access");
+  }
 
   heaps_.v00000000.AllocFixed(0x00000000, 0x10000, 0x10000,
                               kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit,
@@ -497,7 +509,7 @@ const BaseHeap* GuestAddressSpace::LookupHeap(u32 address) const {
 BaseHeap* GuestAddressSpace::LookupHeapByType(bool physical, u32 page_size) {
   if (physical) {
     if (page_size <= 4096) {
-      return &heaps_.ve0000000;
+      return no_phys_alias_ ? &heaps_.vc0000000 : &heaps_.ve0000000;
     } else if (page_size <= 64 * 1024) {
       return &heaps_.va0000000;
     } else {
@@ -1037,6 +1049,8 @@ rex::memory::PageAccess BaseHeap::GetHostPageAccess(u32 host_page_number) const 
 }
 
 bool BaseHeap::ReapplyHostPageAccess(void* host_address, bool is_write) {
+  // no_phys_alias: the 0xE0000000 view stays no-access, so a stray use faults instead of aliasing.
+  if (memory_->no_phys_alias_ && heap_base_ == 0xE0000000) return false;
   const u32 host_page_size = memory_->system_page_size_;
   u8* const page = static_cast<u8*>(host_address) -
                    (reinterpret_cast<uintptr_t>(host_address) & (host_page_size - 1));

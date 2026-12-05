@@ -630,7 +630,10 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
    *
    * @return False when the host address space cannot be reserved or the file mapping fails.
    */
-  bool Initialize();
+  // no_phys_alias (PPCCodegenFlags): 4K-page physical memory comes from the 0xC0000000 heap (made
+  // 4K-granular) and the 0xE0000000 view is no-access, so no guest address needs the page-offset fix-up.
+  bool Initialize(bool no_phys_alias = false);
+  bool no_phys_alias() const { return no_phys_alias_; }
 
   /** Returns the path of the memory mapped file that backs all memory. */
   const std::filesystem::path& GetFileName() const { return file_name_; }
@@ -878,6 +881,7 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
   void ReleaseBudgetPages(u32 pages);
 
   std::filesystem::path file_name_;
+  bool no_phys_alias_ = false;
   u32 system_page_size_ = 0;
   u32 system_allocation_granularity_ = 0;
   u8* virtual_membase_ = nullptr;

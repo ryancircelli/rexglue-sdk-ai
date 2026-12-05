@@ -72,6 +72,14 @@ REX_TEST_CASE("A write to read only guest memory names the address from the faul
   CHECK(result.WasReported());
 }
 
+REX_TEST_CASE("no_phys_alias serves 4K physical pages at 0xC0000000 and faults at 0xE0000000",
+              "[base][crash][crash_report]") {
+  const auto result = RunChild("no-phys-alias");
+  CHECK(result.status != 0);
+  CHECK((result.Has("4K physical page at 0xC") || result.Has("4K physical page at 0xD")));
+  CHECK(result.WasReported());
+}
+
 REX_TEST_CASE("A write to a page with stale host protection resumes and teardown counts it",
               "[base][crash][crash_report]") {
   const auto result = RunChild("stale-protect");

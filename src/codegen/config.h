@@ -200,6 +200,12 @@ struct RecompilerConfig {
    */
   bool non_volatile_registers_as_local_variables = false;
   /**
+   * TOML key `no_phys_alias`, default false. When true, 4K-page physical memory is handed out at
+   * 0xC0000000 instead of 0xE0000000, so generated accesses drop the 0xE0000000 page-offset fix-up
+   * (REX_PHYS_HOST_OFFSET is 0). The image's PPCCodegenFlags::no_phys_alias tells the memory layout.
+   */
+  bool no_phys_alias = false;
+  /**
    * TOML key `forward_stack_stores`, default false. When true, a load through r1 reads the value
    * an earlier store through r1 of the same offset and width left in the same basic block, instead
    * of reading guest memory.

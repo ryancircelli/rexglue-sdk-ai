@@ -535,8 +535,11 @@ u32 MmQueryStatistics_entry(GuestPtrT<X_MM_QUERY_STATISTICS_RESULT> stats_ptr) {
       kernel::GetCurrentState().GetAddressSpace()->LookupHeapByType(true, 0x10000),
       kernel::GetCurrentState().GetAddressSpace()->LookupHeapByType(true, 0x1000000)};
 
+  // no_phys_alias: 4K and 16MB physical pages share the 0xC0000000 heap; count it once.
+  const size_t physical_heap_count =
+      physical_heaps[0] == physical_heaps[2] ? 2 : std::size(physical_heaps);
   kernel::GetCurrentState().GetAddressSpace()->GetHeapsPageStats(
-      physical_heaps, std::size(physical_heaps), unreserved_pages, reserved_pages, used_pages,
+      physical_heaps, physical_heap_count, unreserved_pages, reserved_pages, used_pages,
       reserved_pages_bytes);
 
   REX_ASSERT(used_pages < stats_ptr->total_physical_pages);

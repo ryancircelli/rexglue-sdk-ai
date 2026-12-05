@@ -60,6 +60,8 @@ struct PPCCodegenFlags {
   bool non_argument_as_local = false;
   /** Keeps r14 and above, f14 and above and the high vector registers in locals. */
   bool non_volatile_as_local = false;
+  /** 4K physical pages at 0xC0000000; the 0xE0000000 view is no-access. Config key `no_phys_alias`. */
+  bool no_phys_alias = false;
 };
 
 /** The argument registers a recompiled function reads at its entry. */

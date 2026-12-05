@@ -7,6 +7,11 @@
 void RegisterRecompiledModules(rex::kernel::IModuleRegistry&);
 {% endif %}
 
+// The memory layout flag comes from the same PCH macro the recompiled code was built with.
+#if {% if config_flags.no_phys_alias %}!{% endif %}defined(REX_CONFIG_NO_PHYS_ALIAS)
+#error "no_phys_alias: the PCH was generated with a different setting than this file; regenerate"
+#endif
+
 const rex::ppc::PPCImage kPPCImageConfig = {
     .code_base = REX_CODE_BASE,
     .code_size = REX_CODE_SIZE,
@@ -26,6 +31,7 @@ const rex::ppc::PPCImage kPPCImageConfig = {
         .cr_as_local = {{ config_flags.cr_as_local }},
         .non_argument_as_local = {{ config_flags.non_argument_as_local }},
         .non_volatile_as_local = {{ config_flags.non_volatile_as_local }},
+        .no_phys_alias = {{ config_flags.no_phys_alias }},
     },
     .recompiled_code = [] { return REX_RECOMPILED_CODE(); },
     .call_usage = kPPCCallUsage,

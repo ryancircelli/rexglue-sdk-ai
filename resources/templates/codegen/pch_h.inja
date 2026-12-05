@@ -13,6 +13,7 @@
 {% endif %}{% if config_flags.cr_as_local %}#define REX_CONFIG_CR_AS_LOCAL
 {% endif %}{% if config_flags.non_argument_as_local %}#define REX_CONFIG_NON_ARGUMENT_AS_LOCAL
 {% endif %}{% if config_flags.non_volatile_as_local %}#define REX_CONFIG_NON_VOLATILE_AS_LOCAL
+{% endif %}{% if config_flags.no_phys_alias %}#define REX_CONFIG_NO_PHYS_ALIAS
 {% endif %}
 #define REX_IMAGE_BASE {{ image_base }}ull
 #define REX_IMAGE_SIZE {{ image_size }}ull
@@ -101,7 +102,11 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
 #ifndef REX_PHYSICAL_OFFSET_IN_CODE
 #error "REX_PHYSICAL_OFFSET_IN_CODE comes from rex::base, link the target to rex::sdk"
 #endif
-#if REX_PHYSICAL_OFFSET_IN_CODE
+// no_phys_alias: nothing is allocated at 0xE0000000 (4K physical pages come from 0xC0000000 and the
+// 0xE0000000 view is no-access), so no access needs the fix-up.
+#if defined(REX_CONFIG_NO_PHYS_ALIAS)
+#define REX_PHYS_HOST_OFFSET(addr) 0u
+#elif REX_PHYSICAL_OFFSET_IN_CODE
 #define REX_PHYS_HOST_OFFSET(addr) ((static_cast<u32>(addr) >= 0xE0000000u) ? 0x1000u : 0u)
 #else
 #define REX_PHYS_HOST_OFFSET(addr) 0u

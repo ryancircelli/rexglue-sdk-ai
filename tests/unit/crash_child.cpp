@@ -293,6 +293,15 @@ int Run(std::string_view mode) {
       return 2;
     }
     *memory.TranslateVirtual<volatile rex::u32*>(0x7FC80010) = 1;
+  } else if (mode == "no-phys-alias") {
+    rex::kernel::GuestAddressSpace memory;
+    if (!memory.Initialize(true)) {
+      return 2;
+    }
+    const rex::u32 address = memory.SystemHeapAlloc(0x1000, 0x1000, rex::kernel::kSystemHeapPhysical);
+    std::printf("4K physical page at 0x%08X\n", address);
+    std::fflush(stdout);
+    *memory.TranslateVirtual<volatile rex::u32*>(0xE0000010) = 1;
   } else if (mode == "read-only-write") {
     rex::kernel::GuestAddressSpace memory;
     if (!memory.Initialize() || !memory.LookupHeap(0x40000000)
