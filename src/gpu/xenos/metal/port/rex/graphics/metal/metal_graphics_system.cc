@@ -9,6 +9,12 @@
 #include <cstring>
 #include <vector>
 #include <format>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <thread>
+#include <unistd.h>
 
 #include <rex/chrono.h>
 #include <rex/kernel/savepoint.h>
@@ -20,6 +26,9 @@
 #include "rex/graphics/metal/metal_command_processor.h"
 #include "rex/graphics/metal/metal_frame_dump.h"
 #include "rex/graphics/metal/metal_frame_log.h"
+#include "rex/graphics/metal/metal_pipeline_cache.h"
+#include "rex/graphics/metal/metal_render_target_cache.h"
+#include "rex/graphics/metal/metal_texture_cache.h"
 #include "rex/graphics/metal/metal_vsync_lock.h"
 #include "rex/ui/metal/metal_provider.h"
 #include "rex/ui/metal/metal_test_control.h"
@@ -177,6 +186,104 @@ Result<void> MetalGraphicsSystem::SetSurface(const NativeWindow& window) {
   return Ok();
 }
 
+namespace {
+// [shader-prep] metal_shader_prep=1|<status.json> (REX_METAL_SHADER_PREP): a headless shader preparation run.
+// Shader storage init (queued on the command processor thread just before) loads the stored shader and pipeline
+// lists and the shader seed and queues the warm-up. This waits, on the title-attach thread so the guest never
+// starts, until every warm-up queue stays empty, saves the archives and shader storage (and, with
+// metal_shader_prebuild_out, the prebuild), writes the status file and exits.
+[[noreturn]] void RunShaderPrep(MetalCommandProcessor* cp, const std::function<void()>& before_exit) {
+  const std::string target = REXCVAR_GET(metal_shader_prep);
+  const std::filesystem::path status_path =
+      target.size() > 5 && target.ends_with(".json") ? std::filesystem::path(target) : std::filesystem::path();
+  const double timeout_s = REXCVAR_GET(metal_shader_prep_timeout_s);  // guard only
+  MetalPipelineCache* cache = nullptr;  // created by the command processor thread; read after storage init
+  const auto start = std::chrono::steady_clock::now();
+  auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+  struct Pending {
+    readiness::Background bg;
+    uint32_t xfer = 0, tile = 0, rtt = 0;
+    uint32_t total() const {
+      return bg.pipelines_pending + bg.ns_pending + bg.ns_spec_pending + xfer + tile + rtt + bg.warmup_pending;
+    }
+  };
+  auto sample = [&] {
+    Pending p;
+    if (cache) p.bg = cache->ReadinessBackground();
+    if (cp->render_target_cache()) {
+      p.xfer = cp->render_target_cache()->XferPrewarmPending();
+      p.tile = cp->render_target_cache()->TileResolvePrewarmPending();
+    }
+    if (cp->texture_cache()) p.rtt = cp->texture_cache()->RttPrewarmPending();
+    return p;
+  };
+  auto write_status = [&](const char* phase, const Pending& p, bool done, bool ok) {
+    if (status_path.empty()) return;
+    const std::string json = std::format(
+        "{{\"phase\":\"{}\",\"done\":{},\"ok\":{},\"seconds\":{:.2f},\"pid\":{},"
+        "\"pending\":{{\"pipelines\":{},\"native_shaders\":{},\"ns_spec\":{},\"xfer\":{},\"tile\":{},"
+        "\"rtt\":{}}},{}}}\n",
+        phase, done, ok, seconds(), int(getpid()), p.bg.pipelines_pending, p.bg.ns_pending, p.bg.ns_spec_pending,
+        p.xfer, p.tile, p.rtt, cache ? cache->ShaderPrepCountsJson() : std::string("\"no_cache\":true"));
+    std::filesystem::path tmp = status_path;
+    tmp += ".tmp";
+    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+      std::fwrite(json.data(), 1, json.size(), f);
+      std::fclose(f);
+      std::error_code ec;
+      std::filesystem::rename(tmp, status_path, ec);
+    }
+  };
+  auto on_cp_thread = [&](std::function<void()> fn) {
+    std::atomic<bool> done{false};
+    cp->CallInThread([&] {
+      fn();
+      done.store(true, std::memory_order_release);
+    });
+    while (!done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  };
+  REXGPU_INFO("[shader-prep] headless shader preparation: the guest is not started (status {})",
+              status_path.empty() ? std::string("log only") : status_path.string());
+  on_cp_thread([] {});  // storage init (queued before this) has run
+  cache = cp->pipeline_cache();
+  // Work hands over between queues (a created pipeline queues its shader for optimization, ...), so idle must
+  // hold across a settle window before it counts; the timeout is a guard.
+  constexpr double kSettleS = 0.5;
+  double idle_since = -1.0, last_write = -1.0;
+  bool timed_out = false;
+  Pending last;
+  for (;;) {
+    last = sample();
+    const double now = seconds();
+    if (now - last_write >= 0.25) {
+      write_status("warm-up", last, false, true);
+      last_write = now;
+    }
+    if (now > timeout_s) {
+      timed_out = true;
+      break;
+    }
+    if (last.total() == 0) {
+      if (idle_since < 0) idle_since = now;
+      if (now - idle_since >= kSettleS) break;
+    } else {
+      idle_since = -1.0;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  REXGPU_INFO("[shader-prep] queues {} after {:.2f}s; saving the binary archives and shader storage",
+              timed_out ? "NOT drained (timeout)" : "drained", seconds());
+  write_status("saving", last, false, !timed_out);
+  if (cache) on_cp_thread([cache] { cache->ShutdownShaderStorage(); });
+  REXGPU_INFO("[shader-prep] done in {:.2f}s (ok {})", seconds(), !timed_out);
+  write_status("done", last, true, !timed_out);
+  before_exit();
+  REXGPU_INFO("Title terminated; hard-exiting process.");
+  rex::log::Flush();
+  std::_Exit(timed_out ? 3 : 0);
+}
+}  // namespace
+
 Result<void> MetalGraphicsSystem::AttachTitle(
     const TitleInfo& info, IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
     IGuestInterrupts& interrupts) {
@@ -271,6 +378,9 @@ Result<void> MetalGraphicsSystem::AttachTitle(
       !cache_root.empty() && store_shaders.Get()) {
     command_processor_->CallInThread(
         [this, cache_root] { command_processor_->InitializeShaderStorage(cache_root, title_info_.title_id, false); });
+  }
+  if (const std::string& prep = REXCVAR_GET(metal_shader_prep); !prep.empty() && prep != "0") {
+    RunShaderPrep(static_cast<MetalCommandProcessor*>(command_processor_.get()), [this] { PrepareForHardExit(); });
   }
   return Ok();
 }

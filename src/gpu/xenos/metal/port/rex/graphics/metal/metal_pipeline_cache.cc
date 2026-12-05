@@ -1740,49 +1740,60 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
       }
     }
   }
+  prebuild_out_sets_.clear();
+  for (size_t i = 0; i < archive_set_count; ++i) {
+    prebuild_out_sets_.emplace_back(path_suffixes[i], archive_prefixes[i]);
+  }
   warmup_start_ = std::chrono::steady_clock::now();
   pipeline_binary_archive_last_save_ = warmup_start_;
 
   if (REXCVAR_GET(metal_pipeline_binary_archive)) {
     for (size_t i = 0; i < archive_set_count; ++i) {
-      // [shader-prebuild] Install the shipped metal-tt archive as this set's
-      // first segment when no segment exists yet (first launch for this
-      // device / ABI tag / OS key): covered pipelines become lookups instead
-      // of driver compiles. Metal ignores entries that do not match this GPU
-      // or OS, and a set with no shipped archive keeps the runtime path.
+      // [shader-prebuild] Install the shipped archives of this set as the
+      // next segments, once per prebuild (a marker names its content id), so
+      // a cache that already has segments (an earlier build, another
+      // prebuild) still gets them: covered pipelines become lookups instead
+      // of driver compiles. Metal ignores entries for another GPU or OS.
       if (prebuild_ && prebuild_->enabled()) {
-        const std::filesystem::path gpubin =
-            prebuild_->ArchiveForSet(path_suffixes[i]);
-        if (!gpubin.empty()) {
+        const std::vector<std::filesystem::path> shipped =
+            prebuild_->ArchivesForSet(path_suffixes[i]);
+        const std::filesystem::path marker =
+            archive_prefixes[i].string() + ".prebuild-" + prebuild_->id();
+        std::error_code seg_ec;
+        if (!shipped.empty() && !std::filesystem::exists(marker, seg_ec)) {
           const std::string seg_prefix =
               archive_prefixes[i].filename().string() + ".seg";
-          bool have_segment = false;
-          std::error_code seg_ec;
+          uint32_t next = 1;
           for (const auto& entry : std::filesystem::directory_iterator(
                    archive_prefixes[i].parent_path(), seg_ec)) {
-            const std::string name = entry.path().filename().string();
-            if (name.compare(0, seg_prefix.size(), seg_prefix) == 0) {
-              have_segment = true;
-              break;
+            if (auto name = ParseArchiveSegmentName(
+                    entry.path().filename().string(), seg_prefix)) {
+              next = std::max(next, name->index + 1);
             }
           }
-          if (!have_segment) {
+          size_t installed = 0;
+          for (const std::filesystem::path& gpubin : shipped) {
             const std::filesystem::path dst =
                 archive_prefixes[i].parent_path() /
-                fmt::format("{}{:06}.binarchive", seg_prefix, 1);
-            std::filesystem::copy_file(gpubin, dst, std::filesystem::copy_options::none,
-                                       seg_ec);
-            if (!seg_ec) {
-              // Shipped, build-time-verified archive: exempt from the
-              // oversized-segment cap (the cap targets runtime-grown segments).
-              std::ofstream(dst.string() + ".prebuilt").put('\n');
+                fmt::format("{}{:06}.binarchive", seg_prefix, next++);
+            std::error_code copy_ec;
+            std::filesystem::copy_file(gpubin, dst,
+                                       std::filesystem::copy_options::none,
+                                       copy_ec);
+            if (copy_ec) {
+              REXLOG_WARN("[shader-prebuild] {} not installed: {}",
+                          gpubin.filename().string(), copy_ec.message());
+              continue;
             }
-            REXLOG_INFO(
-                "[shader-prebuild] {} installed as archive segment {} ({})",
-                gpubin.filename().string(), dst.filename().string(),
-                seg_ec ? "failed: " + seg_ec.message()
-                       : "lookups hit it this launch");
+            // Shipped archive: exempt from the oversized-segment cap (the cap
+            // targets runtime-grown segments).
+            std::ofstream(dst.string() + ".prebuilt").put('\n');
+            ++installed;
           }
+          std::ofstream(marker.string()).put('\n');
+          REXLOG_INFO("[shader-prebuild] {}: {} of {} shipped archives "
+                      "installed as segments",
+                      path_suffixes[i], installed, shipped.size());
         }
       }
       InitializePipelineBinaryArchive(archive_prefixes[i], i);
@@ -1848,6 +1859,10 @@ void MetalPipelineCache::ShutdownShaderStorage() {
     }
   }
   storage_writer_.ShutdownShaderStorage();
+  if (PrebuildOutEnabled() && !prebuild_out_sets_.empty()) {
+    PrebuildOutFinish(prebuild_out_sets_);  // after the archive saves above
+    prebuild_out_sets_.clear();
+  }
   shader_storage_file_flush_needed_ = false;
   pipeline_storage_file_flush_needed_ = false;
   shader_storage_title_id_ = 0;
@@ -2676,9 +2691,14 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
   if (setting == "off" || setting == "0") {
     return seeded;
   }
-  const std::filesystem::path root =
-      setting.empty() ? rex::filesystem::GetExecutableFolder() / "shader_seed"
-                      : std::filesystem::path(setting);
+  std::filesystem::path root = setting.empty()
+      ? rex::filesystem::GetExecutableFolder() / "shader_seed"
+      : std::filesystem::path(setting);
+  // An app bundle keeps it in Contents/Resources (metal360 packs it there).
+  if (std::error_code resources_ec; setting.empty() &&
+      !std::filesystem::exists(root, resources_ec)) {
+    root = rex::filesystem::GetExecutableFolder().parent_path() / "Resources" / "shader_seed";
+  }
   const std::filesystem::path shader_path =
       root / fmt::format("{:08X}.xsh", title_id);
   const std::filesystem::path pipeline_path =
@@ -3775,7 +3795,7 @@ MetalDxilBytecodeKey MslLibraryCacheKey(const std::string& source,
 }  // namespace
 
 MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
-    const std::string& source, bool vertex) {
+    const std::string& source, bool vertex, std::vector<uint8_t>* bytes_out) {
   if (!MslCacheMode() || !REXCVAR_GET(metal_shader_disk_cache) ||
       !g_metal_artifact_store || !AirOptimizerCacheReadable()) {
     return nullptr;
@@ -3785,6 +3805,7 @@ MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
   if (g_metal_artifact_store->LoadDxilBytecode(key, &bytes) && !bytes.empty()) {
     if (MTL::Library* library = NewLibraryFromBytes(bytes, "[msl-cache] hit")) {
       msl_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+      if (bytes_out) *bytes_out = std::move(bytes);
       return library;
     }
   }
@@ -3803,6 +3824,7 @@ MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
   if (library) {
     g_metal_artifact_store->StoreDxilBytecode(key, bytes);
     msl_cache_stored_.fetch_add(1, std::memory_order_relaxed);
+    if (bytes_out) *bytes_out = std::move(bytes);
   }
   return library;
 }
@@ -3902,7 +3924,14 @@ bool MetalPipelineCache::CompileNativeXlate(
   if (!msl_salt.empty()) {
     result.source.insert(0, msl_salt);
   }
-  MTL::Library* library = LoadOrCompileCachedMsl(result.source, vertex);
+  // [shader-prebuild] metal_shader_prebuild_out: keep the plain variant's
+  // library bytes (the ones the reader's LookupLibrary key covers).
+  const bool prebuild_plain = baked.empty() && !expand_points && !expand_rects &&
+                              !points_mesh && !domain_cpu_pattern &&
+                              PrebuildOutEnabled();
+  std::vector<uint8_t> prebuild_bytes;
+  MTL::Library* library = LoadOrCompileCachedMsl(
+      result.source, vertex, prebuild_plain ? &prebuild_bytes : nullptr);
   if (!library) {
     library = device_->newLibrary(
         NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
@@ -3942,6 +3971,10 @@ bool MetalPipelineCache::CompileNativeXlate(
                   "1/65536 grid (#{})",
                   hash, n);
     }
+  }
+  if (prebuild_plain) {
+    PrebuildOutAddShader(vertex, hash, translation->modification(),
+                         result.entry_point, prebuild_bytes);
   }
   *library_out = library;
   *function_out = function;

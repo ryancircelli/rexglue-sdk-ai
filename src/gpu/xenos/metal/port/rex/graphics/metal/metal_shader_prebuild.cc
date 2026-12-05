@@ -13,7 +13,9 @@
 #include <dlfcn.h>
 #include <dispatch/dispatch.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <mutex>
 #include <system_error>
 #include <vector>
 
@@ -30,8 +32,22 @@ namespace {
 
 // One directory level per work, like the pipeline cache's own storage.
 std::filesystem::path PrebuildCacheRoot(const std::filesystem::path& cache_root,
-                                        const std::string& abi_tag) {
-  return cache_root / "shaders" / "shareable" / "metal-prebuild" / abi_tag;
+                                        const std::string& abi_tag, const std::string& id) {
+  return cache_root / "shaders" / "shareable" / "metal-prebuild" / (abi_tag + "-" + id);
+}
+
+// FNV-1a of the index file: the index names every artifact and the producer adds each file's size, so a new
+// prebuild gets a new id.
+std::string IndexContentId(const std::filesystem::path& index) {
+  uint64_t h = 0xCBF29CE484222325ull;
+  if (std::FILE* f = std::fopen(index.string().c_str(), "rb")) {
+    int c;
+    while ((c = std::fgetc(f)) != EOF) {
+      h = (h ^ uint8_t(c)) * 0x100000001B3ull;
+    }
+    std::fclose(f);
+  }
+  return fmt::format("{:016X}", h);
 }
 
 bool CloneOrCopy(const std::filesystem::path& from,
@@ -98,9 +114,9 @@ void ShaderPrebuild::Initialize(MTL::Device* device,
   enabled_.store(true, std::memory_order_release);
   REXLOG_INFO(
       "[shader-prebuild] {} shaders, {} binary archives staged from {} "
-      "(key {})",
+      "(key {}-{})",
       shaders_.size(), archives_.size(), rex::path_to_utf8(source_dir_),
-      abi_tag);
+      abi_tag, id_);
 }
 
 bool ShaderPrebuild::DiscoverSourceDir(const std::string& setting) {
@@ -108,6 +124,7 @@ bool ShaderPrebuild::DiscoverSourceDir(const std::string& setting) {
     // A folder path (cvar or REX_METAL_SHADER_PREBUILD): used in place.
     source_dir_ = setting;
     staged_dir_ = source_dir_;
+    id_ = IndexContentId(source_dir_ / "index.tsv");
     return true;
   }
   const std::filesystem::path exe = rex::filesystem::GetExecutableFolder();
@@ -118,6 +135,7 @@ bool ShaderPrebuild::DiscoverSourceDir(const std::string& setting) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(candidate / "index.tsv", ec)) {
       source_dir_ = candidate;
+      id_ = IndexContentId(candidate / "index.tsv");
       return true;
     }
   }
@@ -129,7 +147,7 @@ bool ShaderPrebuild::StageIntoCache(const std::filesystem::path& cache_root,
   if (source_dir_ == staged_dir_ && !staged_dir_.empty()) {
     return true;  // cvar path: used in place, no staging
   }
-  const std::filesystem::path target = PrebuildCacheRoot(cache_root, abi_tag);
+  const std::filesystem::path target = PrebuildCacheRoot(cache_root, abi_tag, id_);
   std::error_code ec;
   if (std::filesystem::is_regular_file(target / "index.tsv", ec)) {
     staged_dir_ = target;  // staged by an earlier launch of this build
@@ -177,7 +195,7 @@ bool ShaderPrebuild::LoadIndex() {
       e.entry = s.substr(t3 + 1);
       shaders_[e.file] = std::move(e);
     } else if (kind == "archive") {
-      archives_[s.substr(t1 + 1, t2 - t1 - 1)] = s.substr(t2 + 1);
+      archives_[s.substr(t1 + 1, t2 - t1 - 1)].push_back(s.substr(t2 + 1));
     }
     any = true;
   }
@@ -239,20 +257,115 @@ bool ShaderPrebuild::LookupLibrary(bool vertex, uint64_t ucode_hash,
   *library_out = library;
   *function_out = function;
   *entry_out = e.entry;
-  ++lookup_hits_;
+  lookup_hits_.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
-std::filesystem::path ShaderPrebuild::ArchiveForSet(
+std::vector<std::filesystem::path> ShaderPrebuild::ArchivesForSet(
     const std::string& set_suffix) const {
+  std::vector<std::filesystem::path> out;
   if (!enabled()) {
-    return {};
+    return out;
   }
   const auto it = archives_.find(set_suffix);
-  if (it == archives_.end()) {
-    return {};
+  if (it != archives_.end()) {
+    for (const std::string& file : it->second) {
+      out.push_back(staged_dir_ / file);
+    }
   }
-  return staged_dir_ / it->second;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Producer (metal_shader_prebuild_out)
+// ---------------------------------------------------------------------------
+namespace {
+struct PrebuildOut {
+  std::mutex mutex;
+  std::filesystem::path dir;
+  std::vector<std::string> shader_lines;  // index.tsv "shader" lines
+  uint64_t failures = 0;
+};
+PrebuildOut& Out() {
+  static PrebuildOut out;
+  return out;
+}
+bool WriteFile(const std::filesystem::path& path, const void* data, size_t size) {
+  std::FILE* f = std::fopen(path.string().c_str(), "wb");
+  if (!f) return false;
+  const bool ok = std::fwrite(data, 1, size, f) == size;
+  return std::fclose(f) == 0 && ok;
+}
+}  // namespace
+
+bool PrebuildOutEnabled() {
+  static const bool on = [] {
+    const std::string& dir = REXCVAR_GET(metal_shader_prebuild_out);
+    if (dir.empty()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    Out().dir = dir;
+    REXLOG_INFO("[shader-prebuild] writing a prebuild to {}{}", dir, ec ? " (create failed: " + ec.message() + ")" : "");
+    return !ec;
+  }();
+  return on;
+}
+
+void PrebuildOutAddShader(bool vertex, uint64_t ucode_hash, uint64_t modification, const std::string& entry,
+                          const std::vector<uint8_t>& bytes) {
+  if (!PrebuildOutEnabled() || bytes.empty()) return;
+  const std::string file =
+      fmt::format("{}_{:016X}_{:X}.metallib", vertex ? "vs" : "ps", ucode_hash, modification);
+  PrebuildOut& out = Out();
+  const bool ok = WriteFile(out.dir / file, bytes.data(), bytes.size());
+  std::lock_guard<std::mutex> lock(out.mutex);
+  if (!ok) {
+    ++out.failures;
+    return;
+  }
+  // Sizes go on their own "size" lines (the reader skips them): they only feed the index's content id.
+  out.shader_lines.push_back(fmt::format("shader\t{}\t{}\t{}\nsize\t{}\t{}\n", file, vertex ? "vs" : "ps", entry,
+                                         file, bytes.size()));
+}
+
+bool PrebuildOutFinish(const std::vector<std::pair<std::string, std::filesystem::path>>& archive_sets) {
+  if (!PrebuildOutEnabled()) return false;
+  PrebuildOut& out = Out();
+  std::lock_guard<std::mutex> lock(out.mutex);
+  std::string index;
+  std::sort(out.shader_lines.begin(), out.shader_lines.end());
+  out.shader_lines.erase(std::unique(out.shader_lines.begin(), out.shader_lines.end()), out.shader_lines.end());
+  for (const std::string& line : out.shader_lines) index += line;
+  size_t archives = 0;
+  for (const auto& [suffix, prefix] : archive_sets) {
+    // This run's segments, oldest first (<prefix>.segNNNNNN[.full].binarchive).
+    const std::string seg = prefix.filename().string() + ".seg";
+    std::vector<std::filesystem::path> segments;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(prefix.parent_path(), ec)) {
+      const std::string name = entry.path().filename().string();
+      if (name.compare(0, seg.size(), seg) == 0 && name.size() > 11 &&
+          name.compare(name.size() - 11, 11, ".binarchive") == 0) {
+        segments.push_back(entry.path());
+      }
+    }
+    std::sort(segments.begin(), segments.end());
+    for (const std::filesystem::path& from : segments) {
+      const std::string file = fmt::format("{}.{}.binarchive", suffix, ++archives);
+      std::error_code copy_ec;
+      std::filesystem::copy_file(from, out.dir / file, std::filesystem::copy_options::overwrite_existing, copy_ec);
+      if (copy_ec) {
+        ++out.failures;
+        continue;
+      }
+      index += fmt::format("archive\t{}\t{}\nsize\t{}\t{}\n", suffix, file, file,
+                           std::filesystem::file_size(out.dir / file, copy_ec));
+    }
+  }
+  const bool ok = WriteFile(out.dir / "index.tsv", index.data(), index.size()) && out.failures == 0;
+  REXLOG_INFO("[shader-prebuild] wrote {}: {} shaders, {} archive segments, {} failures", out.dir.string(),
+              out.shader_lines.size(), archives, out.failures);
+  return ok;
 }
 
 }  // namespace metal

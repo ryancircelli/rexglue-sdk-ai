@@ -139,12 +139,19 @@ DEFINE_string(metal_shader_seed, "",
               "Metal");
 DEFINE_string(metal_shader_prebuild, "",
               "Shipped shader prebuild (shader_prebuild folder: translated "
-              "shader libraries and metal-tt binary archives, see "
-              "tools/mac/shader_prebuild.py). Staged into the shader cache "
-              "keyed by the ABI tag, so it survives app updates and a new "
-              "build never reads a stale prebuild. Empty = shader_prebuild "
-              "beside the executable when present, 'off'/'0' = disabled, else "
-              "a folder path used directly (development).",
+              "shader libraries and binary archives, written by a "
+              "metal_shader_prep run with metal_shader_prebuild_out). Staged "
+              "into the shader cache keyed by the ABI tag and the index's "
+              "content id, so a new build never reads a stale prebuild. Empty "
+              "= shader_prebuild beside the executable or in the bundle's "
+              "Resources, 'off'/'0' = disabled, else a folder path used "
+              "directly (development).",
+              "Metal");
+DEFINE_string(metal_shader_prebuild_out, "",
+              "Folder a headless metal_shader_prep run writes a shader prebuild "
+              "to (translated shader libraries, this Mac's binary archive "
+              "segments, index.tsv); the app build packs it as shader_prebuild. "
+              "Empty = off.",
               "Metal");
 DEFINE_int32(metal_shader_seed_threads, 2,
              "Most pipeline creation threads the shipped shader seed may use "
