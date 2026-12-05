@@ -426,6 +426,18 @@ REX_TEST_CASE("an old flat name on the command line sets the new setting", "[bas
   app.Finish();
 }
 
+REX_TEST_CASE("the test queue's flat shader constants option is accepted before the Metal plugin loads",
+              "[base][aliases]") {
+  HarnessApp app;
+  app.configure = [&](rex::SettingsRegistry&) -> rex::Result<void> {
+    const std::vector<std::string> args = {"--metal_shader_constant_overrides=/tmp/constants.txt"};
+    CHECK(rex::app::detail::ParseCommandLine(rex::CLIArgList::Parse(args)));
+    return rex::Ok();
+  };
+  (void)app.Start();  // fails later: no Metal plugin registers the setting in this harness
+  app.Finish();
+}
+
 REX_TEST_CASE("an old flat name in a config file sets the new setting", "[base][aliases]") {
   HarnessApp app;
   app.configure = [&](rex::SettingsRegistry&) -> rex::Result<void> {

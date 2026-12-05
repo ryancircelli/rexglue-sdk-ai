@@ -224,6 +224,9 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     {"gpu_plugin", "gpu.driver"},
     {"metal_fh1_blur_threshold", ""},  // replaced by the package's metal_shader_constants
     {"input_remember_slots", "hid.remember_slots"},
+    // Flat Metal plugin name the test queue's live sessions pass on the command line, which is read
+    // before the plugin's own aliases exist.
+    {"metal_shader_constant_overrides", "gpu.metal.shader_constant_overrides"},
 };
 
 }  // namespace
