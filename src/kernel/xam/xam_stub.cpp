@@ -1132,7 +1132,6 @@ REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetDnsReverseLookup, 0x2af9);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetDnsReverseRelease, 0x0);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetGetBroadcastVersionStatus, 0);
-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetQosLookup, 10050);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetSetOpt, 0);
 REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);

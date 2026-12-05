@@ -874,7 +874,15 @@ struct XEthernetStatus {
 };
 
 u32 NetDll_XNetGetEthernetLinkStatus_entry([[maybe_unused]] u32 caller) {
-  return 0;
+  // Cable in, 100 Mbit, full duplex (XNET_ETHERNET_LINK_ACTIVE | _100MBPS | _FULL_DUPLEX). With 0 ("no cable") BO2's
+  // SYSTEM LINK answers "You must have an active network connection" before any lobby opens.
+  return 0x01 | 0x02 | 0x08;
+}
+
+// XNET_CONNECT_STATUS_CONNECTED: datagram System Link has no secure channel to wait for; a stub (or IDLE) leaves BO2's
+// game list polling forever after JOIN GAME.
+u32 NetDll_XNetGetConnectStatus_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 address) {
+  return 2;
 }
 
 u32 NetDll_XNetDnsLookup_entry([[maybe_unused]] u32 caller, [[maybe_unused]] MappedString host,
@@ -1618,6 +1626,7 @@ REX_XAM_BODY(__imp__NetDll_XNetInAddrToXnAddr, rex::xam::NetDll_XNetInAddrToXnAd
 REX_XAM_BODY(__imp__NetDll_XNetSetSystemLinkPort, rex::xam::NetDll_XNetSetSystemLinkPort_entry)
 REX_XAM_BODY(__imp__NetDll_XNetGetEthernetLinkStatus,
              rex::xam::NetDll_XNetGetEthernetLinkStatus_entry)
+REX_XAM_BODY(__imp__NetDll_XNetGetConnectStatus, rex::xam::NetDll_XNetGetConnectStatus_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsLookup, rex::xam::NetDll_XNetDnsLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsRelease, rex::xam::NetDll_XNetDnsRelease_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosServiceLookup, rex::xam::NetDll_XNetQosServiceLookup_entry)
