@@ -1047,10 +1047,13 @@ std::string WriteFile(const std::string& path, u32 frame) {
         rec = {};
         error = AnalyzeThread(port, gp, neon, thread.GetThreadState()->GetContext(), exe, rec);
       }
-      // A thread running game code (or woken in a native wait) has caller-saved registers with
-      // host pointers a load cannot move: wait for a moment where every thread sits in a kernel
-      // wait, and accept the rest after 15 s (by time: a game saving its profile stays busy).
-      if (error.empty() && rec.blocked != 1 && Clock::now() - retry_start < std::chrono::seconds(15)) {
+      // A thread running game code has caller-saved registers with host pointers a load cannot
+      // move: retry for a moment where it waits, at most 60 tries or 15 s (tries too: a stopped
+      // process must not end the retries). A native wait still blocked in the kernel is accepted
+      // at once; waiting longer would resume it the same way.
+      const bool settled = rec.blocked == 1 || (rec.blocked == 2 && StillWaiting(port, gp));
+      if (error.empty() && !settled && tries < 60 &&
+          Clock::now() - retry_start < std::chrono::seconds(15)) {
         error = rec.blocked ? "woken in a native wait" : "running in game code";
       }
       if (!error.empty()) {
@@ -1738,7 +1741,7 @@ bool LoadFile(const std::string& path) {
     // shortcut: only x19-x28 move, not exe pointers the native frame spilled to its stack.
     if (rec.blocked == 2) {
       for (int r = 19; r <= 28; ++r) {
-        gp.__x[r] = code(gp.__x[r]);
+        if (gp.__x[r] == rec.gp.__x[r]) gp.__x[r] = code(gp.__x[r]);  // rl already moved data pointers
       }
     } else {
       for (int r = 19; r <= 28; ++r) {

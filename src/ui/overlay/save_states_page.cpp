@@ -142,6 +142,7 @@ std::string SaveTo(const Slot& s) {
     if (!reply.starts_with("busy (") || reply.find("try again") == std::string::npos) break;
     if (attempt != 2) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
+  REXUI_INFO("[save states] save point reply: {}", reply);
   if (!reply.starts_with("ok")) return reply;
   if (shot) {
     WriteGlitchPng(dir / "thumb.png", Thumbnail(img, 320));

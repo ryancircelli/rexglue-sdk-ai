@@ -473,6 +473,12 @@ std::string Control(std::string_view op, u32 timeout_ms) {
   g_picked_frame = 0;
   g_requested.store(true, std::memory_order_release);
   if (!g_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return g_done; })) {
+    // A stopped process (SIGSTOP) can outlast the timeout: give a pickup 2 s more, and once
+    // picked up wait for the end (the save bounds itself).
+    if (!g_picked_up) g_cv.wait_for(lock, std::chrono::seconds(2), [] { return g_done || g_picked_up; });
+    if (g_picked_up) g_cv.wait(lock, [] { return g_done; });
+  }
+  if (!g_done) {
     g_requested.store(false, std::memory_order_release);
     if (g_picked_up) {
       return std::format("error save point picked up at frame {} but did not finish before timeout",
