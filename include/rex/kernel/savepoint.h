@@ -42,6 +42,10 @@ REX_KERNEL_API std::string Control(std::string_view op, u32 timeout_ms = 100000)
  * Replaces the title, prepared but not started, with a save point file written by the same build.
  * Starts the restored threads. False, with the reason logged, when the file does not load.
  */
+// Empty when `path` is a save point this build can load, else why not ("no file", "saved by another
+// build of the game", ...). Reads only the header.
+REX_KERNEL_API std::string Check(const std::string& path);
+
 REX_KERNEL_API bool LoadAtLaunch(const std::string& path);
 
 /** A guest thread calls this as it starts, so a save point knows its thread-local block. */

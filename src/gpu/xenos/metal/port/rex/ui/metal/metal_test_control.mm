@@ -148,7 +148,8 @@ int PadButton(const std::string& name) {
     {"start", SDL_GAMEPAD_BUTTON_START}, {"back", SDL_GAMEPAD_BUTTON_BACK},
     {"up", SDL_GAMEPAD_BUTTON_DPAD_UP}, {"down", SDL_GAMEPAD_BUTTON_DPAD_DOWN},
     {"left", SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {"right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
-    {"lb", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"rb", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}};
+    {"lb", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {"rb", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+    {"guide", SDL_GAMEPAD_BUTTON_GUIDE}};
   if (auto it = buttons.find(name); it != buttons.end()) return it->second;
   if (name == "share") return SDL_GAMEPAD_BUTTON_MISC1;
   if (name == "view") return SDL_GAMEPAD_BUTTON_BACK;

@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,6 +26,7 @@ struct ImFont;
 struct ImFontAtlas;
 struct ImDrawList;
 struct ImVec2;
+struct ImTextureData;
 
 namespace rex::ui {
 
@@ -36,6 +39,9 @@ bool GuideTarget(std::string_view name, float rect[4]);
 
 /// Loads the Guide's fonts into the ImGui atlas (call from the font setup).
 void LoadGuideFonts(ImFontAtlas* atlas);
+
+// Guide > Game > Save States (save_states_page.cpp).
+void RegisterSaveStatesPage();
 
 class GuideDialog : public DialogBase {
  public:
@@ -115,6 +121,9 @@ class GuideDialog : public DialogBase {
   // Each player's Guide buttons on the last poll (take-over edges).
   std::array<uint32_t, 4> pad_prev_{};
   std::vector<guide::Page> pages_;
+  // Item pictures by path: {file time, texture}; reloaded when the file changes.
+  std::map<std::string, std::pair<int64_t, std::unique_ptr<ImTextureData>>> images_;
+  ImTextureData* Image(const std::string& path);
   std::vector<Blade> blades_;
   size_t blade_ = 0;
   int level_ = 0;  // 0: the blade's entries, 1: an entry's items

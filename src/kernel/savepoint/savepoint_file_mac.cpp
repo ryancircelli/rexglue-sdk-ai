@@ -1075,6 +1075,29 @@ bool LoadError(const std::string& message) {
 
 }  // namespace
 
+std::string Check(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return "no file";
+  }
+  u8 head[28] = {};
+  const ssize_t got = ::read(fd, head, sizeof(head));
+  ::close(fd);
+  if (got != ssize_t(sizeof(head)) || std::memcmp(head, kMagic, 8) != 0) {
+    return "not a save point file";
+  }
+  u32 version;
+  std::memcpy(&version, head + 8, 4);
+  if (version != kVersion) {
+    return std::format("saved in an older format (version {}, this build reads {})", version, kVersion);
+  }
+  u8 mine[16];
+  if (!BuildUuid(mine) || std::memcmp(head + 12, mine, 16) != 0) {
+    return "saved by another build of the game (a save state loads only in the build that made it)";
+  }
+  return {};
+}
+
 bool LoadFile(const std::string& path) {
   const auto t0 = Clock::now();
   const int fd = ::open(path.c_str(), O_RDONLY);

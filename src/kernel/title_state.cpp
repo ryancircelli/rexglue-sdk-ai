@@ -808,6 +808,11 @@ void TitleState::StartMainThread(X_HANDLE main_thread) {
     ReportTitleExit(TitleExitReason::kTitleDataError);
     return;
   }
+  if (!savepoint_file.empty()) {
+    // States are saved with the Guide open, so the title last read XN_SYS_UI = 1; this process never opened the
+    // Guide, so closing it sends nothing and the title would stay paused.
+    notifier_->BroadcastNotification(0x9, 0);
+  }
   monitor_ = platform::Spawn("Title Monitor", [this, main_thread](const std::stop_token&) {
     GetThreadRegistry().GetObjectWaiter().WaitGuestObject(main_thread, 0, 0, 0, nullptr);
     kernel::CloseOwned(GetObjectTable(), main_thread);
