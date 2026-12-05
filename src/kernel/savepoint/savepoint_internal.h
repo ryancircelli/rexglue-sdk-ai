@@ -9,6 +9,7 @@
 #pragma once
 
 #include <functional>
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -86,6 +87,11 @@ bool CallGraphicsHook(int op, std::vector<u8>& state, std::vector<u8>& pages);
 
 /** With the title parked: no parked thread holds a lock the capture needs (probe thread, 25 ms). */
 bool ParkedLocksFree();
+
+/** Runs analysis off-thread and releases parked threads if it blocks past the limit. */
+std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
+                                   const std::function<void()>& resume,
+                                   std::chrono::milliseconds timeout);
 
 std::string WriteFile(const std::string& path, u32 frame);
 bool LoadFile(const std::string& path);

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/io_completion_object.h>
@@ -85,6 +86,26 @@ REX_TEST_CASE("Save point header check reports missing and malformed files", "[k
   CHECK(savepoint::Check(malformed.string()) == "not a save point file");
 #else
   CHECK(savepoint::Check("unavailable.sp") == "save points are not in this engine build");
+#endif
+}
+
+REX_TEST_CASE("A blocked save point analysis resumes parked threads before returning",
+              "[kernel][savepoint]") {
+#if defined(__APPLE__)
+  std::mutex host_lock;
+  host_lock.lock();
+  const auto start = std::chrono::steady_clock::now();
+  const std::string error = savepoint::RunAnalysisWhileParked(
+      [&] {
+        std::lock_guard lock(host_lock);
+        return std::string{};
+      },
+      [&] { host_lock.unlock(); }, std::chrono::milliseconds(20));
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(error.starts_with("busy (save-point analysis held threads parked"));
+  CHECK(elapsed < std::chrono::seconds(1));
+  CHECK(host_lock.try_lock());
+  host_lock.unlock();
 #endif
 }
 

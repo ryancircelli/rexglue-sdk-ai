@@ -192,12 +192,45 @@ bool ParkedLocksFree() {
   return g_probe_done.load() >= gen;
 }
 
+std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
+                                   const std::function<void()>& resume,
+                                   std::chrono::milliseconds timeout) {
+  std::mutex hook_mutex;
+  std::condition_variable hook_cv;
+  bool hook_done = false;
+  std::string hook_error;
+  std::thread hook([&] {
+    std::string error = analysis();
+    {
+      std::lock_guard lock(hook_mutex);
+      hook_error = std::move(error);
+      hook_done = true;
+    }
+    hook_cv.notify_one();
+  });
+  std::unique_lock hook_lock(hook_mutex);
+  if (!hook_cv.wait_for(hook_lock, timeout, [&] { return hook_done; })) {
+    hook_lock.unlock();
+    resume();
+    hook.join();
+    return "busy (save-point analysis held threads parked for 3 s; try again)";
+  }
+  std::string error = std::move(hook_error);
+  hook_lock.unlock();
+  hook.join();
+  return error;
+}
+
 namespace {
 
 std::vector<ThreadPin> ParkThreadsOnce() {
+  // Reserve while every thread is running. Growing this vector after a suspension can wait on
+  // malloc locks owned by one of the threads we just parked.
+  std::vector<ThreadPin> all = Registry().All();
   std::vector<ThreadPin> parked;
+  parked.reserve(all.size());
   KernelThread* self = KernelThread::GetCallingThread();
-  for (ThreadPin& pin : Registry().All()) {
+  for (ThreadPin& pin : all) {
     if (pin.GetThread() == self || !pin->GetThread()) {
       continue;
     }
@@ -286,7 +319,9 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
   // The file writer looks at the parked threads first: a thread caught mid-wait means a retry,
   // before anything is copied.
   if (while_parked) {
-    if (std::string error = while_parked(); !error.empty()) {
+    std::string error = RunAnalysisWhileParked(while_parked, [&] { ResumeAll(parked); },
+                                               std::chrono::seconds(3));
+    if (!error.empty()) {
       ResumeAll(parked);
       st.error = error;
       return st;
