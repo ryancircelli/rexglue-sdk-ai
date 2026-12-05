@@ -18,6 +18,8 @@
 #include <rex/kernel/savepoint.h>
 #include <rex/types.h>
 
+#include "kernel/xma/decoder.h"
+
 namespace rex::kernel {
 class GuestAddressSpace;
 class KernelThread;
@@ -95,5 +97,8 @@ std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
 
 std::string WriteFile(const std::string& path, u32 frame);
 bool LoadFile(const std::string& path);
+
+/** Pauses just the XMA worker while replacing its saved decoder state. */
+bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state);
 
 }  // namespace rex::kernel::savepoint

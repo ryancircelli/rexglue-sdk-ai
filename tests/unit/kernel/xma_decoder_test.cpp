@@ -21,6 +21,7 @@
 
 #include "kernel/xma/decoder.h"
 #include "kernel/xma/packet.h"
+#include "kernel/savepoint/savepoint_internal.h"
 #include <rex/logging/logger.h>
 #include <rex/ppc/mmio.h>
 #include <rex/kernel/title_runtime.h>
@@ -87,10 +88,11 @@ REX_TEST_CASE("XMA file state restores allocated contexts before another voice c
   rex::kernel::XMADecoder::SavepointState state;
   decoder->WriteRegister(rex::kernel::XMARegister::kNextContextIndex * 4, 17);
   REQUIRE(decoder->CaptureSavepoint(state));
+  decoder->Resume();
   decoder->WriteRegister(rex::kernel::XMARegister::kNextContextIndex * 4, 7);
   decoder->ReleaseContext(saved_context);
-  REQUIRE(decoder->RestoreSavepoint(state));
-  decoder->Resume();
+  REQUIRE(rex::kernel::savepoint::RestoreXmaSavepoint(*decoder, state));
+  CHECK_FALSE(decoder->IsPaused());
   CHECK(decoder->ReadRegister(rex::kernel::XMARegister::kCurrentContextIndex * 4) == 17);
   const rex::u32 next_context = decoder->AllocateContext();
   CHECK(next_context != 0);
