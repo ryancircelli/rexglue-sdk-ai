@@ -354,7 +354,9 @@ void LoadFiles() {
       s.files.push_back(std::make_unique<File>(std::move(*file)));
     }
   }
-  REXLOG_INFO("[patches] {} patch files in {} folders", s.files.size(), s.dirs.size());
+  std::string folders;
+  for (const auto& dir : s.dirs) folders += (folders.empty() ? "" : ", ") + dir.string();
+  REXLOG_INFO("[patches] {} patch files in {} folders ({})", s.files.size(), s.dirs.size(), folders);
 }
 
 }  // namespace

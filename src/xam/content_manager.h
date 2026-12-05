@@ -68,11 +68,15 @@ class ContentPackage {
   const std::filesystem::path& GetPackagePath() const { return package_path_; }
 
   u32 GetPackageLicense() const { return license_; }
+  void SetPackageLicense(u32 license) { license_ = license; }
+  u32 GetDeviceIndex() const { return device_index_; }
+  const std::string& GetRootName() const { return root_name_; }
 
  private:
   filesystem::IFileSystem& file_system_;
   std::string root_name_;
   std::string device_path_;
+  u32 device_index_ = 0;
   std::filesystem::path package_path_;
   kernel::XCONTENT_AGGREGATE_DATA content_data_;
   u32 license_ = 0;
@@ -96,6 +100,8 @@ class ContentManager final : public rex::xam::IContentManager {
   [[nodiscard]] Result<u32> OpenContent(std::string_view root_name, u64 xuid,
                                         const kernel::XCONTENT_AGGREGATE_DATA& data) override;
   [[nodiscard]] Result<void> CloseContent(std::string_view root_name) override;
+  [[nodiscard]] std::vector<OpenPackageRecord> SaveOpenPackages() const override;
+  void RestoreOpenPackages(const std::vector<OpenPackageRecord>& packages) override;
   [[nodiscard]] Result<std::vector<u8>> GetContentThumbnail(
       u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) override;
   [[nodiscard]] Result<void> SetContentThumbnail(u64 xuid,

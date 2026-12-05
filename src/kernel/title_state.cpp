@@ -682,7 +682,8 @@ Result<void> TitleState::Load() {
   tool_mode_ = image_.code_size == 0;
   // Game patch files: packs bundled with the app, the player's folder, and patches_dir.
   if (const auto& rs = GetRuntimeSettings(); !tool_mode_ && rs.apply_patches.Get()) {
-    const auto user_patches = std::filesystem::absolute(user_data_root_) / "patches";
+    // Read the setting here: ResolveRoots (LoadKernel) has not filled user_data_root_ yet.
+    const auto user_patches = std::filesystem::absolute(REX_PATHS().user_root.Get()) / "patches";
     std::vector<std::filesystem::path> dirs{
         rex::platform::GetExecutableFolder() / ".." / "Resources" / "patches", user_patches};
     if (!rs.patches_dir.Get().empty()) dirs.emplace_back(rs.patches_dir.Get());

@@ -70,6 +70,15 @@ struct InstalledPackage {
   bool in_place = false; /**< True when the package stays at its original path. */
 };
 
+/** An open package as a save point keeps it: reopened at the same device so open files find it. */
+struct OpenPackageRecord {
+  std::string root_name;
+  u32 device_index = 0;
+  std::string package_path;
+  kernel::XCONTENT_AGGREGATE_DATA data;
+  u32 license = 0;
+};
+
 class IContentManager : public NonCopyable {
  public:
   virtual ~IContentManager() = default;
@@ -229,6 +238,12 @@ class IContentManager : public NonCopyable {
    * @param root_name The root name of an open package.
    */
   [[nodiscard]] virtual Result<u32> GetContentDeviceID(std::string_view root_name) const = 0;
+
+  /** The open packages, for a save point. */
+  [[nodiscard]] virtual std::vector<OpenPackageRecord> SaveOpenPackages() const { return {}; }
+
+  /** Opens the saved packages that are not open, at their saved devices. */
+  virtual void RestoreOpenPackages(const std::vector<OpenPackageRecord>& packages) { (void)packages; }
 };
 
 }  // namespace rex::xam

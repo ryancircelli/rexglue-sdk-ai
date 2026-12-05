@@ -51,6 +51,7 @@ ContentPackage::ContentPackage(filesystem::IFileSystem& file_system, u32 device_
                                const kernel::XCONTENT_AGGREGATE_DATA& data,
                                const std::filesystem::path& package_path)
     : file_system_(file_system), root_name_(root_name), package_path_(package_path), license_(0) {
+  device_index_ = device_index;
   device_path_ = std::format("\\Device\\Content\\{0}\\", device_index);
   content_data_ = data;
 
@@ -355,6 +356,38 @@ Result<u32> ContentManager::OpenContent(const std::string_view root_name, u64 xu
     open_packages_.emplace(string::StringKeyIgnoreCase::Create(root_name), std::move(package));
   }
   return license;
+}
+
+std::vector<OpenPackageRecord> ContentManager::SaveOpenPackages() const {
+  std::lock_guard lock(mutex_);
+  std::vector<OpenPackageRecord> records;
+  for (const auto& [name, package] : open_packages_) {
+    records.push_back({package->GetRootName(), package->GetDeviceIndex(),
+                       rex::string::PathToUTF8(package->GetPackagePath()),
+                       package->GetPackageContentData(), package->GetPackageLicense()});
+  }
+  return records;
+}
+
+void ContentManager::RestoreOpenPackages(const std::vector<OpenPackageRecord>& packages) {
+  for (const OpenPackageRecord& record : packages) {
+    // Later packages must not reuse a restored device number.
+    int count = device_count_.load();
+    while (count < static_cast<int>(record.device_index) &&
+           !device_count_.compare_exchange_weak(count, static_cast<int>(record.device_index))) {
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (open_packages_.count(string::StringKeyIgnoreCase(record.root_name))) continue;
+    }
+    // Mounting takes the file system's lock, so the package is made outside ours (as OpenContent does).
+    auto package = std::make_unique<ContentPackage>(title_.file_system, record.device_index,
+                                                    record.root_name, record.data,
+                                                    std::filesystem::path(record.package_path));
+    package->SetPackageLicense(record.license);
+    std::lock_guard lock(mutex_);
+    open_packages_.emplace(string::StringKeyIgnoreCase::Create(record.root_name), std::move(package));
+  }
 }
 
 Result<void> ContentManager::CloseContent(const std::string_view root_name) {

@@ -287,3 +287,35 @@ REX_TEST_CASE("ListContent hides .staging/.old save folders and delete keeps the
     CHECK(std::filesystem::exists(old / "progress.dat"));
   });
 }
+
+REX_TEST_CASE("A save point reopens an open package at its device and later packages skip it",
+              "[xam][content][savepoint]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    auto installed = manager.InstallContent(CopyPackage(fixture, "package.bin"), kAnyTitle);
+    REQUIRE(installed);
+    const rex::kernel::XCONTENT_AGGREGATE_DATA data = *installed;
+    REQUIRE(manager.OpenContent("dlc", 0, data));
+    const auto saved = manager.SaveOpenPackages();
+    REQUIRE(saved.size() == 1);
+    CHECK(saved[0].root_name == "dlc");
+    REQUIRE(manager.CloseContent("dlc"));
+    CHECK(manager.SaveOpenPackages().empty());
+
+    manager.RestoreOpenPackages(saved);
+    const auto restored = manager.SaveOpenPackages();
+    REQUIRE(restored.size() == 1);
+    CHECK(restored[0].device_index == saved[0].device_index);
+    CHECK(restored[0].package_path == saved[0].package_path);
+    manager.RestoreOpenPackages(saved);  // already open: nothing changes
+    CHECK(manager.SaveOpenPackages().size() == 1);
+
+    REQUIRE(manager.OpenContent("dlc2", 0, data));
+    for (const auto& record : manager.SaveOpenPackages()) {
+      if (record.root_name == "dlc2") CHECK(record.device_index > saved[0].device_index);
+    }
+    REQUIRE(manager.CloseContent("dlc2"));
+    REQUIRE(manager.CloseContent("dlc"));
+  });
+}

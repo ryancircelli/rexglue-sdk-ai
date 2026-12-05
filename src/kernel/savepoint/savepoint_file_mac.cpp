@@ -47,6 +47,7 @@
 #include "kernel/savepoint/state_stream.h"
 #include "kernel/thread_registry.h"
 #include "kernel/title_state.h"
+#include <rex/xam/content_manager.h>
 
 extern "C" uintptr_t __stack_chk_guard;  // libsystem_c, shared by every image in the process
 
@@ -54,7 +55,7 @@ namespace rex::kernel::savepoint {
 namespace {
 
 constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
-constexpr u32 kVersion = 1;
+constexpr u32 kVersion = 2;  // 2: open content packages
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
 constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
@@ -919,6 +920,16 @@ std::string WriteFile(const std::string& path, u32 frame) {
         kernel.Put(offset);
       }
     }
+    // Open content packages (DLC, saves): their devices must exist again before open files reopen.
+    const auto packages = State().GetContentManager().SaveOpenPackages();
+    kernel.Put(u32(packages.size()));
+    for (const auto& package : packages) {
+      kernel.Str(package.root_name);
+      kernel.Put(package.device_index);
+      kernel.Str(package.package_path);
+      kernel.Put(package.data);
+      kernel.Put(package.license);
+    }
     std::string error;
     kernel.Block([&] { error = Table().SaveState(kernel, FileSaveHooks()); });
     if (!error.empty()) {
@@ -1255,6 +1266,19 @@ bool LoadFile(const std::string& path) {
   if (!kernel.ok || !dispatcher->RestoreThunks(pools)) {
     return LoadError("procedure thunks did not restore");
   }
+
+  std::vector<rex::xam::OpenPackageRecord> packages(std::min<u32>(kernel.Get<u32>(), 256));
+  for (auto& package : packages) {
+    package.root_name = kernel.Str();
+    package.device_index = kernel.Get<u32>();
+    package.package_path = kernel.Str();
+    package.data = kernel.Get<rex::kernel::XCONTENT_AGGREGATE_DATA>();
+    package.license = kernel.Get<u32>();
+  }
+  if (!kernel.ok) {
+    return LoadError("the file is damaged (content packages)");
+  }
+  State().GetContentManager().RestoreOpenPackages(packages);
 
   std::vector<PendingThread> pending;
   {
