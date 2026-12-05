@@ -713,6 +713,7 @@ void MetalTextureCache::TexRenameSettleEncode(
       blit = nullptr;
     }
     if (!pairs->empty()) {
+      pass_trace::EncodeBarrier(cmd);
       cmd->addCompletedHandler([pairs](MTL::CommandBuffer*) {
         VerifyStats& st = Stats();
         for (Pair& p : *pairs) {

@@ -11617,7 +11617,8 @@ static DeferredRenderEncoder* g_xpass_recorder = nullptr;
 
 MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
   ProcessCompletedSubmissions();
-  render_encoder_recorder_.Barrier();
+  // This path runs for each draw/pass lookup. Deferred encode work is drained
+  // at actual command-buffer use and completion-handler registration sites.
   if (current_command_buffer_) {
     return current_command_buffer_;
   }
