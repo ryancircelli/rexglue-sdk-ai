@@ -398,6 +398,10 @@ std::string AnalyzeThread(mach_port_t port, const arm_thread_state64_t& gp,
     }
     rec.blocked = 1;
     rec.gp = at_i0;
+    // FPCR/FPSR are thread state, not unwindable callee-saved registers. Preserve them from the
+    // parked thread while using the unwound D8-D15 values for the guest frame.
+    neon_i0.__fpcr = neon.__fpcr;
+    neon_i0.__fpsr = neon.__fpsr;
     rec.neon = neon_i0;
     arm_thread_state64_set_fp(rec.gp, f[i0].fp);
     arm_thread_state64_set_sp(rec.gp, f[i0].sp);

@@ -134,7 +134,14 @@ std::string SaveTo(const Slot& s) {
   auto* grab = REX_INTERFACE(rex::gpu::IFrameGrab);
   const bool shot = grab && grab->GrabGuestFrame(img.width, img.height, img.stride, img.rgba) && img.width &&
                     img.height;
-  const std::string reply = Savepoint("control", "file " + StateOf(s).string(), 30000);
+  std::string reply;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    reply = Savepoint("control", "file " + StateOf(s).string(), 30000);
+    // A parked-thread lock probe can reject a save without changing game state. Retry only that
+    // explicit transient condition; timeouts may mean the write is still in progress.
+    if (!reply.starts_with("busy (") || reply.find("try again") == std::string::npos) break;
+    if (attempt != 2) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
   if (!reply.starts_with("ok")) return reply;
   if (shot) {
     WriteGlitchPng(dir / "thumb.png", Thumbnail(img, 320));
