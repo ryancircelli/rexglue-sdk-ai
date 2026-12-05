@@ -10949,6 +10949,13 @@ void MetalCommandProcessor::SyncGpuOutputToGuest(bool discard) {
   if (!discard) {
     EndRenderEncoder(RenderEncoderEndReason::kResolveNeedsBoundary);
     FlushCommandBufferAndWait(5000000000ULL, "read-watch savepoint");
+    uint32_t checkpoint_drain_retries = 0;
+    while (!DrainForCheckpoint()) {
+      REXLOG_WARN(
+          "Metal read-watch savepoint: GPU checkpoint drain timed out; "
+          "retrying before copying guest output (retry {})",
+          ++checkpoint_drain_retries);
+    }
   }
   std::lock_guard<std::mutex> lock(read_watch_mutex_);
   if (!discard) {
