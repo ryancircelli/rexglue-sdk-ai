@@ -95,11 +95,11 @@ void SetStatus(std::string text) {
   g_status = std::move(text);
 }
 
-std::filesystem::path Root() {
+std::filesystem::path SaveStatesDir() {
   return std::filesystem::absolute(REX_PATHS().user_root.Get()) / "save-states";
 }
 std::filesystem::path StateOf(const Slot& s) {
-  return Root() / s.id / "state.sp";
+  return SaveStatesDir() / s.id / "state.sp";
 }
 
 // Why the page is greyed out, or empty when save states can be used.
@@ -127,7 +127,7 @@ GlitchImage Thumbnail(const GlitchImage& img, u32 width) {
 // Saves the running game into `s`: thumbnail first (the guest's own frame, without the Guide), then the save point
 // at the next safe point (the kernel writes a temporary file and renames it over the old one).
 std::string SaveTo(const Slot& s) {
-  const auto dir = Root() / s.id;
+  const auto dir = SaveStatesDir() / s.id;
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   GlitchImage img;
@@ -199,7 +199,7 @@ void RegisterSaveStatesPage() {
       if (!status.empty()) text += "\n\nLast: " + status;
       return text;
     };
-    const std::string root = Root().string();
+    const std::string root = SaveStatesDir().string();
     for (const Slot& s : kSlots) {
       items.push_back(Action(
                           std::string("Save to ") + s.name,
@@ -257,7 +257,7 @@ void RegisterSaveStatesPage() {
                           std::string("Delete ") + s.name,
                           [s] {
                             std::error_code ec;
-                            std::filesystem::remove_all(Root() / s.id, ec);
+                            std::filesystem::remove_all(SaveStatesDir() / s.id, ec);
                             g_checks.erase(StateOf(s).string());
                             SetStatus(std::format("deleted {}", s.name));
                           },
