@@ -20,6 +20,7 @@
 #include <rex/kernel/object/module_object.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/title_paths.h>
+#include <rex/instance_env.h>
 #include <rex/kernel/game_patches.h>
 #include <rex/platform/file.h>
 #include <rex/kernel/runtime_settings.h>
@@ -683,7 +684,8 @@ Result<void> TitleState::Load() {
   // Game patch files: packs bundled with the app, the player's folder, and patches_dir.
   if (const auto& rs = GetRuntimeSettings(); !tool_mode_ && rs.apply_patches.Get()) {
     // Read the setting here: ResolveRoots (LoadKernel) has not filled user_data_root_ yet.
-    const auto user_patches = std::filesystem::absolute(REX_PATHS().user_root.Get()) / "patches";
+    // Copies (Split Screen) share the player's patch files and on/off choices from the main folder.
+    const auto user_patches = rex::SharedFolder(std::filesystem::absolute(REX_PATHS().user_root.Get())) / "patches";
     std::vector<std::filesystem::path> dirs{
         rex::platform::GetExecutableFolder() / ".." / "Resources" / "patches", user_patches};
     if (!rs.patches_dir.Get().empty()) dirs.emplace_back(rs.patches_dir.Get());

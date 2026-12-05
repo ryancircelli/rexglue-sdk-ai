@@ -68,4 +68,11 @@ inline std::filesystem::path InstanceFolder(const std::filesystem::path& root, i
   return root / "instances" / own;
 }
 
+// The folder every copy shares: <root> for <root>/instances/<n>, else the folder itself.
+inline std::filesystem::path SharedFolder(const std::filesystem::path& folder) {
+  const std::string name = folder.filename().string();
+  const bool numbered = !name.empty() && name.find_first_not_of("0123456789") == std::string::npos;
+  return numbered && folder.parent_path().filename() == "instances" ? folder.parent_path().parent_path() : folder;
+}
+
 }  // namespace rex
