@@ -991,6 +991,7 @@ void TileResolveVerifyFinish(MTL::Device* device, MTL::CommandBuffer* cmd,
   EncodeSnapshot(cmd, g_verify, a, "tres_verify_a");
   const size_t total = g_verify.total;
   std::string tag = what ? what : "";
+  pass_trace::EncodeBarrier(cmd);
   cmd->addCompletedHandler([a, b, total, tag](MTL::CommandBuffer*) {
     const uint8_t* pa = static_cast<const uint8_t*>(a->contents());
     const uint8_t* pb = static_cast<const uint8_t*>(b->contents());

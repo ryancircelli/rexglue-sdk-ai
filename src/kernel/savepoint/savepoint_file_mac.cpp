@@ -1328,6 +1328,14 @@ std::string Check(const std::string& path) {
   return {};
 }
 
+bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state) {
+  const bool was_paused = decoder.IsPaused();
+  if (!was_paused) decoder.Pause();
+  const bool restored = decoder.RestoreSavepoint(state);
+  if (!was_paused) decoder.Resume();
+  return restored;
+}
+
 bool LoadFile(const std::string& path) {
   const auto t0 = Clock::now();
   const int fd = ::open(path.c_str(), O_RDONLY);
@@ -1583,12 +1591,9 @@ bool LoadFile(const std::string& path) {
   if (has_xma) {
     APU* apu = State().GetAPU();
     if (!apu) return LoadError("the file has XMA state but this title has no APU");
-    // A launch-time load reaches here with the worker running. In-process loads pause it before
-    // parking registry threads, so this repeated pause is a no-op there.
-    const bool was_paused = apu->IsPaused();
-    if (!was_paused) apu->SetPaused(true);
-    const bool restored = apu->GetXMADecoder().RestoreSavepoint(xma_state);
-    if (!was_paused) apu->SetPaused(false);
+    // Only the XMA decoder must be parked while its registers and contexts are replaced. Pausing
+    // the APU also waits for its Audio Worker, which can itself be parked during save-point load.
+    const bool restored = RestoreXmaSavepoint(apu->GetXMADecoder(), xma_state);
     if (!restored) return LoadError("XMA decoder state does not fit this process");
   }
   {
