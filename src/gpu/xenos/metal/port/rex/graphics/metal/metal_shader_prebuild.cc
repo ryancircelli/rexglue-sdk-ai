@@ -39,11 +39,13 @@ std::filesystem::path PrebuildCacheRoot(const std::filesystem::path& cache_root,
 // FNV-1a of the index file: the index names every artifact and the producer adds each file's size, so a new
 // prebuild gets a new id.
 std::string IndexContentId(const std::filesystem::path& index) {
-  uint64_t h = 0xCBF29CE484222325ull;
+  constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ull;  // published FNV-1a 64-bit constants
+  constexpr uint64_t kFnvPrime = 1099511628211ull;
+  uint64_t h = kFnvOffsetBasis;
   if (std::FILE* f = std::fopen(index.string().c_str(), "rb")) {
     int c;
     while ((c = std::fgetc(f)) != EOF) {
-      h = (h ^ uint8_t(c)) * 0x100000001B3ull;
+      h = (h ^ uint8_t(c)) * kFnvPrime;
     }
     std::fclose(f);
   }
