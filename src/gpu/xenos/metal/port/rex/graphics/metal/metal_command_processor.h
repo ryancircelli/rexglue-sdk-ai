@@ -82,7 +82,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length);
   void RestoreEdramSnapshot(const void* snapshot);
   bool DrainForCheckpoint();
-  bool PauseForCheckpoint();
+  bool PauseForCheckpoint(bool drain = true);
   void ResumeFromCheckpoint();
   // [ring-reinit] FABLE2_RING_REINIT_FIX (docs/boot-hang-20261008.md "Fix"): called from the
   // guest thread around VdInitializeRingBuffer so the re-init cannot replay old ring packets.

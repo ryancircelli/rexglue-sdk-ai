@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <mach/mach.h>
@@ -67,6 +68,10 @@ double Ms(Clock::time_point a, Clock::time_point b) {
 
 std::atomic<void*> g_gfx{nullptr};
 std::atomic<GraphicsHook> g_gfx_hook{nullptr};
+std::atomic<bool> g_vdswap_requested{false};
+std::mutex g_vdswap_mutex;
+std::condition_variable g_vdswap_cv;
+std::unordered_set<X_HANDLE> g_vdswap_parked;
 
 struct Snapshot {
   std::vector<Region> regions;
@@ -178,6 +183,33 @@ void StartProbe() {
   });
 }
 }  // namespace
+
+void VdSwapSafePoint(X_HANDLE thread_handle) {
+  if (!thread_handle || !g_vdswap_requested.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::unique_lock lock(g_vdswap_mutex);
+  if (!g_vdswap_requested.load(std::memory_order_acquire)) {
+    return;
+  }
+  g_vdswap_parked.insert(thread_handle);
+  g_vdswap_cv.wait(lock, [] { return !g_vdswap_requested.load(std::memory_order_acquire); });
+  g_vdswap_parked.erase(thread_handle);
+}
+
+void RequestVdSwapSafePoint() {
+  g_vdswap_requested.store(true, std::memory_order_release);
+}
+
+void ReleaseVdSwapSafePoint() {
+  g_vdswap_requested.store(false, std::memory_order_release);
+  g_vdswap_cv.notify_all();
+}
+
+bool IsAtVdSwapSafePoint(X_HANDLE thread_handle) {
+  std::lock_guard lock(g_vdswap_mutex);
+  return g_vdswap_parked.contains(thread_handle);
+}
 
 void CollectRegions(BaseHeap* heap, u32 space, const u8* membase, std::vector<Region>& out) {
   CollectRegionsImpl(heap, space, membase, out);
@@ -385,7 +417,7 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
   }
   const size_t frozen = Registry().DetachGuestThreads();
   std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
-  const bool ok = LoadFile(path);
+  const bool ok = LoadFile(path, false);
   ResumeAll(parked);  // the engine's own threads
   if (apu && !apu_was_paused) apu->SetPaused(false);
   if (!ok) {

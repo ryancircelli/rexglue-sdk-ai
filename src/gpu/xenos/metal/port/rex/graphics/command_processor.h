@@ -166,6 +166,8 @@ class CommandProcessor {
   };
 
   void WorkerThreadMain();
+  bool HasPendingFunctions();
+  void RunPendingFunctions();
   virtual bool SetupContext() = 0;
   virtual void ShutdownContext() = 0;
 
@@ -288,6 +290,7 @@ class CommandProcessor {
   std::atomic<rex::thread::Thread*> worker_thread_raw_{nullptr};
   std::atomic<std::thread::id> worker_thread_id_{};
 
+  std::mutex pending_fns_mutex_;
   std::queue<std::function<void()>> pending_fns_;
 
   // MicroEngine binary from PM4_ME_INIT

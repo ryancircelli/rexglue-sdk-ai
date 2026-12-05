@@ -302,7 +302,7 @@ bool StillWaiting(mach_port_t port, const arm_thread_state64_t& gp) {
 u64 LandingAddress();
 
 // Runs with every thread parked. Empty string = ok.
-std::string AnalyzeThread(mach_port_t port, const arm_thread_state64_t& gp,
+std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_state64_t& gp,
                           const arm_neon_state64_t& neon, void* ctx, std::pair<u64, u64> exe,
                           ThreadRec& rec) {
   auto in_exe = [&](u64 pc) { return pc >= exe.first && pc < exe.second; };
@@ -371,11 +371,31 @@ std::string AnalyzeThread(mach_port_t port, const arm_thread_state64_t& gp,
   if (i0 < 0) {
     return "no game frames (pc in " + Sym(f[0].pc) + ")";
   }
+  const bool vd_swap_safe = IsAtVdSwapSafePoint(handle);
   bool leaf = true;
   for (int i = 0; i < i0; ++i) {
     leaf = leaf && InSystemLib(f[i].pc);
   }
-  if (i0 > 0 && !leaf) {
+  if (vd_swap_safe) {
+    if (i0 == 0) {
+      return "VdSwap safe point has no guest caller";
+    }
+    const u64 bl = f[i0].pc - 4;
+    if ((*reinterpret_cast<const u32*>(bl) & 0xFC000000u) != 0x94000000u) {
+      return "VdSwap safe point caller was not entered by bl";
+    }
+    rec.blocked = 1;
+    rec.gp = at_i0;
+    neon_i0.__fpcr = neon.__fpcr;
+    neon_i0.__fpsr = neon.__fpsr;
+    rec.neon = neon_i0;
+    arm_thread_state64_set_fp(rec.gp, f[i0].fp);
+    arm_thread_state64_set_sp(rec.gp, f[i0].sp);
+    rec.gp.__x[0] = reinterpret_cast<u64>(ctx);
+    rec.gp.__x[1] = reinterpret_cast<u64>(Memory().GetVirtualMembase());
+    arm_thread_state64_set_pc_fptr(rec.gp, reinterpret_cast<void*>(bl));
+    rec.gp.__cpsr = gp.__cpsr;
+  } else if (i0 > 0 && !leaf) {
     const std::string callee = Sym(f[i0 - 1].pc - 1);
     // A native hook (C++ in the executable) is called like a guest function, (ctx, base);
     // restarting it is only safe while it waits, so the thread must be inside a system library.
@@ -982,6 +1002,10 @@ void NoteGuestThreadStart(X_HANDLE handle) {
 }
 
 std::string WriteFile(const std::string& path, u32 frame) {
+  struct VdSwapCaptureGuard {
+    VdSwapCaptureGuard() { RequestVdSwapSafePoint(); }
+    ~VdSwapCaptureGuard() { ReleaseVdSwapSafePoint(); }
+  } vd_swap_capture_guard;
   u8 uuid[16];
   if (!BuildUuid(uuid)) {
     return "error the executable has no UUID";
@@ -1028,8 +1052,8 @@ std::string WriteFile(const std::string& path, u32 frame) {
         return std::format("thread {:08X}: no register state", thread.GetHandle());
       }
       ThreadRec rec;
-      std::string error =
-          AnalyzeThread(port, gp, neon, thread.GetThreadState()->GetContext(), exe, rec);
+      std::string error = AnalyzeThread(thread.GetHandle(), port, gp, neon,
+                                        thread.GetThreadState()->GetContext(), exe, rec);
       // A thread busy in engine code the game called directly (an MMIO write that decodes audio)
       // runs alone a little at a time until it is back in game code or waiting.
       for (int nudge = 0; nudge < 100 && error.starts_with("inside engine code"); ++nudge) {
@@ -1046,14 +1070,15 @@ std::string WriteFile(const std::string& path, u32 frame) {
           return std::format("thread {:08X}: no register state", thread.GetHandle());
         }
         rec = {};
-        error = AnalyzeThread(port, gp, neon, thread.GetThreadState()->GetContext(), exe, rec);
+        error = AnalyzeThread(thread.GetHandle(), port, gp, neon,
+                              thread.GetThreadState()->GetContext(), exe, rec);
       }
       // A thread running game code has caller-saved registers with host pointers a load cannot
       // move: retry for a moment where it waits, at most 60 tries or 15 s (tries too: a stopped
       // process must not end the retries). A native wait still blocked in the kernel is accepted
       // at once; waiting longer would resume it the same way.
       const bool settled = rec.blocked == 1 || (rec.blocked == 2 && StillWaiting(port, gp));
-      if (error.empty() && !settled && tries < 60 &&
+      if (error.empty() && !settled && tries < 75 &&
           Clock::now() - retry_start < std::chrono::seconds(15)) {
         error = rec.blocked ? "woken in a native wait" : "running in game code";
       }
@@ -1336,7 +1361,7 @@ bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& 
   return restored;
 }
 
-bool LoadFile(const std::string& path) {
+bool LoadFile(const std::string& path, bool launch) {
   const auto t0 = Clock::now();
   const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) {
@@ -1386,6 +1411,19 @@ bool LoadFile(const std::string& path) {
     return LoadError("a guest thread already ran");
   }
   // From here the boot's guest state is gone: a failure ends the title.
+  // Park the audio worker before restoring clients: RestoreClients seeds each client's semaphore,
+  // which can wake a guest callback. A callback may block while the saved thread state is not yet
+  // installed, preventing SetPaused from reaching its worker fence and the graphics restore hook.
+  APU* apu = State().GetAPU();
+  const bool apu_was_paused = apu && apu->IsPaused();
+  if (apu && !apu_was_paused) apu->SetPaused(true);
+  struct ResumeAPU {
+    APU* apu;
+    bool resume;
+    ~ResumeAPU() {
+      if (resume) apu->SetPaused(false);
+    }
+  } resume_apu{apu, apu && !apu_was_paused};
   dispatcher->HoldGraphicsInterrupts(true);
   struct Release {
     FunctionDispatcher* d;
@@ -1589,7 +1627,6 @@ bool LoadFile(const std::string& path) {
     return LoadError("audio clients did not register again");
   }
   if (has_xma) {
-    APU* apu = State().GetAPU();
     if (!apu) return LoadError("the file has XMA state but this title has no APU");
     // Only the XMA decoder must be parked while its registers and contexts are replaced. Pausing
     // the APU also waits for its Audio Worker, which can itself be parked during save-point load.
@@ -1599,7 +1636,7 @@ bool LoadFile(const std::string& path) {
   {
     std::vector<u8> gfx_state(gfx_state_p, gfx_state_p + gfx_state_size);
     std::vector<u8> gfx_pages(gfx_pages_p, gfx_pages_p + gfx_pages_size);
-    if (!CallGraphicsHook(1, gfx_state, gfx_pages)) {
+    if (!CallGraphicsHook(launch ? 2 : 1, gfx_state, gfx_pages)) {
       return LoadError("the GPU state did not restore");
     }
   }
@@ -1786,7 +1823,7 @@ bool LoadFile(const std::string& path) {
 }
 
 bool LoadAtLaunch(const std::string& path) {
-  return LoadFile(path);
+  return LoadFile(path, true);
 }
 
 }  // namespace rex::kernel::savepoint

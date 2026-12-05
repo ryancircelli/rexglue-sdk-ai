@@ -14603,12 +14603,12 @@ bool rex::gpu::v10::metal::MetalCommandProcessor::DrainForCheckpoint() {
   return true;
 }
 
-bool rex::gpu::v10::metal::MetalCommandProcessor::PauseForCheckpoint() {
+bool rex::gpu::v10::metal::MetalCommandProcessor::PauseForCheckpoint(bool drain) {
   if (paused_ || checkpoint_barrier_) return false;
   auto barrier=std::make_shared<CheckpointBarrier>();
   checkpoint_barrier_=barrier;
-  CallInThread([this,barrier] {
-    bool succeeded=DrainForCheckpoint();
+  CallInThread([this, barrier, drain] {
+    bool succeeded=!drain || DrainForCheckpoint();
     std::unique_lock guard(barrier->mutex);
     barrier->succeeded=succeeded;
     barrier->ready=true;
@@ -14616,7 +14616,8 @@ bool rex::gpu::v10::metal::MetalCommandProcessor::PauseForCheckpoint() {
     if (succeeded) barrier->changed.wait(guard,[&] { return barrier->released; });
   });
   std::unique_lock guard(barrier->mutex);
-  if (!barrier->changed.wait_for(guard,std::chrono::seconds(7),[&] { return barrier->ready; }) ||
+  const auto timeout = drain ? std::chrono::seconds(7) : std::chrono::seconds(60);
+  if (!barrier->changed.wait_for(guard,timeout,[&] { return barrier->ready; }) ||
       !barrier->succeeded) {
     barrier->released=true;
     barrier->changed.notify_all();
