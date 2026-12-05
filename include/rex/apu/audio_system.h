@@ -50,6 +50,9 @@ class REX_APU_API AudioSettings final : public SettingOwner {
   REX_SETTING(f64, lfe, 1.0, "LFE level on a surround device", Range{0.0, 2.0});
   REX_SETTING(f64, peak_limit, 0.0, "Silence a stream that stays above this peak, 0 is off",
               Range{0.0, 8.0});
+  REX_SETTING(std::string, dump_wav, "",
+              "Diagnostic: write the mix (stereo, before mute and gain) to this WAV file, even when "
+              "muted; periods with a stream starved show as silence. Empty is off", kStartupOnly);
   REX_SETTING(u32, max_queued_frames, 8, "Frames a stream may queue", Range{4, 64}, kUntilLaunch);
 };
 

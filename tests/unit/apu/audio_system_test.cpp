@@ -16,7 +16,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -665,4 +667,32 @@ REX_TEST_CASE("the driver setting is frozen and the gain setting is not", "[apu]
     CHECK(REX_SETTINGS().Find("apu.driver").value()->IsFrozen());
     CHECK_FALSE(REX_SETTINGS().Find("apu.gain").value()->IsFrozen());
   });
+}
+
+REX_TEST_CASE("the mix dump records sound even when muted", "[apu]") {
+  rex::test::TempFolder folder{"rex_audio_dump_"};
+  const auto path = folder.path / "mix.wav";
+  Run({{"apu.driver", "none"}, {"apu.mute", "true"}, {"apu.dump_wav", path.string()}},
+      [](rex::apu::IAudioSystem& audio) {
+        auto stream = audio.OpenStream([] {});
+        REQUIRE(stream);
+        Feeder feeder(audio, *stream, Constant(0.25f));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        audio.CloseStream(*stream);
+      });
+  std::ifstream in(path, std::ios::binary);
+  REQUIRE(in);
+  std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
+  REQUIRE(bytes.size() > 44 + 8 * 256);
+  CHECK(std::string(bytes.data(), 4) == "RIFF");
+  rex::u32 data = 0;
+  std::memcpy(&data, bytes.data() + 40, 4);
+  CHECK(data == bytes.size() - 44);
+  rex::f32 peak = 0;
+  for (size_t i = 44; i + 4 <= bytes.size(); i += 4) {
+    rex::f32 v;
+    std::memcpy(&v, bytes.data() + i, 4);
+    peak = std::max(peak, std::fabs(v));
+  }
+  CHECK(peak > 0.1f);
 }
