@@ -333,4 +333,26 @@ void XMADecoder::Resume() {
   resume_fence_.Signal();
 }
 
+bool XMADecoder::CaptureSavepoint(SavepointState& state) {
+  if (!paused_) return false;
+  std::copy(std::begin(register_file_.values), std::end(register_file_.values), state.registers.begin());
+  state.context_bitmap = context_bitmap_.GetWords();
+  state.contexts.resize(kContextCount);
+  for (u32 i = 0; i < kContextCount; ++i) contexts_[i].CaptureSavepoint(state.contexts[i]);
+  return true;
+}
+
+bool XMADecoder::RestoreSavepoint(const SavepointState& state) {
+  if (!paused_ || state.contexts.size() != kContextCount ||
+      state.context_bitmap.size() != context_bitmap_.GetWords().size() ||
+      state.registers[XMARegister::kContextArrayAddress] !=
+          register_file_[XMARegister::kContextArrayAddress]) {
+    return false;
+  }
+  std::copy(state.registers.begin(), state.registers.end(), std::begin(register_file_.values));
+  context_bitmap_.GetWords() = state.context_bitmap;
+  for (u32 i = 0; i < kContextCount; ++i) contexts_[i].RestoreSavepoint(state.contexts[i]);
+  return true;
+}
+
 }  // namespace rex::kernel

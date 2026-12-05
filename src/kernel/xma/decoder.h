@@ -12,9 +12,11 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <vector>
 
 #include "kernel/xma/context.h"
 #include "kernel/xma/register_file.h"
@@ -39,6 +41,12 @@ struct XMA_CONTEXT_DATA;
  */
 class XMADecoder {
  public:
+  static constexpr u32 kContextCount = 320;
+  struct SavepointState {
+    std::array<u32, XMARegisterFile::kRegisterCount> registers;
+    std::vector<u64> context_bitmap;
+    std::vector<XMAContext::SavepointState> contexts;
+  };
   explicit XMADecoder(FunctionDispatcher* function_dispatcher);
   ~XMADecoder();
 
@@ -87,6 +95,8 @@ class XMADecoder {
   bool IsPaused() const { return paused_; }
   void Pause();
   void Resume();
+  bool CaptureSavepoint(SavepointState& state);
+  bool RestoreSavepoint(const SavepointState& state);
 
  protected:
   int GetContextID(u32 context_ptr) const;
@@ -119,7 +129,6 @@ class XMADecoder {
   rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_read_once_;
   rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_write_once_;
 
-  static const u32 kContextCount = 320;
   XMAContext contexts_[kContextCount];
   BitMap context_bitmap_;
 

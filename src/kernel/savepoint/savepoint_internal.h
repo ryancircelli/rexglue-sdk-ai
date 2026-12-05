@@ -9,6 +9,7 @@
 #pragma once
 
 #include <functional>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -44,12 +45,27 @@ struct Stats {
 
 /** One committed guest region as captured. */
 struct Region {
-  u32 space = 0;  // 0 virtual, 1 physical
+  u32 space = 0;  // 0 virtual, 1 physical, 2 host-readable reserved virtual pages
   u32 base = 0;
   u32 size = 0;
   u32 protect = 0;
   std::vector<u8> data;
 };
+
+struct CacheFile {
+  std::filesystem::path relative_path;
+  std::vector<u8> data;
+};
+
+/** Captures the writable cache partitions below a user-data root. */
+std::string CaptureCacheFiles(const std::filesystem::path& user_root,
+                              std::vector<CacheFile>& files);
+/** Replaces the writable cache partitions with a previously captured snapshot. */
+bool RestoreCacheFiles(const std::filesystem::path& user_root, bool has_cache_root,
+                       const std::vector<CacheFile>& files);
+
+/** Collects committed guest regions and host-readable reserved virtual pages. */
+void CollectRegions(BaseHeap* heap, u32 space, const u8* membase, std::vector<Region>& out);
 
 /**
  * Parks every kernel thread, runs `while_parked` (a non-empty string it returns is the error and

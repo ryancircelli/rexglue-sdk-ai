@@ -77,6 +77,26 @@ REX_TEST_CASE("Releasing an XMA context twice leaves the released memory alone",
   CHECK(*memory->TranslateVirtual<rex::u8*>(context) == 0x5A);
 }
 
+REX_TEST_CASE("XMA file state restores allocated contexts before another voice can claim them",
+              "[kernel][xma][savepoint]") {
+  rex::test::KernelFixture fixture;
+  auto decoder = MakeDecoder(fixture);
+  const rex::u32 saved_context = decoder->AllocateContext();
+  REQUIRE(saved_context != 0);
+  decoder->Pause();
+  rex::kernel::XMADecoder::SavepointState state;
+  decoder->WriteRegister(rex::kernel::XMARegister::kNextContextIndex * 4, 17);
+  REQUIRE(decoder->CaptureSavepoint(state));
+  decoder->WriteRegister(rex::kernel::XMARegister::kNextContextIndex * 4, 7);
+  decoder->ReleaseContext(saved_context);
+  REQUIRE(decoder->RestoreSavepoint(state));
+  decoder->Resume();
+  CHECK(decoder->ReadRegister(rex::kernel::XMARegister::kCurrentContextIndex * 4) == 17);
+  const rex::u32 next_context = decoder->AllocateContext();
+  CHECK(next_context != 0);
+  CHECK(next_context != saved_context);
+}
+
 REX_TEST_CASE("An XMA context call with a pointer outside the context array does nothing",
               "[kernel][xma]") {
   rex::test::KernelFixture fixture;

@@ -8,6 +8,8 @@
 #include "rex_test.h"
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/io_completion_object.h>
@@ -17,9 +19,15 @@
 #include <rex/kernel/object/symbolic_link_object.h>
 #include <rex/kernel/object/timer_object.h>
 #include <rex/kernel/object/xam_object.h>
+#include <rex/kernel/savepoint.h>
+#include <rex/memory/virtual_memory.h>
 #include <rex/platform/sync.h>
 
 #include "kernel/object_table.h"
+#include "kernel/savepoint/savepoint_internal.h"
+#include "kernel/savepoint/state_stream.h"
+#include "temp_folder.h"
+#include "test_memory.h"
 
 using namespace rex::kernel;
 using rex::kernel::savepoint::Reader;
@@ -61,6 +69,114 @@ REX_TEST_CASE("Save point state stream reads back and stops at the end",
   CHECK(in.AtEnd());
   CHECK(in.Get<u32>() == 0);
   CHECK_FALSE(in.ok);
+}
+
+REX_TEST_CASE("Save point header check reports missing and malformed files", "[kernel][savepoint]") {
+#if defined(__APPLE__)
+  rex::test::TempFolder folder("rex_savepoint_check_");
+  const auto missing = folder.path / "missing.sp";
+  CHECK(savepoint::Check(missing.string()) == "no file");
+
+  const auto malformed = folder.path / "malformed.sp";
+  {
+    std::ofstream out(malformed, std::ios::binary);
+    out << "not a save point";
+  }
+  CHECK(savepoint::Check(malformed.string()) == "not a save point file");
+#else
+  CHECK(savepoint::Check("unavailable.sp") == "save points are not in this engine build");
+#endif
+}
+
+REX_TEST_CASE("Save point file paths under the user root follow a cloned root",
+              "[kernel][savepoint]") {
+  const auto base = std::filesystem::temp_directory_path() / "rex-savepoint-rooted-path-test";
+  const auto root_a = base / "run-a" / "user";
+  const auto root_b = base / "run-b" / "user";
+  const auto content_path = root_a / "content" / "slot.dat";
+
+  Writer saved;
+  rex::kernel::savepoint::PutRootedPath(saved, root_a, content_path);
+  Reader input{saved.bytes};
+  const auto restored = rex::kernel::savepoint::GetRootedPath(input, root_b);
+  CHECK(input.AtEnd());
+  CHECK(restored == std::filesystem::absolute(root_b / "content" / "slot.dat").lexically_normal());
+
+  const auto external_path = base / "shared" / "outside.dat";
+  Writer external_saved;
+  rex::kernel::savepoint::PutRootedPath(external_saved, root_a, external_path);
+  Reader external_input{external_saved.bytes};
+  CHECK(rex::kernel::savepoint::GetRootedPath(external_input, root_b) ==
+        std::filesystem::absolute(external_path).lexically_normal());
+  CHECK(external_input.AtEnd());
+}
+
+REX_TEST_CASE("Save point captures readable bytes in reserved virtual pages without committing them",
+              "[kernel][savepoint]") {
+  auto& memory = rex::test::GetTestMemory();
+  auto* heap = memory.LookupHeap(0x80000000);
+  REQUIRE(heap);
+  const u32 page_size = heap->GetPageSize();
+  if (page_size < rex::memory::GetPageSize()) {
+    SUCCEED("This heap uses smaller guest pages than the host page size");
+    return;
+  }
+
+  u32 address = 0;
+  REQUIRE(heap->Alloc(page_size, page_size, rex::kernel::kMemoryAllocationReserve,
+                      rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite, false,
+                      &address));
+  auto* page = memory.GetVirtualMembase() + address;
+  REQUIRE(rex::memory::Protect(page, page_size, rex::memory::PageAccess::kReadWrite));
+  page[0] = 0xA5;
+  page[page_size - 1] = 0x5A;
+
+  std::vector<rex::kernel::savepoint::Region> regions;
+  rex::kernel::savepoint::CollectRegions(heap, 0, memory.GetVirtualMembase(), regions);
+  const auto captured = std::ranges::find_if(regions, [address](const auto& region) {
+    return region.space == 2 && region.base == address;
+  });
+  REQUIRE(captured != regions.end());
+  CHECK(captured->data.size() == page_size);
+  CHECK(captured->data.front() == 0xA5);
+  CHECK(captured->data.back() == 0x5A);
+  HeapAllocation info{};
+  REQUIRE(heap->QueryRegionInfo(address, &info));
+  CHECK((info.state & rex::kernel::kMemoryAllocationReserve) != 0);
+  CHECK((info.state & rex::kernel::kMemoryAllocationCommit) == 0);
+  REQUIRE(heap->Release(address));
+}
+
+REX_TEST_CASE("Save point restores writable cache partitions under a cloned user root",
+              "[kernel][savepoint]") {
+  rex::test::TempFolder folder("rex_savepoint_cache_");
+  const auto root_a = folder.path / "run-a";
+  const auto root_b = folder.path / "run-b";
+  std::filesystem::create_directories(root_a / "cache" / "files" / "session");
+  std::filesystem::create_directories(root_a / "cache" / "cache0");
+  std::filesystem::create_directories(root_b / "cache" / "files");
+  std::filesystem::create_directories(root_b / "cache" / "cache0");
+  std::filesystem::create_directories(root_b / "cache" / "shaders");
+  {
+    std::ofstream(root_a / "cache" / "files" / "session" / "index.bin") << "cached-data";
+    std::ofstream(root_a / "cache" / "cache0" / "partition.dat") << "partition-data";
+    std::ofstream(root_b / "cache" / "files" / "stale.bin") << "stale";
+    std::ofstream(root_b / "cache" / "shaders" / "keep.bin") << "shader";
+  }
+
+  std::vector<rex::kernel::savepoint::CacheFile> files;
+  REQUIRE(rex::kernel::savepoint::CaptureCacheFiles(root_a, files).empty());
+  REQUIRE(files.size() == 2);
+  REQUIRE(rex::kernel::savepoint::RestoreCacheFiles(root_b, true, files));
+  CHECK(std::filesystem::exists(root_b / "cache" / "files" / "session" / "index.bin"));
+  CHECK(std::filesystem::exists(root_b / "cache" / "cache0" / "partition.dat"));
+  CHECK_FALSE(std::filesystem::exists(root_b / "cache" / "files" / "stale.bin"));
+  CHECK(std::filesystem::exists(root_b / "cache" / "shaders" / "keep.bin"));
+
+  rex::kernel::savepoint::CacheFile traversal;
+  traversal.relative_path = "cache/../escape";
+  traversal.data = {'x'};
+  CHECK_FALSE(rex::kernel::savepoint::RestoreCacheFiles(root_b, true, {traversal}));
 }
 
 REX_TEST_CASE("Save point restores every table-owned object type at its handles and names",

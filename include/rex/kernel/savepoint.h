@@ -38,6 +38,9 @@ REX_KERNEL_API void AtSafePoint(u32 frame);
  */
 REX_KERNEL_API std::string Control(std::string_view op, u32 timeout_ms = 100000);
 
+/** Empty when a save-point file was written by this build and can be loaded. */
+REX_KERNEL_API std::string Check(const std::string& path);
+
 /**
  * Replaces the title, prepared but not started, with a save point file written by the same build.
  * Starts the restored threads. False, with the reason logged, when the file does not load.

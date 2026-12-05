@@ -7,14 +7,19 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <format>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -37,7 +42,9 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/thread_state.h>
 #include <rex/logging/log_category.h>
+#include <rex/memory/virtual_memory.h>
 #include <rex/ppc/context.h>
+#include <rex/string/text.h>
 
 #include "kernel/apu.h"
 #include "kernel/dispatcher.h"
@@ -47,6 +54,7 @@
 #include "kernel/savepoint/state_stream.h"
 #include "kernel/thread_registry.h"
 #include "kernel/title_state.h"
+#include "kernel/xma/decoder.h"
 #include <rex/xam/content_manager.h>
 
 extern "C" uintptr_t __stack_chk_guard;  // libsystem_c, shared by every image in the process
@@ -55,7 +63,7 @@ namespace rex::kernel::savepoint {
 namespace {
 
 constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
-constexpr u32 kVersion = 2;  // 2: open content packages
+constexpr u32 kVersion = 5;  // 2: XMA, 3: rooted file paths, 4: reserved bytes, 5: cache files
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
 constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
@@ -549,7 +557,8 @@ ObjectTable::StateHooks FileSaveHooks() {
       }
       case ObjectType::kFile: {
         auto& file = std::get<FileObject>(object.data);
-        out.Str(file.GetAbsolutePath());
+        PutRootedPath(out, State().GetUserDataRoot(),
+                      rex::string::to_path(file.GetAbsolutePath()));
         out.Put(static_cast<u32>(file.file->GetAccess()));
         out.Put(file.GetPosition());
         out.Put<u8>(file.is_synchronous);
@@ -599,7 +608,8 @@ ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads) {
         return object;
       }
       case ObjectType::kFile: {
-        const std::string path = in.Str();
+        const std::filesystem::path file_path = GetRootedPath(in, State().GetUserDataRoot());
+        const std::string path = rex::string::PathToUTF8(file_path);
         const auto access = static_cast<filesystem::Access>(in.Get<u32>());
         const u64 position = in.Get<u64>();
         const bool synchronous = in.Get<u8>();
@@ -665,6 +675,164 @@ struct Parked {
 static_assert(offsetof(Parked, ready) == 8);
 
 }  // namespace
+}  // namespace rex::kernel::savepoint
+
+namespace rex::kernel::savepoint {
+
+namespace {
+constexpr std::array<std::string_view, 3> kWritableCachePartitions = {
+    "files", "cache0", "cache1"};
+
+bool ValidCacheRelativePath(const std::filesystem::path& path) {
+  if (path.empty() || path.is_absolute()) return false;
+  auto component = path.begin();
+  if (component == path.end() || *component++ != "cache" || component == path.end()) return false;
+  const std::string partition = component++->string();
+  if (std::ranges::find(kWritableCachePartitions, partition) == kWritableCachePartitions.end()) {
+    return false;
+  }
+  if (component == path.end()) return false;
+  for (; component != path.end(); ++component) {
+    if (*component == ".." || *component == ".") return false;
+  }
+  return true;
+}
+
+bool EnsureCacheDirectories(const std::filesystem::path& root,
+                            const std::filesystem::path& directory) {
+  const auto relative = directory.lexically_relative(root);
+  if (relative.empty() || relative.is_absolute()) return false;
+  auto current = root;
+  for (const auto& component : relative) {
+    if (component == "." || component == "..") return false;
+    current /= component;
+    std::error_code ec;
+    auto status = std::filesystem::symlink_status(current, ec);
+    if (ec == std::errc::no_such_file_or_directory ||
+        (!ec && status.type() == std::filesystem::file_type::not_found)) {
+      ec.clear();
+      if (!std::filesystem::create_directory(current, ec) && ec) return false;
+      status = std::filesystem::symlink_status(current, ec);
+    }
+    if (ec || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool WriteCacheFileAtomically(const std::filesystem::path& destination,
+                              const std::vector<u8>& data) {
+  std::string staging = destination.string() + ".savepoint-XXXXXX";
+  const int fd = ::mkstemp(staging.data());
+  if (fd < 0) return false;
+  bool ok = ::fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
+  size_t written = 0;
+  while (ok && written < data.size()) {
+    const ssize_t count = ::write(fd, data.data() + written, data.size() - written);
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) {
+      ok = false;
+      break;
+    }
+    written += static_cast<size_t>(count);
+  }
+  if (ok && ::fsync(fd) != 0) ok = false;
+  if (::close(fd) != 0) ok = false;
+  if (ok && ::rename(staging.c_str(), destination.c_str()) == 0) return true;
+  ::unlink(staging.c_str());
+  return false;
+}
+}  // namespace
+
+std::string CaptureCacheFiles(const std::filesystem::path& user_root,
+                              std::vector<CacheFile>& files) {
+  files.clear();
+  if (user_root.empty()) return {};
+  const auto root = std::filesystem::absolute(user_root).lexically_normal();
+  std::error_code cache_status_error;
+  if (std::filesystem::is_symlink(std::filesystem::symlink_status(
+          root / "cache", cache_status_error))) {
+    return "writable cache root is a symlink: " + (root / "cache").string();
+  }
+  if (cache_status_error && cache_status_error != std::errc::no_such_file_or_directory) {
+    return "cannot inspect writable cache root " + (root / "cache").string();
+  }
+  for (const std::string_view partition : kWritableCachePartitions) {
+    const auto directory = root / "cache" / partition;
+    std::error_code ec;
+    if (!std::filesystem::exists(directory, ec)) {
+      if (ec) return "cannot inspect writable cache partition " + directory.string();
+      continue;
+    }
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(directory, ec))) {
+      continue;
+    }
+    std::filesystem::recursive_directory_iterator it(
+        directory, std::filesystem::directory_options::none, ec), end;
+    if (ec) return "cannot enumerate writable cache partition " + directory.string();
+    for (; it != end; it.increment(ec)) {
+      if (ec) return "cannot enumerate writable cache partition " + directory.string();
+      const auto status = it->symlink_status(ec);
+      if (ec) return "cannot inspect writable cache file " + it->path().string();
+      if (std::filesystem::is_symlink(status)) {
+        if (std::filesystem::is_directory(status)) it.disable_recursion_pending();
+        continue;
+      }
+      if (!std::filesystem::is_regular_file(status)) continue;
+      const u64 size = it->file_size(ec);
+      if (ec || size > std::numeric_limits<u32>::max()) {
+        return "writable cache file is too large or unreadable: " + it->path().string();
+      }
+      CacheFile file;
+      file.relative_path = it->path().lexically_relative(root);
+      if (!ValidCacheRelativePath(file.relative_path)) {
+        return "invalid writable cache path " + it->path().string();
+      }
+      file.data.resize(size_t(size));
+      std::ifstream input(it->path(), std::ios::binary);
+      if (!input || (size && !input.read(reinterpret_cast<char*>(file.data.data()), size))) {
+        return "cannot read writable cache file " + it->path().string();
+      }
+      files.push_back(std::move(file));
+    }
+  }
+  std::ranges::sort(files, {}, &CacheFile::relative_path);
+  return {};
+}
+
+bool RestoreCacheFiles(const std::filesystem::path& user_root, bool has_cache_root,
+                       const std::vector<CacheFile>& files) {
+  if (!has_cache_root) return files.empty();
+  if (user_root.empty()) return false;
+  for (const CacheFile& file : files) {
+    if (!ValidCacheRelativePath(file.relative_path) ||
+        file.data.size() > std::numeric_limits<u32>::max()) {
+      return false;
+    }
+  }
+  const auto root = std::filesystem::absolute(user_root).lexically_normal();
+  const auto cache_root = root / "cache";
+  std::error_code ec;
+  if (std::filesystem::is_symlink(std::filesystem::symlink_status(cache_root, ec))) {
+    std::filesystem::remove(cache_root, ec);
+    if (ec) return false;
+  }
+  if (!EnsureCacheDirectories(root, cache_root)) return false;
+  for (const std::string_view partition : kWritableCachePartitions) {
+    const auto directory = cache_root / partition;
+    std::filesystem::remove_all(directory, ec);
+    if (ec) return false;
+    if (!EnsureCacheDirectories(root, directory)) return false;
+  }
+  for (const CacheFile& file : files) {
+    const auto destination = root / file.relative_path;
+    if (!EnsureCacheDirectories(root, destination.parent_path()) ||
+        !WriteCacheFileAtomically(destination, file.data)) return false;
+  }
+  return true;
+}
+
 }  // namespace rex::kernel::savepoint
 
 // Returns the exit code (low 32 bits), or with nullptr the landing address.
@@ -817,10 +985,17 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const auto exe = ExeRange();
   std::vector<ThreadRec> recs;
   Writer kernel;
+  std::vector<CacheFile> cache_files;
+  const bool has_cache_root = !State().GetUserDataRoot().empty();
   Head head{};
   int tries = 0;
   std::string last_error;
   const auto retry_start = Clock::now();
+  APU* apu = State().GetAPU();
+  const bool apu_was_paused = apu && apu->IsPaused();
+  // Park the audio worker before CaptureInProcess suspends every registry thread. If we pause
+  // from its while_parked hook, SetPaused waits for a worker that is already Mach-suspended.
+  if (apu && !apu_was_paused) apu->SetPaused(true);
   auto analyze = [&]() -> std::string {
     recs.clear();
     kernel = {};
@@ -949,6 +1124,22 @@ std::string WriteFile(const std::string& path, u32 frame) {
     for (const auto& c : clients) {
       kernel.Put(c);
     }
+    kernel.Put<u8>(apu ? 1 : 0);
+    if (apu) {
+      XMADecoder::SavepointState state;
+      const bool captured = apu->GetXMADecoder().CaptureSavepoint(state);
+      if (!captured) return "XMA decoder did not park for save point capture";
+      kernel.Put(u32(state.registers.size()));
+      kernel.Put(state.registers.data(), state.registers.size() * sizeof(state.registers[0]));
+      kernel.Put(u32(state.context_bitmap.size()));
+      kernel.Put(state.context_bitmap.data(), state.context_bitmap.size() * sizeof(u64));
+      kernel.Put(u32(state.contexts.size()));
+      kernel.Put(state.contexts.data(), state.contexts.size() * sizeof(state.contexts[0]));
+    }
+    error = CaptureCacheFiles(State().GetUserDataRoot(), cache_files);
+    if (!error.empty()) {
+      return error;
+    }
     return {};
   };
   const auto t0 = Clock::now();
@@ -965,6 +1156,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
     last_error = st.error;
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
   }
+  if (apu && !apu_was_paused) apu->SetPaused(false);
   if (!st.ok) {
     return std::format("error {} (after {} tries)", st.error, tries);
   }
@@ -981,6 +1173,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   auto put = [&](const void* data, size_t size) {
     ok = ok && std::fwrite(data, 1, size, file) == size;
   };
+  auto put8 = [&](u8 v) { put(&v, 1); };
   auto put32 = [&](u32 v) { put(&v, 4); };
   Writer header;
   header.Put(kMagic, 8);
@@ -1015,6 +1208,15 @@ std::string WriteFile(const std::string& path, u32 frame) {
   put(gfx_pages.data(), gfx_pages.size());
   put32(u32(kernel.bytes.size()));
   put(kernel.bytes.data(), kernel.bytes.size());
+  put8(has_cache_root ? 1 : 0);
+  put32(u32(cache_files.size()));
+  for (const CacheFile& cache : cache_files) {
+    const std::string relative = rex::string::PathToUTF8(cache.relative_path);
+    put32(u32(relative.size()));
+    put(relative.data(), relative.size());
+    put32(u32(cache.data.size()));
+    put(cache.data.data(), cache.data.size());
+  }
   Writer threads;
   threads.Put(u32(recs.size()));
   for (const ThreadRec& rec : recs) {
@@ -1088,9 +1290,7 @@ bool LoadError(const std::string& message) {
 
 std::string Check(const std::string& path) {
   const int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) {
-    return "no file";
-  }
+  if (fd < 0) return "no file";
   u8 head[28] = {};
   const ssize_t got = ::read(fd, head, sizeof(head));
   ::close(fd);
@@ -1098,12 +1298,12 @@ std::string Check(const std::string& path) {
     return "not a save point file";
   }
   u32 version;
-  std::memcpy(&version, head + 8, 4);
+  std::memcpy(&version, head + 8, sizeof(version));
   if (version != kVersion) {
     return std::format("saved in an older format (version {}, this build reads {})", version, kVersion);
   }
   u8 mine[16];
-  if (!BuildUuid(mine) || std::memcmp(head + 12, mine, 16) != 0) {
+  if (!BuildUuid(mine) || std::memcmp(head + 12, mine, sizeof(mine)) != 0) {
     return "saved by another build of the game (a save state loads only in the build that made it)";
   }
   return {};
@@ -1165,7 +1365,7 @@ bool LoadFile(const std::string& path) {
     ~Release() { d->HoldGraphicsInterrupts(false); }
   } release{dispatcher};
 
-  // Guest memory: page tables, then each committed region with its protection.
+  // Guest memory: page tables, then committed regions and readable reserved bytes.
   const u32 heap_count = in.Get<u32>();
   for (u32 i = 0; i < heap_count && in.ok; ++i) {
     const u32 base = in.Get<u32>();
@@ -1188,21 +1388,32 @@ bool LoadFile(const std::string& path) {
     const u32 space = in.Get<u32>(), base = in.Get<u32>(), size = in.Get<u32>(),
               protect = in.Get<u32>();
     const u8* data = in.Take(size);
-    BaseHeap* heap = space ? mem.GetPhysicalHeap() : mem.LookupHeap(base);
-    if (!data || !heap) {
+    const bool physical = space == 1;
+    const bool reserved_bytes = space == 2;
+    BaseHeap* heap = physical ? mem.GetPhysicalHeap() : mem.LookupHeap(base);
+    if (!data || !heap || space > 2) {
       return LoadError("the file is damaged (regions)");
+    }
+    u8* dst = (physical ? mem.GetPhysicalMembase() : mem.GetVirtualMembase()) + base;
+    if (reserved_bytes) {
+      if (!rex::memory::Protect(dst, size, rex::memory::PageAccess::kReadWrite, nullptr)) {
+        return LoadError(std::format("reserved region {:08X}+{:X} cannot be written", base,
+                                     size));
+      }
+      std::memcpy(dst, data, size);
+      bytes += size;
+      continue;
     }
     if (!heap->Protect(base, size, kRW)) {
       return LoadError(std::format("region {:08X}+{:X} cannot be written", base, size));
     }
-    u8* dst = (space ? mem.GetPhysicalMembase() : mem.GetVirtualMembase()) + base;
     // Function tables hold this process's host pointers: keep them.
     u64 at = base;
     const u64 end = u64(base) + size;
     while (at < end) {
       u64 next = end;
       bool skip = false;
-      for (auto [lo, len] : space ? decltype(tables){} : tables) {
+      for (auto [lo, len] : physical ? decltype(tables){} : tables) {
         const u64 hi = u64(lo) + len;
         if (at >= lo && at < hi) {
           next = std::min(next, hi);
@@ -1227,6 +1438,20 @@ bool LoadFile(const std::string& path) {
   const u32 gfx_pages_size = in.Get<u32>();
   const u8* gfx_pages_p = in.Take(gfx_pages_size);
   Reader kernel = in.Block();
+  const bool has_cache_root = in.Get<u8>() != 0;
+  const u32 cache_count = in.Get<u32>();
+  if (cache_count > (1u << 20)) return LoadError("the file has too many cache files");
+  std::vector<CacheFile> cache_files;
+  cache_files.reserve(cache_count);
+  for (u32 i = 0; i < cache_count && in.ok; ++i) {
+    CacheFile cache;
+    cache.relative_path = rex::string::to_path(in.Str());
+    const u32 size = in.Get<u32>();
+    const u8* data = in.Take(size);
+    if (!data) break;
+    cache.data.assign(data, data + size);
+    cache_files.push_back(std::move(cache));
+  }
   std::vector<ThreadRec> recs(in.Get<u32>());
   for (ThreadRec& rec : recs) {
     if (!in.ok) {
@@ -1236,6 +1461,9 @@ bool LoadFile(const std::string& path) {
   }
   if (!in.ok || in.Get<u32>() != kEnd || !kernel.ok) {
     return LoadError("the file is damaged (state)");
+  }
+  if (!RestoreCacheFiles(State().GetUserDataRoot(), has_cache_root, cache_files)) {
+    return LoadError("writable cache partitions did not restore");
   }
 
   rex::Clock::RestoreGuestClock(head.ticks, head.time_base);
@@ -1299,12 +1527,41 @@ bool LoadFile(const std::string& path) {
   for (auto& c : clients) {
     c = kernel.Get<APU::ClientRecord>();
   }
+  XMADecoder::SavepointState xma_state;
+  const bool has_xma = kernel.Get<u8>() != 0;
+  if (has_xma) {
+    const u32 register_count = kernel.Get<u32>();
+    const u8* registers = register_count == XMARegisterFile::kRegisterCount
+                              ? kernel.Take(register_count * sizeof(u32))
+                              : nullptr;
+    const u32 bitmap_count = kernel.Get<u32>();
+    const u8* bitmap = bitmap_count == (XMADecoder::kContextCount / 64)
+                           ? kernel.Take(bitmap_count * sizeof(u64))
+                           : nullptr;
+    const u32 context_count = kernel.Get<u32>();
+    const u8* contexts = context_count == XMADecoder::kContextCount
+                             ? kernel.Take(context_count * sizeof(XMAContext::SavepointState))
+                             : nullptr;
+    if (!registers || !bitmap || !contexts) return LoadError("the file has invalid XMA state sizes");
+    xma_state.context_bitmap.resize(bitmap_count);
+    xma_state.contexts.resize(context_count);
+    std::memcpy(xma_state.registers.data(), registers, register_count * sizeof(u32));
+    std::memcpy(xma_state.context_bitmap.data(), bitmap, bitmap_count * sizeof(u64));
+    std::memcpy(xma_state.contexts.data(), contexts,
+                context_count * sizeof(XMAContext::SavepointState));
+  }
   if (!kernel.ok) {
     return LoadError("the file is damaged (kernel)");
   }
   static_cast<NotificationBroadcaster&>(State().GetNotificationBroadcaster()).Restore(listeners);
   if (!clients.empty() && (!State().GetAPU() || !State().GetAPU()->RestoreClients(clients))) {
     return LoadError("audio clients did not register again");
+  }
+  if (has_xma) {
+    APU* apu = State().GetAPU();
+    if (!apu) return LoadError("the file has XMA state but this title has no APU");
+    const bool restored = apu->GetXMADecoder().RestoreSavepoint(xma_state);
+    if (!restored) return LoadError("XMA decoder state does not fit this process");
   }
   {
     std::vector<u8> gfx_state(gfx_state_p, gfx_state_p + gfx_state_size);

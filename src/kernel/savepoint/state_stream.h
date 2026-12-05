@@ -8,12 +8,14 @@
 #pragma once
 
 #include <cstring>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <rex/types.h>
+#include <rex/string/text.h>
 
 namespace rex::kernel::savepoint {
 
@@ -80,5 +82,38 @@ struct Reader {
   }
   [[nodiscard]] bool AtEnd() const { return at == data.size(); }
 };
+
+/** Stores paths below a movable root relative to it, leaving outside paths absolute. */
+inline void PutRootedPath(Writer& out, const std::filesystem::path& root,
+                          const std::filesystem::path& path) {
+  const auto absolute_root = root.empty() ? std::filesystem::path()
+                                          : std::filesystem::absolute(root).lexically_normal();
+  const auto absolute_path = path.empty() ? path : std::filesystem::absolute(path).lexically_normal();
+  const auto relative = absolute_root.empty() ? std::filesystem::path()
+                                              : absolute_path.lexically_relative(absolute_root);
+  const bool rooted = !relative.empty() && !relative.is_absolute() && *relative.begin() != "..";
+  out.Put<u8>(rooted ? 1 : 0);
+  out.Str(rex::string::PathToUTF8(rooted ? relative : absolute_path));
+}
+
+/** Restores a path written by PutRootedPath under the loading run's root. */
+inline std::filesystem::path GetRootedPath(Reader& in, const std::filesystem::path& root) {
+  const bool rooted = in.Get<u8>() != 0;
+  std::filesystem::path path = rex::string::to_path(in.Str());
+  if (!in.ok) return {};
+  if (!rooted) return path;
+
+  if (path.empty() || path.is_absolute() || root.empty()) {
+    in.ok = false;
+    return {};
+  }
+  for (const auto& component : path) {
+    if (component == "..") {
+      in.ok = false;
+      return {};
+    }
+  }
+  return std::filesystem::absolute(root).lexically_normal() / path;
+}
 
 }  // namespace rex::kernel::savepoint

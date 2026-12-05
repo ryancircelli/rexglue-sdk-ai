@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/semaphore.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
@@ -32,8 +33,10 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/thread_state.h>
 #include <rex/logging/log_category.h>
+#include <rex/memory/virtual_memory.h>
 
 #include "kernel/dispatcher.h"
+#include "kernel/apu.h"
 #include "kernel/object_table.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
@@ -75,7 +78,7 @@ mach_port_t PortOf(KernelThread& thread) {
   return thread.GetThread() ? mach_port_t(thread.GetThread()->GetSystemID()) : MACH_PORT_NULL;
 }
 
-void CollectRegions(BaseHeap* heap, u32 space, const u8* membase, std::vector<Region>& out) {
+void CollectRegionsImpl(BaseHeap* heap, u32 space, const u8* membase, std::vector<Region>& out) {
   u64 addr = heap->GetHeapBase();
   const u64 end = u64(heap->GetHeapBase()) + heap->GetHeapSize();
   while (addr < end) {
@@ -88,6 +91,40 @@ void CollectRegions(BaseHeap* heap, u32 space, const u8* membase, std::vector<Re
         info.region_size) {
       out.push_back({space, u32(addr), size, info.protect,
                      std::vector<u8>(membase + addr, membase + addr + size)});
+    } else if (!space && (info.state & kMemoryAllocationReserve) && info.region_size &&
+               heap->GetPageSize() >= rex::memory::GetPageSize()) {
+      // Some 64 KB heaps leave decommitted bytes host-readable; a title may still read them
+      // before recommitting. Keep nonzero readable pages without marking them committed on load.
+      const size_t page_size = heap->GetPageSize();
+      const size_t host_page_size = rex::memory::GetPageSize();
+      for (u32 offset = 0; offset + page_size <= size; offset += page_size) {
+        const u8* page = membase + addr + offset;
+        bool readable = true;
+        for (size_t host_offset = 0; host_offset < page_size; host_offset += host_page_size) {
+          mach_vm_address_t region = reinterpret_cast<mach_vm_address_t>(page + host_offset);
+          const mach_vm_address_t target = region;
+          mach_vm_size_t region_size = 0;
+          vm_region_basic_info_data_64_t region_info{};
+          mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+          mach_port_t object = MACH_PORT_NULL;
+          const kern_return_t result = mach_vm_region(
+              mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
+              reinterpret_cast<vm_region_info_t>(&region_info), &count, &object);
+          if (object != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), object);
+          }
+          if (result != KERN_SUCCESS || target < region ||
+              target + host_page_size > region + region_size ||
+              !(region_info.protection & VM_PROT_READ)) {
+            readable = false;
+            break;
+          }
+        }
+        if (readable && std::any_of(page, page + page_size, [](u8 value) { return value != 0; })) {
+          out.push_back({2, u32(addr) + offset, u32(page_size), 0,
+                         std::vector<u8>(page, page + page_size)});
+        }
+      }
     }
     addr += size;
   }
@@ -141,6 +178,10 @@ void StartProbe() {
   });
 }
 }  // namespace
+
+void CollectRegions(BaseHeap* heap, u32 space, const u8* membase, std::vector<Region>& out) {
+  CollectRegionsImpl(heap, space, membase, out);
+}
 
 bool ParkedLocksFree() {
   const u64 gen = ++g_probe_req;
@@ -297,15 +338,21 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
     return "error " + why;  // before parking: a bad file must leave the game running
   }
   const auto t0 = Clock::now();
+  APU* apu = State().GetAPU();
+  const bool apu_was_paused = apu && apu->IsPaused();
+  // Keep engine threads out of ParkThreads while the file loader restores audio state.
+  if (apu && !apu_was_paused) apu->SetPaused(true);
   bool busy = false;
   std::vector<ThreadPin> parked = ParkThreads(&busy);
   if (busy) {
+    if (apu && !apu_was_paused) apu->SetPaused(false);
     return "error busy (a game thread kept holding a host lock; try again)";
   }
   const size_t frozen = Registry().DetachGuestThreads();
   std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
   const bool ok = LoadFile(path);
   ResumeAll(parked);  // the engine's own threads
+  if (apu && !apu_was_paused) apu->SetPaused(false);
   if (!ok) {
     return "error the load failed after the title's threads stopped (see the log); restart it";
   }
@@ -322,6 +369,8 @@ int g_op = 0;  // 1 save, 2 load, 3 file
 std::string g_path;
 std::string g_reply;
 bool g_done = false;
+bool g_picked_up = false;
+u32 g_picked_frame = 0;
 }  // namespace
 
 void AtSafePoint(u32 frame) {
@@ -334,6 +383,8 @@ void AtSafePoint(u32 frame) {
     std::lock_guard lock(g_mutex);
     op = g_op;
     path = g_path;
+    g_picked_up = true;
+    g_picked_frame = frame;
   }
   // An unnamed save point is a file of this process's own, loaded with "savepoint load".
   const std::string own = std::format("{}/rex-savepoint-{}.sp",
@@ -383,9 +434,15 @@ std::string Control(std::string_view op, u32 timeout_ms) {
   g_op = code;
   g_path = path;
   g_done = false;
+  g_picked_up = false;
+  g_picked_frame = 0;
   g_requested.store(true, std::memory_order_release);
   if (!g_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return g_done; })) {
     g_requested.store(false, std::memory_order_release);
+    if (g_picked_up) {
+      return std::format("error save point picked up at frame {} but did not finish before timeout",
+                         g_picked_frame);
+    }
     return "error timeout (no command-processor safe point; is the game rendering?)";
   }
   return g_reply;
@@ -393,10 +450,12 @@ std::string Control(std::string_view op, u32 timeout_ms) {
 
 }  // namespace rex::kernel::savepoint
 
-// For the Guide (rexui may not link the kernel): it finds this by name at run time.
-// op "check" runs Check(arg), anything else runs Control(arg).
-extern "C" REX_KERNEL_API void rex_savepoint_call(const char* op, const char* arg, unsigned timeout_ms,
-                                                  std::string* out) {
-  *out = std::string_view(op) == "check" ? rex::kernel::savepoint::Check(arg)
-                                         : rex::kernel::savepoint::Control(arg, timeout_ms);
+extern "C" REX_KERNEL_API void rex_savepoint_call(const char* operation, const char* argument,
+                                                    unsigned timeout_ms, std::string* out) {
+  if (!out) return;
+  const std::string_view op = operation ? operation : "";
+  const std::string_view arg = argument ? argument : "";
+  *out = op == "check" ? rex::kernel::savepoint::Check(std::string(arg))
+                        : op == "control" ? rex::kernel::savepoint::Control(arg, timeout_ms)
+                                           : "error unknown savepoint operation";
 }

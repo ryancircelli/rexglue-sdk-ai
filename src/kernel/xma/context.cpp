@@ -168,6 +168,47 @@ void XMAContext::Clear() {
   data.Store(context_ptr);
 }
 
+void XMAContext::CaptureSavepoint(SavepointState& state) {
+  std::lock_guard<std::mutex> lock(lock_);
+  state.input_buffer = input_buffer_;
+  state.xma_frame = xma_frame_;
+  state.raw_frame = raw_frame_;
+  state.decoded_frame = decoded_frame_;
+  state.carry_frame = carry_frame_;
+  state.remaining_subframe_blocks_in_output_buffer = remaining_subframe_blocks_in_output_buffer_;
+  state.current_frame_remaining_subframes = current_frame_remaining_subframes_;
+  state.loop_frame_output_limit = loop_frame_output_limit_;
+  state.loop_start_skip_pending = loop_start_skip_pending_;
+  state.last_stored_read_offset = last_stored_read_offset_;
+  state.carry_valid = carry_valid_;
+  state.pending_output_limit = pending_output_limit_;
+  state.pending_start_skip = pending_start_skip_;
+  state.allocated = IsAllocated();
+  state.enabled = IsEnabled();
+}
+
+void XMAContext::RestoreSavepoint(const SavepointState& state) {
+  std::lock_guard<std::mutex> lock(lock_);
+  // The codec's transient packet state is not portable. The next decode reconstructs it from
+  // the captured XMA frame and carry buffers.
+  ResetDecoderState();
+  input_buffer_ = state.input_buffer;
+  xma_frame_ = state.xma_frame;
+  raw_frame_ = state.raw_frame;
+  decoded_frame_ = state.decoded_frame;
+  carry_frame_ = state.carry_frame;
+  remaining_subframe_blocks_in_output_buffer_ = state.remaining_subframe_blocks_in_output_buffer;
+  current_frame_remaining_subframes_ = state.current_frame_remaining_subframes;
+  loop_frame_output_limit_ = state.loop_frame_output_limit;
+  loop_start_skip_pending_ = state.loop_start_skip_pending;
+  last_stored_read_offset_ = state.last_stored_read_offset;
+  carry_valid_ = state.carry_valid;
+  pending_output_limit_ = state.pending_output_limit;
+  pending_start_skip_ = state.pending_start_skip;
+  is_allocated_.store(state.allocated, std::memory_order_release);
+  is_enabled_.store(state.enabled, std::memory_order_release);
+}
+
 void XMAContext::ClearLocked(XMA_CONTEXT_DATA* data) {
   data->input_buffer_0_valid = 0;
   data->input_buffer_1_valid = 0;

@@ -162,6 +162,25 @@ class XMAContext {
   static const u32 kOutputMaxSizeBytes = 31 * kOutputBytesPerBlock;
   static const u32 kMaxFrameSizeInBits = 0x4000 - kBitsPerPacketHeader;
 
+  // Host decoder state that cannot be reconstructed from guest RAM after a fresh-process load.
+  struct SavepointState {
+    std::array<u8, size_t{kBytesPerPacketData} * 2> input_buffer;
+    std::array<u8, 1 + 4096> xma_frame;
+    std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame;
+    std::array<u8, size_t{kBytesPerFrameChannel} * 2> decoded_frame;
+    std::array<u8, size_t{kBytesPerFrameChannel} * 2> carry_frame;
+    i32 remaining_subframe_blocks_in_output_buffer;
+    u8 current_frame_remaining_subframes;
+    u8 loop_frame_output_limit;
+    bool loop_start_skip_pending;
+    u32 last_stored_read_offset;
+    bool carry_valid;
+    u8 pending_output_limit;
+    u8 pending_start_skip;
+    bool allocated;
+    bool enabled;
+  };
+
   /**
    * Start padding the bitstream declares, which the xmaframes decoder emits as output.
    * Uncorrected, each loop wrap loses its final 192 samples.
@@ -193,6 +212,8 @@ class XMAContext {
     is_allocated_.store(is_allocated, std::memory_order_release);
   }
   void SetEnabled(bool is_enabled) { is_enabled_.store(is_enabled, std::memory_order_release); }
+  void CaptureSavepoint(SavepointState& state);
+  void RestoreSavepoint(const SavepointState& state);
 
   void SignalWorkDone() {
     if (work_completion_event_) {

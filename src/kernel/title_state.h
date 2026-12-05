@@ -176,6 +176,9 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
    */
   filesystem::IFileSystem* GetFileSystem() const;
 
+  /** The current title's per-user data root, empty when none was configured. */
+  const std::filesystem::path& GetUserDataRoot() const { return user_data_root_; }
+
   /** Returns the runtime that is loaded in the process, null when none is loaded. */
   [[nodiscard]] static TitleRuntime* GetActive();
 
