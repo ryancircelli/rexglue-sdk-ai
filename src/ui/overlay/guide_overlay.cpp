@@ -1618,7 +1618,13 @@ void GuideDialog::DrawContent(ImDrawList* dl, float x0, float y0, float x1, floa
           break;
         }
         case guide::ItemType::kInfo: {
-          const std::string t = ValueText(item);
+          std::string t = ValueText(item);
+          // Long values (module names) must not run over the label: keep the end, cut the front.
+          const float room = vx1 - (label_x + TextSize(Body(), fs_body, rows[i].label).x + 16.0f * s);
+          if (TextSize(Body(), fs_small, t).x > room) {
+            while (t.size() > 1 && TextSize(Body(), fs_small, "..." + t).x > room) t.erase(0, 1);
+            t = "..." + t;
+          }
           const ImVec2 ts = TextSize(Body(), fs_small, t);
           Text(dl, Body(), fs_small, ImVec2(vx1 - ts.x, vy - ts.y * 0.5f), vc, t);
           break;
