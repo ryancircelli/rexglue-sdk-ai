@@ -598,6 +598,8 @@ class MetalPipelineCache {
   std::unordered_set<uint64_t> stored_pipeline_hashes_;
   std::filesystem::path shader_storage_local_root_;
   std::filesystem::path shader_storage_title_root_;
+  // [shader-prebuild] archive set suffix + segment prefix, for metal_shader_prebuild_out.
+  std::vector<std::pair<std::string, std::filesystem::path>> prebuild_out_sets_;
 
  public:
   // [cmdcost-all] command thread only; call at a frame boundary.
@@ -720,7 +722,8 @@ class MetalPipelineCache {
   std::atomic<uint64_t> msl_cache_hits_{0};
   std::atomic<uint64_t> msl_cache_stored_{0};
   std::atomic<uint64_t> msl_cache_failures_{0};
-  MTL::Library* LoadOrCompileCachedMsl(const std::string& source, bool vertex);
+  MTL::Library* LoadOrCompileCachedMsl(const std::string& source, bool vertex,
+                                       std::vector<uint8_t>* bytes_out = nullptr);
   std::vector<std::thread> ns_threads_;
   std::mutex ns_mutex_;
   std::condition_variable ns_cond_;

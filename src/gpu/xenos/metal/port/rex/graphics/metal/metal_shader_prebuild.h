@@ -11,13 +11,15 @@
 //   *.metallib    the translated shader libraries, keyed
 //                 <vs|ps>_<ucode hash>_<modification>.metallib.
 //   *.gpubin      metal-tt binary archives (GPU binaries for every targeted
-//                 Apple GPU), one per pipeline archive set.
+//                 Apple GPU), or binary archive segments of the build Mac's
+//                 own prep run; several "archive" lines may name one set.
 //
 // First launch stages the folder into the shader cache, keyed by the shader
-// storage ABI tag, so it survives app updates and a build that changes the
-// translator or pipeline formats leaves it unused (a stale prebuild can never
-// be picked up):
-//   <cache_root>/shaders/shareable/metal-prebuild/<abi tag>/
+// storage ABI tag and the index's content id, so it survives app updates, and
+// neither a build that changes the translator or pipeline formats nor another
+// prebuild under the same ABI tag (the translators can differ while the tag
+// does not) is ever read in its place:
+//   <cache_root>/shaders/shareable/metal-prebuild/<abi tag>-<content id>/
 // Pipeline creation then finds the GPU binaries in the staged archives (a
 // lookup, not a compile), and native translations install from the staged
 // libraries instead of translating + compiling MSL. Everything missing falls
@@ -35,6 +37,8 @@
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
@@ -63,12 +67,16 @@ class ShaderPrebuild {
                      std::string* entry_out);
 
   // Number of translations served from the store (for the seed report).
-  uint64_t lookup_hits() const { return lookup_hits_; }
+  uint64_t lookup_hits() const { return lookup_hits_.load(std::memory_order_relaxed); }
 
-  // Path of the staged metal-tt binary archive for a pipeline archive set
-  // suffix (path_suffixes in the pipeline cache: "rtv-bindless",
-  // "rtv-bindless.ns1", ...), or empty when the prebuild ships none for it.
-  std::filesystem::path ArchiveForSet(const std::string& set_suffix) const;
+  // Content id of the shipped index (16 hex digits): part of the staging key,
+  // and the archive installer's once-per-prebuild marker.
+  const std::string& id() const { return id_; }
+
+  // Paths of the staged binary archives for a pipeline archive set suffix
+  // (path_suffixes in the pipeline cache: "rtv-bindless", "rtv-bindless.ns1",
+  // ...), in index order; empty when the prebuild ships none for it.
+  std::vector<std::filesystem::path> ArchivesForSet(const std::string& set_suffix) const;
 
  private:
   bool DiscoverSourceDir(const std::string& setting);
@@ -87,9 +95,19 @@ class ShaderPrebuild {
     std::string entry;
   };
   std::unordered_map<std::string, ShaderEntry> shaders_;  // key -> entry
-  std::unordered_map<std::string, std::string> archives_; // set suffix -> file
-  uint64_t lookup_hits_ = 0;
+  std::unordered_map<std::string, std::vector<std::string>> archives_; // set suffix -> files
+  std::string id_;
+  std::atomic<uint64_t> lookup_hits_{0};
 };
+
+// Producer side (metal_shader_prebuild_out, set for a headless metal_shader_prep run): the prep's plain
+// native translations and binary archive segments become a shader_prebuild folder this reader consumes.
+bool PrebuildOutEnabled();
+// A translation library, as the toolchain bytes the runtime loaded (so archive lookups match them).
+void PrebuildOutAddShader(bool vertex, uint64_t ucode_hash, uint64_t modification, const std::string& entry,
+                          const std::vector<uint8_t>& bytes);
+// After the archives are saved: copies each set's segments (set suffix, segment file prefix) and writes index.tsv.
+bool PrebuildOutFinish(const std::vector<std::pair<std::string, std::filesystem::path>>& archive_sets);
 
 }  // namespace metal
 }  // namespace gpu
