@@ -3126,11 +3126,14 @@ size_t MetalPipelineCache::StartBankPrecompile(const std::filesystem::path& bank
     for (std::thread& t : pool) t.join();
     bank_prep_ms_.store(uint64_t(startup::MsSince(t0)), std::memory_order_relaxed);
     REXLOG_INFO("[bank-prep] {} translations ready, {} failed, {} left to the draw path (time budget {:.0f} s), in "
-                "{:.0f} ms ({} threads); native translate {} ms, MSL compile {} ms summed",
+                "{:.0f} ms ({} threads); native translate {} ms, MSL compile {} ms summed; msl-cache {} hits, {} "
+                "stored, {} toolchain failures",
                 bank_prep_ok_.load(), bank_prep_failed_.load(), bank_prep_skipped_.load(), budget_s,
                 startup::MsSince(t0), threads,
                 native_xlate_translate_us_.load(std::memory_order_relaxed) / 1000,
-                native_xlate_compile_us_.load(std::memory_order_relaxed) / 1000);
+                native_xlate_compile_us_.load(std::memory_order_relaxed) / 1000,
+                msl_cache_hits_.load(std::memory_order_relaxed), msl_cache_stored_.load(std::memory_order_relaxed),
+                msl_cache_failures_.load(std::memory_order_relaxed));
   });
   return bank_prep_total_.load();
 }
@@ -3744,6 +3747,66 @@ static bool NativeXlateEntryIn(MTL::Library* library,
   return false;
 }
 
+namespace {
+// [msl-cache] mode (REX_METAL_MSL_CACHE): 1 (default) = compiled MSL
+// libraries are kept in the artifact store, compiled with the Metal
+// Toolchain on a miss; 0 = off (every launch compiles from source).
+bool MslCacheMode() {
+  static const bool on = [] {
+    const char* v = MetalDebugEnv("MSL_CACHE");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
+// Key: the translated source itself (a translator change gives a new key, so
+// a stale library is never used), the compile options and the toolchain.
+MetalDxilBytecodeKey MslLibraryCacheKey(const std::string& source,
+                                        bool vertex) {
+  MetalDxilBytecodeKey key = {};
+  XXH128_hash_t hash = XXH3_128bits(source.data(), source.size());
+  key.dxbc_size = source.size();
+  key.dxbc_hash_low = hash.low64;
+  key.dxbc_hash_high = hash.high64;
+  key.converter_options_hash =
+      AirOptimizerToolchainHash() ^ (vertex ? UINT64_C(0x5649) : 0);
+  key.converter_version = 0x4D4C0001;  // "ML" v1: metal -std=metal3.2 safe
+  return key;
+}
+}  // namespace
+
+MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
+    const std::string& source, bool vertex) {
+  if (!MslCacheMode() || !REXCVAR_GET(metal_shader_disk_cache) ||
+      !g_metal_artifact_store || !AirOptimizerCacheReadable()) {
+    return nullptr;
+  }
+  const MetalDxilBytecodeKey key = MslLibraryCacheKey(source, vertex);
+  std::vector<uint8_t> bytes;
+  if (g_metal_artifact_store->LoadDxilBytecode(key, &bytes) && !bytes.empty()) {
+    if (MTL::Library* library = NewLibraryFromBytes(bytes, "[msl-cache] hit")) {
+      msl_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+      return library;
+    }
+  }
+  std::string error;
+  if (!CompileMslWithToolchain(source, vertex, bytes, &error)) {
+    const uint64_t n =
+        msl_cache_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || (n & (n - 1)) == 0) {
+      REXLOG_WARN("[msl-cache] toolchain compile failed ({}); compiling "
+                  "from source (#{})",
+                  error, n);
+    }
+    return nullptr;
+  }
+  MTL::Library* library = NewLibraryFromBytes(bytes, "[msl-cache] toolchain");
+  if (library) {
+    g_metal_artifact_store->StoreDxilBytecode(key, bytes);
+    msl_cache_stored_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return library;
+}
+
 bool MetalPipelineCache::CompileNativeXlate(
     MetalShader::MetalTranslation* translation,
     const std::vector<MslBakedDword>& baked, MTL::Library** library_out,
@@ -3839,9 +3902,12 @@ bool MetalPipelineCache::CompileNativeXlate(
   if (!msl_salt.empty()) {
     result.source.insert(0, msl_salt);
   }
-  MTL::Library* library = device_->newLibrary(
-      NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
-      options, &error);
+  MTL::Library* library = LoadOrCompileCachedMsl(result.source, vertex);
+  if (!library) {
+    library = device_->newLibrary(
+        NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
+        options, &error);
+  }
   options->release();
   MTL::Function* function =
       library ? library->newFunction(NS::String::string(
@@ -3933,14 +3999,17 @@ bool MetalPipelineCache::TryNativeXlate(
     REXLOG_INFO(
         "[native-xlate] {} native shaders ({} pixel, {} vertex; {} fallbacks, "
         "{} compile failures); translate {} ms, MSL compile {} ms total, max "
-        "{} ms",
+        "{} ms; msl-cache {} hits, {} stored, {} toolchain failures",
         n, native_xlate_ok_ps_.load(std::memory_order_relaxed),
         native_xlate_ok_vs_.load(std::memory_order_relaxed),
         native_xlate_fallback_.load(std::memory_order_relaxed),
         native_xlate_compile_failed_.load(std::memory_order_relaxed),
         native_xlate_translate_us_.load(std::memory_order_relaxed) / 1000,
         native_xlate_compile_us_.load(std::memory_order_relaxed) / 1000,
-        native_xlate_compile_max_us_.load(std::memory_order_relaxed) / 1000);
+        native_xlate_compile_max_us_.load(std::memory_order_relaxed) / 1000,
+        msl_cache_hits_.load(std::memory_order_relaxed),
+        msl_cache_stored_.load(std::memory_order_relaxed),
+        msl_cache_failures_.load(std::memory_order_relaxed));
   }
   return true;
 }

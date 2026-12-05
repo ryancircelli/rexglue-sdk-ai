@@ -716,6 +716,11 @@ class MetalPipelineCache {
   std::atomic<uint64_t> native_xlate_translate_us_{0};
   std::atomic<uint64_t> native_xlate_compile_us_{0};
   std::atomic<uint64_t> native_xlate_compile_max_us_{0};
+  // [msl-cache] compiled libraries loaded from / stored to the artifact store.
+  std::atomic<uint64_t> msl_cache_hits_{0};
+  std::atomic<uint64_t> msl_cache_stored_{0};
+  std::atomic<uint64_t> msl_cache_failures_{0};
+  MTL::Library* LoadOrCompileCachedMsl(const std::string& source, bool vertex);
   std::vector<std::thread> ns_threads_;
   std::mutex ns_mutex_;
   std::condition_variable ns_cond_;

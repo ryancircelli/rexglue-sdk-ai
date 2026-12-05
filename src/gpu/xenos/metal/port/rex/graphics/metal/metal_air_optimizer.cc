@@ -42,6 +42,8 @@ struct Tools {
   bool cache_only = false;
   std::string metal_opt;
   std::string metallib;
+  // MSL compiler (CompileMslWithToolchain); may be empty while the others exist.
+  std::string metal;
   uint64_t toolchain_hash = 0;
 };
 
@@ -189,6 +191,7 @@ const Tools& GetTools() {
     if (tool_dir && tool_dir[0]) {
       tools.metal_opt = (std::filesystem::path(tool_dir) / "metal-opt").string();
       tools.metallib = (std::filesystem::path(tool_dir) / "metallib").string();
+      tools.metal = (std::filesystem::path(tool_dir) / "metal").string();
     } else if (!HaveDeveloperTools()) {
       // Without Xcode or the command-line tools, /usr/bin/xcrun is a stub
       // that opens Apple's "install developer tools" dialog: don't run it.
@@ -198,6 +201,7 @@ const Tools& GetTools() {
           FirstLine(Capture({"/usr/bin/xcrun", "--find", "metal-opt"}));
       tools.metallib =
           FirstLine(Capture({"/usr/bin/xcrun", "--find", "metallib"}));
+      tools.metal = FirstLine(Capture({"/usr/bin/xcrun", "--find", "metal"}));
     }
     if (tools.metal_opt.empty() || tools.metallib.empty() ||
         access(tools.metal_opt.c_str(), X_OK) != 0 ||
@@ -767,6 +771,60 @@ bool SpecializeMetallibAir(
     return false;
   }
   specialized_out = std::move(result);
+  return true;
+}
+
+bool CompileMslWithToolchain(const std::string& source,
+                             bool preserve_invariance,
+                             std::vector<uint8_t>& metallib_out,
+                             std::string* error) {
+  const Tools& tools = GetTools();
+  if (!tools.available || tools.metal.empty() ||
+      access(tools.metal.c_str(), X_OK) != 0) {
+    if (error) *error = "metal compiler unavailable";
+    return false;
+  }
+  static std::atomic<uint64_t> counter{0};
+  const std::filesystem::path dir = TempDir();
+  const std::string stem =
+      std::to_string(getpid()) + "-msl" +
+      std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
+  const std::filesystem::path in = dir / (stem + ".metal");
+  const std::filesystem::path lib = dir / (stem + ".metallib");
+  {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    if (g_temp_in_flight++ == 0) {
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+    }
+  }
+  bool ok = WriteFile(in, reinterpret_cast<const uint8_t*>(source.data()),
+                      source.size());
+  if (!ok && error) *error = "cannot write " + in.string();
+  // The runtime compile's options (CompileNativeXlate): MSL 3.2, safe math,
+  // invariance preserved for vertex shaders. One step: source to metallib.
+  std::vector<std::string> args = {tools.metal, "-std=metal3.2",
+                                   "-fmetal-math-mode=safe"};
+  if (preserve_invariance) {
+    args.push_back("-fpreserve-invariance");
+  }
+  args.insert(args.end(), {in.string(), "-o", lib.string()});
+  ok = ok && Run(args, error);
+  std::vector<uint8_t> result;
+  ok = ok && ReadFile(lib, result);
+  {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    std::error_code ec;
+    std::filesystem::remove(in, ec);
+    std::filesystem::remove(lib, ec);
+    if (--g_temp_in_flight == 0) {
+      std::filesystem::remove(dir, ec);  // only when empty
+    }
+  }
+  if (!ok) {
+    return false;
+  }
+  metallib_out = std::move(result);
   return true;
 }
 

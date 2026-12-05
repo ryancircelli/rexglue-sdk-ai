@@ -155,6 +155,13 @@ bool OptimizeMetallibAir(const std::vector<uint8_t>& metallib,
 // FABLE2_NS_SPECIALIZE (metal_ns_specialize.h): runs `metal-opt -O2 -S` on
 // the library's module, hands the text to `transform` (constant baking), then
 // `metal-opt -O2` and `metallib` again. Background threads only.
+// Compiles translated MSL with the Metal Toolchain's compiler into a metallib
+// (the same options as the runtime compile), so the library can be saved and
+// loaded as bytes on later launches. False without the toolchain.
+bool CompileMslWithToolchain(const std::string& source,
+                             bool preserve_invariance,
+                             std::vector<uint8_t>& metallib_out,
+                             std::string* error);
 bool SpecializeMetallibAir(
     const std::vector<uint8_t>& metallib,
     const std::function<bool(std::string& ll, std::string* error)>& transform,
