@@ -643,6 +643,9 @@ class MetalPipelineCache {
   static constexpr size_t kArchiveSetCount = 3;
   ArchiveSet archive_sets_[kArchiveSetCount];
   void SerializeArchiveSet(size_t set_index);
+  bool AddToOpenArchive(ArchiveSet& set,
+                        const MTL::RenderPipelineDescriptor* desc,
+                        NS::Error** error);
   // Guards the archive pointer and dirty flag (held only briefly).
   std::mutex pipeline_binary_archive_mutex_;
   // Serializes archive mutation (add) and serialization to disk.
