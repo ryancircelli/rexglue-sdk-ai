@@ -744,7 +744,12 @@ u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADD
 
 // The IN_ADDR is passed by value.
 u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller, u32 in_addr,
-                                    GuestPtrT<XNADDR> xn_addr, [[maybe_unused]] MappedVoid xid) {
+                                    GuestPtrT<XNADDR> xn_addr, MappedVoid xid) {
+  // The key id of the peer's security association: System Link copies have none, so zero rather than whatever the
+  // title's buffer held (BO2's host asks for it when a player joins and keeps it with the player).
+  if (xid) {
+    std::memset(static_cast<void*>(xid), 0, 8);
+  }
   if (system_link::LocalInstance() && xn_addr) {
     if (auto instance = system_link::InstanceOfAddress(system_link::PeerAddress(in_addr))) {
       FillInstanceXnAddr(xn_addr, *instance);
@@ -887,7 +892,7 @@ bool TraceXamCalls() noexcept {
 void TraceXamCall(std::string_view name, const u64 (&in)[4], u64 out) noexcept {
   static constexpr std::string_view kTraced[] = {"XNet", "XSession", "XLive", "Session", "XamUser", "XNotify",
                                                  "NetDll_recv", "NetDll_send", "NetDll_connect", "NetDll_accept",
-                                                 "NetDll_bind", "NetDll_listen", "NetDll_socket", "NetDll_select"};
+                                                 "NetDll_bind", "NetDll_listen", "NetDll_socket", "NetDll_select", "XMsg"};
   if (std::ranges::none_of(kTraced, [&](std::string_view part) { return name.find(part) != name.npos; })) {
     return;
   }
