@@ -130,6 +130,14 @@ REX_TEST_CASE("Save point file paths under the user root follow a cloned root",
   CHECK(rex::kernel::savepoint::GetRootedPath(external_input, root_b) ==
         std::filesystem::absolute(external_path).lexically_normal());
   CHECK(external_input.AtEnd());
+
+  // Open files carry guest paths; the loading run must get them back unchanged.
+  const std::filesystem::path guest_path = R"(\Device\Content\7\dlc4_load_zm.ipak)";
+  Writer guest_saved;
+  rex::kernel::savepoint::PutRootedPath(guest_saved, root_a, guest_path);
+  Reader guest_input{guest_saved.bytes};
+  CHECK(rex::kernel::savepoint::GetRootedPath(guest_input, root_b) == guest_path);
+  CHECK(guest_input.AtEnd());
 }
 
 REX_TEST_CASE("Save point captures readable bytes in reserved virtual pages without committing them",

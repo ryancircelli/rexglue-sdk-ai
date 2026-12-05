@@ -86,6 +86,12 @@ struct Reader {
 /** Stores paths below a movable root relative to it, leaving outside paths absolute. */
 inline void PutRootedPath(Writer& out, const std::filesystem::path& root,
                           const std::filesystem::path& path) {
+  // A guest path (\Device\Content\7\x, game:\x) is not a host path: keep it as written.
+  if (!path.is_absolute()) {
+    out.Put<u8>(0);
+    out.Str(rex::string::PathToUTF8(path));
+    return;
+  }
   const auto absolute_root = root.empty() ? std::filesystem::path()
                                           : std::filesystem::absolute(root).lexically_normal();
   const auto absolute_path = path.empty() ? path : std::filesystem::absolute(path).lexically_normal();
