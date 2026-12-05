@@ -200,11 +200,38 @@ void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cach
                                                uint32_t title_id, bool blocking) {}
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
-  if (pending_fns_.empty() &&
-      worker_thread_id_.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+  bool run_inline = false;
+  {
+    std::lock_guard lock(pending_fns_mutex_);
+    run_inline = pending_fns_.empty() && OnWorkerThread();
+    if (!run_inline) {
+      pending_fns_.push(std::move(fn));
+    }
+  }
+  if (run_inline) {
     fn();
   } else {
-    pending_fns_.push(std::move(fn));
+    write_ptr_index_event_->Set();
+  }
+}
+
+bool CommandProcessor::HasPendingFunctions() {
+  std::lock_guard lock(pending_fns_mutex_);
+  return !pending_fns_.empty();
+}
+
+void CommandProcessor::RunPendingFunctions() {
+  for (;;) {
+    std::function<void()> fn;
+    {
+      std::lock_guard lock(pending_fns_mutex_);
+      if (pending_fns_.empty()) {
+        return;
+      }
+      fn = std::move(pending_fns_.front());
+      pending_fns_.pop();
+    }
+    fn();
   }
 }
 
@@ -266,11 +293,7 @@ void CommandProcessor::WorkerThreadMain() {
 
   while (worker_running_) {
     rex::kernel::savepoint::AtSafePoint(counter_);
-    while (!pending_fns_.empty()) {
-      auto fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
-      fn();
-    }
+    RunPendingFunctions();
 
     uint32_t write_ptr_index = 0;
     if (ring_idle(write_ptr_index)) {
@@ -291,9 +314,9 @@ void CommandProcessor::WorkerThreadMain() {
         rex::thread::MaybeYield();
         rex::kernel::savepoint::AtSafePoint(counter_);
         loop_count++;
-      } while (worker_running_ && pending_fns_.empty() && ring_idle(write_ptr_index));
+      } while (worker_running_ && !HasPendingFunctions() && ring_idle(write_ptr_index));
       ReturnFromWait();
-      if (!worker_running_ || !pending_fns_.empty()) {
+      if (!worker_running_ || HasPendingFunctions()) {
         continue;
       }
     }
@@ -751,12 +774,12 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
       fable2_ring_writeback_stored();
       unpublished_bytes = 0;
     }
-  } while (reader.read_count());
+  } while (reader.read_count() && !HasPendingFunctions());
 
   if (trace_hooks_) { trace_hooks_->OnPrimaryBufferEnd(); }
   OnPrimaryBufferEnd();
 
-  return write_index;
+  return reader.read_offset() / sizeof(uint32_t);
 }
 
 void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {

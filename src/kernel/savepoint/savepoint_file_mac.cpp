@@ -1403,6 +1403,19 @@ bool LoadFile(const std::string& path, bool launch) {
     return LoadError("a guest thread already ran");
   }
   // From here the boot's guest state is gone: a failure ends the title.
+  // Park the audio worker before restoring clients: RestoreClients seeds each client's semaphore,
+  // which can wake a guest callback. A callback may block while the saved thread state is not yet
+  // installed, preventing SetPaused from reaching its worker fence and the graphics restore hook.
+  APU* apu = State().GetAPU();
+  const bool apu_was_paused = apu && apu->IsPaused();
+  if (apu && !apu_was_paused) apu->SetPaused(true);
+  struct ResumeAPU {
+    APU* apu;
+    bool resume;
+    ~ResumeAPU() {
+      if (resume) apu->SetPaused(false);
+    }
+  } resume_apu{apu, apu && !apu_was_paused};
   dispatcher->HoldGraphicsInterrupts(true);
   struct Release {
     FunctionDispatcher* d;
@@ -1606,10 +1619,8 @@ bool LoadFile(const std::string& path, bool launch) {
     return LoadError("audio clients did not register again");
   }
   if (has_xma) {
-    APU* apu = State().GetAPU();
     if (!apu) return LoadError("the file has XMA state but this title has no APU");
-    // A launch-time load reaches here with the worker running. In-process loads pause it before
-    // parking registry threads, so this repeated pause is a no-op there.
+    // The APU worker was parked before clients were restored and remains parked until threads resume.
     const bool was_paused = apu->IsPaused();
     if (!was_paused) apu->SetPaused(true);
     const bool restored = apu->GetXMADecoder().RestoreSavepoint(xma_state);
