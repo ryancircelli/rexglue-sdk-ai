@@ -3,6 +3,7 @@
 #include "rex_test.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <thread>
 
 #include <rex/kernel/types/status.h>
@@ -26,6 +27,17 @@ REX_TEST_CASE("Names are truncated to 15 characters", "[xam][user_profile]") {
 REX_TEST_CASE("Non-printable characters are dropped", "[xam][user_profile]") {
   CHECK(UserProfile::SanitizeName("Bob\t\x01\n") == "Bob");
   CHECK(UserProfile::SanitizeName("Zo\xC3\xAB") == "Zo");
+}
+
+REX_TEST_CASE("Copies of a game on one machine have different player XUIDs", "[xam][user_profile]") {
+  setenv("REX_INSTANCE", "3", 1);
+  UserProfile copy3(1, "Player 2", true);
+  setenv("REX_INSTANCE", "0", 1);
+  UserProfile copy0(1, "Player 2", true);
+  unsetenv("REX_INSTANCE");
+  CHECK(copy3.GetXUID() == 0xB13EBABEBABEBDBFull);
+  CHECK(copy0.GetXUID() == 0xB13EBABEBABEBABFull);
+  CHECK((copy3.GetXUID() & 0x00C0000000000000ull) == 0);
 }
 
 REX_TEST_CASE("Each local profile has its own stable XUID and sign-in state",
