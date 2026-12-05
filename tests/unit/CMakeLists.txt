@@ -677,6 +677,8 @@ add_executable(metal_archive_segments_tests gpu/metal_archive_segments_test.cpp)
 target_include_directories(metal_archive_segments_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME metal_archive_segments_tests COMMAND metal_archive_segments_tests)
+target_link_libraries(metal_archive_segments_tests PRIVATE rex::base)
+rexglue_link_host_allocator(metal_archive_segments_tests)
 
 add_executable(script_live_pad_tests hid/script_live_pad_test.cpp
                                      ${PROJECT_SOURCE_DIR}/src/hid/script/script_input_driver.cpp)
