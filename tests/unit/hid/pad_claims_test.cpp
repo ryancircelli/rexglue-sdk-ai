@@ -137,3 +137,17 @@ REX_TEST_CASE("pad claims: off without REX_INSTANCE", "[hid][pad_claims]") {
   });
   CHECK_FALSE(std::filesystem::exists(kFile));
 }
+
+REX_TEST_CASE("pad claims: a copy's own script pad is never claimed by another copy", "[hid][pad_claims]") {
+  std::filesystem::remove(kFile);
+  // Every copy's script pad has the same identity; each copy keeps its own (test runs drive copies with them).
+  auto script = [] {
+    auto pad = Pad(1, "script-pad-1");
+    pad.identity.local = true;
+    return std::vector<rex::hid::PadDevice>{pad};
+  };
+  CHECK(RunCopy(0, 2, script()) == 1);
+  CHECK(RunCopy(1, 2, script()) == 1);
+  CHECK(FileText().find("script-pad") == std::string::npos);
+  std::filesystem::remove(kFile);
+}

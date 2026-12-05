@@ -71,7 +71,8 @@ void KeepClaimedPads(std::vector<detail::Device>& seen, std::vector<detail::PadC
   const u32 copies = u32(count > copy ? count : copy + 1);
   std::vector<std::string> keys;
   for (const detail::Device& device : seen)
-    keys.push_back(device.synthetic ? std::string{} : detail::PadClaimKey(device.pad.identity));
+    keys.push_back(device.synthetic || device.pad.identity.local ? std::string{}
+                                                                 : detail::PadClaimKey(device.pad.identity));
   const std::filesystem::path file = [] {
     if (const char* path = std::getenv("REX_PAD_CLAIMS_FILE")) return std::filesystem::path(path);
     std::error_code ec;
@@ -83,7 +84,7 @@ void KeepClaimedPads(std::vector<detail::Device>& seen, std::vector<detail::PadC
     mine = detail::ClaimPads(memory, keys, u32(copy), copies, limit);
   }
   for (size_t i = seen.size(); i-- > 0;)
-    if (!seen[i].synthetic && !mine[i]) seen.erase(seen.begin() + ptrdiff_t(i));
+    if (!seen[i].synthetic && !seen[i].pad.identity.local && !mine[i]) seen.erase(seen.begin() + ptrdiff_t(i));
 }
 
 }  // namespace

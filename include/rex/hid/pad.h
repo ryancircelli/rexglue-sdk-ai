@@ -127,6 +127,7 @@ struct PadIdentity {
   u16 product = 0;      /**< USB product, 0 when unknown. */
   std::string serial;   /**< Serial number, empty when unknown. */
   std::string path;     /**< The driver's device path, empty when unknown; tells apart pads with no serial. */
+  bool local = false;   /**< Made by this process (a script pad): copies of the game never share or claim it. */
 };
 
 struct PadDevice {
