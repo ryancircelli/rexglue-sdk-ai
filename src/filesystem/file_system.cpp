@@ -42,6 +42,11 @@ Access ExpandAccess(Access access) {
 }
 
 bool StartsWithComponents(std::string_view path, std::string_view prefix) {
+  // A mount written with its trailing separator (\Device\Content\5\) also covers its own root.
+  if (prefix.ends_with('\\') && path.size() + 1 == prefix.size() &&
+      string::utf8_starts_with_case(prefix, path)) {
+    return true;
+  }
   if (!string::utf8_starts_with_case(path, prefix)) {
     return false;
   }
@@ -63,7 +68,7 @@ Result<FileSystem::Resolved> FileSystem::ResolveMount(std::string_view path,
       return Err<Resolved>(
           BuildError(FileSystemError::kInvalidPath, std::format("links of '{}' do not end", path)));
     }
-    resolved = link->second + resolved.substr(link->first.size());
+    resolved = link->second + (resolved.size() > link->first.size() ? resolved.substr(link->first.size()) : std::string());
   }
   // Longest mount wins, so a mount under Harddisk0 is not swallowed by the Harddisk0 null mount.
   auto provider = providers_.end();
@@ -81,7 +86,9 @@ Result<FileSystem::Resolved> FileSystem::ResolveMount(std::string_view path,
     return Err<Resolved>(
         BuildError(FileSystemError::kNoMount, std::format("no mount covers '{}'", path)));
   }
-  return Resolved{provider->get(), resolved.substr((*provider)->GetMountPath().size())};
+  const size_t mount_size = (*provider)->GetMountPath().size();
+  return Resolved{provider->get(),
+                  resolved.size() > mount_size ? resolved.substr(mount_size) : std::string()};
 }
 
 Result<Node*> FileSystem::ResolveNode(std::string_view path) const {

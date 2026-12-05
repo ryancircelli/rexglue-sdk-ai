@@ -310,6 +310,18 @@ REX_TEST_CASE("A save point reopens an open package at its device and later pack
     CHECK(restored[0].package_path == saved[0].package_path);
     manager.RestoreOpenPackages(saved);  // already open: nothing changes
     CHECK(manager.SaveOpenPackages().size() == 1);
+    // A restart can drop the mount while the package is still listed: the load mounts it again.
+    auto& files = c.GetRuntime().GetFileSystem();
+    const std::string device = std::format("\\Device\\Content\\{}\\", saved[0].device_index);
+    const auto mounted = [&] {
+      return std::ranges::any_of(files.GetMounts(), [&](const auto& m) { return m.path == device; });
+    };
+    REQUIRE(mounted());
+    REQUIRE(files.Unmount(device));
+    CHECK_FALSE(mounted());
+    manager.RestoreOpenPackages(saved);
+    CHECK(mounted());
+    CHECK(manager.SaveOpenPackages().size() == 1);
 
     REQUIRE(manager.OpenContent("dlc2", 0, data));
     for (const auto& record : manager.SaveOpenPackages()) {

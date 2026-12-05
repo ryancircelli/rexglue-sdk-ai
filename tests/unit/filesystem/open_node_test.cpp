@@ -111,3 +111,17 @@ REX_TEST_CASE_METHOD(OpenRoot, "An open file outlives the unmount of its mount",
   GetFileSystem().Clear();
   CHECK(reader.file->GetInfo().absolute_path == "\\OpenRoot\\held.dat");
 }
+
+REX_TEST_CASE_METHOD(Fixture, "A mount written with a trailing separator opens files by device path",
+                     "[filesystem][open_node]") {
+  // Content packages mount as \Device\Content\N\; save points reopen files by that path.
+  WriteHost(GetTemp() / "pack.dat", "pack");
+  REQUIRE(GetFileSystem().Mount({std::string("\\Device\\Content\\9\\"),
+                                 ProviderType::kHostDirectory,
+                                 GetTemp(),
+                                 MountFlags::kNone,
+                                 {}}));
+  auto opened = Open("\\Device\\Content\\9\\pack.dat",
+                     {.disposition = Disposition::kOpen, .access = Access::kReadAccess});
+  CHECK(ReadText(*opened.file) == "pack");
+}

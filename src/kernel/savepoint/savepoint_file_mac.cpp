@@ -1101,6 +1101,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
     }
     // Open content packages (DLC, saves): their devices must exist again before open files reopen.
     const auto packages = State().GetContentManager().SaveOpenPackages();
+    REXSYS_INFO("[savepoint] save: {} open content packages", packages.size());
     kernel.Put(u32(packages.size()));
     for (const auto& package : packages) {
       kernel.Str(package.root_name);
@@ -1512,6 +1513,10 @@ bool LoadFile(const std::string& path) {
   }
   if (!kernel.ok) {
     return LoadError("the file is damaged (content packages)");
+  }
+  for (const auto& package : packages) {
+    REXSYS_INFO("[savepoint] load: content package {}: -> \\Device\\Content\\{} ({})",
+                package.root_name, package.device_index, package.package_path);
   }
   State().GetContentManager().RestoreOpenPackages(packages);
 
