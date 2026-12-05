@@ -1560,7 +1560,12 @@ bool LoadFile(const std::string& path) {
   if (has_xma) {
     APU* apu = State().GetAPU();
     if (!apu) return LoadError("the file has XMA state but this title has no APU");
+    // A launch-time load reaches here with the worker running. In-process loads pause it before
+    // parking registry threads, so this repeated pause is a no-op there.
+    const bool was_paused = apu->IsPaused();
+    if (!was_paused) apu->SetPaused(true);
     const bool restored = apu->GetXMADecoder().RestoreSavepoint(xma_state);
+    if (!was_paused) apu->SetPaused(false);
     if (!restored) return LoadError("XMA decoder state does not fit this process");
   }
   {
