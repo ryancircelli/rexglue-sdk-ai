@@ -1128,7 +1128,6 @@ REX_EXPORT_STUB_RETURN(__imp__NetDll_XHttpSetOption, 1);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XHttpSetStatusCallback, 0);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XHttpShutdown, 0);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XHttpStartup, 0);
-REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetDnsReverseLookup, 0x2af9);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetDnsReverseRelease, 0x0);
 REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetGetBroadcastVersionStatus, 0);

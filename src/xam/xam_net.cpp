@@ -879,6 +879,12 @@ u32 NetDll_XNetGetEthernetLinkStatus_entry([[maybe_unused]] u32 caller) {
   return 0x01 | 0x02 | 0x08;
 }
 
+// Starts the (secure) connection to a peer; 0 = started. System Link datagrams need no handshake, so it is done at once
+// (XNetGetConnectStatus answers connected). A stub left r3 as it was, an error, so BO2's JOIN GAME fell back to the menu.
+u32 NetDll_XNetConnect_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 address) {
+  return 0;
+}
+
 // XNET_CONNECT_STATUS_CONNECTED: datagram System Link has no secure channel to wait for; a stub (or IDLE) leaves BO2's
 // game list polling forever after JOIN GAME.
 u32 NetDll_XNetGetConnectStatus_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 address) {
@@ -1626,6 +1632,7 @@ REX_XAM_BODY(__imp__NetDll_XNetInAddrToXnAddr, rex::xam::NetDll_XNetInAddrToXnAd
 REX_XAM_BODY(__imp__NetDll_XNetSetSystemLinkPort, rex::xam::NetDll_XNetSetSystemLinkPort_entry)
 REX_XAM_BODY(__imp__NetDll_XNetGetEthernetLinkStatus,
              rex::xam::NetDll_XNetGetEthernetLinkStatus_entry)
+REX_XAM_BODY(__imp__NetDll_XNetConnect, rex::xam::NetDll_XNetConnect_entry)
 REX_XAM_BODY(__imp__NetDll_XNetGetConnectStatus, rex::xam::NetDll_XNetGetConnectStatus_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsLookup, rex::xam::NetDll_XNetDnsLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsRelease, rex::xam::NetDll_XNetDnsRelease_entry)
