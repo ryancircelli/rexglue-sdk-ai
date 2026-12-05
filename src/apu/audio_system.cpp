@@ -101,6 +101,7 @@ struct AudioSystem::State {
   std::FILE* dump = nullptr;
   u64 dump_frames = 0;
   u64 dump_starved = 0;
+  u64 starved = 0, periods = 0, starved_logged_at = 0;  // whole run, dump or not
   std::array<f32, 2 * rex::apu::kAudioChannelSamples> dump_block{};
 };
 
@@ -282,6 +283,16 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       for (u32 k = 0; k < rex::apu::kAudioFrameSamples; ++k) {
         s.planar[k] += taken[i].samples[k];
       }
+    }
+
+    ++s.periods;
+    for (u32 i = 0; i < kMaxStreams; ++i) {
+      s.starved += generations[i] != 0 && !have[i];
+    }
+    if (s.periods % (rex::apu::kAudioSampleRate * 60 / rex::apu::kAudioChannelSamples) == 0) {
+      REXAPU_INFO("[audio] last 60 s: {} stream periods starved; {} in {} periods so far", s.starved - s.starved_logged_at,
+                  s.starved, s.periods);
+      s.starved_logged_at = s.starved;
     }
 
     if (s.dump) {
