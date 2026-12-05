@@ -42,6 +42,8 @@ struct Tools {
   bool cache_only = false;
   std::string metal_opt;
   std::string metallib;
+  // MSL compiler (CompileMslWithToolchain); may be empty while the others exist.
+  std::string metal;
   uint64_t toolchain_hash = 0;
 };
 
@@ -189,6 +191,7 @@ const Tools& GetTools() {
     if (tool_dir && tool_dir[0]) {
       tools.metal_opt = (std::filesystem::path(tool_dir) / "metal-opt").string();
       tools.metallib = (std::filesystem::path(tool_dir) / "metallib").string();
+      tools.metal = (std::filesystem::path(tool_dir) / "metal").string();
     } else if (!HaveDeveloperTools()) {
       // Without Xcode or the command-line tools, /usr/bin/xcrun is a stub
       // that opens Apple's "install developer tools" dialog: don't run it.
@@ -198,6 +201,7 @@ const Tools& GetTools() {
           FirstLine(Capture({"/usr/bin/xcrun", "--find", "metal-opt"}));
       tools.metallib =
           FirstLine(Capture({"/usr/bin/xcrun", "--find", "metallib"}));
+      tools.metal = FirstLine(Capture({"/usr/bin/xcrun", "--find", "metal"}));
     }
     if (tools.metal_opt.empty() || tools.metallib.empty() ||
         access(tools.metal_opt.c_str(), X_OK) != 0 ||
@@ -263,7 +267,8 @@ bool WriteFile(const std::filesystem::path& path, const uint8_t* data,
 }
 
 // posix_spawn + wait with a timeout; stdout/stderr go to /dev/null.
-bool Run(const std::vector<std::string>& args, std::string* error) {
+bool Run(const std::vector<std::string>& args, std::string* error,
+         qos_class_t qos = QOS_CLASS_UTILITY) {
   std::vector<char*> argv;
   for (const std::string& a : args) {
     argv.push_back(const_cast<char*>(a.c_str()));
@@ -273,10 +278,11 @@ bool Run(const std::vector<std::string>& args, std::string* error) {
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
-  // The tools run at utility QoS so they never compete with the game threads.
+  // Background tools run at utility QoS so they never compete with the game
+  // threads; a compile someone is waiting for runs at the caller's QoS.
   posix_spawnattr_t attr;
   posix_spawnattr_init(&attr);
-  posix_spawnattr_set_qos_class_np(&attr, QOS_CLASS_UTILITY);
+  posix_spawnattr_set_qos_class_np(&attr, qos);
   pid_t pid = 0;
   int rc = posix_spawn(&pid, argv[0], &actions, &attr, argv.data(), environ);
   posix_spawn_file_actions_destroy(&actions);
@@ -767,6 +773,64 @@ bool SpecializeMetallibAir(
     return false;
   }
   specialized_out = std::move(result);
+  return true;
+}
+
+bool CompileMslWithToolchain(const std::string& source,
+                             bool preserve_invariance,
+                             std::vector<uint8_t>& metallib_out,
+                             std::string* error) {
+  const Tools& tools = GetTools();
+  if (!tools.available || tools.metal.empty() ||
+      access(tools.metal.c_str(), X_OK) != 0) {
+    if (error) *error = "metal compiler unavailable";
+    return false;
+  }
+  static std::atomic<uint64_t> counter{0};
+  const std::filesystem::path dir = TempDir();
+  const std::string stem =
+      std::to_string(getpid()) + "-msl" +
+      std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
+  const std::filesystem::path in = dir / (stem + ".metal");
+  const std::filesystem::path lib = dir / (stem + ".metallib");
+  {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    if (g_temp_in_flight++ == 0) {
+      std::error_code ec;
+      std::filesystem::create_directories(dir, ec);
+    }
+  }
+  bool ok = WriteFile(in, reinterpret_cast<const uint8_t*>(source.data()),
+                      source.size());
+  if (!ok && error) *error = "cannot write " + in.string();
+  // The runtime compile's options (CompileNativeXlate): MSL 3.2, safe math,
+  // invariance preserved for vertex shaders. One step: source to metallib.
+  std::vector<std::string> args = {tools.metal, "-std=metal3.2",
+                                   "-fmetal-math-mode=safe"};
+  if (preserve_invariance) {
+    args.push_back("-fpreserve-invariance");
+  }
+  args.insert(args.end(), {in.string(), "-o", lib.string()});
+  // The caller waits for this library (as it would for newLibrary(source)):
+  // at utility QoS a loaded game starved it to 8x the runtime compile's time.
+  const qos_class_t qos = qos_class_self();
+  ok = ok && Run(args, error,
+                 qos == QOS_CLASS_UNSPECIFIED ? QOS_CLASS_DEFAULT : qos);
+  std::vector<uint8_t> result;
+  ok = ok && ReadFile(lib, result);
+  {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    std::error_code ec;
+    std::filesystem::remove(in, ec);
+    std::filesystem::remove(lib, ec);
+    if (--g_temp_in_flight == 0) {
+      std::filesystem::remove(dir, ec);  // only when empty
+    }
+  }
+  if (!ok) {
+    return false;
+  }
+  metallib_out = std::move(result);
   return true;
 }
 

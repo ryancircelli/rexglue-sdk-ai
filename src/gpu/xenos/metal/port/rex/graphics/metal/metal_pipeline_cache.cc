@@ -14,6 +14,7 @@
  */
 
 #include "rex/graphics/metal/metal_pipeline_cache.h"
+#include "rex/graphics/metal/metal_archive_segments.h"
 #include "rex/graphics/metal/metal_air_optimizer.h"
 #include "rex/graphics/metal/metal_ns_specialize.h"
 #include "rex/graphics/metal/metal_msl_translator.h"
@@ -223,34 +224,13 @@ uint64_t ThreadCpuUs() {
 // The cache whose archives the window-close flush saves (one per process).
 std::atomic<MetalPipelineCache*> g_archive_flush_cache{nullptr};
 
-constexpr uint64_t kMaxArchiveSegmentBytes = 64ULL * 1024 * 1024;
-// Save and replace a segment after this many adds: BO2 pipelines serialize to
-// about 125 KB each, so a 1,500-pipeline warm-up in one segment (187 MB) was
-// over the cap and thrown away every launch.
-constexpr uint32_t kArchiveSegmentRollAdds = 300;
-
-// ".../X.seg000007.binarchive" or ".seg000007.full.binarchive" ->
-// ".../X.seg000008.binarchive" (never ".full": a fresh segment after a failed
-// compacting save must not supersede the older segments).
-std::filesystem::path NextArchiveSegmentPath(const std::filesystem::path& path) {
-  std::string name = path.filename().string();
-  const size_t seg = name.rfind(".seg");
-  if (seg == std::string::npos) {
-    return path.string() + ".next";
-  }
-  size_t digits = seg + 4;
-  size_t end = digits;
-  while (end < name.size() && std::isdigit(static_cast<unsigned char>(name[end]))) {
-    ++end;
-  }
-  if (end == digits) {
-    return path.string() + ".next";
-  }
-  const uint32_t index = uint32_t(std::stoul(name.substr(digits, end - digits)));
-  std::string next = name.substr(0, seg) +
-                     fmt::format(".seg{:06}.binarchive", index + 1);
-  return path.parent_path() / next;
-}
+using ::rex::graphics::metal::ArchiveSegmentName;
+using ::rex::graphics::metal::FirstKeptArchiveSegment;
+using ::rex::graphics::metal::kArchiveSegmentRollAdds;
+using ::rex::graphics::metal::kMaxArchiveSegmentBytes;
+using ::rex::graphics::metal::kMaxArchiveSegments;
+using ::rex::graphics::metal::NextArchiveSegmentPath;
+using ::rex::graphics::metal::ParseArchiveSegmentName;
 
 uint64_t ElapsedMs(std::chrono::steady_clock::time_point start,
                    std::chrono::steady_clock::time_point end) {
@@ -2072,35 +2052,18 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
   set.segments.clear();
 
   // Find the segments of this archive key.
-  constexpr size_t kMaxArchiveSegments = 16;
   const std::string prefix = archive_prefix.filename().string() + ".seg";
-  const std::string suffix = ".binarchive";
   struct Segment {
-    uint32_t index;
-    bool full;
+    ArchiveSegmentName name;
     std::filesystem::path path;
   };
   std::vector<Segment> segments;
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(
            archive_prefix.parent_path(), ec)) {
-    const std::string name = entry.path().filename().string();
-    if (name.size() <= prefix.size() + suffix.size() ||
-        name.compare(0, prefix.size(), prefix) != 0 ||
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) !=
-            0) {
-      continue;
-    }
-    std::string middle = name.substr(
-        prefix.size(), name.size() - prefix.size() - suffix.size());
-    bool full = false;
-    if (middle.size() > 5 &&
-        middle.compare(middle.size() - 5, 5, ".full") == 0) {
-      full = true;
-      middle.resize(middle.size() - 5);
-    }
-    if (middle.empty() || middle.size() > 9 ||
-        middle.find_first_not_of("0123456789") != std::string::npos) {
+    const std::optional<ArchiveSegmentName> name =
+        ParseArchiveSegmentName(entry.path().filename().string(), prefix);
+    if (!name) {
       continue;
     }
     std::error_code size_ec;
@@ -2115,19 +2078,19 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
       std::filesystem::remove(entry.path(), remove_ec);
       continue;
     }
-    segments.push_back({uint32_t(std::stoul(middle)), full, entry.path()});
+    segments.push_back({*name, entry.path()});
   }
   std::sort(segments.begin(), segments.end(),
-            [](const Segment& a, const Segment& b) { return a.index < b.index; });
-  uint32_t next_index = segments.empty() ? 1 : segments.back().index + 1;
+            [](const Segment& a, const Segment& b) {
+              return a.name.index < b.name.index;
+            });
+  uint32_t next_index = segments.empty() ? 1 : segments.back().name.index + 1;
   // A full segment supersedes every older one; remove those.
-  size_t first = 0;
-  for (size_t i = segments.size(); i-- > 0;) {
-    if (segments[i].full) {
-      first = i;
-      break;
-    }
+  std::vector<ArchiveSegmentName> names;
+  for (const Segment& segment : segments) {
+    names.push_back(segment.name);
   }
+  const size_t first = FirstKeptArchiveSegment(names);
   for (size_t i = 0; i < first; ++i) {
     std::error_code remove_ec;
     std::filesystem::remove(segments[i].path, remove_ec);
@@ -2185,6 +2148,20 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
   return set.archive != nullptr || !set.segments.empty();
 }
 
+bool MetalPipelineCache::AddToOpenArchive(
+    ArchiveSet& set, const MTL::RenderPipelineDescriptor* desc,
+    NS::Error** error) {
+  // Caller holds pipeline_binary_archive_write_mutex_. The archive may have
+  // been closed (swapped for a fresh one by a save) since the caller looked
+  // it up before compiling; add to the open one.
+  MTL::BinaryArchive* open = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
+    open = set.archive;
+  }
+  return open && open->addRenderPipelineFunctions(desc, error);
+}
+
 void MetalPipelineCache::SerializePipelineBinaryArchive() {
   for (size_t i = 0; i < kArchiveSetCount; ++i) {
     SerializeArchiveSet(i);
@@ -2193,8 +2170,9 @@ void MetalPipelineCache::SerializePipelineBinaryArchive() {
 
 void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
   ScopedAutoreleasePool autorelease_pool;
-  // Adds and saves are serialized; draws keep using the archive for lookups.
-  std::lock_guard<std::mutex> write_lock(pipeline_binary_archive_write_mutex_);
+  // Adds and the archive swap below are serialized; draws keep using the
+  // archive for lookups.
+  std::unique_lock<std::mutex> write_lock(pipeline_binary_archive_write_mutex_);
   ArchiveSet& set = archive_sets_[set_index];
   MTL::BinaryArchive* archive = nullptr;
   std::filesystem::path path;
@@ -2207,6 +2185,39 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
     archive->retain();
     path = set.path;
     set.dirty = false;
+  }
+  // CR-05 root cause (docs/native-shaders.md, milestone 2): serializing the
+  // same in-memory archive a second time, after more adds, fails with
+  // "expecting 'fragment' stage in pipeline no. N" (every failure logged so
+  // far was a second save; no session ever saved one archive twice
+  // successfully). So a saved archive is closed: later pipelines go to a
+  // fresh archive saved as the next segment. The swap happens before the
+  // save, so the save (1.4 s for a 50 MB segment) runs without the write lock
+  // that every pipeline add takes before the pipeline is published. Adds look
+  // up the current archive under that lock, so none lands in the closed one.
+  bool closed = false;
+  if (ArchiveSafeSaveEnabled() && device_) {
+    MTL::BinaryArchiveDescriptor* fresh_desc =
+        MTL::BinaryArchiveDescriptor::alloc()->init();
+    NS::Error* fresh_error = nullptr;
+    MTL::BinaryArchive* fresh =
+        device_->newBinaryArchive(fresh_desc, &fresh_error);
+    fresh_desc->release();
+    std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
+    if (fresh && set.archive == archive) {
+      set.archive->release();
+      set.archive = fresh;
+      // Keep `compacting`: after a ".full" chunk, pipelines found in the
+      // older segments (deleted next launch) must still be recorded.
+      set.path = NextArchiveSegmentPath(path);
+      set.adds = 0;
+      closed = true;
+    } else if (fresh) {
+      fresh->release();
+    }
+  }
+  if (closed) {
+    write_lock.unlock();
   }
   // Write a temporary file and rename it over the archive, so an exit during
   // the save leaves the previous archive intact. The renamed-over file may
@@ -2254,39 +2265,20 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
     }
     std::error_code remove_ec;
     std::filesystem::remove(temporary, remove_ec);
-    if (ArchiveSafeSaveEnabled() && device_) {
-      // CR-05: the in-memory archive holds something it cannot serialize, so
-      // every retry would fail the same way. Start a fresh segment; the file
-      // of the failed one (if an earlier save of it succeeded) stays valid.
-      // Adds also hold write_lock, so none can land in the old archive now.
-      MTL::BinaryArchiveDescriptor* fresh_desc =
-          MTL::BinaryArchiveDescriptor::alloc()->init();
-      NS::Error* fresh_error = nullptr;
-      MTL::BinaryArchive* fresh =
-          device_->newBinaryArchive(fresh_desc, &fresh_error);
-      fresh_desc->release();
-      std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
-      if (fresh && set.archive == archive) {
-        const std::filesystem::path next = NextArchiveSegmentPath(path);
-        set.archive->release();
-        set.archive = fresh;
-        set.path = next;
+    std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
+    if (closed) {
+      // CR-05: the archive held something it cannot serialize, so a retry
+      // would fail the same way; the next segment is already open. A failed
+      // ".full" chunk supersedes nothing, so stop compacting.
+      if (path.filename().string().find(".full.") != std::string::npos) {
         set.compacting = false;
-        set.dirty = false;
-        set.adds = 0;
-        REXLOG_WARN(
-            "[archive-safe-save] save failed; new pipelines now go to {} "
-            "(the failed segment's unsaved pipelines compile again next "
-            "launch)",
-            next.filename().string());
-      } else {
-        if (fresh) {
-          fresh->release();
-        }
-        set.dirty = true;
       }
+      REXLOG_WARN(
+          "[archive-safe-save] save failed; new pipelines now go to {} "
+          "(the failed segment's unsaved pipelines compile again next "
+          "launch)",
+          set.path.filename().string());
     } else {
-      std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
       set.dirty = true;
     }
   } else {
@@ -2295,32 +2287,6 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
     REXLOG_INFO("Metal binary archive: saved {} bytes in {} ms",
                 size_ec ? 0 : size,
                 ElapsedMs(start, std::chrono::steady_clock::now()));
-    if (ArchiveSafeSaveEnabled() && device_) {
-      // CR-05 root cause (docs/native-shaders.md, milestone 2): serializing
-      // the same in-memory archive a second time, after more adds, fails
-      // with "expecting 'fragment' stage in pipeline no. N" (every failure
-      // logged so far was a second save; no session ever saved one archive
-      // twice successfully). So a saved archive is closed: later pipelines go
-      // to a fresh archive saved as the next segment. Adds hold write_lock,
-      // so none can land in the old archive between the save and the swap.
-      MTL::BinaryArchiveDescriptor* fresh_desc =
-          MTL::BinaryArchiveDescriptor::alloc()->init();
-      NS::Error* fresh_error = nullptr;
-      MTL::BinaryArchive* fresh =
-          device_->newBinaryArchive(fresh_desc, &fresh_error);
-      fresh_desc->release();
-      std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
-      if (fresh && set.archive == archive) {
-        set.archive->release();
-        set.archive = fresh;
-        set.adds = 0;
-        // Keep `compacting`: after a ".full" save, pipelines found in the
-        // older segments (deleted next launch) must still be recorded.
-        set.path = NextArchiveSegmentPath(path);
-      } else if (fresh) {
-        fresh->release();
-      }
-    }
   }
   archive->release();
 }
@@ -3160,11 +3126,14 @@ size_t MetalPipelineCache::StartBankPrecompile(const std::filesystem::path& bank
     for (std::thread& t : pool) t.join();
     bank_prep_ms_.store(uint64_t(startup::MsSince(t0)), std::memory_order_relaxed);
     REXLOG_INFO("[bank-prep] {} translations ready, {} failed, {} left to the draw path (time budget {:.0f} s), in "
-                "{:.0f} ms ({} threads); native translate {} ms, MSL compile {} ms summed",
+                "{:.0f} ms ({} threads); native translate {} ms, MSL compile {} ms summed; msl-cache {} hits, {} "
+                "stored, {} toolchain failures",
                 bank_prep_ok_.load(), bank_prep_failed_.load(), bank_prep_skipped_.load(), budget_s,
                 startup::MsSince(t0), threads,
                 native_xlate_translate_us_.load(std::memory_order_relaxed) / 1000,
-                native_xlate_compile_us_.load(std::memory_order_relaxed) / 1000);
+                native_xlate_compile_us_.load(std::memory_order_relaxed) / 1000,
+                msl_cache_hits_.load(std::memory_order_relaxed), msl_cache_stored_.load(std::memory_order_relaxed),
+                msl_cache_failures_.load(std::memory_order_relaxed));
   });
   return bank_prep_total_.load();
 }
@@ -3778,6 +3747,66 @@ static bool NativeXlateEntryIn(MTL::Library* library,
   return false;
 }
 
+namespace {
+// [msl-cache] mode (REX_METAL_MSL_CACHE): 1 (default) = compiled MSL
+// libraries are kept in the artifact store, compiled with the Metal
+// Toolchain on a miss; 0 = off (every launch compiles from source).
+bool MslCacheMode() {
+  static const bool on = [] {
+    const char* v = MetalDebugEnv("MSL_CACHE");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
+// Key: the translated source itself (a translator change gives a new key, so
+// a stale library is never used), the compile options and the toolchain.
+MetalDxilBytecodeKey MslLibraryCacheKey(const std::string& source,
+                                        bool vertex) {
+  MetalDxilBytecodeKey key = {};
+  XXH128_hash_t hash = XXH3_128bits(source.data(), source.size());
+  key.dxbc_size = source.size();
+  key.dxbc_hash_low = hash.low64;
+  key.dxbc_hash_high = hash.high64;
+  key.converter_options_hash =
+      AirOptimizerToolchainHash() ^ (vertex ? UINT64_C(0x5649) : 0);
+  key.converter_version = 0x4D4C0001;  // "ML" v1: metal -std=metal3.2 safe
+  return key;
+}
+}  // namespace
+
+MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
+    const std::string& source, bool vertex) {
+  if (!MslCacheMode() || !REXCVAR_GET(metal_shader_disk_cache) ||
+      !g_metal_artifact_store || !AirOptimizerCacheReadable()) {
+    return nullptr;
+  }
+  const MetalDxilBytecodeKey key = MslLibraryCacheKey(source, vertex);
+  std::vector<uint8_t> bytes;
+  if (g_metal_artifact_store->LoadDxilBytecode(key, &bytes) && !bytes.empty()) {
+    if (MTL::Library* library = NewLibraryFromBytes(bytes, "[msl-cache] hit")) {
+      msl_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+      return library;
+    }
+  }
+  std::string error;
+  if (!CompileMslWithToolchain(source, vertex, bytes, &error)) {
+    const uint64_t n =
+        msl_cache_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || (n & (n - 1)) == 0) {
+      REXLOG_WARN("[msl-cache] toolchain compile failed ({}); compiling "
+                  "from source (#{})",
+                  error, n);
+    }
+    return nullptr;
+  }
+  MTL::Library* library = NewLibraryFromBytes(bytes, "[msl-cache] toolchain");
+  if (library) {
+    g_metal_artifact_store->StoreDxilBytecode(key, bytes);
+    msl_cache_stored_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return library;
+}
+
 bool MetalPipelineCache::CompileNativeXlate(
     MetalShader::MetalTranslation* translation,
     const std::vector<MslBakedDword>& baked, MTL::Library** library_out,
@@ -3873,9 +3902,12 @@ bool MetalPipelineCache::CompileNativeXlate(
   if (!msl_salt.empty()) {
     result.source.insert(0, msl_salt);
   }
-  MTL::Library* library = device_->newLibrary(
-      NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
-      options, &error);
+  MTL::Library* library = LoadOrCompileCachedMsl(result.source, vertex);
+  if (!library) {
+    library = device_->newLibrary(
+        NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
+        options, &error);
+  }
   options->release();
   MTL::Function* function =
       library ? library->newFunction(NS::String::string(
@@ -3967,14 +3999,17 @@ bool MetalPipelineCache::TryNativeXlate(
     REXLOG_INFO(
         "[native-xlate] {} native shaders ({} pixel, {} vertex; {} fallbacks, "
         "{} compile failures); translate {} ms, MSL compile {} ms total, max "
-        "{} ms",
+        "{} ms; msl-cache {} hits, {} stored, {} toolchain failures",
         n, native_xlate_ok_ps_.load(std::memory_order_relaxed),
         native_xlate_ok_vs_.load(std::memory_order_relaxed),
         native_xlate_fallback_.load(std::memory_order_relaxed),
         native_xlate_compile_failed_.load(std::memory_order_relaxed),
         native_xlate_translate_us_.load(std::memory_order_relaxed) / 1000,
         native_xlate_compile_us_.load(std::memory_order_relaxed) / 1000,
-        native_xlate_compile_max_us_.load(std::memory_order_relaxed) / 1000);
+        native_xlate_compile_max_us_.load(std::memory_order_relaxed) / 1000,
+        msl_cache_hits_.load(std::memory_order_relaxed),
+        msl_cache_stored_.load(std::memory_order_relaxed),
+        msl_cache_failures_.load(std::memory_order_relaxed));
   }
   return true;
 }
@@ -5518,7 +5553,7 @@ MTL::RenderPipelineState* MetalPipelineCache::CreatePipelineFromHandle(
     {
       std::lock_guard<std::mutex> write_lock(
           pipeline_binary_archive_write_mutex_);
-      added = archive->addRenderPipelineFunctions(desc, &archive_error);
+      added = AddToOpenArchive(archive_set, desc, &archive_error);
     }
     archive_add_count_.fetch_add(1, std::memory_order_relaxed);
     archive_add_ms_total_.fetch_add(
@@ -5528,7 +5563,7 @@ MTL::RenderPipelineState* MetalPipelineCache::CreatePipelineFromHandle(
     if (added) {
       std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
       archive_set.dirty = true;
-      roll = archive_set.archive == archive && ++archive_set.adds == kArchiveSegmentRollAdds;
+      roll = ++archive_set.adds == kArchiveSegmentRollAdds;
       if (fragment_override) {
         ns2_last_add_ns_.store(SteadyNs(), std::memory_order_relaxed);
       }
@@ -6875,13 +6910,13 @@ MTL::RenderPipelineState* MetalPipelineCache::NewNativeGeomPipelineState(
     {
       std::lock_guard<std::mutex> write_lock(
           pipeline_binary_archive_write_mutex_);
-      added = archive->addRenderPipelineFunctions(desc, &archive_error);
+      added = AddToOpenArchive(archive_set, desc, &archive_error);
     }
     bool roll = false;
     if (added) {
       std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
       archive_set.dirty = true;
-      roll = archive_set.archive == archive && ++archive_set.adds == kArchiveSegmentRollAdds;
+      roll = ++archive_set.adds == kArchiveSegmentRollAdds;
     }
     if (roll) {
       SerializeArchiveSet(0);

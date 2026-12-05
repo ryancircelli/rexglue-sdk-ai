@@ -643,6 +643,9 @@ class MetalPipelineCache {
   static constexpr size_t kArchiveSetCount = 3;
   ArchiveSet archive_sets_[kArchiveSetCount];
   void SerializeArchiveSet(size_t set_index);
+  bool AddToOpenArchive(ArchiveSet& set,
+                        const MTL::RenderPipelineDescriptor* desc,
+                        NS::Error** error);
   // Guards the archive pointer and dirty flag (held only briefly).
   std::mutex pipeline_binary_archive_mutex_;
   // Serializes archive mutation (add) and serialization to disk.
@@ -713,6 +716,11 @@ class MetalPipelineCache {
   std::atomic<uint64_t> native_xlate_translate_us_{0};
   std::atomic<uint64_t> native_xlate_compile_us_{0};
   std::atomic<uint64_t> native_xlate_compile_max_us_{0};
+  // [msl-cache] compiled libraries loaded from / stored to the artifact store.
+  std::atomic<uint64_t> msl_cache_hits_{0};
+  std::atomic<uint64_t> msl_cache_stored_{0};
+  std::atomic<uint64_t> msl_cache_failures_{0};
+  MTL::Library* LoadOrCompileCachedMsl(const std::string& source, bool vertex);
   std::vector<std::thread> ns_threads_;
   std::mutex ns_mutex_;
   std::condition_variable ns_cond_;

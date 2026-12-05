@@ -673,6 +673,11 @@ target_link_libraries(metal_readback_merge_tests PRIVATE rex::base)
 rexglue_link_host_allocator(metal_readback_merge_tests)
 add_test(NAME metal_readback_merge_tests COMMAND metal_readback_merge_tests)
 
+add_executable(metal_archive_segments_tests gpu/metal_archive_segments_test.cpp)
+target_include_directories(metal_archive_segments_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME metal_archive_segments_tests COMMAND metal_archive_segments_tests)
+
 add_executable(script_live_pad_tests hid/script_live_pad_test.cpp
                                      ${PROJECT_SOURCE_DIR}/src/hid/script/script_input_driver.cpp)
 target_include_directories(script_live_pad_tests PRIVATE ${PROJECT_SOURCE_DIR}/src
