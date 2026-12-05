@@ -16,6 +16,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <format>
+#include <string>
 #include <limits>
 #include <optional>
 #include <stop_token>
@@ -170,15 +173,33 @@ sockaddr_in ToHost(const N_XSOCKADDR& name) {
   return host;
 }
 
+// REX_NET_SYSTEM_LINK_TRACE=true logs the first 600 datagrams (sent and received) at info, for System Link debugging.
+bool TraceDatagram() {
+  static const bool on = [] {
+    const char* value = std::getenv("REX_NET_SYSTEM_LINK_TRACE");
+    return value && (std::strcmp(value, "true") == 0 || std::strcmp(value, "1") == 0);
+  }();
+  static std::atomic<int> left{600};
+  return on && left.fetch_sub(1, std::memory_order_relaxed) > 0;
+}
+
+std::string Endpoint(u32 address, u16 port) {
+  return std::format("{}.{}.{}.{}:{}", address >> 24, (address >> 16) & 0xFF, (address >> 8) & 0xFF, address & 0xFF,
+                     port);
+}
+
 // With REX_INSTANCE set, a datagram from another copy on this host arrives from 127.0.0.1 and that
 // copy's host port; report the copy's title address and the guest port it used instead.
 void ToGuestSource(u32& address, u16& port) {
-  if (!system_link::LocalInstance() || address != system_link::kLoopbackAddress) {
-    return;
+  const std::string host = TraceDatagram() ? Endpoint(address, port) : std::string();
+  if (system_link::LocalInstance() && address == system_link::kLoopbackAddress) {
+    if (auto source = system_link::GuestEndpointOfHostPort(port)) {
+      address = system_link::StandInAddress(system_link::InstanceAddress(source->instance));
+      port = source->port;
+    }
   }
-  if (auto source = system_link::GuestEndpointOfHostPort(port)) {
-    address = system_link::StandInAddress(system_link::InstanceAddress(source->instance));
-    port = source->port;
+  if (!host.empty()) {
+    REXXAM_INFO("[system link] received from {} (title sees {})", host, Endpoint(address, port));
   }
 }
 
@@ -849,6 +870,11 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
                           reinterpret_cast<const sockaddr*>(nto),
                           nto ? static_cast<i32>(sizeof(*nto)) : 0);
     } while (ret == -1 && WaitToRetry(*this, SocketReady::kWrite));
+    if (TraceDatagram()) {
+      REXXAM_INFO("[system link] socket of guest port {} sent {} bytes to {} (title asked {}): {}", bound_port, buf_len,
+                  nto ? Endpoint(ntohl(nto->sin_addr.s_addr), ntohs(nto->sin_port)) : std::string("its peer"),
+                  to ? Endpoint(to->sin_addr, to->sin_port) : std::string("-"), ret);
+    }
     return ret;
   };
   auto send_to = [&](u32 address, u16 port) {
