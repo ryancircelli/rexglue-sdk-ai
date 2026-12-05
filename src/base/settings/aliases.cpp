@@ -227,6 +227,7 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     // Flat Metal plugin name the test queue's live sessions pass on the command line, which is read
     // before the plugin's own aliases exist.
     {"metal_shader_constant_overrides", "gpu.metal.shader_constant_overrides"},
+    {"instance_pads", "hid.instance_pads"},
 };
 
 }  // namespace

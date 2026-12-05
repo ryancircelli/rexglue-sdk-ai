@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -127,6 +128,33 @@ void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& se
  */
 std::array<std::vector<DeviceKey>, kMaxUsers> AssignUsers(const std::vector<Device>& devices,
                                                           bool shared);
+
+/** A pad one copy uses when several copies of a game share the machine's pads (REX_INSTANCE). */
+struct PadClaim {
+  std::string key;
+  u32 owner = 0;
+};
+
+/** The claim key of a pad: its serial, else its XInput slot, else its path; empty when it has none. */
+std::string PadClaimKey(const rex::hid::PadIdentity& pad);
+
+/**
+ * Says which present pads copy `me` uses, adding claims for new pads. A claimed pad keeps its copy. A new pad goes to a
+ * copy with fewer than `limit` present pads: a copy that lost a serial-less pad of the same model first (the claim moves
+ * to the new path), else the copy with the fewest present pads, lowest number first.
+ *
+ * @return One entry per `present` key: true when copy `me` uses it.
+ */
+std::vector<bool> ClaimPads(std::vector<PadClaim>& claims, const std::vector<std::string>& present, u32 me,
+                            u32 copies, u32 limit);
+
+/** The claim file: one "owner<TAB>key" line per claim. */
+std::vector<PadClaim> ParseClaims(std::string_view text);
+std::string FormatClaims(const std::vector<PadClaim>& claims);
+
+/** ClaimPads on the claims in `file`, under an exclusive lock shared by the copies. False when the file can't be used. */
+bool ClaimPadsInFile(const std::filesystem::path& file, const std::vector<std::string>& present, u32 me, u32 copies,
+                     u32 limit, std::vector<bool>& mine);
 
 /** Makes the keystrokes of one user from the sequence of pad states it reads. */
 class KeystrokeSynth {

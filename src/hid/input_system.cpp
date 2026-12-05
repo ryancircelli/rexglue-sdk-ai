@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <cmath>
 
+#include <cstdlib>
+
 #include <rex/chrono.h>
+#include <rex/instance_env.h>
 #include <rex/input_keys.h>
 #include <rex/logging/log_category.h>
 #include <rex/hid/input_driver.h>
@@ -48,6 +51,43 @@ struct ConnectionEvent {
 
 }  // namespace
 
+namespace {
+
+// REX_INSTANCE as a number 0..15, else -1.
+int ParseCopy(const char* text, int low, int high) {
+  if (!text || !*text) return -1;
+  char* end = nullptr;
+  const long value = std::strtol(text, &end, 10);
+  return *end || value < low || value > high ? -1 : int(value);
+}
+
+// With REX_INSTANCE set every copy of the game sees every pad on the machine; keep the pads this copy claims.
+// Claims live in a file the copies share (REX_PAD_CLAIMS_FILE, default <tmp>/rex-pad-claims-v1.txt; the launcher
+// deletes it before starting the copies).
+void KeepClaimedPads(std::vector<detail::Device>& seen, std::vector<detail::PadClaim>& memory, u32 limit) {
+  const int copy = ParseCopy(rex::InstanceEnv(), 0, 15);
+  if (copy < 0) return;
+  const int count = ParseCopy(rex::InstanceCountEnv(), 1, 16);
+  const u32 copies = u32(count > copy ? count : copy + 1);
+  std::vector<std::string> keys;
+  for (const detail::Device& device : seen)
+    keys.push_back(device.synthetic ? std::string{} : detail::PadClaimKey(device.pad.identity));
+  const std::filesystem::path file = [] {
+    if (const char* path = std::getenv("REX_PAD_CLAIMS_FILE")) return std::filesystem::path(path);
+    std::error_code ec;
+    return std::filesystem::temp_directory_path(ec) / "rex-pad-claims-v1.txt";
+  }();
+  std::vector<bool> mine;
+  if (!detail::ClaimPadsInFile(file, keys, u32(copy), copies, limit, mine)) {
+    REXHID_WARN("Pad claims file {} unusable; this copy decides alone.", file.string());
+    mine = detail::ClaimPads(memory, keys, u32(copy), copies, limit);
+  }
+  for (size_t i = seen.size(); i-- > 0;)
+    if (!seen[i].synthetic && !mine[i]) seen.erase(seen.begin() + ptrdiff_t(i));
+}
+
+}  // namespace
+
 struct InputSystem::State {
   explicit State(InputSystem& system)
       : owner(system),
@@ -73,6 +113,7 @@ struct InputSystem::State {
   bool stale = true;
   std::vector<detail::Device> devices;
   std::vector<detail::Device> left;  // pads that disconnected, oldest first, for their reconnect
+  std::vector<detail::PadClaim> claims;  // only when the shared claim file can't be used
   std::array<std::vector<detail::DeviceKey>, detail::kMaxUsers> users;
   detail::ActiveDeviceTracker active;
   std::array<detail::KeystrokeSynth, detail::kMaxUsers> synth;
@@ -167,6 +208,7 @@ void InputSystem::State::RefreshDevicesLocked(std::vector<ConnectionEvent>& even
     }
   }
 
+  KeepClaimedPads(seen, claims, u32(owner.GetSettings().instance_pads.Get()));
   detail::AssignOrdinals(devices, seen, left, owner.GetSettings().remember_slots.Get());
   for (const detail::Device& old : devices) {
     if (std::ranges::none_of(seen,

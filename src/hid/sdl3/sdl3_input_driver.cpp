@@ -549,6 +549,8 @@ void SDL3InputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
     device.identity.product = device.info.product;
     const char* serial = SDL_GetGamepadSerial(sdl);
     device.identity.serial = serial ? serial : "";
+    const char* path = SDL_GetGamepadPath(sdl);
+    device.identity.path = path ? path : "";
     out.push_back(std::move(device));
   }
 }

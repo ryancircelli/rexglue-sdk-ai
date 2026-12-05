@@ -126,6 +126,7 @@ struct PadIdentity {
   u16 vendor = 0;       /**< USB vendor, 0 when unknown. */
   u16 product = 0;      /**< USB product, 0 when unknown. */
   std::string serial;   /**< Serial number, empty when unknown. */
+  std::string path;     /**< The driver's device path, empty when unknown; tells apart pads with no serial. */
 };
 
 struct PadDevice {

@@ -8,6 +8,7 @@ add_executable(
   apu/audio_system_test.cpp
   apu/sdl3_audio_test.cpp
   hid/input_system_test.cpp
+  hid/pad_claims_test.cpp
   hid/input_record_test.cpp
   hid/sdl3_input_test.cpp
   hid/bindings_test.cpp

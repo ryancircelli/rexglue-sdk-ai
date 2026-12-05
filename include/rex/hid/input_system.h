@@ -36,6 +36,10 @@ class REX_HID_API InputSettings final : public SettingOwner {
               kStartupOnly);
   REX_SETTING(bool, shared_pads, false, "Every pad feeds user 0", kStartupOnly);
   REX_SETTING(bool, remember_slots, true, "A pad that reconnects gets its player back");
+  REX_SETTING(i32, instance_pads, 1,
+              "Pads each copy uses when several copies of a game share this machine (REX_INSTANCE); a game "
+              "with split screen raises it",
+              Range{1, 4}, kStartupOnly);
   REX_SETTING(bool, vibration, true, "Allow vibration");
   REX_SETTING(bool, guide_button, false, "Pass the guide button to the title");
   REX_SETTING(f64, left_stick_deadzone, 0.0, "Left stick deadzone", Range{0.0, 1.0});

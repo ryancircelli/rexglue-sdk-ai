@@ -287,6 +287,7 @@ Every commit whose message has a "Ported to v0.11:" paragraph, among them the cl
 | b8701a84 four offline profiles | 8d4774cc | `kernel.local_profile_count`, `src/xam/xam_state.cpp`, `tests/unit/xam/user_profile_name_test.cpp` |
 | 9828e809 users 2-4 | 0d837780 | `src/xam/xam_user.cpp` |
 | b8f9a8af System Link | f0461065 | `src/xam/system_link.{h,cpp}`, `src/xam/socket_object.cpp`, `src/xam/xam_net.cpp`, `tests/unit/xam/system_link_test.cpp` |
+| 4d555b6f/962ccd37 pad ownership across copies (behaviour only, written fresh) | multi-instance-pads | `hid.instance_pads`, `PadIdentity::path`, `src/hid/pad_claims.cpp`, `src/hid/input_system.cpp` KeepClaimedPads, `tests/unit/hid/pad_claims_test.cpp` |
 | 3e7a6e29 CurrentLogFile | ee0ceebf | `<rex/logging/logger.h>`, `src/base/logger.cpp` |
 | 057b1b51 profile rename | 3857f6dc | `UserProfile::SetName` in `include/rex/xam/user_profile.h` |
 | 666c5c96 HideSettingsInMenu | 87e8efe4 | `include/rex/ui/hidden_settings.h` |
