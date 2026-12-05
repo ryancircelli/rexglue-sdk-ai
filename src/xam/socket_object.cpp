@@ -177,7 +177,7 @@ void ToGuestSource(u32& address, u16& port) {
     return;
   }
   if (auto source = system_link::GuestEndpointOfHostPort(port)) {
-    address = system_link::InstanceAddress(source->instance);
+    address = system_link::StandInAddress(system_link::InstanceAddress(source->instance));
     port = source->port;
   }
 }
@@ -557,7 +557,17 @@ kernel::X_STATUS SocketObject::Connect(N_XSOCKADDR* name, u32 name_len) const {
   if (name_len < sizeof(XSOCKADDR_IN) || name_len > kMaxSocketLength) {
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
-  const sockaddr_in host = ToHost(*name);
+  sockaddr_in host = ToHost(*name);
+  if (auto instance = system_link::LocalInstance()) {
+    // Another copy (or this one, 127.0.0.1) at its title address or its stand-in: its moved port on 127.0.0.1.
+    const u32 address = system_link::PeerAddress(ntohl(host.sin_addr.s_addr));
+    std::optional<u32> target = system_link::InstanceOfAddress(address);
+    if (!target && address == system_link::kLoopbackAddress) target = instance;
+    if (target) {
+      host.sin_addr.s_addr = htonl(system_link::kLoopbackAddress);
+      host.sin_port = htons(system_link::HostPort(*target, ntohs(host.sin_port)));
+    }
+  }
   int ret = socket.Connect(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
   if (ret < 0 && (nonblocking || !rex::platform::IsSocketWouldBlock() || !WaitConnected(*this))) {
     return kernel::X_STATUS_UNSUCCESSFUL;
@@ -581,7 +591,26 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
   } else {
     host.sin_port = htons(system_link::SoloHostPort(name->sin_port));
   }
-  int ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+  u16 guest_port = name->sin_port;
+  int ret = -1;
+  if (auto instance = system_link::LocalInstance(); instance && type == kXSockDgram && !guest_port) {
+    // An OS-picked port would reach the other copies from 127.0.0.1, which they read as themselves (Gears' game
+    // socket): take a free port of this copy's block instead.
+    sockaddr_in moved = host;
+    for (u16 port = system_link::kFirstAnyPort; port >= system_link::kLastAnyPort && ret < 0; --port) {
+      // HostPort records which guest port a slot carries: only for the port this socket gets.
+      moved.sin_port = htons(u16(system_link::kPrivilegedPortBase + system_link::kPortsPerInstance * *instance +
+                                 port % system_link::kPortsPerInstance));
+      if (socket.Bind(reinterpret_cast<const sockaddr*>(&moved), sizeof(moved)) == 0) {
+        ret = 0;
+        guest_port = port;
+        system_link::HostPort(*instance, port);
+      }
+    }
+  }
+  if (ret < 0) {
+    ret = socket.Bind(reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+  }
   if (ret < 0) {
 #if REX_PLATFORM_WIN32
     const bool in_use = WSAGetLastError() == WSAEADDRINUSE;
@@ -601,7 +630,7 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
     }
     return kernel::X_STATUS_UNSUCCESSFUL;
   }
-  bound_port = name->sin_port;
+  bound_port = guest_port;
 
   return kernel::X_STATUS_SUCCESS;
 }
@@ -614,6 +643,10 @@ kernel::X_STATUS SocketObject::GetName(N_XSOCKADDR* name) const {
   }
   if (host.sin_port == 0) {
     return kernel::X_STATUS_INVALID_PARAMETER_1;
+  }
+  // The port the title bound (or this copy picked for port 0), not the host port it was moved to.
+  if (bound_port) {
+    host.sin_port = htons(bound_port);
   }
   host.sin_addr.s_addr = 0;
   FromHost(host, *name);
@@ -834,7 +867,7 @@ int SocketObject::SendTo(u8* buf, u32 buf_len, u32 flags, N_XSOCKADDR_IN* to, u3
     const sockaddr_in nto = ToHost(*to);
     ret = send(&nto);
   } else {
-    const u32 address = to->sin_addr;
+    const u32 address = system_link::PeerAddress(to->sin_addr);
     const u16 port = to->sin_port;
     std::optional<u32> target = system_link::InstanceOfAddress(address);
     if (!target && address == system_link::kLoopbackAddress) {

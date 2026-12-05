@@ -729,10 +729,11 @@ void NetDll_XNetInAddrToString_entry([[maybe_unused]] u32 caller, u32 in_addr,
 
 u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADDR> xn_addr,
                                     [[maybe_unused]] MappedVoid xid, MappedVoid in_addr) {
-  // System Link copies on this host are reached at their title address.
+  // System Link copies on this host are reached at the stand-in of their title address.
   if (system_link::LocalInstance() && xn_addr && in_addr &&
       system_link::InstanceOfAddress(ntohl(xn_addr->ina.s_addr))) {
-    std::memcpy(static_cast<void*>(in_addr), &xn_addr->ina.s_addr, sizeof(xn_addr->ina.s_addr));
+    const u32 stand_in = htonl(system_link::StandInAddress(ntohl(xn_addr->ina.s_addr)));
+    std::memcpy(static_cast<void*>(in_addr), &stand_in, sizeof(stand_in));
     return 0;
   }
   return 1;
@@ -742,7 +743,7 @@ u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADD
 u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller, u32 in_addr,
                                     GuestPtrT<XNADDR> xn_addr, [[maybe_unused]] MappedVoid xid) {
   if (system_link::LocalInstance() && xn_addr) {
-    if (auto instance = system_link::InstanceOfAddress(in_addr)) {
+    if (auto instance = system_link::InstanceOfAddress(system_link::PeerAddress(in_addr))) {
       FillInstanceXnAddr(xn_addr, *instance);
       return 0;
     }

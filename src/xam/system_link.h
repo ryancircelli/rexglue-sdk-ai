@@ -32,6 +32,19 @@ constexpr uint32_t InstanceAddress(uint32_t instance) {
 // The copy whose title address is `address` (host byte order), if it is one.
 REX_XAM_API std::optional<uint32_t> InstanceOfAddress(uint32_t address);
 
+// Real XNet hands a title a stand-in IN_ADDR for a peer (first byte 0) and maps it back when the title sends to it;
+// Halo 3 connects its game channel only to such an address. A copy's title address 127.0.1.x stands in as 0.0.1.x.
+// Other addresses stay as they are.
+REX_XAM_API uint32_t StandInAddress(uint32_t address);
+// The title address behind a stand-in (0.0.1.x -> 127.0.1.x); other addresses stay as they are.
+REX_XAM_API uint32_t PeerAddress(uint32_t address);
+
+// Guest ports a copy's datagram socket on "any port" (port 0) takes in its own block, highest first, so the other
+// copies see it come from this copy's address rather than 127.0.0.1 (their own). The low slots stay free for the
+// ports titles bind themselves.
+constexpr uint16_t kFirstAnyPort = 1023;
+constexpr uint16_t kLastAnyPort = 1018;
+
 // True for the guest ports that get a host port per copy: 3074 and 1 to 1023.
 REX_XAM_API bool IsMappedPort(uint16_t guest_port);
 // Host port that copy `instance` uses for `guest_port`. Ports that are not mapped stay the same.
