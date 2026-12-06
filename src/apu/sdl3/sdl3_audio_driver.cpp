@@ -1,4 +1,5 @@
 #include "apu/sdl3/sdl3_audio_driver.h"
+#include "apu/audio_telemetry.h"
 
 #include <algorithm>
 #include <array>
@@ -116,6 +117,7 @@ void SDL3AudioDriver::Pull(SDL_AudioStream* stream, int additional_amount) {
   if (count == 0 || !fill_) {
     return;
   }
+  telemetry::GetCounters().FramesPulled(count / channels_);
   scratch_.resize(count);
   fill_(std::span<f32>(scratch_.data(), count), channels_);
   SDL_PutAudioStreamData(stream, scratch_.data(), static_cast<int>(count * sizeof(f32)));

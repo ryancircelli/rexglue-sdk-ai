@@ -16,6 +16,7 @@
 #include <rex/platform/process.h>
 
 #include "apu/mix.h"
+#include "apu/audio_telemetry.h"
 
 namespace rex::apu {
 
@@ -287,7 +288,10 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
 
     ++s.periods;
     for (u32 i = 0; i < kMaxStreams; ++i) {
-      s.starved += generations[i] != 0 && !have[i];
+      if (generations[i] != 0 && !have[i]) {
+        ++s.starved;
+        telemetry::GetCounters().Starved();
+      }
     }
     if (s.periods % (rex::apu::kAudioSampleRate * 60 / rex::apu::kAudioChannelSamples) == 0) {
       REXAPU_INFO("[audio] last 60 s: {} stream periods starved; {} in {} periods so far", s.starved - s.starved_logged_at,

@@ -211,7 +211,7 @@ MetalStageCompileCache::GetOrCompile(const MetalStageCompileRequest& request,
   std::shared_ptr<const MetalStageCompileResult> result = compile_fn();
   auto compile_end = std::chrono::steady_clock::now();
   AddOwnerCompileTime(
-      uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+      uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                    compile_end - compile_start)
                    .count()));
 
@@ -286,7 +286,9 @@ void MetalStageCompileCache::StorePersistent(
   g_metal_artifact_store->StoreStageCompile(key, result);
 }
 
-void MetalStageCompileCache::AddOwnerCompileTime(uint64_t ms) {
+void MetalStageCompileCache::AddOwnerCompileTime(uint64_t us) {
+  owner_compile_us_total_.fetch_add(us, std::memory_order_relaxed);
+  const uint64_t ms = us / 1000;
   owner_compile_ms_total_.fetch_add(ms, std::memory_order_relaxed);
   AtomicMax(owner_compile_ms_max_, ms);
 }
@@ -336,6 +338,10 @@ MetalStageCompileCacheStats MetalStageCompileCache::GetAndResetStats() {
   stats.wait_ms_total = wait_ms_total_.exchange(0, std::memory_order_relaxed);
   stats.wait_ms_max = wait_ms_max_.exchange(0, std::memory_order_relaxed);
   return stats;
+}
+
+uint64_t MetalStageCompileCache::TakeOwnerCompileTimeUs() {
+  return owner_compile_us_total_.exchange(0, std::memory_order_relaxed);
 }
 
 }  // namespace metal

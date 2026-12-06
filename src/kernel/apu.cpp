@@ -1,9 +1,11 @@
 #include "kernel/apu.h"
+#include "../apu/audio_telemetry.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <string>
 
 #include <rex/platform/perf.h>
 #include <rex/logging/log_category.h>
@@ -69,6 +71,7 @@ Result<void> APU::Setup() {
 }
 
 void APU::WorkerMain() {
+  auto next_telemetry = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (worker_running_) {
     auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
                                     std::chrono::milliseconds(500));
@@ -83,6 +86,10 @@ void APU::WorkerMain() {
         platform::Wait(resume_event_.get(), false);
       }
       continue;
+    }
+
+    if (result.first == platform::WaitResult::kSuccess) {
+      rex::apu::telemetry::GetCounters().PumpWoke();
     }
 
     bool pumped = false;
@@ -101,6 +108,7 @@ void APU::WorkerMain() {
         StateOf(runtime_).GetFunctionDispatcher()->Execute(
             KernelThread::GetCallingThread()->GetThreadState(), client_callback, args,
             std::size(args));
+        rex::apu::telemetry::GetCounters().Callback();
       }
       pumped = true;
     }
@@ -112,6 +120,23 @@ void APU::WorkerMain() {
     if (!pumped) {
       REX_PROFILE_SCOPE_TEXT("apu", "Sleep");
       platform::SleepFor(std::chrono::milliseconds(500));
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_telemetry) {
+      const auto stats = rex::apu::telemetry::GetCounters().Take();
+      std::string wake_times, starve_times;
+      for (size_t i = 0; i < stats.wake_count; ++i) {
+        if (i) wake_times += ',';
+        wake_times += std::to_string(stats.wake_uptime_us[i]);
+      }
+      for (size_t i = 0; i < stats.starved_count; ++i) {
+        if (i) starve_times += ',';
+        starve_times += std::to_string(stats.starved_uptime_us[i]);
+      }
+      REXAPU_INFO("[audio] callbacks={} frames_pulled={} starved_periods={} pump_wake_late_p50_us={} pump_wake_late_p99_us={} wake_uptime_us={} starved_uptime_us={}",
+                  stats.callbacks, stats.frames_pulled, stats.starved_periods,
+                  stats.wake_p50_us, stats.wake_p99_us, wake_times, starve_times);
+      next_telemetry = now + std::chrono::seconds(10);
     }
   }
   worker_running_ = false;
@@ -173,7 +198,10 @@ Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg) {
   }
   const u32 index = static_cast<u32>(free - clients_.begin());
   platform::Semaphore* semaphore = semaphores_[index].get();
-  auto stream = audio_->OpenStream([semaphore] { semaphore->Release(1, nullptr); });
+  auto stream = audio_->OpenStream([semaphore] {
+    rex::apu::telemetry::GetCounters().PumpRequested();
+    semaphore->Release(1, nullptr);
+  });
   if (!stream) {
     REXAPU_ERROR("the audio system refused a stream, {}", stream.error().message);
     return Err<u32>(StatusError(X_STATUS_UNSUCCESSFUL));
@@ -297,7 +325,10 @@ bool APU::RestoreClients(const std::vector<ClientRecord>& clients) {
       continue;
     }
     platform::Semaphore* semaphore = semaphores_[record.index].get();
-    auto stream = audio_->OpenStream([semaphore] { semaphore->Release(1, nullptr); });
+    auto stream = audio_->OpenStream([semaphore] {
+      rex::apu::telemetry::GetCounters().PumpRequested();
+      semaphore->Release(1, nullptr);
+    });
     if (!stream) {
       return false;
     }

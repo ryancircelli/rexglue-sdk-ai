@@ -22,6 +22,7 @@ set(REXGPU_METAL_SOURCES
   port/rex/graphics/format/ucode.cpp
   port/rex/graphics/sampler_info.cpp
   port/rex/graphics/command_processor.cpp
+  port/rex/perf/counter_compat.cc
   port/rex/graphics/util/draw_extent_estimator.cpp
   port/rex/graphics/packet_disassembler.cpp
   port/rex/graphics/primitive_processor.cpp
