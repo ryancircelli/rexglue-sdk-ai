@@ -156,6 +156,7 @@ void* ProbeMain(void*) {
     }
     { auto pins = Table().GetAll(); }
     { auto pins = Registry().All(); }
+    { std::lock_guard lock(g_vdswap_mutex); }  // the analysis asks IsAtVdSwapSafePoint
     bool heaps_idle = Memory().GetPhysicalHeap()->IsIdle();
     for (u32 base : kVirtualHeaps) {
       if (BaseHeap* heap = Memory().LookupHeap(base)) {
@@ -351,7 +352,12 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
   // The file writer looks at the parked threads first: a thread caught mid-wait means a retry,
   // before anything is copied.
   if (while_parked) {
-    std::string error = RunAnalysisWhileParked(while_parked, [&] { ResumeAll(parked); },
+    // Keeps the pins: an analysis still nudging after the timeout can suspend a thread again, and
+    // the ResumeAll below (after the analysis ended) releases it.
+    auto resume_keep = [&] {
+      for (ThreadPin& pin : parked) thread_resume(PortOf(*pin));
+    };
+    std::string error = RunAnalysisWhileParked(while_parked, resume_keep,
                                                std::chrono::seconds(3));
     if (!error.empty()) {
       ResumeAll(parked);
@@ -438,6 +444,7 @@ std::string g_reply;
 bool g_done = false;
 bool g_picked_up = false;
 u32 g_picked_frame = 0;
+u64 g_request = 0;  // which Control call the fields belong to; a late finish of an abandoned one is dropped
 }  // namespace
 
 void AtSafePoint(u32 frame) {
@@ -446,8 +453,10 @@ void AtSafePoint(u32 frame) {
   }
   int op;
   std::string path;
+  u64 request;
   {
     std::lock_guard lock(g_mutex);
+    request = g_request;
     op = g_op;
     path = g_path;
     g_picked_up = true;
@@ -469,6 +478,7 @@ void AtSafePoint(u32 frame) {
   }
   {
     std::lock_guard lock(g_mutex);
+    if (request != g_request) return;
     g_reply = reply;
     g_done = true;
     g_requested.store(false, std::memory_order_release);
@@ -503,12 +513,14 @@ std::string Control(std::string_view op, u32 timeout_ms) {
   g_done = false;
   g_picked_up = false;
   g_picked_frame = 0;
+  ++g_request;
   g_requested.store(true, std::memory_order_release);
   if (!g_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return g_done; })) {
     // A stopped process (SIGSTOP) can outlast the timeout: give a pickup 2 s more, and once
-    // picked up wait for the end (the save bounds itself).
+    // picked up wait for the end (the save bounds itself; 10 min outlasts a stopped process, and
+    // a worker hung inside the save no longer blocks the caller and every later request).
     if (!g_picked_up) g_cv.wait_for(lock, std::chrono::seconds(2), [] { return g_done || g_picked_up; });
-    if (g_picked_up) g_cv.wait(lock, [] { return g_done; });
+    if (g_picked_up) g_cv.wait_for(lock, std::chrono::minutes(10), [] { return g_done; });
   }
   if (!g_done) {
     g_requested.store(false, std::memory_order_release);

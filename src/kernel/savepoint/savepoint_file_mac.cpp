@@ -371,15 +371,18 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
   if (i0 < 0) {
     return "no game frames (pc in " + Sym(f[0].pc) + ")";
   }
-  const bool vd_swap_safe = IsAtVdSwapSafePoint(handle);
+  // Restarting at the guest's bl is exact only when the guest called the VdSwap import directly
+  // (VdSwapSafePoint is its first statement); anything between goes through the checks below.
+  const bool vd_swap_safe = IsAtVdSwapSafePoint(handle) && i0 > 0 && [&] {
+    const std::string callee = Sym(f[i0 - 1].pc - 1);
+    const bool import = callee.starts_with("__imp__") || callee.find("GuestToHostThunk") != std::string::npos;
+    return import && callee.find("VdSwap") != std::string::npos;  // __imp__VdSwap tail-calls the thunk
+  }();
   bool leaf = true;
   for (int i = 0; i < i0; ++i) {
     leaf = leaf && InSystemLib(f[i].pc);
   }
   if (vd_swap_safe) {
-    if (i0 == 0) {
-      return "VdSwap safe point has no guest caller";
-    }
     const u64 bl = f[i0].pc - 4;
     if ((*reinterpret_cast<const u32*>(bl) & 0xFC000000u) != 0x94000000u) {
       return "VdSwap safe point caller was not entered by bl";

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 #include <format>
+#include <future>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -98,9 +99,8 @@ bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& g
   ::rex::stream::ByteStream ring_stream(state.data() + 4, ring_len);
   const bool ok = cp->Restore(&ring_stream);
   std::memcpy(regs, state.data() + 4 + ring_len, sizeof(regs));
-  if (!on_worker) {
-    cp->ResumeFromCheckpoint();
-  }
+  // The callbacks below are queued while the worker is still held and waited for at the end:
+  // restored guest threads must not run before them (the page copy would overwrite their writes).
   cp->CallInThread([cp] { cp->InvalidateGpuMemory(); });
   // Pages only the GPU copy held current go back there (guest memory keeps the CPU's view).
   cp->CallInThread([cp, gpu_pages = std::move(gpu_pages)] {
@@ -129,6 +129,18 @@ bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& g
       static_cast<CommandProcessor*>(cp)->IssueSwap(swap[0], swap[1], swap[2]);
       std::memcpy(&rv[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], now, sizeof now);
     });
+  }
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> finished = done->get_future();
+  cp->CallInThread([done] { done->set_value(); });
+  if (on_worker) {
+    cp->ServicePendingFunctions();
+  } else {
+    cp->ResumeFromCheckpoint();
+  }
+  if (finished.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+    REXGPU_ERROR("[savepoint] restore callbacks did not run on the command processor within 60 s");
+    return false;
   }
   return ok;
 }
