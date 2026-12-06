@@ -1006,7 +1006,7 @@ void NoteGuestThreadStart(X_HANDLE handle) {
 
 std::string WriteFile(const std::string& path, u32 frame) {
   struct VdSwapCaptureGuard {
-    VdSwapCaptureGuard() { RequestVdSwapSafePoint(); }
+    VdSwapCaptureGuard() { HoldVdSwapSafePoint(); }
     ~VdSwapCaptureGuard() { ReleaseVdSwapSafePoint(); }
   } vd_swap_capture_guard;
   u8 uuid[16];

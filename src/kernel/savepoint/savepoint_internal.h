@@ -87,10 +87,12 @@ const std::vector<u8>& CapturedGraphicsPages();
 
 bool CallGraphicsHook(int op, std::vector<u8>& state, std::vector<u8>& pages);
 
-/** Holds guest VdSwap callers until the current file capture completes. */
-void RequestVdSwapSafePoint();
+/** Parks guest VdSwap callers: for at most `bound` each until Hold, then until Release. */
+void RequestVdSwapSafePoint(std::chrono::milliseconds bound);
+void HoldVdSwapSafePoint();
 void ReleaseVdSwapSafePoint();
 bool IsAtVdSwapSafePoint(X_HANDLE thread_handle);
+bool AnyAtVdSwapSafePoint();
 
 /** With the title parked: no parked thread holds a lock the capture needs (probe thread, 25 ms). */
 bool ParkedLocksFree();
