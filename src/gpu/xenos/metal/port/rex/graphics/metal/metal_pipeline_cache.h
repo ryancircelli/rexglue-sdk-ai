@@ -124,7 +124,8 @@ class MetalPipelineCache {
 
   // Shader storage (disk cache) lifecycle.
   void InitializeShaderStorage(const std::filesystem::path& cache_root,
-                               uint32_t title_id, bool blocking);
+                               uint32_t title_id, bool blocking,
+                               std::function<void()> service_pending = {});
   void ShutdownShaderStorage();
   void EndSubmission();
 
@@ -416,14 +417,15 @@ class MetalPipelineCache {
 
  private:
   bool InitializeShaderStorageInternal(const std::filesystem::path& cache_root,
-                                       uint32_t title_id, bool blocking);
+                                      uint32_t title_id, bool blocking,
+                                      const std::function<void()>& service_pending);
   std::string GetShaderStorageDeviceTag() const;
   std::string GetShaderStorageAbiTag() const;
   bool InitializePipelineBinaryArchive(
       const std::filesystem::path& archive_path, size_t set_index);
   void PrewarmStoredPipelines(
       const std::vector<MetalPipelineStoredDescription>& descriptions,
-      bool blocking);
+      bool blocking, const std::function<void()>& service_pending);
   // Shipped shader seed (metal_shader_seed): LoadShaderSeed loads its shaders
   // and returns its standard pipelines the local storage lacks;
   // QueueShaderSeed queues those at the lowest creation priority.
