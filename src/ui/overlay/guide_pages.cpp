@@ -14,6 +14,7 @@
 #include <mutex>
 
 #include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 
@@ -76,6 +77,12 @@ std::string CvarDescription(const std::string& name, std::string description) {
 void SetCvar(const std::string& name, const std::string& label, const std::string& value) {
   if (REX_SETTINGS().SetText(name, value)) {
     LogChange(label, value);
+    const auto& config_file = REX_PATHS().config_file.Get();
+    if (!config_file.empty()) {
+      if (auto saved = REX_SETTINGS().Save(config_file); !saved) {
+        REXUI_WARN("[guide] could not save {}: {}", config_file.string(), saved.error().message);
+      }
+    }
   } else {
     REXUI_WARN("[guide] {} = {} refused by setting {}", label, value, name);
   }
