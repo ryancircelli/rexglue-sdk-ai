@@ -24,12 +24,13 @@ REXCVAR_DECLARE(std::string, log_file);
 
 namespace rex::gpu::v10::metal::frame_log {
 namespace {
-struct Event { const char* name; uint64_t frame, time, duration; bool warmup; };
+struct Event { const char* name; uint64_t frame, time, duration, uptime; bool warmup; };
 struct State {
   std::mutex mutex;
   std::vector<Event> pending;
   std::atomic<bool> enabled{false}, warmup{true};
   std::atomic<uint64_t> next_frame{0};
+  std::atomic<uint64_t> active_frame{0};
   // Flush acknowledgement: requests / completed (by request number), newest flushed swap frame and cut time.
   std::condition_variable wake;
   std::atomic<uint64_t> flush_requests{0}, flushes_done{0}, flushed_frame{0}, flushed_us{0};
@@ -50,7 +51,8 @@ void Append(const char* name, uint64_t frame, uint64_t time, uint64_t duration) 
   if (!s.enabled.load(std::memory_order_relaxed)) return;
   std::lock_guard<std::mutex> lock(s.mutex);
   if (s.pending.size() == 32768) { ++s.dropped; return; }
-  s.pending.push_back({name, frame, time, duration, s.warmup.load(std::memory_order_relaxed)});
+  s.pending.push_back({name, frame, time, duration, s.origin_us + time,
+                       s.warmup.load(std::memory_order_relaxed)});
 }
 }  // namespace
 bool Enabled() { return Get().enabled.load(std::memory_order_relaxed); }
@@ -75,7 +77,7 @@ void Initialize() {
     if (!s.file) { REXLOG_WARN("Metal frame log: could not create {}", path.string()); return; }
     s.origin_us = UptimeUs();
     s.pending.reserve(32768);
-    std::fputs("event,frame_id,time_us,duration_us,warmup\n", s.file);
+    std::fputs("event,frame_id,time_us,duration_us,warmup,uptime_us\n", s.file);
     std::fflush(s.file);
     s.enabled.store(true, std::memory_order_relaxed);
     std::thread([] {
@@ -97,13 +99,15 @@ void Initialize() {
         }
         uint64_t newest_swap = 0;
         for (auto& e : batch) {
-          std::fprintf(s.file, "%s,%llu,%llu,%llu,%d\n", e.name,
+          std::fprintf(s.file, "%s,%llu,%llu,%llu,%d,%llu\n", e.name,
               (unsigned long long)e.frame, (unsigned long long)e.time,
-              (unsigned long long)e.duration, int(e.warmup));
+              (unsigned long long)e.duration, int(e.warmup),
+              (unsigned long long)e.uptime);
           if (e.name[0] == 'g' && std::strcmp(e.name, "guest_swap") == 0) newest_swap = std::max(newest_swap, e.frame);
         }
-        if (dropped) std::fprintf(s.file, "dropped,0,%llu,%llu,0\n",
-            (unsigned long long)NowUs(), (unsigned long long)dropped);
+        if (dropped) std::fprintf(s.file, "dropped,0,%llu,%llu,0,%llu\n",
+            (unsigned long long)NowUs(), (unsigned long long)dropped,
+            (unsigned long long)UptimeUs());
         batch.clear();
         if (std::fflush(s.file) != 0 || std::ferror(s.file)) {
           s.enabled.store(false, std::memory_order_relaxed);
@@ -133,10 +137,13 @@ uint64_t BeginFrame() {
   const uint32_t recorder_frame = trace::Swap();
   if (!Enabled()) return 0;
   current_frame = recorder_frame ? recorder_frame : ++Get().next_frame;
+  Get().active_frame.store(current_frame, std::memory_order_release);
   Record(synthetic ? "synthetic_swap" : "guest_swap", current_frame);
   return current_frame;
 }
-uint64_t CurrentFrame() { return current_frame; }
+uint64_t CurrentFrame() {
+  return current_frame ? current_frame : Get().active_frame.load(std::memory_order_acquire);
+}
 void SetSynthetic(bool value) { synthetic = value; }
 void Record(const char* event, uint64_t frame, uint64_t duration_us) {
   // Ring bridge (independent of the CSV cvar); the swap itself is a recorder event already.

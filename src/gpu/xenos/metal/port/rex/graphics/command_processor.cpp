@@ -1176,9 +1176,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(ringv10::RingBuffer* reader, u
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   {
     static uint64_t last_frame_tick = 0;
-    uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+    uint64_t now = rex::chrono::Clock::GetHostTickCount();
     if (last_frame_tick) {
-      uint64_t freq = rex::chrono::Clock::QueryHostTickFrequency();
+      uint64_t freq = rex::chrono::Clock::GetHostTickFrequency();
       int64_t dt_us = static_cast<int64_t>((now - last_frame_tick) * 1000000 / freq);
       PROFILE_FRAME_TIME_US(dt_us);
       PROFILE_FPS(freq / (now - last_frame_tick));

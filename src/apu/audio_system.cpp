@@ -16,6 +16,7 @@
 #include <rex/platform/process.h>
 
 #include "apu/mix.h"
+#include "apu/audio_telemetry.h"
 
 namespace rex::apu {
 
@@ -284,6 +285,9 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       }
     }
 
+    for (u32 i = 0; i < kMaxStreams; ++i) {
+      if (generations[i] != 0 && !have[i]) telemetry::GetCounters().Starved();
+    }
     if (s.dump) {
       MixStereo(s.dump_block.data(), s.planar.data(), rex::apu::kAudioChannelSamples, StereoWeights{}, 1.0f);
       std::fwrite(s.dump_block.data(), sizeof(f32), s.dump_block.size(), s.dump);

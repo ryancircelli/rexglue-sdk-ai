@@ -6169,6 +6169,14 @@ MetalStageCompileCacheStats MetalPipelineCache::GetAndResetStageCompileStats() {
   return metal_shader_converter_->stage_compile_cache()->GetAndResetStats();
 }
 
+uint64_t MetalPipelineCache::TakeOwnerStageCompileTimeUs() {
+  if (!metal_shader_converter_ ||
+      !metal_shader_converter_->stage_compile_cache()) {
+    return 0;
+  }
+  return metal_shader_converter_->stage_compile_cache()->TakeOwnerCompileTimeUs();
+}
+
 MetalPipelineRuntimeStats MetalPipelineCache::GetAndResetRuntimeStats() {
   MetalPipelineRuntimeStats stats;
   stats.dxil_convert_requests =

@@ -287,13 +287,15 @@ bool Enabled() {
   }();
   return on && frame_log::Enabled();
 }
-void AddHandler(MTL::CommandBuffer* cmd, const char* event) {
-  if (!cmd || !Enabled()) return;
+void AddHandler(MTL::CommandBuffer* cmd, const char*) {
+  // The frame logger itself is off when no frame CSV is being written. Keep GPU timing
+  // available to normal CSVs without enabling the diagnostic sampler.
+  if (!cmd || !frame_log::Enabled()) return;
   const uint64_t frame = frame_log::CurrentFrame();
-  cmd->addCompletedHandler([frame, event](MTL::CommandBuffer* done) {
+  cmd->addCompletedHandler([frame](MTL::CommandBuffer* done) {
     const double start = done->GPUStartTime(), end = done->GPUEndTime();
     if (start > 0 && end >= start) {
-      frame_log::RecordUptime(event, frame, start, uint64_t((end - start) * 1e6));
+      frame_log::RecordUptime("gpu_cb", frame, start, uint64_t((end - start) * 1e6));
     }
   });
 }
@@ -2863,6 +2865,10 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     auto& perf = rex::gpu::v10::GetPerfStats();
     if (perf_last_cpu_ns) {
       perf.ns_working.fetch_add(cpu_now - perf_last_cpu_ns, std::memory_order_relaxed);
+      if (frame_log::Enabled()) {
+        frame_log::Record("cpu_frame_us", frame_log::CurrentFrame(),
+                          (cpu_now - perf_last_cpu_ns) / 1000);
+      }
     }
     perf_last_cpu_ns = cpu_now;
     perf.jobs_submitted.store(submission_current_, std::memory_order_relaxed);
@@ -2877,6 +2883,17 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   ZpdMaybeLogStats();
   if (hle_census::Enabled()) {
     hle_census::EndFrame(frame_log::CurrentFrame());
+  }
+  if (frame_log::Enabled()) {
+    // Attribute completed owner shader compiles to the frame that just ended.
+    // Omit the atomic snapshot when frame CSV logging is off.
+    if (pipeline_cache_) {
+      const uint64_t compile_us = pipeline_cache_->TakeOwnerStageCompileTimeUs();
+      if (compile_us) {
+        frame_log::Record("shader_compile_us", frame_log::CurrentFrame(),
+                          compile_us);
+      }
+    }
   }
   gpu_time_trace::SampleThreadCpu();
   {
@@ -11774,6 +11791,10 @@ void MetalCommandProcessor::WaitForFrameSlotSubmission(
     });
   }
   gpu_time_trace::RecordWait("tr_slot_wait_us", trace_wait_start);
+  if (frame_log::Enabled()) {
+    frame_log::Record("frame_slot_wait", frame_log::CurrentFrame(),
+                      (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_slot_wait_t0) / 1000);
+  }
   rex::gpu::v10::GetPerfStats().ns_present_wait.fetch_add(
       clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_slot_wait_t0, std::memory_order_relaxed);
 }

@@ -261,6 +261,7 @@ class MetalPipelineCache {
   size_t StartBankPrecompile(const std::filesystem::path& bank_path);
 
   MetalStageCompileCacheStats GetAndResetStageCompileStats();
+  uint64_t TakeOwnerStageCompileTimeUs();
   MetalPipelineRuntimeStats GetAndResetRuntimeStats();
 
   // FABLE2_NS_EMU_PIPELINES (docs/native-shaders.md, "Emulation pipelines"):

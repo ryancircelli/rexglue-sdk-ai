@@ -148,6 +148,7 @@ class MetalStageCompileCache {
 
   MetalStageCompileCacheStats GetStats() const;
   MetalStageCompileCacheStats GetAndResetStats();
+  uint64_t TakeOwnerCompileTimeUs();
 
  private:
   class PendingStageCompile {
@@ -167,7 +168,7 @@ class MetalStageCompileCache {
       const MetalStageCompileKey& key);
   void StorePersistent(const MetalStageCompileKey& key,
                        const MetalStageCompileResult& result);
-  void AddOwnerCompileTime(uint64_t ms);
+  void AddOwnerCompileTime(uint64_t us);
   void AddWaitTime(uint64_t ms);
 
   mutable std::mutex mutex_;
@@ -187,6 +188,7 @@ class MetalStageCompileCache {
   std::atomic<uint64_t> metallib_bytes_{0};
   std::atomic<uint64_t> owner_compile_ms_total_{0};
   std::atomic<uint64_t> owner_compile_ms_max_{0};
+  std::atomic<uint64_t> owner_compile_us_total_{0};
   std::atomic<uint64_t> wait_ms_total_{0};
   std::atomic<uint64_t> wait_ms_max_{0};
 };
