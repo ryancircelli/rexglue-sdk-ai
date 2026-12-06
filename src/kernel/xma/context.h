@@ -190,6 +190,9 @@ class XMAContext {
                 "start padding must fit inside 1 decoded frame");
 
   explicit XMAContext();
+
+  /** Frame count and the frame at frame_offset (bits from the packet start) in one packet. */
+  static PacketFrame GetPacketInfo(const u8* packet, u32 frame_offset);
   ~XMAContext();
 
   int Setup(u32 id, kernel::GuestAddressSpace* memory, u32 guest_ptr);
@@ -227,7 +230,6 @@ class XMAContext {
   static i16 GetPacketNumber(size_t size, size_t bit_offset);
   static u32 GetCurrentInputBufferSize(XMA_CONTEXT_DATA* data);
 
-  PacketFrame GetPacketInfo(u8* packet, u32 frame_offset);
   u32 GetAmountOfBitsToRead(u32 remaining_stream_bits, u32 frame_size);
   const u8* GetNextPacket(XMA_CONTEXT_DATA* data, u32 next_packet_index,
                           u32 current_input_packet_count) const;

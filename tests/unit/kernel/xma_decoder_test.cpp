@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "kernel/xma/context.h"
 #include "kernel/xma/decoder.h"
 #include "kernel/xma/packet.h"
 #include "kernel/savepoint/savepoint_internal.h"
@@ -177,4 +178,28 @@ REX_TEST_CASE("Pausing an XMA decoder whose worker has stopped returns", "[kerne
   }).detach();
   REQUIRE(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
   decoder->Resume();
+}
+
+REX_TEST_CASE("XMA packet info counts a frame whose header continues in the next packet",
+              "[kernel][xma]") {
+  using rex::kernel::XMAContext;
+  std::array<rex::u8, XMAContext::kBytesPerPacket> packet{};  // header 0: first frame at bit 32
+  const auto put_bits = [&](rex::u32 bit, rex::u32 count, rex::u32 value) {
+    for (rex::u32 i = 0; i < count; ++i, ++bit) {
+      if ((value >> (count - 1 - i)) & 1) packet[bit / 8] |= static_cast<rex::u8>(0x80 >> (bit % 8));
+    }
+  };
+  // One frame that ends 10 bits before the packet end; the next frame's 15-bit header starts there.
+  const rex::u32 next_frame = XMAContext::kBitsPerPacket - 10;
+  const rex::u32 first_size = next_frame - 32;
+  put_bits(32, 15, first_size);
+  put_bits(next_frame - 1, 1, 1);  // the frame's last bit: another frame follows
+  const auto first = XMAContext::GetPacketInfo(packet.data(), 32);
+  CHECK(first.frame_count == 2);
+  CHECK(first.current_frame_size == first_size);
+  CHECK_FALSE(first.IsLastFrameInPacket());  // was the last, so the split frame was skipped
+  const auto split = XMAContext::GetPacketInfo(packet.data(), next_frame);
+  CHECK(split.current_frame == 1);
+  CHECK(split.current_frame_size == 0);  // Decode reads the size across both packets
+  CHECK(split.IsLastFrameInPacket());
 }
