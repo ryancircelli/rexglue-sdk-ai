@@ -38,11 +38,6 @@ std::unordered_map<std::string, ListProvider>& ListProviders() {
   return providers;
 }
 
-std::unordered_map<std::string, ListProvider>& ListProviders() {
-  static std::unordered_map<std::string, ListProvider> providers;
-  return providers;
-}
-
 int BladeRank(std::string_view blade) {
   if (blade == kBladeGame) return 0;
   if (blade == kBladeSystem) return 100;
