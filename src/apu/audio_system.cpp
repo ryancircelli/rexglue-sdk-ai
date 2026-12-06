@@ -60,6 +60,11 @@ struct MixSlot {
   StreamGuard guard;
 };
 
+struct DumpBlock {
+  std::array<f32, 2 * rex::apu::kAudioChannelSamples> samples{};
+  u64 starved = 0;
+};
+
 }  // namespace
 
 struct AudioSystem::State {
@@ -99,10 +104,14 @@ struct AudioSystem::State {
 
   // apu.dump_wav: float stereo WAV; header sizes refreshed every second so a killed game leaves a valid file.
   std::FILE* dump = nullptr;
+  std::thread dump_thread;
+  std::atomic<u64> dump_write{0}, dump_read{0};
+  std::atomic<bool> dump_stop{false};
+  std::array<DumpBlock, 32> dump_ring{};
   u64 dump_frames = 0;
   u64 dump_starved = 0;
-  u64 starved = 0, periods = 0, starved_logged_at = 0;  // whole run, dump or not
-  std::array<f32, 2 * rex::apu::kAudioChannelSamples> dump_block{};
+  u64 starved = 0, periods = 0, starved_logged_at = 0, periods_logged_at = 0;
+  Clock::time_point audio_stats_window = Clock::now();
 };
 
 namespace {
@@ -225,15 +234,46 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       REXAPU_WARN("audio dump {} did not open", path);
     }
   }
+  if (s.dump) {
+    s.dump_stop = false;
+    s.dump_write = s.dump_read = 0;
+    s.dump_thread = std::thread([&s] {
+      auto last_header = Clock::now();
+      for (;;) {
+        const u64 read = s.dump_read.load(std::memory_order_relaxed);
+        if (read != s.dump_write.load(std::memory_order_acquire)) {
+          const DumpBlock& block = s.dump_ring[read % s.dump_ring.size()];
+          std::fwrite(block.samples.data(), sizeof(f32), block.samples.size(), s.dump);
+          s.dump_frames += rex::apu::kAudioChannelSamples;
+          s.dump_starved += block.starved;
+          s.dump_read.store(read + 1, std::memory_order_release);
+          if (Clock::now() - last_header >= std::chrono::seconds(1)) {
+            WriteWavHeader(s.dump, s.dump_frames);
+            std::fflush(s.dump);
+            last_header = Clock::now();
+          }
+        } else if (s.dump_stop) {
+          break;
+        } else {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+      }
+      WriteWavHeader(s.dump, s.dump_frames);
+      std::fclose(s.dump);
+      s.dump = nullptr;
+      REXAPU_INFO("audio dump closed: {:.1f} s, {} stream periods starved",
+                  f64(s.dump_frames) / rex::apu::kAudioSampleRate, s.dump_starved);
+    });
+  }
 
   s.mix_period = [this](u32 out_channels) {
     State& s = *state_;
+    const auto now = Clock::now();
     std::array<bool, kMaxStreams> have{};
     std::array<QueuedFrame, kMaxStreams> taken;
     std::array<u32, kMaxStreams> generations{};
     {
       std::lock_guard lock(s.mutex);
-      const auto now = Clock::now();
       for (u32 i = 0; i < kMaxStreams; ++i) {
         Slot& slot = s.slots[i];
         if (!slot.open) {
@@ -289,22 +329,25 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
     for (u32 i = 0; i < kMaxStreams; ++i) {
       s.starved += generations[i] != 0 && !have[i];
     }
-    if (s.periods % (rex::apu::kAudioSampleRate * 60 / rex::apu::kAudioChannelSamples) == 0) {
-      REXAPU_INFO("[audio] last 60 s: {} stream periods starved; {} in {} periods so far", s.starved - s.starved_logged_at,
-                  s.starved, s.periods);
+    if (now - s.audio_stats_window >= std::chrono::seconds(10)) {
+      REXAPU_INFO("[audio] 10 s: {} periods pulled; {} stream periods starved",
+                  s.periods - s.periods_logged_at, s.starved - s.starved_logged_at);
+      s.periods_logged_at = s.periods;
       s.starved_logged_at = s.starved;
+      s.audio_stats_window = now;
     }
 
     if (s.dump) {
-      MixStereo(s.dump_block.data(), s.planar.data(), rex::apu::kAudioChannelSamples, StereoWeights{}, 1.0f);
-      std::fwrite(s.dump_block.data(), sizeof(f32), s.dump_block.size(), s.dump);
-      s.dump_frames += rex::apu::kAudioChannelSamples;
-      for (u32 i = 0; i < kMaxStreams; ++i) {
-        s.dump_starved += generations[i] != 0 && !have[i];
-      }
-      if (s.dump_frames % rex::apu::kAudioSampleRate < rex::apu::kAudioChannelSamples) {
-        WriteWavHeader(s.dump, s.dump_frames);
-        std::fflush(s.dump);
+      const u64 write = s.dump_write.load(std::memory_order_relaxed);
+      if (write - s.dump_read.load(std::memory_order_acquire) < s.dump_ring.size()) {
+        DumpBlock& block = s.dump_ring[write % s.dump_ring.size()];
+        MixStereo(block.samples.data(), s.planar.data(), rex::apu::kAudioChannelSamples,
+                  StereoWeights{}, 1.0f);
+        block.starved = 0;
+        for (u32 i = 0; i < kMaxStreams; ++i) {
+          block.starved += generations[i] != 0 && !have[i];
+        }
+        s.dump_write.store(write + 1, std::memory_order_release);
       }
     }
 
@@ -426,12 +469,9 @@ Result<void> AudioSystem::Start(rex::apu::IAudioDriver* device) {
       s.driver->CloseDevice();
       s.device_open = false;
     }
-    if (s.dump) {
-      std::lock_guard lock(s.mix_mutex);
-      WriteWavHeader(s.dump, s.dump_frames);
-      std::fclose(s.dump);
-      s.dump = nullptr;
-      REXAPU_INFO("audio dump closed: {:.1f} s, {} stream periods starved", f64(s.dump_frames) / rex::apu::kAudioSampleRate, s.dump_starved);
+    if (s.dump_thread.joinable()) {
+      s.dump_stop = true;
+      s.dump_thread.join();
     }
   });
   return Ok();

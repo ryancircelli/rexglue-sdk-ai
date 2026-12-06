@@ -15,6 +15,8 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <thread>
 
 #include <rex/platform.h>
 #include <rex/apu/audio_system.h>
@@ -143,6 +145,9 @@ class APU : public NonCopyable {
   X_HANDLE worker_thread_ = 0;
   platform::RankedMutex mutex_{rex::platform::lock_rank::kObjectState};
   std::array<Client, kMaxClients> clients_{};
+  std::array<std::atomic<u32>, kMaxClients> queued_frames_by_client_{};
+  std::array<std::atomic<u32>, kMaxClients> available_credits_{};
+  std::array<std::atomic<u32>, kMaxClients> callbacks_in_flight_{};
   std::array<std::unique_ptr<platform::Semaphore>, kMaxClients> semaphores_;
   std::unique_ptr<platform::Event> shutdown_event_;
   std::array<platform::WaitHandle*, kMaxClients + 1> wait_handles_{};
@@ -151,6 +156,13 @@ class APU : public NonCopyable {
   bool parked_ = false;
   platform::Fence pause_fence_;
   std::unique_ptr<platform::Event> resume_event_;
+  std::thread credit_pacer_;
+  std::mutex pacer_mutex_;
+  std::condition_variable pacer_wake_;
+  std::atomic<bool> pacer_stop_{false};
+  bool pacer_parked_ = false;
+  bool pacer_enabled_ = false;
+  std::atomic<u64> pacer_released_{0};
 };
 
 }  // namespace rex::kernel

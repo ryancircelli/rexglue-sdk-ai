@@ -669,6 +669,12 @@ REX_TEST_CASE("the driver setting is frozen and the gain setting is not", "[apu]
   });
 }
 
+REX_TEST_CASE("guest audio credit pacer is opt in", "[apu]") {
+  Run({{"apu.driver", "none"}}, [](rex::apu::IAudioSystem& audio) {
+    CHECK_FALSE(audio.GetSettings().credit_pacer.Get());
+  });
+}
+
 REX_TEST_CASE("the mix dump records sound even when muted", "[apu]") {
   rex::test::TempFolder folder{"rex_audio_dump_"};
   const auto path = folder.path / "mix.wav";

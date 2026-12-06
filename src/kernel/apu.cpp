@@ -4,11 +4,14 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <thread>
+#include <vector>
 
 #include <rex/platform/perf.h>
 #include <rex/logging/log_category.h>
 #include <rex/apu/audio_driver.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/kernel/runtime_settings.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/object/object_table.h>
@@ -17,8 +20,10 @@
 #include <rex/kernel/object/object.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/platform/sync.h>
+#include <rex/thread_audio.h>
 
 #include "kernel/thread_wait.h"
+#include "kernel/audio_credit_pacer.h"
 #include "kernel/xma/decoder.h"
 #include "kernel/title_state.h"
 
@@ -28,6 +33,11 @@ namespace {
 
 constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
 constexpr u32 kDefaultQueuedFrames = 8;
+
+void DecrementIfAvailable(std::atomic<u32>& count) {
+  u32 value = count.load();
+  while (value != 0 && !count.compare_exchange_weak(value, value - 1)) {}
+}
 
 }  // namespace
 
@@ -65,10 +75,80 @@ Result<void> APU::Setup() {
     return std::unexpected(launched.error());
   }
   worker_thread_ = *launched;
+  pacer_enabled_ = audio_ && audio_->GetSettings().credit_pacer.Get();
+  if (pacer_enabled_) {
+    pacer_stop_ = false;
+    credit_pacer_ = std::thread([this] {
+      REXAPU_INFO("audio credit pacer: {}",
+                  rex::thread::SetThreadAudioPriority(
+                      runtime_.GetRuntimeSettings().audio_thread_policy.Get()));
+      detail::CreditPacerCadence cadence(std::chrono::steady_clock::now());
+      auto log_at = cadence.Next() + std::chrono::seconds(10);
+      std::array<u64, 1900> lateness_samples{};
+      size_t lateness_count = 0;
+      for (;;) {
+        std::unique_lock lock(pacer_mutex_);
+        pacer_wake_.wait_until(lock, cadence.Next(), [this] { return pacer_stop_ || paused_; });
+        if (pacer_stop_) break;
+        if (paused_) {
+          pacer_parked_ = true;
+          pacer_wake_.notify_all();
+          pacer_wake_.wait(lock, [this] { return pacer_stop_ || !paused_; });
+          if (pacer_stop_) break;
+          pacer_parked_ = false;
+          pacer_wake_.notify_all();
+          const auto resumed = std::chrono::steady_clock::now();
+          cadence.Resume(resumed);
+          log_at = cadence.Next() + std::chrono::seconds(10);
+          lateness_count = 0;
+          continue;
+        }
+        lock.unlock();
+        const auto now = std::chrono::steady_clock::now();
+        const u64 late_us = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(cadence.Lateness(now)).count());
+        if (lateness_count < lateness_samples.size()) lateness_samples[lateness_count++] = late_us;
+        {
+          std::lock_guard client_lock(mutex_);
+          for (u32 i = 0; i < kMaxClients; ++i) {
+            if (!clients_[i].in_use) continue;
+            const u32 depth = queued_frames_by_client_[i].load();
+            if (depth > audio_->GetSettings().credit_target_depth.Get()) continue;
+            const u32 occupied = depth + available_credits_[i].load() +
+                                 callbacks_in_flight_[i].load();
+            const u32 count = detail::CreditsForPacerTick(
+                depth, occupied, queued_frames_, audio_->GetSettings().credit_target_depth.Get());
+            for (u32 n = 0; n < count; ++n) {
+              if (!semaphores_[i]->Release(1, nullptr)) break;
+              available_credits_[i].fetch_add(1);
+              pacer_released_.fetch_add(1);
+            }
+          }
+        }
+        if (now >= log_at) {
+          auto ordered = lateness_samples;
+          std::sort(ordered.begin(), ordered.begin() + lateness_count);
+          const u64 p50 = lateness_count ? ordered[(lateness_count - 1) / 2] : 0;
+          const u64 p99 = lateness_count ? ordered[(lateness_count - 1) * 99 / 100] : 0;
+          REXAPU_INFO("[audio] 10 s: {} guest credits released; pacer wake lateness p50={} us p99={} us",
+                      pacer_released_.exchange(0), p50, p99);
+          lateness_count = 0;
+          log_at = now + std::chrono::seconds(10);
+        }
+        cadence.Advance(now);
+      }
+    });
+  }
   return Ok();
 }
 
 void APU::WorkerMain() {
+  using Clock = std::chrono::steady_clock;
+  std::array<Clock::time_point, kMaxClients> last_callback{};
+  std::vector<u64> callback_intervals_us;
+  callback_intervals_us.reserve(16'000);
+  u64 callback_interval_max_us = 0;
+  auto callback_log_at = Clock::now() + std::chrono::seconds(10);
   while (worker_running_) {
     auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
                                     std::chrono::milliseconds(500));
@@ -88,6 +168,10 @@ void APU::WorkerMain() {
     bool pumped = false;
     if (result.first == platform::WaitResult::kSuccess) {
       const auto index = result.second;
+      if (pacer_enabled_) {
+        DecrementIfAvailable(available_credits_[index]);
+        callbacks_in_flight_[index].fetch_add(1);
+      }
       u32 client_callback;
       u32 client_callback_arg;
       {
@@ -96,13 +180,38 @@ void APU::WorkerMain() {
         client_callback_arg = clients_[index].wrapped_callback_arg;
       }
       if (client_callback) {
+        const auto callback_now = Clock::now();
+        if (last_callback[index] != Clock::time_point{}) {
+          const u64 interval_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+              callback_now - last_callback[index]).count());
+          callback_intervals_us.push_back(interval_us);
+          callback_interval_max_us = std::max(callback_interval_max_us, interval_us);
+        }
+        last_callback[index] = callback_now;
         REX_PROFILE_SCOPE_TEXT("apu", "rex::kernel::APU->client_callback");
         u64 args[] = {client_callback_arg};
         StateOf(runtime_).GetFunctionDispatcher()->Execute(
             KernelThread::GetCallingThread()->GetThreadState(), client_callback, args,
             std::size(args));
       }
+      if (pacer_enabled_) callbacks_in_flight_[index].fetch_sub(1);
       pumped = true;
+    }
+
+    const auto now = Clock::now();
+    if (now >= callback_log_at) {
+      if (!callback_intervals_us.empty()) {
+        std::sort(callback_intervals_us.begin(), callback_intervals_us.end());
+        const u64 p50 = callback_intervals_us[(callback_intervals_us.size() - 1) / 2];
+        const u64 p99 = callback_intervals_us[(callback_intervals_us.size() - 1) * 99 / 100];
+        REXAPU_INFO("[audio] 10 s: guest callback interval n={} p50={} us p99={} us max={} us",
+                    callback_intervals_us.size(), p50, p99, callback_interval_max_us);
+      } else {
+        REXAPU_INFO("[audio] 10 s: no guest audio callbacks");
+      }
+      callback_intervals_us.clear();
+      callback_interval_max_us = 0;
+      callback_log_at = now + std::chrono::seconds(10);
     }
 
     if (!worker_running_) {
@@ -118,6 +227,9 @@ void APU::WorkerMain() {
 }
 
 void APU::StopWorker() {
+  pacer_stop_ = true;
+  pacer_wake_.notify_all();
+  if (credit_pacer_.joinable()) credit_pacer_.join();
   {
     std::lock_guard pause_lock(pause_mutex_);
     if (worker_running_) {
@@ -173,15 +285,26 @@ Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg) {
   }
   const u32 index = static_cast<u32>(free - clients_.begin());
   platform::Semaphore* semaphore = semaphores_[index].get();
-  auto stream = audio_->OpenStream([semaphore] { semaphore->Release(1, nullptr); });
+  auto stream = audio_->OpenStream([this, semaphore, index] {
+    if (pacer_enabled_) queued_frames_by_client_[index].fetch_sub(1);
+    if (!pacer_enabled_) {
+      semaphore->Release(1, nullptr);
+    }
+  });
   if (!stream) {
     REXAPU_ERROR("the audio system refused a stream, {}", stream.error().message);
     return Err<u32>(StatusError(X_STATUS_UNSUCCESSFUL));
   }
-  semaphore->Release(static_cast<i32>(queued_frames_), nullptr);
+  queued_frames_by_client_[index] = 0;
+  available_credits_[index] = 0;
+  callbacks_in_flight_[index] = 0;
   const u32 ptr = StateOf(runtime_).GetAddressSpace()->SystemHeapAlloc(0x4);
   *StateOf(runtime_).GetAddressSpace()->TranslateVirtual<be_u32*>(ptr) = callback_arg;
   *free = {*stream, callback, callback_arg, ptr, true};
+  if (!pacer_enabled_) {
+    available_credits_[index] = queued_frames_;
+    semaphore->Release(static_cast<i32>(queued_frames_), nullptr);
+  }
   return index;
 }
 
@@ -194,6 +317,8 @@ void APU::UnregisterClient(u32 index) {
   audio_->CloseStream(clients_[index].stream);
   StateOf(runtime_).GetAddressSpace()->SystemHeapFree(clients_[index].wrapped_callback_arg);
   clients_[index] = {};
+  queued_frames_by_client_[index] = 0;
+  available_credits_[index] = 0;
   platform::Semaphore* semaphore = semaphores_[index].get();
   while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
          platform::WaitResult::kSuccess) {}
@@ -211,11 +336,14 @@ void APU::SubmitFrame(u32 index, u32 samples_ptr) {
   for (size_t i = 0; i < frame.size(); ++i) {
     frame[i] = samples[i];
   }
-  if (auto submitted = audio_->Submit(clients_[index].stream, frame);
-      !submitted && !clients_[index].refused_logged) {
-    clients_[index].refused_logged = true;
-    REXAPU_WARN("the audio system refused a frame for client {}, {}", index,
-                submitted.error().message);
+  if (pacer_enabled_) queued_frames_by_client_[index].fetch_add(1);
+  if (auto submitted = audio_->Submit(clients_[index].stream, frame); !submitted) {
+    if (pacer_enabled_) queued_frames_by_client_[index].fetch_sub(1);
+    if (!clients_[index].refused_logged) {
+      clients_[index].refused_logged = true;
+      REXAPU_WARN("the audio system refused a frame for client {}, {}", index,
+                  submitted.error().message);
+    }
   }
 }
 
@@ -229,6 +357,11 @@ void APU::SetPaused(bool paused) {
     return;
   }
   paused_ = paused;
+  pacer_wake_.notify_all();
+  if (paused && credit_pacer_.joinable()) {
+    std::unique_lock pacer_lock(pacer_mutex_);
+    pacer_wake_.wait(pacer_lock, [this] { return pacer_parked_ || pacer_stop_; });
+  }
   if (paused) {
     if (worker_running_) {
       shutdown_event_->Set();
@@ -251,16 +384,22 @@ u32 APU::CountCredits(u32 index) {
   while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
          platform::WaitResult::kSuccess) {
     ++count;
+    DecrementIfAvailable(available_credits_[index]);
   }
   if (count > 0) {
     semaphore->Release(static_cast<i32>(count), nullptr);
+    available_credits_[index].fetch_add(count);
   }
   return count;
 }
 
 bool APU::TakeCredit(u32 index) {
-  return platform::Wait(semaphores_[index].get(), false, std::chrono::milliseconds(0)) ==
-         platform::WaitResult::kSuccess;
+  if (platform::Wait(semaphores_[index].get(), false, std::chrono::milliseconds(0)) !=
+      platform::WaitResult::kSuccess) {
+    return false;
+  }
+  DecrementIfAvailable(available_credits_[index]);
+  return true;
 }
 
 }  // namespace rex::kernel
@@ -297,13 +436,25 @@ bool APU::RestoreClients(const std::vector<ClientRecord>& clients) {
       continue;
     }
     platform::Semaphore* semaphore = semaphores_[record.index].get();
-    auto stream = audio_->OpenStream([semaphore] { semaphore->Release(1, nullptr); });
+    const u32 index = record.index;
+    auto stream = audio_->OpenStream([this, semaphore, index] {
+      if (pacer_enabled_) queued_frames_by_client_[index].fetch_sub(1);
+      if (!pacer_enabled_) {
+        semaphore->Release(1, nullptr);
+      }
+    });
     if (!stream) {
       return false;
     }
-    semaphore->Release(static_cast<i32>(queued_frames_), nullptr);
+    queued_frames_by_client_[index] = 0;
+    available_credits_[index] = 0;
+    callbacks_in_flight_[index] = 0;
     clients_[record.index] = {*stream, record.callback, record.callback_arg,
                               record.wrapped_callback_arg, true};
+    if (!pacer_enabled_) {
+      available_credits_[index] = queued_frames_;
+      semaphore->Release(static_cast<i32>(queued_frames_), nullptr);
+    }
   }
   return true;
 }
