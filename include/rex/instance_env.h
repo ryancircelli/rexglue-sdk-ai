@@ -63,16 +63,20 @@ constexpr InstanceRect InstanceTile(InstanceRect area, int index, int count) {
 
 // Copy `index`'s own folder below a root; a root that already is it stays as it is (a title hook did it first).
 inline std::filesystem::path InstanceFolder(const std::filesystem::path& root, int index) {
+  const std::filesystem::path normalized = root.lexically_normal();
   const std::string own = std::to_string(index);
-  if (root.filename() == own && root.parent_path().filename() == "instances") return root;
-  return root / "instances" / own;
+  if (normalized.filename() == own && normalized.parent_path().filename() == "instances") return normalized;
+  return normalized / "instances" / own;
 }
 
 // The folder every copy shares: <root> for <root>/instances/<n>, else the folder itself.
 inline std::filesystem::path SharedFolder(const std::filesystem::path& folder) {
-  const std::string name = folder.filename().string();
+  const std::filesystem::path normalized = folder.lexically_normal();
+  const std::string name = normalized.filename().string();
   const bool numbered = !name.empty() && name.find_first_not_of("0123456789") == std::string::npos;
-  return numbered && folder.parent_path().filename() == "instances" ? folder.parent_path().parent_path() : folder;
+  return numbered && normalized.parent_path().filename() == "instances"
+             ? normalized.parent_path().parent_path()
+             : normalized;
 }
 
 }  // namespace rex
