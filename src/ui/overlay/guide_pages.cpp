@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_map>
 
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
@@ -30,6 +31,11 @@ std::mutex& RegistryMutex() {
 std::vector<Page>& Registry() {
   static std::vector<Page> pages;
   return pages;
+}
+
+std::unordered_map<std::string, ListProvider>& ListProviders() {
+  static std::unordered_map<std::string, ListProvider> providers;
+  return providers;
 }
 
 int BladeRank(std::string_view blade) {
@@ -314,6 +320,28 @@ std::vector<Page> Pages() {
     return a.order < b.order;
   });
   return out;
+}
+
+void RegisterListProvider(std::string source, ListProvider provider) {
+  if (source.empty() || !provider) return;
+  std::lock_guard lock(RegistryMutex());
+  ListProviders()[std::move(source)] = std::move(provider);
+}
+
+void UnregisterListProvider(std::string_view source) {
+  std::lock_guard lock(RegistryMutex());
+  ListProviders().erase(std::string(source));
+}
+
+std::vector<Item> BuildList(std::string_view source) {
+  ListProvider provider;
+  {
+    std::lock_guard lock(RegistryMutex());
+    auto it = ListProviders().find(std::string(source));
+    if (it == ListProviders().end()) return {};
+    provider = it->second;
+  }
+  return provider();
 }
 
 }  // namespace rex::ui::guide

@@ -184,7 +184,14 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
         GuidePageInfo page_info;
         page_info.title = title->get();
         if (description) page_info.description = description->get();
+        if (const auto* type = page->get_as<std::string>("type")) page_info.type = type->get();
+        if (const auto* source = page->get_as<std::string>("source")) page_info.source = source->get();
+        if (page_info.type != "settings" && page_info.type != "list")
+          return Fail(error, "guide page type must be settings or list");
+        if (page_info.type == "list" && page_info.source.empty())
+          return Fail(error, "list guide pages need a source string");
         if (const toml::node* settings_node = page->get("settings")) {
+          if (page_info.type != "settings") return Fail(error, "list guide pages cannot declare settings");
           const toml::array* settings = settings_node->as_array();
           if (!settings) return Fail(error, "guide.pages.settings must be an array of tables");
           for (const toml::node& setting_node : *settings) {
