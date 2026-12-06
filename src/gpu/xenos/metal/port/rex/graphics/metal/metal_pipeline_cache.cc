@@ -1612,12 +1612,15 @@ std::filesystem::path MetalPipelineCache::ShaderStorageTitleRootFor(
 }
 
 void MetalPipelineCache::InitializeShaderStorage(
-    const std::filesystem::path& cache_root, uint32_t title_id, bool blocking) {
-  InitializeShaderStorageInternal(cache_root, title_id, blocking);
+    const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
+    std::function<void()> service_pending) {
+  InitializeShaderStorageInternal(cache_root, title_id, blocking,
+                                  service_pending);
 }
 
 bool MetalPipelineCache::InitializeShaderStorageInternal(
-    const std::filesystem::path& cache_root, uint32_t title_id, bool blocking) {
+    const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
+    const std::function<void()>& service_pending) {
   ShutdownShaderStorage();
   background_warmup_pending_ = false;
 
@@ -1799,7 +1802,7 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
   std::vector<MetalPipelineStoredDescription> seed_descriptions =
       LoadShaderSeed(title_id, pipeline_config.version);
   if (prewarm_binary_archive && !stored_descriptions.empty()) {
-    PrewarmStoredPipelines(stored_descriptions, blocking);
+    PrewarmStoredPipelines(stored_descriptions, blocking, service_pending);
     background_warmup_pending_ = !blocking;
   }
   QueueShaderSeed(seed_descriptions);
@@ -2445,7 +2448,7 @@ static void StoredPipelineTargets(
 
 void MetalPipelineCache::PrewarmStoredPipelines(
     const std::vector<MetalPipelineStoredDescription>& descriptions,
-    bool blocking) {
+    bool blocking, const std::function<void()>& service_pending) {
   if (descriptions.empty()) {
     return;
   }
@@ -2479,11 +2482,19 @@ void MetalPipelineCache::PrewarmStoredPipelines(
       }
     }
     std::atomic<uint32_t> failed{0};
-    startup::ParallelFor(ready.size(), [&](size_t i) {
-      if (!EnsureMetalTranslationReady(ready[i])) {
-        failed.fetch_add(1, std::memory_order_relaxed);
-      }
-    });
+    // Keep the CP worker available for queued control callbacks while startup
+    // installs a large cold-cache translation set. Each batch fully joins
+    // before yielding, so restore never races a translation being installed.
+    constexpr size_t kTranslationBatchSize = 16;
+    for (size_t begin = 0; begin < ready.size(); begin += kTranslationBatchSize) {
+      const size_t count = std::min(kTranslationBatchSize, ready.size() - begin);
+      startup::ParallelFor(count, [&](size_t i) {
+        if (!EnsureMetalTranslationReady(ready[begin + i])) {
+          failed.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+      if (service_pending) service_pending();
+    }
     REXLOG_INFO(
         "[startup-par] cached shader translations installed: {} in {:.0f} ms "
         "({} failed)",

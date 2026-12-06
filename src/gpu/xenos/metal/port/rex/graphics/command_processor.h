@@ -110,6 +110,9 @@ class CommandProcessor {
     return worker_thread_id_.load(std::memory_order_acquire) == std::this_thread::get_id();
   }
   void CallInThread(std::function<void()> fn);
+  // Long CP-thread startup tasks call this at quiescent yield points so queued
+  // control operations (notably savepoint restore) are not starved by one task.
+  void ServicePendingFunctions();
 
   virtual void ClearCaches();
   virtual void InvalidateGpuMemory();

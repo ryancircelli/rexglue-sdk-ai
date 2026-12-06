@@ -2792,7 +2792,9 @@ void MetalCommandProcessor::InitializeShaderStorage(
           pipeline_cache_->ShaderStorageTitleRootFor(cache_root, title_id),
           title_id);
     }
-    pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+    pipeline_cache_->InitializeShaderStorage(
+        cache_root, title_id, blocking,
+        [this] { ServicePendingFunctions(); });
     if (!early && render_target_cache_ &&
         !pipeline_cache_->shader_storage_title_root().empty()) {
       render_target_cache_->StartTransferPrewarm(

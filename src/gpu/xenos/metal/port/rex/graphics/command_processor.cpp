@@ -215,6 +215,12 @@ void CommandProcessor::CallInThread(std::function<void()> fn) {
   }
 }
 
+void CommandProcessor::ServicePendingFunctions() {
+  if (OnWorkerThread()) {
+    RunPendingFunctions();
+  }
+}
+
 bool CommandProcessor::HasPendingFunctions() {
   std::lock_guard lock(pending_fns_mutex_);
   return !pending_fns_.empty();
