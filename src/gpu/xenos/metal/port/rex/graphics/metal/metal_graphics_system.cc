@@ -317,12 +317,14 @@ namespace {
   // The process exits below, so leave them intact rather than tearing them down
   // underneath those workers or publishing a partial prebuild index.
   if (cache && !timed_out) on_cp_thread([cache] { cache->ShutdownShaderStorage(); });
-  REXGPU_INFO("[shader-prep] done in {:.2f}s (ok {})", seconds(), !timed_out);
-  write_status("done", last, true, !timed_out);
+  const bool prebuild_ok = !PrebuildOutEnabled() || PrebuildOutSucceeded();
+  const bool ok = !timed_out && prebuild_ok;
+  REXGPU_INFO("[shader-prep] done in {:.2f}s (ok {})", seconds(), ok);
+  write_status("done", last, true, ok);
   before_exit();
   REXGPU_INFO("Title terminated; hard-exiting process.");
   rex::log::Flush();
-  std::_Exit(timed_out ? 3 : 0);
+  std::_Exit(ok ? 0 : 3);
 }
 }  // namespace
 

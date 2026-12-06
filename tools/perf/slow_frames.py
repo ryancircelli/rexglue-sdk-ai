@@ -20,9 +20,9 @@ def frame_metrics(csv_path):
             except (KeyError, ValueError, TypeError):
                 continue
             event = row.get("event")
-            if event == "guest_swap" and frame:
+            if event == "guest_swap":
                 presents[frame] = (t, uptime)
-            elif frame:
+            elif frame >= 0:
                 entry = values.setdefault(frame, {name: 0 for name in STAGES})
                 if event == "cpu_frame_us":
                     entry["cpu_ms"] += duration / 1000
@@ -37,7 +37,7 @@ def frame_metrics(csv_path):
     metrics = {}
     previous = None
     for frame, (t, uptime) in ordered:
-        item = values.setdefault(frame, {name: 0 for name in STAGES})
+        item = {name: 0 for name in STAGES}
         # Stage events tagged F cover the interval ending at guest_swap F+1.
         stage_item = values.get(frame - 1, {})
         for stage in STAGES:
@@ -87,7 +87,7 @@ def compare(a_csv, a_log, b_csv, b_log, threshold_ms):
     for frame, row in sorted(b.items()):
         if row["frame_ms"] <= threshold_ms:
             continue
-        old = a.get(frame - 1, {})
+        old = a.get(frame, {})
         grew = []
         for stage in STAGES:
             delta = row.get(stage, 0) - old.get(stage, 0)

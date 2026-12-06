@@ -103,6 +103,7 @@ class ShaderPrebuild {
 // Producer side (metal_shader_prebuild_out, set for a headless metal_shader_prep run): the prep's plain
 // native translations and binary archive segments become a shader_prebuild folder this reader consumes.
 bool PrebuildOutEnabled();
+bool PrebuildOutSucceeded();
 // A translation library, as the toolchain bytes the runtime loaded (so archive lookups match them).
 void PrebuildOutAddShader(bool vertex, uint64_t ucode_hash, uint64_t modification, const std::string& entry,
                           const std::vector<uint8_t>& bytes);
