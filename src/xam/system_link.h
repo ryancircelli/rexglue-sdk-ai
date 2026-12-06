@@ -51,6 +51,7 @@ REX_XAM_API bool IsMappedPort(uint16_t guest_port);
 REX_XAM_API uint16_t HostPort(uint32_t instance, uint16_t guest_port);
 // Candidate host port for a port-0 datagram socket's assigned guest port. Does not publish the slot mapping.
 REX_XAM_API uint16_t AnyPortHostPort(uint32_t instance, uint16_t guest_port);
+REX_XAM_API uint16_t AnyPortHostPortAt(uint32_t offset, uint32_t instance, uint16_t guest_port);
 
 // Host port for `guest_port` in a process that is not a numbered copy. With REX_NET_SYSTEM_PORT_OFFSET
 // set (1024..65519) the mapped ports move into a 17-port block there (3074 -> offset + 16, a port

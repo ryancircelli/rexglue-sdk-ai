@@ -89,6 +89,8 @@ REX_TEST_CASE("A port offset moves every copy's port block, so two copy groups n
   CHECK(sl::HostPortAt(41000, 0, 3074) == 41000);
   CHECK(sl::HostPortAt(41000, 1, 3074) == 41016);
   CHECK(sl::HostPortAt(41000, 1, 1000) == 41000 + 256 + 16 + 1000 % 16);
+  CHECK(sl::AnyPortHostPortAt(0, 1, 1023) == sl::kPrivilegedPortBase + 16 + 1023 % 16);
+  CHECK(sl::AnyPortHostPortAt(41000, 1, 1023) == 41000 + 256 + 16 + 1023 % 16);
   CHECK(sl::HostPortAt(41000, 1, 5000) == 5000);  // not a mapped port
   auto link = sl::GuestEndpointAt(41000, 41016);
   REQUIRE(link);
