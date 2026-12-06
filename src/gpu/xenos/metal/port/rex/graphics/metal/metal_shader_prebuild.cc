@@ -18,6 +18,7 @@
 #include <mutex>
 #include <system_error>
 #include <vector>
+#include <unistd.h>
 
 #include "fmt/format.h"
 #include "rex/cvar.h"
@@ -155,10 +156,21 @@ bool ShaderPrebuild::StageIntoCache(const std::filesystem::path& cache_root,
     staged_dir_ = target;  // staged by an earlier launch of this build
     return true;
   }
-  if (!CloneOrCopy(source_dir_, target)) {
+  std::filesystem::path staging = target;
+  staging += fmt::format(".tmp-{}", getpid());
+  std::filesystem::remove_all(staging, ec);
+  if (!CloneOrCopy(source_dir_, staging)) {
+    std::filesystem::remove_all(staging, ec);
     REXLOG_WARN("[shader-prebuild] could not stage {} into {}",
                 rex::path_to_utf8(source_dir_), rex::path_to_utf8(target));
     return false;
+  }
+  std::filesystem::rename(staging, target, ec);
+  if (ec) {
+    // Another process may have completed the same content-addressed staging.
+    std::filesystem::remove_all(staging, ec);
+    ec.clear();
+    if (!std::filesystem::is_regular_file(target / "index.tsv", ec)) return false;
   }
   staged_dir_ = target;
   return true;
@@ -315,12 +327,16 @@ bool PrebuildOutEnabled() {
 
 void PrebuildOutAddShader(bool vertex, uint64_t ucode_hash, uint64_t modification, const std::string& entry,
                           const std::vector<uint8_t>& bytes) {
-  if (!PrebuildOutEnabled() || bytes.empty()) return;
+  if (!PrebuildOutEnabled()) return;
   const std::string file =
       fmt::format("{}_{:016X}_{:X}.metallib", vertex ? "vs" : "ps", ucode_hash, modification);
   PrebuildOut& out = Out();
-  const bool ok = WriteFile(out.dir / file, bytes.data(), bytes.size());
   std::lock_guard<std::mutex> lock(out.mutex);
+  if (bytes.empty()) {
+    ++out.failures;
+    return;
+  }
+  const bool ok = WriteFile(out.dir / file, bytes.data(), bytes.size());
   if (!ok) {
     ++out.failures;
     return;
@@ -364,7 +380,12 @@ bool PrebuildOutFinish(const std::vector<std::pair<std::string, std::filesystem:
                            std::filesystem::file_size(out.dir / file, copy_ec));
     }
   }
+  if (out.shader_lines.empty() && archives == 0) ++out.failures;
   const bool ok = WriteFile(out.dir / "index.tsv", index.data(), index.size()) && out.failures == 0;
+  if (!ok) {
+    std::error_code ec;
+    std::filesystem::remove(out.dir / "index.tsv", ec);
+  }
   REXLOG_INFO("[shader-prebuild] wrote {}: {} shaders, {} archive segments, {} failures", out.dir.string(),
               out.shader_lines.size(), archives, out.failures);
   return ok;
