@@ -149,6 +149,13 @@ REX_UI_API void UnregisterPage(std::string_view id);
 // Snapshot of the registered pages, sorted by blade order then page order.
 REX_UI_API std::vector<Page> Pages();
 
+// Packages can expose reusable dynamic list pages (toggle/action/info rows).
+// A manifest page with type="list" names the matching source id.
+using ListProvider = std::function<std::vector<Item>()>;
+REX_UI_API void RegisterListProvider(std::string source, ListProvider provider);
+REX_UI_API void UnregisterListProvider(std::string_view source);
+REX_UI_API std::vector<Item> BuildList(std::string_view source);
+
 // Logs "[guide] <text>" at INFO. Items the core changes log through this, so
 // tests can see what the Guide did.
 REX_UI_API void LogChange(std::string_view label, std::string_view value);

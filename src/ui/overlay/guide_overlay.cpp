@@ -590,6 +590,12 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
     page.title = declared.title;
     page.description = declared.description;
     page.order = 20 + static_cast<int>(page_index);
+    if (declared.type == "list") {
+      const std::string source = declared.source;
+      page.build = [source] { return guide::BuildList(source); };
+      RegisterPage(std::move(page));
+      continue;
+    }
     for (const GuideSetting& row : declared.settings) {
       Item item = row.type == "toggle"
                       ? CvarToggle(row.cvar, row.label, row.description)
