@@ -83,8 +83,9 @@ struct Slot {
 constexpr Slot kSlots[] = {{"quick", "Quick Slot"}, {"1", "Slot 1"}, {"2", "Slot 2"}, {"3", "Slot 3"}, {"4", "Slot 4"}};
 constexpr Slot kUndo = {"undo", "Undo Last Load"};
 
-std::mutex g_mutex;
-std::string g_status;  // last outcome, shown on the page
+// Leaked on purpose: the detached save thread may still set the status while the process exits.
+std::mutex& g_mutex = *new std::mutex;
+std::string& g_status = *new std::string;  // last outcome, shown on the page
 std::atomic<bool> g_busy{false};
 // state.sp path -> {file time, Check result}: Check reads the file, so once per new file.
 std::map<std::string, std::pair<int64_t, std::string>> g_checks;

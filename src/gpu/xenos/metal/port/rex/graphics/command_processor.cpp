@@ -780,12 +780,14 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
       fable2_ring_writeback_stored();
       unpublished_bytes = 0;
     }
-  } while (reader.read_count() && !HasPendingFunctions());
+  } while (reader.read_count());
+  // Queued callbacks wait for the batch end: yielding mid-batch split the command buffer at every
+  // vblank. The launch save-point restore needs no mid-ring service (no guest thread ran yet).
 
   if (trace_hooks_) { trace_hooks_->OnPrimaryBufferEnd(); }
   OnPrimaryBufferEnd();
 
-  return reader.read_offset() / sizeof(uint32_t);
+  return write_index;
 }
 
 void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
