@@ -92,10 +92,20 @@ void RequestVdSwapSafePoint(std::chrono::milliseconds bound);
 void HoldVdSwapSafePoint();
 void ReleaseVdSwapSafePoint();
 bool IsAtVdSwapSafePoint(X_HANDLE thread_handle);
-bool AnyAtVdSwapSafePoint();
+/** True with the park held (as HoldVdSwapSafePoint) when a thread is parked; one lock, so a
+    bounded park cannot expire between the check and the hold. */
+bool TryHoldVdSwapSafePoint();
 
 /** With the title parked: no parked thread holds a lock the capture needs (probe thread, 25 ms). */
 bool ParkedLocksFree();
+
+/** Set before RunAnalysisWhileParked resumes the threads of an analysis that ran out of time:
+    the analysis stops at its next check instead of reading running threads. */
+bool AnalysisAbandoned();
+
+/** The control request for this safe point, under the request lock: false when none is pending
+    (also when Control cancelled it after AtSafePoint's unlocked check). */
+bool TakeRequest(u32 frame, int& op, std::string& path, u64& request);
 
 /** Runs analysis off-thread and releases parked threads if it blocks past the limit. */
 std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,

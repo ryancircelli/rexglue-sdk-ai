@@ -229,9 +229,12 @@ void ReleaseVdSwapSafePoint() {
   g_vdswap_cv.notify_all();
 }
 
-bool AnyAtVdSwapSafePoint() {
+bool TryHoldVdSwapSafePoint() {
   std::lock_guard lock(g_vdswap_mutex);
-  return !g_vdswap_parked.empty();
+  if (g_vdswap_parked.empty()) return false;
+  g_vdswap_held = true;
+  g_vdswap_requested.store(true, std::memory_order_release);
+  return true;
 }
 
 bool IsAtVdSwapSafePoint(X_HANDLE thread_handle) {
@@ -252,9 +255,18 @@ bool ParkedLocksFree() {
   return g_probe_done.load() >= gen;
 }
 
+namespace {
+std::atomic<bool> g_analysis_abandoned{false};
+}  // namespace
+
+bool AnalysisAbandoned() {
+  return g_analysis_abandoned.load(std::memory_order_acquire);
+}
+
 std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
                                    const std::function<void()>& resume,
                                    std::chrono::milliseconds timeout) {
+  g_analysis_abandoned.store(false, std::memory_order_release);
   std::mutex hook_mutex;
   std::condition_variable hook_cv;
   bool hook_done = false;
@@ -271,6 +283,7 @@ std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
   std::unique_lock hook_lock(hook_mutex);
   if (!hook_cv.wait_for(hook_lock, timeout, [&] { return hook_done; })) {
     hook_lock.unlock();
+    g_analysis_abandoned.store(true, std::memory_order_release);  // before the threads run again
     resume();
     hook.join();
     return "busy (save-point analysis held threads parked for 3 s; try again)";
@@ -477,6 +490,18 @@ u64 g_armed = 0;
 Clock::time_point g_armed_at;
 }  // namespace
 
+bool TakeRequest(u32 frame, int& op, std::string& path, u64& request) {
+  std::lock_guard lock(g_mutex);
+  // Control cancels a timed-out request under this lock; AtSafePoint's first check is unlocked.
+  if (!g_requested.load(std::memory_order_relaxed)) return false;
+  request = g_request;
+  op = g_op;
+  path = g_path;
+  g_picked_up = true;
+  if (g_picked_frame == 0) g_picked_frame = frame;
+  return true;
+}
+
 void AtSafePoint(u32 frame) {
   if (!g_requested.load(std::memory_order_acquire)) {
     if (g_armed) {  // abandoned before its capture: the title must not stay parked
@@ -488,14 +513,7 @@ void AtSafePoint(u32 frame) {
   int op;
   std::string path;
   u64 request;
-  {
-    std::lock_guard lock(g_mutex);
-    request = g_request;
-    op = g_op;
-    path = g_path;
-    g_picked_up = true;
-    if (g_picked_frame == 0) g_picked_frame = frame;
-  }
+  if (!TakeRequest(frame, op, path, request)) return;
   // A save first lets the title's render thread reach its next VdSwap while this thread (the
   // command processor) keeps running: a frame that waits in game code for the GPU (ring space, a
   // fence) cannot get there while the capture holds the command processor, and was then saved
@@ -506,7 +524,7 @@ void AtSafePoint(u32 frame) {
       g_armed_at = Clock::now();
       RequestVdSwapSafePoint(std::chrono::seconds(2));
     }
-    const bool parked = AnyAtVdSwapSafePoint();
+    const bool parked = TryHoldVdSwapSafePoint();
     if (!parked && Clock::now() - g_armed_at < std::chrono::seconds(2)) {
       return;
     }
