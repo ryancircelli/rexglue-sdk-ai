@@ -275,7 +275,10 @@ namespace {
   REXGPU_INFO("[shader-prep] queues {} after {:.2f}s; saving the binary archives and shader storage",
               timed_out ? "NOT drained (timeout)" : "drained", seconds());
   write_status("saving", last, false, !timed_out);
-  if (cache) on_cp_thread([cache] { cache->ShutdownShaderStorage(); });
+  // On timeout, worker queues may still be using the cache and prebuild writer.
+  // The process exits below, so leave them intact rather than tearing them down
+  // underneath those workers or publishing a partial prebuild index.
+  if (cache && !timed_out) on_cp_thread([cache] { cache->ShutdownShaderStorage(); });
   REXGPU_INFO("[shader-prep] done in {:.2f}s (ok {})", seconds(), !timed_out);
   write_status("done", last, true, !timed_out);
   before_exit();
