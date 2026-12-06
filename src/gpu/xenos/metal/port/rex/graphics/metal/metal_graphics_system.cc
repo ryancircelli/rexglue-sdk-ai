@@ -192,7 +192,8 @@ namespace {
 // lists and the shader seed and queues the warm-up. This waits, on the title-attach thread so the guest never
 // starts, until every warm-up queue stays empty, saves the archives and shader storage (and, with
 // metal_shader_prebuild_out, the prebuild), writes the status file and exits.
-[[noreturn]] void RunShaderPrep(MetalCommandProcessor* cp, const std::function<void()>& before_exit) {
+[[noreturn]] void RunShaderPrep(MetalCommandProcessor* cp, bool storage_queued,
+                               const std::function<void()>& before_exit) {
   const std::string target = REXCVAR_GET(metal_shader_prep);
   const std::filesystem::path status_path =
       target.size() > 5 && target.ends_with(".json") ? std::filesystem::path(target) : std::filesystem::path();
@@ -234,18 +235,43 @@ namespace {
       std::filesystem::rename(tmp, status_path, ec);
     }
   };
+  auto fail_timeout = [&] {
+    Pending p;
+    write_status("done", p, true, false);
+    before_exit();
+    rex::log::Flush();
+    std::_Exit(3);
+  };
+  if (!storage_queued) {
+    REXGPU_ERROR("[shader-prep] storage initialization was not queued (cache root empty or store_shaders disabled)");
+    fail_timeout();
+  }
   auto on_cp_thread = [&](std::function<void()> fn) {
     std::atomic<bool> done{false};
     cp->CallInThread([&] {
       fn();
       done.store(true, std::memory_order_release);
     });
-    while (!done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    while (!done.load(std::memory_order_acquire)) {
+      if (seconds() > timeout_s) {
+        REXGPU_ERROR("[shader-prep] timed out waiting for command processor initialization");
+        fail_timeout();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
   };
   REXGPU_INFO("[shader-prep] headless shader preparation: the guest is not started (status {})",
               status_path.empty() ? std::string("log only") : status_path.string());
   on_cp_thread([] {});  // storage init (queued before this) has started
-  while (!cp->shader_storage_ready()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  while (!cp->shader_storage_ready()) {
+    if (seconds() > timeout_s) {
+      REXGPU_ERROR("[shader-prep] timed out waiting for shader storage initialization");
+      fail_timeout();
+    }
+    Pending p;
+    write_status("init", p, false, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
   cache = cp->pipeline_cache();
   // Work hands over between queues (a created pipeline queues its shader for optimization, ...), so idle must
   // hold across a settle window before it counts; the timeout is a guard.
@@ -378,13 +404,15 @@ Result<void> MetalGraphicsSystem::AttachTitle(
   StartFrameDump(GetHostPresenter(), info.title_id);
   StartMetalTestControl(GetHostPresenter());
   rex::kernel::savepoint::SetGraphicsHook(this, SavepointHook);
-  if (const std::filesystem::path cache_root = REX_PATHS().cache_root.Get();
-      !cache_root.empty() && store_shaders.Get()) {
+  const std::filesystem::path cache_root = REX_PATHS().cache_root.Get();
+  const bool shader_storage_queued = !cache_root.empty() && store_shaders.Get();
+  if (shader_storage_queued) {
     command_processor_->CallInThread(
         [this, cache_root] { command_processor_->InitializeShaderStorage(cache_root, title_info_.title_id, false); });
   }
   if (const std::string& prep = REXCVAR_GET(metal_shader_prep); !prep.empty() && prep != "0") {
-    RunShaderPrep(static_cast<MetalCommandProcessor*>(command_processor_.get()), [this] { PrepareForHardExit(); });
+    RunShaderPrep(static_cast<MetalCommandProcessor*>(command_processor_.get()), shader_storage_queued,
+                  [this] { PrepareForHardExit(); });
   }
   return Ok();
 }
