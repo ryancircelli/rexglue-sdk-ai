@@ -2801,6 +2801,7 @@ void MetalCommandProcessor::InitializeShaderStorage(
           pipeline_cache_->shader_storage_title_root(), title_id);
     }
   }
+  shader_storage_ready_.store(true, std::memory_order_release);
 }
 
 // [rt-shrink] FABLE2_MEM_REPORT=<seconds>: every N seconds (at a swap) log the

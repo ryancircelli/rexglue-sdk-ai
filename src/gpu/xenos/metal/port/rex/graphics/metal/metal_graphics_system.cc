@@ -244,7 +244,8 @@ namespace {
   };
   REXGPU_INFO("[shader-prep] headless shader preparation: the guest is not started (status {})",
               status_path.empty() ? std::string("log only") : status_path.string());
-  on_cp_thread([] {});  // storage init (queued before this) has run
+  on_cp_thread([] {});  // storage init (queued before this) has started
+  while (!cp->shader_storage_ready()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
   cache = cp->pipeline_cache();
   // Work hands over between queues (a created pipeline queues its shader for optimization, ...), so idle must
   // hold across a settle window before it counts; the timeout is a guard.

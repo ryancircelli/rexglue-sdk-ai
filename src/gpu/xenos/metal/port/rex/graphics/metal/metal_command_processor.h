@@ -414,6 +414,9 @@ class MetalCommandProcessor final : public CommandProcessor {
   }
   MetalTextureCache* texture_cache() const { return texture_cache_.get(); }
   MetalPipelineCache* pipeline_cache() const { return pipeline_cache_.get(); }
+  // Storage init has returned. Init services queued CP callbacks between translation batches, so a callback
+  // running on the CP thread no longer proves init is over (shader prep waits for this).
+  bool shader_storage_ready() const { return shader_storage_ready_.load(std::memory_order_acquire); }
 
   // D3D12-style shared-memory hazard tracking for GPU writes produced by
   // resolves and memexport draws, expressed with Metal fences/barriers.
@@ -1310,7 +1313,8 @@ class MetalCommandProcessor final : public CommandProcessor {
   std::vector<ReadWatchRange> read_watch_ranges_;
   std::atomic<bool> read_watch_active_{false};
   std::atomic<uint32_t> read_watch_timeouts_{0};
-  std::atomic<bool> read_watch_kick_{false};  // a reader waits: commit at the next draw
+  std::atomic<bool> read_watch_kick_{false};
+  std::atomic<bool> shader_storage_ready_{false};  // a reader waits: commit at the next draw
   std::atomic<uint64_t> read_watch_serves_{0};
   std::atomic<uint64_t> read_watch_waits_{0};
   std::atomic<uint64_t> read_watch_wait_us_{0};
