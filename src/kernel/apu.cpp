@@ -251,7 +251,11 @@ void APU::WorkerMain() {
 }
 
 void APU::StopWorker() {
-  pacer_stop_ = true;
+  {
+    // Stored under the pacer's lock, or a pacer between its wait check and its sleep misses it.
+    std::lock_guard pacer_lock(pacer_mutex_);
+    pacer_stop_ = true;
+  }
   pacer_wake_.notify_all();
   if (credit_pacer_.joinable()) credit_pacer_.join();
   {
@@ -381,7 +385,10 @@ void APU::SetPaused(bool paused) {
   if (paused_ == paused) {
     return;
   }
-  paused_ = paused;
+  {
+    std::lock_guard pacer_lock(pacer_mutex_);
+    paused_ = paused;
+  }
   pacer_wake_.notify_all();
   if (paused && credit_pacer_.joinable()) {
     std::unique_lock pacer_lock(pacer_mutex_);
