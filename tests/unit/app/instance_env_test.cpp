@@ -47,11 +47,13 @@ REX_TEST_CASE("each copy has its own folder below a root, once", "[app][instance
   const std::filesystem::path root = "/support/bo2";
   CHECK(rex::InstanceFolder(root, 3) == root / "instances" / "3");
   CHECK(rex::InstanceFolder(root / "instances" / "3", 3) == root / "instances" / "3");
+  CHECK(rex::InstanceFolder(root / "instances" / "3" / "", 3) == root / "instances" / "3");
   CHECK(rex::InstanceFolder(root / "instances" / "2", 3) == root / "instances" / "2" / "instances" / "3");
 }
 
 REX_TEST_CASE("Copies share the main folder (patch files live there)", "[instance]") {
   CHECK(rex::SharedFolder("/s/bo2/instances/1") == std::filesystem::path("/s/bo2"));
+  CHECK(rex::SharedFolder("/s/bo2/instances/1/") == std::filesystem::path("/s/bo2"));
   CHECK(rex::SharedFolder(rex::InstanceFolder("/s/bo2", 0)) == std::filesystem::path("/s/bo2"));
   CHECK(rex::SharedFolder("/s/bo2") == std::filesystem::path("/s/bo2"));
   CHECK(rex::SharedFolder("/s/instances/x") == std::filesystem::path("/s/instances/x"));

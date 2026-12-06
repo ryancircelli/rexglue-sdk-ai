@@ -28,13 +28,13 @@ class SDL3UIDriver final : public IUIDriver, public SettingOwner {
  public:
   REX_SETTING(std::string, video_driver, "",
               "SDL video driver, empty for SDL's default; dummy runs with no display",
-              kStartupOnly);
+              kStartupOnly, kNoSave);
   // Automated test runs start the game in the background: a window that comes up in front and
   // takes the keyboard would steal the desktop from whoever is working on the machine.
   REX_SETTING(bool, start_minimized, false,
               "Start the window minimized, without activating the app or taking focus, and "
               "windowed (fullscreen is skipped at start). For test runs",
-              kStartupOnly);
+              kStartupOnly, kNoSave);
 
   // Test runs (runq, gates, live): no window, Dock icon, menu bar or audio device; frames render to an
   // off-screen CAMetalLayer at the window size. REX_HEADLESS=true is honoured too (one name on every engine line).

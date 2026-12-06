@@ -43,6 +43,7 @@
 #include <rex/hid/pad.h>
 #include <rex/kernel/game_patches.h>
 #include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 
@@ -450,8 +451,15 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
       Toggle(
           "Full Screen", [flag] { return WindowFullscreen(flag("ui.fullscreen")); },
           [&settings](bool on) {
-            if (!SetWindowFullscreen(on)) {
-              (void)settings.SetText("ui.fullscreen", on ? "true" : "false");
+            const SettingLayer previous_layer = [&] {
+              auto setting = settings.Find("ui.fullscreen");
+              return setting ? (*setting)->GetLayer() : SettingLayer::kDefault;
+            }();
+            SetWindowFullscreen(on);
+            if (settings.SetText("ui.fullscreen", on ? "true" : "false") &&
+                previous_layer < SettingLayer::kEnvironment) {
+              const auto& config_file = REX_PATHS().config_file.Get();
+              if (!config_file.empty()) (void)settings.Save(config_file);
             }
             LogChange("Full Screen", on ? "on" : "off");
           },

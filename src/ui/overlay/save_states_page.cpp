@@ -83,11 +83,14 @@ struct Slot {
 constexpr Slot kSlots[] = {{"quick", "Quick Slot"}, {"1", "Slot 1"}, {"2", "Slot 2"}, {"3", "Slot 3"}, {"4", "Slot 4"}};
 constexpr Slot kUndo = {"undo", "Undo Last Load"};
 
-std::mutex g_mutex;
-std::string g_status;  // last outcome, shown on the page
-std::atomic<bool> g_busy{false};
+// A worker may still be unwinding while the app's static destructors run.
+// These tiny process-lifetime objects must outlive detached save jobs.
+std::mutex& g_mutex = *new std::mutex;
+std::string& g_status = *new std::string;  // last outcome, shown on the page
+std::atomic<bool>& g_busy = *new std::atomic<bool>{false};
 // state.sp path -> {file time, Check result}: Check reads the file, so once per new file.
-std::map<std::string, std::pair<int64_t, std::string>> g_checks;
+std::map<std::string, std::pair<int64_t, std::string>>& g_checks =
+    *new std::map<std::string, std::pair<int64_t, std::string>>;
 
 void SetStatus(std::string text) {
   REXUI_INFO("[save states] {}", text);
@@ -127,7 +130,7 @@ GlitchImage Thumbnail(const GlitchImage& img, u32 width) {
 // Saves the running game into `s`: thumbnail first (the guest's own frame, without the Guide), then the save point
 // at the next safe point (the kernel writes a temporary file and renames it over the old one).
 // The last save had to keep a thread that was running game code: its load may fail.
-std::atomic<bool> g_last_save_forced{false};
+std::atomic<bool>& g_last_save_forced = *new std::atomic<bool>{false};
 
 std::string SaveTo(const Slot& s) {
   const auto dir = SaveStatesDir() / s.id;

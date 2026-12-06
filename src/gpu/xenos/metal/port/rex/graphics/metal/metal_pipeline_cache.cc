@@ -1793,7 +1793,9 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
             std::ofstream(dst.string() + ".prebuilt").put('\n');
             ++installed;
           }
-          std::ofstream(marker.string()).put('\n');
+          if (installed == shipped.size()) {
+            std::ofstream(marker.string()).put('\n');
+          }
           REXLOG_INFO("[shader-prebuild] {}: {} of {} shipped archives "
                       "installed as segments",
                       path_suffixes[i], installed, shipped.size());

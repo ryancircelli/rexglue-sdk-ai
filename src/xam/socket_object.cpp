@@ -620,8 +620,7 @@ kernel::X_STATUS SocketObject::Bind(N_XSOCKADDR_IN* name, u32 name_len) const {
     sockaddr_in moved = host;
     for (u16 port = system_link::kFirstAnyPort; port >= system_link::kLastAnyPort && ret < 0; --port) {
       // HostPort records which guest port a slot carries: only for the port this socket gets.
-      moved.sin_port = htons(u16(system_link::kPrivilegedPortBase + system_link::kPortsPerInstance * *instance +
-                                 port % system_link::kPortsPerInstance));
+      moved.sin_port = htons(system_link::AnyPortHostPort(*instance, port));
       if (socket.Bind(reinterpret_cast<const sockaddr*>(&moved), sizeof(moved)) == 0) {
         ret = 0;
         guest_port = port;

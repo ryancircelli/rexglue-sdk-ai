@@ -327,9 +327,9 @@ REX_TEST_CASE("settings: save writes changed settings and load reads them back",
   RunInInit([&] {
     AudioOwner audio;
     REQUIRE(REX_SETTINGS().Register(audio));
-    REQUIRE(audio.count.Set(12));
-    REQUIRE(audio.mode.Set("slow"));
-    REQUIRE(audio.gain.Set(0.75));
+    REQUIRE(REX_SETTINGS().SetText("audio.count", "12"));
+    REQUIRE(REX_SETTINGS().SetText("audio.mode", "slow"));
+    REQUIRE(REX_SETTINGS().SetText("audio.gain", "0.75"));
     REQUIRE(REX_SETTINGS().Save(file));
     std::ifstream in(file);
     std::stringstream text;
@@ -350,6 +350,30 @@ REX_TEST_CASE("settings: save writes changed settings and load reads them back",
   };
   REQUIRE(app.Start());
   app.Finish();
+  std::filesystem::remove(file);
+}
+
+REX_TEST_CASE("settings: save excludes environment overrides and writes runtime changes",
+              "[base][settings]") {
+  const auto file = TempFile("rex_settings_layered_save_test.toml");
+  RunInInit([&] {
+    AudioOwner audio;
+    REQUIRE(REX_SETTINGS().Register(audio));
+    REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kEnvironment, "audio.count", "8"));
+    REQUIRE(REX_SETTINGS().Save(file));
+    {
+      std::ifstream in(file);
+      std::stringstream text;
+      text << in.rdbuf();
+      CHECK(text.str().find("count = 8") == std::string::npos);
+    }
+    REQUIRE(REX_SETTINGS().SetText("audio.count", "9"));
+    REQUIRE(REX_SETTINGS().Save(file));
+    std::ifstream in(file);
+    std::stringstream text;
+    text << in.rdbuf();
+    CHECK(text.str().find("count = 9") != std::string::npos);
+  });
   std::filesystem::remove(file);
 }
 

@@ -88,6 +88,14 @@ uint16_t HostPort(uint32_t instance, uint16_t guest_port) {
   return HostPortAt(CopyBlocksOffset(), instance, guest_port);
 }
 
+uint16_t AnyPortHostPort(uint32_t instance, uint16_t guest_port) {
+  return AnyPortHostPortAt(CopyBlocksOffset(), instance, guest_port);
+}
+
+uint16_t AnyPortHostPortAt(uint32_t offset, uint32_t instance, uint16_t guest_port) {
+  return uint16_t(PrivilegedBase(offset) + kPortsPerInstance * instance + guest_port % kPortsPerInstance);
+}
+
 std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
   return GuestEndpointAt(CopyBlocksOffset(), host_port);
 }

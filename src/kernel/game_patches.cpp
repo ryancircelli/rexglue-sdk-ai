@@ -29,6 +29,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <unistd.h>
 
 #include <format>
 #include <toml++/toml.hpp>
@@ -246,11 +247,21 @@ void SaveChoices(size_t module) {
   if (s.state_dir.empty()) return;
   std::error_code ec;
   std::filesystem::create_directories(s.state_dir, ec);
-  std::ofstream out(StatePath(s.modules[module]), std::ios::trunc);
+  const std::filesystem::path path = StatePath(s.modules[module]);
+  std::filesystem::path tmp = path;
+  tmp += std::format(".tmp-{}", getpid());
+  std::ofstream out(tmp, std::ios::trunc);
   for (const auto& l : s.live) {
     if (!l->matched || l->module != module || l->reason.size()) continue;
     if (l->on != l->patch->default_on) out << (l->on ? "on\t" : "off\t") << ChoiceKey(*l) << "\n";
   }
+  out.close();
+  if (!out) {
+    std::filesystem::remove(tmp, ec);
+    return;
+  }
+  std::filesystem::rename(tmp, path, ec);
+  if (ec) std::filesystem::remove(tmp, ec);
 }
 
 bool Committed(kernel::GuestAddressSpace* mem, uint32_t addr, size_t size) {

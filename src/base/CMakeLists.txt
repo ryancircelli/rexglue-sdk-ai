@@ -5,7 +5,8 @@ add_library(rexbase SHARED)
 # rexbase
 target_sources(
   rexbase
-  PRIVATE bit_map.cpp
+  PRIVATE audio_telemetry.cpp
+          bit_map.cpp
           bit_stream.cpp
           byte_stream.cpp
           byte_swap.cpp

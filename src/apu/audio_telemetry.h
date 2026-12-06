@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
+#include "rex/platform.h"
 #if defined(__APPLE__)
 #include <time.h>
 #endif
@@ -36,7 +37,10 @@ inline uint64_t NowNs() {
 
 class Counters {
  public:
-  void PumpRequested() { requested_ns_.store(NowNs(), std::memory_order_relaxed); }
+  void PumpRequested() {
+    uint64_t expected = 0;
+    requested_ns_.compare_exchange_strong(expected, NowNs(), std::memory_order_relaxed);
+  }
   void Callback() { callbacks_.fetch_add(1, std::memory_order_relaxed); }
   void FramesPulled(uint64_t frames) { frames_pulled_.fetch_add(frames, std::memory_order_relaxed); }
   void Starved() {
@@ -54,8 +58,12 @@ class Counters {
     while (bucket + 1 < kBounds.size() && us > kBounds[bucket]) ++bucket;
     wake_hist_[bucket].fetch_add(1, std::memory_order_relaxed);
     wake_total_.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t seq = wake_seq_.fetch_add(1, std::memory_order_relaxed);
-    wake_times_[seq % kEventCapacity].store(NowNs() / 1000, std::memory_order_relaxed);
+    // Keep event timestamps for actual late wakes; normal audio-period wakes
+    // would otherwise evict them from the short ring before the next report.
+    if (us > 2000) {
+      const uint64_t seq = wake_seq_.fetch_add(1, std::memory_order_relaxed);
+      wake_times_[seq % kEventCapacity].store(NowNs() / 1000, std::memory_order_relaxed);
+    }
   }
   Snapshot Take() {
     Snapshot out;
@@ -105,9 +113,6 @@ class Counters {
   uint64_t wake_reported_ = 0, starve_reported_ = 0;
 };
 
-inline Counters& GetCounters() {
-  static Counters counters;
-  return counters;
-}
+REX_API Counters& GetCounters();
 
 }  // namespace rex::apu::telemetry

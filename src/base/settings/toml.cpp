@@ -56,10 +56,19 @@ Result<void> CollectLeaves(const toml::table& table, const std::string& prefix,
 
 Result<void> SettingsRegistry::Save(const std::filesystem::path& file) const {
   toml::table root;
+  // Keep values for settings whose modules are not loaded in this process.
+  try {
+    root = toml::parse_file(file.string());
+  } catch (const toml::parse_error&) {
+    // A missing or invalid file is replaced with the registered settings below.
+  }
   {
     std::lock_guard lock(state_->mutex);
     for (auto& [name, setting] : state_->settings) {
-      if (setting->GetConstraints().no_save || setting->GetText() == setting->GetDefaultText()) {
+      const SettingLayer layer = setting->GetLayer();
+      if (setting->GetConstraints().no_save ||
+          (layer != SettingLayer::kFile && layer != SettingLayer::kRuntime) ||
+          setting->GetText() == setting->GetDefaultText()) {
         continue;
       }
       const size_t dot = name.rfind('.');
