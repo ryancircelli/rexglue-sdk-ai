@@ -24,6 +24,8 @@
 
 namespace rex::apu {
 
+inline constexpr bool kDefaultCreditPacer = false;
+
 enum class AudioStreamID : u32 {};
 
 /** One frame in host byte order, channels in the order FL, FR, C, LFE, SL, SR. */
@@ -54,12 +56,16 @@ class REX_APU_API AudioSettings final : public SettingOwner {
               "Diagnostic: write the mix (stereo, before mute and gain) to this WAV file, even when "
               "muted; periods with a stream starved show as silence. Empty is off", kStartupOnly);
   REX_SETTING(u32, max_queued_frames, 8, "Frames a stream may queue", Range{4, 64}, kUntilLaunch);
+  REX_SETTING(bool, credit_pacer, kDefaultCreditPacer,
+              "Release guest audio callback credits on a device-independent 5.333 ms cadence",
+              kUntilLaunch);
+  REX_SETTING(u32, credit_target_depth, 6,
+              "Queue depth at which the guest audio credit pacer pauses", Range{1, 64});
 };
 
 /**
  * Mixes the open streams. For every period the device asks for, the mix takes one frame from every
- * open stream and applies the player's settings. A stream with nothing queued adds silence. With no
- * driver the mix runs on a timer, so every stream receives its frame played callbacks.
+ * open stream and applies the player's settings. A stream with nothing queued adds silence.
  *
  * A sample that is not finite becomes silence. With apu.peak_limit above 0, a stream whose peak
  * stays above it for two periods ramps to silence until a frame comes back under it.

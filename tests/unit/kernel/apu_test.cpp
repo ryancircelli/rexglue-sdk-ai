@@ -36,12 +36,38 @@
 #include "../kernel/kernel_fixture.h"
 #include "pull_device.h"
 #include "kernel/apu.h"
+#include "kernel/audio_credit_pacer.h"
 #include "kernel/xma/decoder.h"
 #include "kernel/title_state.h"
 
 using rex::kernel::X_STATUS;
 
 namespace {
+
+REX_TEST_CASE("audio credit pacer cadence and bounded queue credits", "[kernel][apu]") {
+  using namespace std::chrono_literals;
+  using Clock = rex::kernel::detail::CreditPacerClock;
+  using rex::kernel::detail::CreditPacerCadence;
+  using rex::kernel::detail::CreditsForPacerTick;
+  const auto zero = Clock::time_point{};
+  CreditPacerCadence cadence(zero);
+  CHECK(cadence.Next() - zero == 5'333'333ns);
+  CHECK_FALSE(cadence.Due(zero + 5'333'332ns));
+  CHECK(cadence.Due(zero + 5'333'333ns));
+  CHECK(cadence.Lateness(zero + 5'333'343ns) == 10ns);
+  cadence.Advance(zero + 5'333'343ns);
+  CHECK(cadence.Next() == zero + 10'666'666ns);
+
+  CHECK(CreditsForPacerTick(4, 4, 8, 6) == 1);
+  CHECK(CreditsForPacerTick(7, 7, 8, 6) == 0);
+  CHECK(CreditsForPacerTick(0, 0, 8, 6) == 2);
+  CHECK(CreditsForPacerTick(1, 7, 8, 6) == 1);  // catch-up is clipped to capacity
+  CHECK(CreditsForPacerTick(1, 8, 8, 6) == 0);
+
+  cadence.Resume(zero + 2s);  // pause time does not accumulate catch-up ticks
+  CHECK(cadence.Next() == zero + 2s + 5'333'333ns);
+  CHECK_FALSE(cadence.Due(zero + 2s));
+}
 
 constexpr rex::u32 kFrameBytes = rex::apu::kAudioFrameSamples * sizeof(rex::f32);
 
