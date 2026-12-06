@@ -1006,7 +1006,7 @@ void NoteGuestThreadStart(X_HANDLE handle) {
 
 std::string WriteFile(const std::string& path, u32 frame) {
   struct VdSwapCaptureGuard {
-    VdSwapCaptureGuard() { RequestVdSwapSafePoint(); }
+    VdSwapCaptureGuard() { HoldVdSwapSafePoint(); }
     ~VdSwapCaptureGuard() { ReleaseVdSwapSafePoint(); }
   } vd_swap_capture_guard;
   u8 uuid[16];
@@ -1035,11 +1035,13 @@ std::string WriteFile(const std::string& path, u32 frame) {
     if (Registry().HasGuestFibers()) {
       return "the title made fibers of its own (not saved yet)";
     }
+    constexpr const char* kAbandoned = "busy (the analysis ran out of time; try again)";
     for (ThreadPin& pin : Registry().All()) {
       KernelThread& thread = *pin;
       if (!thread.IsGuestThread() || thread.IsExiting()) {
         continue;
       }
+      if (AnalysisAbandoned()) return kAbandoned;  // the threads run again: no stack walks
       if (!thread.IsRunning() || !thread.GetThread() || !thread.GetThreadState()) {
         return std::format("guest thread {:08X} has not started", thread.GetHandle());
       }
@@ -1060,6 +1062,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       // A thread busy in engine code the game called directly (an MMIO write that decodes audio)
       // runs alone a little at a time until it is back in game code or waiting.
       for (int nudge = 0; nudge < 100 && error.starts_with("inside engine code"); ++nudge) {
+        if (AnalysisAbandoned()) return kAbandoned;
         nudged = true;
         thread_resume(port);
         usleep(300);
@@ -1104,6 +1107,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       }
       recs.push_back(std::move(rec));
     }
+    if (AnalysisAbandoned()) return kAbandoned;
     if (nudged && !ParkedLocksFree()) {
       return "busy (a thread that ran alone took a host lock)";
     }

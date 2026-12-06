@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <thread>
 
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/io_completion_object.h>
@@ -106,6 +107,61 @@ REX_TEST_CASE("A blocked save point analysis resumes parked threads before retur
   CHECK(elapsed < std::chrono::seconds(1));
   CHECK(host_lock.try_lock());
   host_lock.unlock();
+#endif
+}
+
+REX_TEST_CASE("A timed-out save point analysis is told to stop before the threads resume",
+              "[kernel][savepoint]") {
+#if defined(__APPLE__)
+  bool abandoned_at_resume = false;
+  bool analysis_saw_abort = false;
+  const std::string error = savepoint::RunAnalysisWhileParked(
+      [&] {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < until) {
+          if (savepoint::AnalysisAbandoned()) {
+            analysis_saw_abort = true;
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::string{};
+      },
+      [&] { abandoned_at_resume = savepoint::AnalysisAbandoned(); }, std::chrono::milliseconds(20));
+  CHECK(error.starts_with("busy (save-point analysis held threads parked"));
+  CHECK(abandoned_at_resume);
+  CHECK(analysis_saw_abort);
+#endif
+}
+
+REX_TEST_CASE("A VdSwap park that is held cannot expire between the check and the hold",
+              "[kernel][savepoint]") {
+#if defined(__APPLE__)
+  savepoint::RequestVdSwapSafePoint(std::chrono::milliseconds(50));
+  std::thread render([] { savepoint::VdSwapSafePoint(X_HANDLE(0x1234)); });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (!savepoint::IsAtVdSwapSafePoint(X_HANDLE(0x1234)) &&
+         std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool held = savepoint::TryHoldVdSwapSafePoint();
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));  // past the 50 ms bound
+  CHECK(held);
+  CHECK(savepoint::IsAtVdSwapSafePoint(X_HANDLE(0x1234)));
+  savepoint::ReleaseVdSwapSafePoint();
+  render.join();
+  CHECK_FALSE(savepoint::IsAtVdSwapSafePoint(X_HANDLE(0x1234)));
+#endif
+}
+
+REX_TEST_CASE("A save point request cancelled after the unlocked check is not picked up",
+              "[kernel][savepoint]") {
+#if defined(__APPLE__)
+  int op = 0;
+  std::string path;
+  u64 request = 0;
+  // No Control request is pending (or Control timed out and cancelled it): nothing to run.
+  CHECK_FALSE(savepoint::TakeRequest(1, op, path, request));
 #endif
 }
 

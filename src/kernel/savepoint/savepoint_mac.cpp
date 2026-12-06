@@ -72,6 +72,8 @@ std::atomic<bool> g_vdswap_requested{false};
 std::mutex g_vdswap_mutex;
 std::condition_variable g_vdswap_cv;
 std::unordered_set<X_HANDLE> g_vdswap_parked;
+bool g_vdswap_held = false;          // a capture is running: parked threads stay until release
+Clock::duration g_vdswap_bound{};     // until then, a park ends after this long
 
 struct Snapshot {
   std::vector<Region> regions;
@@ -194,17 +196,45 @@ void VdSwapSafePoint(X_HANDLE thread_handle) {
     return;
   }
   g_vdswap_parked.insert(thread_handle);
-  g_vdswap_cv.wait(lock, [] { return !g_vdswap_requested.load(std::memory_order_acquire); });
+  const auto released = [] { return !g_vdswap_requested.load(std::memory_order_acquire); };
+  // Until a capture holds the threads the park is bounded: the command processor may be waiting
+  // (WAIT_REG_MEM) on something this thread writes after the swap, and then never comes back to the
+  // safe point that starts the capture.
+  g_vdswap_cv.wait_until(lock, Clock::now() + g_vdswap_bound,
+                         [&] { return released() || g_vdswap_held; });
+  if (g_vdswap_held) g_vdswap_cv.wait(lock, released);
   g_vdswap_parked.erase(thread_handle);
 }
 
-void RequestVdSwapSafePoint() {
+void RequestVdSwapSafePoint(std::chrono::milliseconds bound) {
+  std::lock_guard lock(g_vdswap_mutex);
+  if (!g_vdswap_requested.load(std::memory_order_acquire)) {
+    g_vdswap_bound = bound;
+    g_vdswap_requested.store(true, std::memory_order_release);
+  }
+}
+
+void HoldVdSwapSafePoint() {
+  std::lock_guard lock(g_vdswap_mutex);
+  g_vdswap_held = true;
   g_vdswap_requested.store(true, std::memory_order_release);
 }
 
 void ReleaseVdSwapSafePoint() {
-  g_vdswap_requested.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(g_vdswap_mutex);
+    g_vdswap_held = false;
+    g_vdswap_requested.store(false, std::memory_order_release);
+  }
   g_vdswap_cv.notify_all();
+}
+
+bool TryHoldVdSwapSafePoint() {
+  std::lock_guard lock(g_vdswap_mutex);
+  if (g_vdswap_parked.empty()) return false;
+  g_vdswap_held = true;
+  g_vdswap_requested.store(true, std::memory_order_release);
+  return true;
 }
 
 bool IsAtVdSwapSafePoint(X_HANDLE thread_handle) {
@@ -225,9 +255,18 @@ bool ParkedLocksFree() {
   return g_probe_done.load() >= gen;
 }
 
+namespace {
+std::atomic<bool> g_analysis_abandoned{false};
+}  // namespace
+
+bool AnalysisAbandoned() {
+  return g_analysis_abandoned.load(std::memory_order_acquire);
+}
+
 std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
                                    const std::function<void()>& resume,
                                    std::chrono::milliseconds timeout) {
+  g_analysis_abandoned.store(false, std::memory_order_release);
   std::mutex hook_mutex;
   std::condition_variable hook_cv;
   bool hook_done = false;
@@ -244,6 +283,7 @@ std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
   std::unique_lock hook_lock(hook_mutex);
   if (!hook_cv.wait_for(hook_lock, timeout, [&] { return hook_done; })) {
     hook_lock.unlock();
+    g_analysis_abandoned.store(true, std::memory_order_release);  // before the threads run again
     resume();
     hook.join();
     return "busy (save-point analysis held threads parked for 3 s; try again)";
@@ -445,22 +485,52 @@ bool g_done = false;
 bool g_picked_up = false;
 u32 g_picked_frame = 0;
 u64 g_request = 0;  // which Control call the fields belong to; a late finish of an abandoned one is dropped
+// Command-processor thread only: the save request whose VdSwap park started at g_armed_at.
+u64 g_armed = 0;
+Clock::time_point g_armed_at;
 }  // namespace
+
+bool TakeRequest(u32 frame, int& op, std::string& path, u64& request) {
+  std::lock_guard lock(g_mutex);
+  // Control cancels a timed-out request under this lock; AtSafePoint's first check is unlocked.
+  if (!g_requested.load(std::memory_order_relaxed)) return false;
+  request = g_request;
+  op = g_op;
+  path = g_path;
+  g_picked_up = true;
+  if (g_picked_frame == 0) g_picked_frame = frame;
+  return true;
+}
 
 void AtSafePoint(u32 frame) {
   if (!g_requested.load(std::memory_order_acquire)) {
+    if (g_armed) {  // abandoned before its capture: the title must not stay parked
+      g_armed = 0;
+      ReleaseVdSwapSafePoint();
+    }
     return;
   }
   int op;
   std::string path;
   u64 request;
-  {
-    std::lock_guard lock(g_mutex);
-    request = g_request;
-    op = g_op;
-    path = g_path;
-    g_picked_up = true;
-    g_picked_frame = frame;
+  if (!TakeRequest(frame, op, path, request)) return;
+  // A save first lets the title's render thread reach its next VdSwap while this thread (the
+  // command processor) keeps running: a frame that waits in game code for the GPU (ring space, a
+  // fence) cannot get there while the capture holds the command processor, and was then saved
+  // running game code. A title that stopped presenting is captured after 2 s, as before.
+  if (op != 2) {
+    if (g_armed != request) {
+      g_armed = request;
+      g_armed_at = Clock::now();
+      RequestVdSwapSafePoint(std::chrono::seconds(2));
+    }
+    const bool parked = TryHoldVdSwapSafePoint();
+    if (!parked && Clock::now() - g_armed_at < std::chrono::seconds(2)) {
+      return;
+    }
+    g_armed = 0;  // WriteFile holds the park from here and releases it
+    REXSYS_INFO("[savepoint] save: {} after {:.1f} ms",
+                parked ? "render thread parked at VdSwap" : "no VdSwap park", Ms(g_armed_at, Clock::now()));
   }
   // An unnamed save point is a file of this process's own, loaded with "savepoint load".
   const std::string own = std::format("{}/rex-savepoint-{}.sp",
