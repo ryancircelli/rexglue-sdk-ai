@@ -297,6 +297,8 @@ class XMAContext {
 
   i32 remaining_subframe_blocks_in_output_buffer_ = 0;
   u8 current_frame_remaining_subframes_ = 0;
+  /** The game has had both input buffers queued at once, so it refills one while the other plays. */
+  bool double_buffered_ = false;
 
   u8 loop_frame_output_limit_ = 0;
   bool loop_start_skip_pending_ = false;

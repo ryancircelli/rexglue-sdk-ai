@@ -12,6 +12,7 @@
 #include "rex_test.h"
 
 #include <array>
+#include <cstring>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -180,20 +181,77 @@ REX_TEST_CASE("Pausing an XMA decoder whose worker has stopped returns", "[kerne
   decoder->Resume();
 }
 
+namespace {
+
+using rex::kernel::XMAContext;
+
+void PutBits(rex::u8* packet, rex::u32 bit, rex::u32 count, rex::u32 value) {
+  for (rex::u32 i = 0; i < count; ++i, ++bit) {
+    if ((value >> (count - 1 - i)) & 1) packet[bit / 8] |= static_cast<rex::u8>(0x80 >> (bit % 8));
+  }
+}
+
+// One frame that ends 10 bits before the packet end, its last bit saying another frame follows, so
+// the next frame's 15-bit header starts in the last 10 bits. Returns that header's bit offset.
+rex::u32 PutSplitHeaderPacket(rex::u8* packet) {
+  const rex::u32 next_frame = XMAContext::kBitsPerPacket - 10;
+  PutBits(packet, 32, 15, next_frame - 32);
+  PutBits(packet, next_frame - 1, 1, 1);
+  return next_frame;
+}
+
+// One context over guest memory with a two-packet input buffer 0 and an 8-block output buffer.
+struct XmaContextRig {
+  rex::test::KernelFixture fixture;
+  rex::kernel::GuestAddressSpace* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  rex::u32 context_ptr = memory->SystemHeapAlloc(64);
+  rex::u32 input = memory->SystemHeapAlloc(2 * XMAContext::kBytesPerPacket, 0x800,
+                                           rex::kernel::kSystemHeapPhysical);
+  rex::u32 output = memory->SystemHeapAlloc(8 * 256, 0x100, rex::kernel::kSystemHeapPhysical);
+  XMAContext context;
+
+  XmaContextRig() {
+    REQUIRE(context.Setup(0, memory, context_ptr) == 0);
+    context.SetAllocated(true);
+    std::memset(Packet(0), 0, 2 * XMAContext::kBytesPerPacket);
+  }
+  rex::u8* Packet(rex::u32 index) {
+    return memory->TranslateVirtual<rex::u8*>(input) + index * XMAContext::kBytesPerPacket;
+  }
+  rex::kernel::XMA_CONTEXT_DATA Data() {
+    return rex::kernel::XMA_CONTEXT_DATA(memory->TranslateVirtual<rex::u8*>(context_ptr));
+  }
+  // Buffer 0 (packets packets) current and valid, buffer 1 empty and invalid, output valid.
+  rex::kernel::XMA_CONTEXT_DATA Start(rex::u32 packets, rex::u32 read_offset) {
+    const std::array<rex::u8, 64> zero{};
+    rex::kernel::XMA_CONTEXT_DATA data(zero.data());
+    data.input_buffer_0_ptr = memory->GetPhysicalAddress(input);
+    data.input_buffer_0_packet_count = packets;
+    data.input_buffer_0_valid = 1;
+    data.input_buffer_1_ptr = memory->GetPhysicalAddress(input);
+    data.output_buffer_ptr = memory->GetPhysicalAddress(output);
+    data.output_buffer_block_count = 8;
+    data.output_buffer_valid = 1;
+    data.subframe_decode_count = 1;
+    data.sample_rate = 3;
+    data.input_buffer_read_offset = read_offset;
+    return data;
+  }
+  void Work(rex::kernel::XMA_CONTEXT_DATA data) {
+    data.Store(memory->TranslateVirtual<rex::u8*>(context_ptr));
+    context.Enable();
+    context.Work();
+  }
+};
+
+}  // namespace
+
 REX_TEST_CASE("XMA packet info counts a frame whose header continues in the next packet",
               "[kernel][xma]") {
   using rex::kernel::XMAContext;
   std::array<rex::u8, XMAContext::kBytesPerPacket> packet{};  // header 0: first frame at bit 32
-  const auto put_bits = [&](rex::u32 bit, rex::u32 count, rex::u32 value) {
-    for (rex::u32 i = 0; i < count; ++i, ++bit) {
-      if ((value >> (count - 1 - i)) & 1) packet[bit / 8] |= static_cast<rex::u8>(0x80 >> (bit % 8));
-    }
-  };
-  // One frame that ends 10 bits before the packet end; the next frame's 15-bit header starts there.
-  const rex::u32 next_frame = XMAContext::kBitsPerPacket - 10;
+  const rex::u32 next_frame = PutSplitHeaderPacket(packet.data());
   const rex::u32 first_size = next_frame - 32;
-  put_bits(32, 15, first_size);
-  put_bits(next_frame - 1, 1, 1);  // the frame's last bit: another frame follows
   const auto first = XMAContext::GetPacketInfo(packet.data(), 32);
   CHECK(first.frame_count == 2);
   CHECK(first.current_frame_size == first_size);
@@ -202,4 +260,44 @@ REX_TEST_CASE("XMA packet info counts a frame whose header continues in the next
   CHECK(split.current_frame == 1);
   CHECK(split.current_frame_size == 0);  // Decode reads the size across both packets
   CHECK(split.IsLastFrameInPacket());
+}
+
+REX_TEST_CASE("XMA2 packet info trusts the header's frame count over the trailing bits",
+              "[kernel][xma]") {
+  std::array<rex::u8, XMAContext::kBytesPerPacket> packet{};
+  PutSplitHeaderPacket(packet.data());
+  packet[0] = 1 << 2;  // XMA2: one frame begins in this packet
+  packet[2] = 1;
+  const auto info = XMAContext::GetPacketInfo(packet.data(), 32);
+  CHECK(info.frame_count == 1);
+  CHECK(info.IsLastFrameInPacket());
+}
+
+REX_TEST_CASE("A one-buffer XMA client gets its buffer back at a split frame header",
+              "[kernel][xma]") {
+  XmaContextRig rig;
+  const rex::u32 split = PutSplitHeaderPacket(rig.Packet(0));
+  rig.Work(rig.Start(1, split));
+  // The game only queues the next buffer once this one is released, so holding it never ends.
+  CHECK(rig.Data().input_buffer_0_valid == 0);
+}
+
+REX_TEST_CASE("A double-buffered XMA client keeps its buffer for a frame that continues in the next",
+              "[kernel][xma]") {
+  XmaContextRig rig;
+  const rex::u32 split = PutSplitHeaderPacket(rig.Packet(0));
+  // Packet 1: first frame at bit 64, so the split header reads 0 (padding); that frame is longer
+  // than the packet.
+  rig.Packet(1)[1] = 1;
+  PutBits(rig.Packet(1), 64, 15, 0x7000);
+  auto both = rig.Start(2, split);
+  both.input_buffer_1_valid = 1;
+  both.input_buffer_1_packet_count = 1;
+  both.output_buffer_valid = 0;  // no decode: only shows the game queues both buffers
+  rig.Work(both);
+  rig.Work(rig.Start(2, split));
+  const auto data = rig.Data();
+  CHECK(data.input_buffer_0_valid == 1);  // padding skipped to packet 1, not the buffer dropped
+  CHECK(data.input_buffer_read_offset == XMAContext::kBitsPerPacket + 64);
+  CHECK(data.error_status == 0);  // packet 1's frame waits for buffer 1
 }

@@ -98,6 +98,10 @@ bool XMAContext::Work() {
     current_frame_remaining_subframes_ = 0;
   }
 
+  if (data.input_buffer_0_valid && data.input_buffer_1_valid) {
+    double_buffered_ = true;
+  }
+
   if (!data.output_buffer_valid) {
     return true;
   }
@@ -239,6 +243,7 @@ void XMAContext::ResetDecoderState() {
   pending_output_limit_ = 0;
   pending_start_skip_ = 0;
   current_frame_remaining_subframes_ = 0;
+  double_buffered_ = false;
   loop_frame_output_limit_ = 0;
   loop_start_skip_pending_ = false;
   last_stored_read_offset_ = UINT32_MAX;
@@ -395,7 +400,8 @@ PacketFrame XMAContext::GetPacketInfo(const u8* packet, u32 frame_offset) {
     if (stream.GetBitsRemaining() < kBitsPerFrameHeader) {
       // A frame header that starts here continues in the next packet. Count the frame, or the one
       // before it reads as the packet's last and this one is skipped; Decode joins both fragments.
-      if (stream.GetBitsRemaining()) {
+      // XMA2 headers count the frames that begin here themselves (below), so trust them there.
+      if (stream.GetBitsRemaining() && !xma::IsPacketXMA2Type(packet)) {
         if (stream.GetOffsetBits() == frame_offset) {
           packet_info.current_frame = packet_info.frame_count;
         }
@@ -642,8 +648,10 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
   const u32 packet_to_skip = skip_count + 1;
   const u32 next_packet_index = packet_index + packet_to_skip;
   // A frame running past this buffer continues in the other one, which the game may not have
-  // refilled yet.
-  const bool rest_not_refilled = next_packet_index >= current_input_packet_count &&
+  // refilled yet. Only a game that has had both buffers queued at once will refill it while this
+  // one is held; a one-buffer-at-a-time game waits for this one to be released instead.
+  const bool rest_not_refilled = double_buffered_ &&
+                                 current_input_packet_count <= next_packet_index &&
                                  !data->IsInputBufferValid(1 - data->current_buffer);
 
   if (packet_info.current_frame_size == 0) {
@@ -667,6 +675,15 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     u64 frame_size = combined.Peek(kBitsPerFrameHeader);
     if (frame_size == xma::kMaxFrameLength) {
       data->error_status = 4;
+      return;
+    }
+    if (frame_size == 0) {  // padding, no frame: go on at the next packet's first frame
+      const u32 next_input_offset = GetNextPacketReadOffset(current_input_buffer, next_packet_index,
+                                                            current_input_packet_count);
+      if (next_input_offset == kBitsPerPacketHeader) {
+        SwapInputBuffer(data);
+      }
+      data->input_buffer_read_offset = next_input_offset;
       return;
     }
     packet_info.current_frame_size = static_cast<u32>(frame_size);
