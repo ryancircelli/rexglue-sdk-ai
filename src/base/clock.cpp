@@ -204,14 +204,29 @@ std::unique_lock<std::mutex> LockAndUpdateGuestClock() {
   return lock;
 }
 
-// After a ratio change: the clock so far ran at the old ratio, so the bases move to now.
-void RebaseLocked() {
+// Ratio change: the clock so far ran at the old ratio, so the bases move to now. The host sample is
+// taken after seq goes odd: a reader that still got the old bases read its host time before this
+// sample, so its value is not ahead of the new base (reads never go back across the change).
+template <typename F>
+void ChangeRatioLocked(F&& change) {
   if (g_fast.seq.load(std::memory_order_relaxed) == 0 || g_frame_lock.step) {
+    change();
+    RecomputeGuestTickRatioLocked();
     return;
   }
+  const u32 seq = g_fast.seq.load(std::memory_order_relaxed);
+  g_fast.seq.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   const u64 host_tick_count = Clock::GetHostTickCount();
   g_last_guest_tick_count = std::max(g_last_guest_tick_count, GuestTicksAtLocked(host_tick_count));
   g_last_host_tick_count = host_tick_count;
+  change();
+  RecomputeGuestTickRatioLocked();
+  g_fast.host_base.store(host_tick_count, std::memory_order_relaxed);
+  g_fast.guest_base.store(g_last_guest_tick_count, std::memory_order_relaxed);
+  g_fast.num.store(g_guest_tick_ratio.first, std::memory_order_relaxed);
+  g_fast.den.store(g_guest_tick_ratio.second, std::memory_order_relaxed);
+  g_fast.seq.store(seq + 2, std::memory_order_release);
 }
 
 u64 GuestSystemTimeOffsetLocked() {
@@ -244,12 +259,7 @@ void Clock::SetGuestTimeScalar(f64 scalar) {
   }
 
   std::lock_guard<std::mutex> lock(g_tick_mutex);
-  RebaseLocked();
-  g_guest_time_scalar = scalar;
-  RecomputeGuestTickRatioLocked();
-  if (g_fast.seq.load(std::memory_order_relaxed) != 0) {
-    PublishLocked(g_last_host_tick_count, g_last_guest_tick_count);
-  }
+  ChangeRatioLocked([&] { g_guest_time_scalar = scalar; });
 }
 
 std::pair<u64, u64> Clock::GetGuestTickRatio() {
@@ -264,12 +274,7 @@ u64 Clock::GetGuestTickFrequency() {
 
 void Clock::SetGuestTickFrequency(u64 frequency) {
   std::lock_guard<std::mutex> lock(g_tick_mutex);
-  RebaseLocked();
-  g_guest_tick_frequency = frequency;
-  RecomputeGuestTickRatioLocked();
-  if (g_fast.seq.load(std::memory_order_relaxed) != 0) {
-    PublishLocked(g_last_host_tick_count, g_last_guest_tick_count);
-  }
+  ChangeRatioLocked([&] { g_guest_tick_frequency = frequency; });
 }
 
 u64 Clock::GetGuestSystemTimeBase() {
