@@ -225,7 +225,7 @@ class REX_API Logger final : public SettingOwner, public ILogger {
   REX_SETTING(bool, console, true, "Write to the console", kStartupOnly);
   REX_SETTING(bool, debugger, true, "Write to an attached debugger", kStartupOnly);
   REX_SETTING(bool, file, true, "Write a log file under app.log_root", kStartupOnly);
-  REX_SETTING(std::string, file_name, "", "File name, the app name when empty", kStartupOnly);
+  REX_SETTING(std::string, file_name, "", "File name, the app name when empty", kStartupOnly, kNoSave);
   REX_SETTING(i64, folder_budget, 0, "Bytes of old log files kept, 0 keeps all",
               Range{0, 9007199254740992.0}, kStartupOnly);
   REX_SETTING(i32, file_max_mb, 32,

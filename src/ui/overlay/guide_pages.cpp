@@ -75,10 +75,12 @@ std::string CvarDescription(const std::string& name, std::string description) {
 }
 
 void SetCvar(const std::string& name, const std::string& label, const std::string& value) {
+  const SettingBase* before = FindSetting(name);
+  const bool persist_change = !before || before->GetLayer() < SettingLayer::kEnvironment;
   if (REX_SETTINGS().SetText(name, value)) {
     LogChange(label, value);
     const auto& config_file = REX_PATHS().config_file.Get();
-    if (!config_file.empty()) {
+    if (persist_change && !config_file.empty()) {
       if (auto saved = REX_SETTINGS().Save(config_file); !saved) {
         REXUI_WARN("[guide] could not save {}: {}", config_file.string(), saved.error().message);
       }

@@ -75,10 +75,10 @@ class REX_APP_API App : public SettingOwner {
   REX_SETTING(std::string, name, "", "App name, set by the constructor", kStartupOnly, kNoSave);
   REX_SETTING(std::filesystem::path, root, "",
               "Folder the app keeps its files in, the folder of the executable when empty",
-              kStartupOnly);
+              kStartupOnly, kNoSave);
   REX_SETTING(std::filesystem::path, log_root, "{app.root}/logs", "Log folder", kStartupOnly);
   REX_SETTING(std::string, single_instance, "",
-              "Lock name only one running copy may hold, empty for none", kStartupOnly);
+              "Lock name only one running copy may hold, empty for none", kStartupOnly, kNoSave);
 
   /**
    * @param name The app name, which names the config file and the log file.
