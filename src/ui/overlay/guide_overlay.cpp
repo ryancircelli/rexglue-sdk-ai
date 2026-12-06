@@ -454,12 +454,11 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
               auto setting = settings.Find("ui.fullscreen");
               return setting ? (*setting)->GetLayer() : SettingLayer::kDefault;
             }();
-            if (!SetWindowFullscreen(on)) {
-              if (settings.SetText("ui.fullscreen", on ? "true" : "false") &&
-                  previous_layer < SettingLayer::kEnvironment) {
-                const auto& config_file = REX_PATHS().config_file.Get();
-                if (!config_file.empty()) (void)settings.Save(config_file);
-              }
+            SetWindowFullscreen(on);
+            if (settings.SetText("ui.fullscreen", on ? "true" : "false") &&
+                previous_layer < SettingLayer::kEnvironment) {
+              const auto& config_file = REX_PATHS().config_file.Get();
+              if (!config_file.empty()) (void)settings.Save(config_file);
             }
             LogChange("Full Screen", on ? "on" : "off");
           },
