@@ -291,8 +291,10 @@ bool Run(const std::vector<std::string>& args, std::string* error,
     if (error) *error = "spawn failed: " + std::string(std::strerror(rc));
     return false;
   }
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  // A headless shader prep has no game to protect and must not drop shaders on a slow (Low Power) host.
+  const std::string& prep = REXCVAR_GET(metal_shader_prep);
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(prep.empty() || prep == "0" ? 30 : 300);
   int status = 0;
   for (;;) {
     pid_t r = waitpid(pid, &status, WNOHANG);
