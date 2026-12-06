@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
+#include "rex/platform.h"
 #if defined(__APPLE__)
 #include <time.h>
 #endif
@@ -105,9 +106,6 @@ class Counters {
   uint64_t wake_reported_ = 0, starve_reported_ = 0;
 };
 
-inline Counters& GetCounters() {
-  static Counters counters;
-  return counters;
-}
+REX_API Counters& GetCounters();
 
 }  // namespace rex::apu::telemetry
