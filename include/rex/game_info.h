@@ -48,6 +48,9 @@ struct GuideSetting {
 struct GuidePageInfo {
   std::string title;
   std::string description;
+  // Dynamic package supplied list. The source is resolved by a registered list provider.
+  std::string type = "settings";
+  std::string source;
   std::vector<GuideSetting> settings;
 };
 
