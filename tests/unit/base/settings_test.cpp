@@ -38,6 +38,12 @@ class AudioOwner final : public rex::SettingOwner {
   REX_SETTING(bool, flag, false, "Flag");
 };
 
+class NoSaveOwner final : public rex::SettingOwner {
+ public:
+  NoSaveOwner() : SettingOwner("private") {}
+  REX_SETTING(rex::i32, token, 7, "Never persist", rex::kNoSave);
+};
+
 class AliasNamed final : public rex::SettingOwner {
  public:
   AliasNamed() : SettingOwner("bind") {}
@@ -373,6 +379,31 @@ REX_TEST_CASE("settings: save excludes environment overrides and writes runtime 
     std::stringstream text;
     text << in.rdbuf();
     CHECK(text.str().find("count = 9") != std::string::npos);
+    REQUIRE(REX_SETTINGS().SetText("audio.count", "3"));
+    REQUIRE(REX_SETTINGS().Save(file));
+    std::ifstream reset_in(file);
+    std::stringstream reset_text;
+    reset_text << reset_in.rdbuf();
+    CHECK(reset_text.str().find("count =") == std::string::npos);
+  });
+  std::filesystem::remove(file);
+}
+
+REX_TEST_CASE("settings: save removes a previously persisted no_save setting", "[base][settings]") {
+  const auto file = TempFile("rex_settings_no_save_cleanup_test.toml");
+  {
+    std::ofstream out(file);
+    out << "[private]\ntoken = 9\n";
+  }
+  RunInInit([&] {
+    NoSaveOwner owner;
+    REQUIRE(REX_SETTINGS().Register(owner));
+    REQUIRE(REX_SETTINGS().Save(file));
+    std::ifstream in(file);
+    std::stringstream text;
+    text << in.rdbuf();
+    CHECK(text.str().find("token =") == std::string::npos);
+    CHECK(text.str().find("private") == std::string::npos);
   });
   std::filesystem::remove(file);
 }

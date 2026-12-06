@@ -14,6 +14,7 @@
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <mutex>
 #include <system_error>
@@ -30,6 +31,8 @@ namespace rex {
 namespace gpu::v10 {
 namespace metal {
 namespace {
+
+std::atomic<bool> g_prebuild_out_succeeded{false};
 
 // One directory level per work, like the pipeline cache's own storage.
 std::filesystem::path PrebuildCacheRoot(const std::filesystem::path& cache_root,
@@ -325,6 +328,10 @@ bool PrebuildOutEnabled() {
   return on;
 }
 
+bool PrebuildOutSucceeded() {
+  return g_prebuild_out_succeeded.load(std::memory_order_acquire);
+}
+
 void PrebuildOutAddShader(bool vertex, uint64_t ucode_hash, uint64_t modification, const std::string& entry,
                           const std::vector<uint8_t>& bytes) {
   if (!PrebuildOutEnabled()) return;
@@ -382,6 +389,7 @@ bool PrebuildOutFinish(const std::vector<std::pair<std::string, std::filesystem:
   }
   if (out.shader_lines.empty() && archives == 0) ++out.failures;
   const bool ok = WriteFile(out.dir / "index.tsv", index.data(), index.size()) && out.failures == 0;
+  g_prebuild_out_succeeded.store(ok, std::memory_order_release);
   if (!ok) {
     std::error_code ec;
     std::filesystem::remove(out.dir / "index.tsv", ec);
