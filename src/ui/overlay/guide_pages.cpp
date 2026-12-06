@@ -33,8 +33,13 @@ std::vector<Page>& Registry() {
   return pages;
 }
 
-std::unordered_map<std::string, ListProvider>& ListProviders() {
-  static std::unordered_map<std::string, ListProvider> providers;
+struct RegisteredListProvider {
+  ListProvider build;
+  ListEnterCallback on_enter;
+};
+
+std::unordered_map<std::string, RegisteredListProvider>& ListProviders() {
+  static std::unordered_map<std::string, RegisteredListProvider> providers;
   return providers;
 }
 
@@ -322,15 +327,26 @@ std::vector<Page> Pages() {
   return out;
 }
 
-void RegisterListProvider(std::string source, ListProvider provider) {
+void RegisterListProvider(std::string source, ListProvider provider, ListEnterCallback on_enter) {
   if (source.empty() || !provider) return;
   std::lock_guard lock(RegistryMutex());
-  ListProviders()[std::move(source)] = std::move(provider);
+  ListProviders()[std::move(source)] = {std::move(provider), std::move(on_enter)};
 }
 
 void UnregisterListProvider(std::string_view source) {
   std::lock_guard lock(RegistryMutex());
   ListProviders().erase(std::string(source));
+}
+
+void EnterList(std::string_view source) {
+  ListEnterCallback on_enter;
+  {
+    std::lock_guard lock(RegistryMutex());
+    auto it = ListProviders().find(std::string(source));
+    if (it == ListProviders().end()) return;
+    on_enter = it->second.on_enter;
+  }
+  if (on_enter) on_enter();
 }
 
 std::vector<Item> BuildList(std::string_view source) {
@@ -339,7 +355,7 @@ std::vector<Item> BuildList(std::string_view source) {
     std::lock_guard lock(RegistryMutex());
     auto it = ListProviders().find(std::string(source));
     if (it == ListProviders().end()) return {};
-    provider = it->second;
+    provider = it->second.build;
   }
   return provider();
 }

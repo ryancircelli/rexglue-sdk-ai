@@ -96,3 +96,15 @@ REX_TEST_CASE("Guide Cvar items take their type from the setting", "[ui][guide]"
   CHECK(h.owner.count.Get() == 6);
   CHECK(count.get_value() == 6.0);
 }
+
+REX_TEST_CASE("Guide list providers run their entry callback on demand", "[ui][guide]") {
+  int entered = 0;
+  guide::RegisterListProvider("guidetest.dynamic", [] {
+    return std::vector<guide::Item>{guide::Info("row", [] { return std::string("value"); })};
+  }, [&] { ++entered; });
+  CHECK(guide::BuildList("guidetest.dynamic").size() == 1);
+  CHECK(entered == 0);
+  guide::EnterList("guidetest.dynamic");
+  CHECK(entered == 1);
+  guide::UnregisterListProvider("guidetest.dynamic");
+}
