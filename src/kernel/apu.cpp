@@ -230,8 +230,7 @@ void APU::WorkerMain() {
       REX_PROFILE_SCOPE_TEXT("apu", "Sleep");
       platform::SleepFor(std::chrono::milliseconds(500));
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= next_telemetry) {
+    if (const auto telemetry_now = Clock::now(); telemetry_now >= next_telemetry) {
       const auto stats = rex::apu::telemetry::GetCounters().Take();
       std::string wake_times, starve_times;
       for (size_t i = 0; i < stats.wake_count; ++i) {
@@ -245,7 +244,7 @@ void APU::WorkerMain() {
       REXAPU_INFO("[audio] callbacks={} frames_pulled={} starved_periods={} pump_wake_late_p50_us={} pump_wake_late_p99_us={} wake_uptime_us={} starved_uptime_us={}",
                   stats.callbacks, stats.frames_pulled, stats.starved_periods,
                   stats.wake_p50_us, stats.wake_p99_us, wake_times, starve_times);
-      next_telemetry = now + std::chrono::seconds(10);
+      next_telemetry = telemetry_now + std::chrono::seconds(10);
     }
   }
   worker_running_ = false;
