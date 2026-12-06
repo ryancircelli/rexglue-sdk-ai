@@ -43,6 +43,7 @@
 #include <rex/hid/pad.h>
 #include <rex/kernel/game_patches.h>
 #include <rex/logging/log_category.h>
+#include <rex/path_settings.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 

@@ -327,9 +327,9 @@ REX_TEST_CASE("settings: save writes changed settings and load reads them back",
   RunInInit([&] {
     AudioOwner audio;
     REQUIRE(REX_SETTINGS().Register(audio));
-    REQUIRE(audio.count.Set(12));
-    REQUIRE(audio.mode.Set("slow"));
-    REQUIRE(audio.gain.Set(0.75));
+    REQUIRE(REX_SETTINGS().SetText("audio.count", "12"));
+    REQUIRE(REX_SETTINGS().SetText("audio.mode", "slow"));
+    REQUIRE(REX_SETTINGS().SetText("audio.gain", "0.75"));
     REQUIRE(REX_SETTINGS().Save(file));
     std::ifstream in(file);
     std::stringstream text;
