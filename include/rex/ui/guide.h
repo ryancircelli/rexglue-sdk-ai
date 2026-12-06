@@ -139,6 +139,9 @@ struct Page {
   int order = 0;      // lower first, within the blade
   std::string description;  // shown when the page entry is highlighted
   std::vector<Item> items;
+  // Called once when this page becomes active in the Guide, including when
+  // the Guide opens directly on it. Dynamic pages can refresh external data.
+  std::function<void()> on_enter;
   // Optional: called every frame the page is shown, instead of items (for
   // lists that change, like connected controllers).
   std::function<std::vector<Item>()> build;
@@ -152,8 +155,11 @@ REX_UI_API std::vector<Page> Pages();
 // Packages can expose reusable dynamic list pages (toggle/action/info rows).
 // A manifest page with type="list" names the matching source id.
 using ListProvider = std::function<std::vector<Item>()>;
-REX_UI_API void RegisterListProvider(std::string source, ListProvider provider);
+using ListEnterCallback = std::function<void()>;
+REX_UI_API void RegisterListProvider(std::string source, ListProvider provider,
+                                     ListEnterCallback on_enter = {});
 REX_UI_API void UnregisterListProvider(std::string_view source);
+REX_UI_API void EnterList(std::string_view source);
 REX_UI_API std::vector<Item> BuildList(std::string_view source);
 
 // Logs "[guide] <text>" at INFO. Items the core changes log through this, so

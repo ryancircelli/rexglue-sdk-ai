@@ -415,6 +415,7 @@ void GuideDialog::OnShow() {
   scroll_ = 0.0f;
   ensure_visible_ = true;
   first_poll_ = true;
+  active_page_id_.clear();
   prev_buttons_ = 0;
   repeat_button_ = 0;
   close_requested_ = false;
@@ -601,6 +602,7 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
     if (declared.type == "list") {
       const std::string source = declared.source;
       page.build = [source] { return guide::BuildList(source); };
+      page.on_enter = [source] { return guide::EnterList(source); };
       RegisterPage(std::move(page));
       continue;
     }
@@ -666,6 +668,10 @@ std::vector<guide::Item> GuideDialog::ItemsFor(const Entry& entry) {
   std::vector<guide::Item> out;
   if (entry.page >= pages_.size()) return out;
   auto& page = pages_[entry.page];
+  if (active_page_id_ != page.id) {
+    active_page_id_ = page.id;
+    if (page.on_enter) page.on_enter();
+  }
   if (page.build) {
     for (auto& item : page.build()) {
       if (Visible(item)) out.push_back(std::move(item));
@@ -757,9 +763,15 @@ uint32_t GuideDialog::PollKeyboard() {
 
 std::vector<guide::Item> GuideDialog::CurrentItems() {
   std::vector<guide::Item> items;
-  if (blades_.empty() || level_ != 1) return items;
+  if (blades_.empty() || level_ != 1) {
+    active_page_id_.clear();
+    return items;
+  }
   const auto& blade = blades_[blade_];
-  if (blade.entries.empty()) return items;
+  if (blade.entries.empty()) {
+    active_page_id_.clear();
+    return items;
+  }
   const int sel = std::clamp(entry_sel_[blade_], 0, static_cast<int>(blade.entries.size()) - 1);
   return ItemsFor(blade.entries[static_cast<size_t>(sel)]);
 }

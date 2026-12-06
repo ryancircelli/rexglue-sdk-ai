@@ -121,6 +121,7 @@ class GuideDialog : public DialogBase {
   // Each player's Guide buttons on the last poll (take-over edges).
   std::array<uint32_t, 4> pad_prev_{};
   std::vector<guide::Page> pages_;
+  std::string active_page_id_;
   // Item pictures by path: {file time, texture}; reloaded when the file changes.
   std::map<std::string, std::pair<int64_t, std::unique_ptr<ImTextureData>>> images_;
   ImTextureData* Image(const std::string& path);
