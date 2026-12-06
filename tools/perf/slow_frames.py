@@ -38,6 +38,11 @@ def frame_metrics(csv_path):
     previous = None
     for frame, (t, uptime) in ordered:
         item = values.setdefault(frame, {name: 0 for name in STAGES})
+        # Stage events tagged F cover the interval ending at guest_swap F+1.
+        stage_item = values.get(frame - 1, {})
+        for stage in STAGES:
+            item[stage] = stage_item.get(stage, 0)
+        item["gpu_intervals"] = stage_item.get("gpu_intervals", [])
         item["t_us"] = t
         item["uptime_us"] = uptime
         item["frame_ms"] = 0 if previous is None else (t - previous) / 1000
@@ -82,7 +87,7 @@ def compare(a_csv, a_log, b_csv, b_log, threshold_ms):
     for frame, row in sorted(b.items()):
         if row["frame_ms"] <= threshold_ms:
             continue
-        old = a.get(frame, {})
+        old = a.get(frame - 1, {})
         grew = []
         for stage in STAGES:
             delta = row.get(stage, 0) - old.get(stage, 0)
