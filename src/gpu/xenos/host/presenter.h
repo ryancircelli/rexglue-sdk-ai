@@ -138,6 +138,10 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   // UI thread: whether the overlay has something to draw this paint (an open dialog). Guest-thread painting
   // has no overlay pass, so a presenter that prefers it hands painting to the UI thread meanwhile.
   void SetOverlayActive(bool active) { overlay_active_ = active; }
+  // UI thread: true while guest frames paint and present themselves from the guest output thread.
+  bool IsGuestOutputThreadPainting() const { return paint_mode_ == PaintMode::kGuestOutputThreadImmediately; }
+  // Any thread: guest output refreshes so far.
+  uint64_t GetGuestOutputRefreshCount() const { return guest_output_refreshes_.load(std::memory_order_relaxed); }
 
   /**
    * Refreshes the guest output image through the refresher callback.
@@ -609,6 +613,7 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   std::array<GuestOutputProperties, kGuestOutputMailboxSize> guest_output_properties_;
   /** Accessed only by refreshing, true when the last refresh contained an image. */
   bool guest_output_active_last_refresh_ = false;
+  std::atomic<uint64_t> guest_output_refreshes_{0};
 
   /**
    * Ordered by Z order, then by time of addition.

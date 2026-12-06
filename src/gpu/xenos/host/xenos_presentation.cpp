@@ -67,8 +67,21 @@ void XenosPresentation::SetOverlays(ImDrawData& draw_data) {
 }
 
 void XenosPresentation::Present() {
-  presenter_->SetOverlayActive(draw_data_ != nullptr);
-  presenter_->Paint(true);
+  const bool overlay = draw_data_ != nullptr;
+  const bool requested = paint_requested_.exchange(false, std::memory_order_acq_rel);
+  const uint64_t refreshes = presenter_->GetGuestOutputRefreshCount();
+  const bool guest_frames_flowing = refreshes != last_guest_output_refreshes_;
+  last_guest_output_refreshes_ = refreshes;
+  // While guest frames present themselves, an idle repaint here only re-presents the last frame and takes a
+  // drawable and a vsync slot from the next guest frame (NFSMW: every 100 ms wait timeout, ~1 frame in 15 at 20-30 ms).
+  // A stalled guest still gets it, so captures and connection recovery keep working.
+  const bool redundant = !overlay && !overlay_was_active_ && !requested && guest_frames_flowing &&
+                         presenter_->IsGuestOutputThreadPainting();
+  overlay_was_active_ = overlay;
+  presenter_->SetOverlayActive(overlay);
+  if (!redundant) {
+    presenter_->Paint(true);
+  }
   draw_data_ = nullptr;
 }
 

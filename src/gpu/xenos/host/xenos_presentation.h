@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -79,6 +81,7 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
   // Called when the presenter wants a UI-thread paint (each guest frame while the overlay is up).
   void SetPaintRequestHandler(std::function<void()> handler) { paint_request_ = std::move(handler); }
   void RequestPaint() override {
+    paint_requested_.store(true, std::memory_order_release);
     if (paint_request_) paint_request_();
   }
   void OnPresenterDetached() override {}
@@ -93,6 +96,9 @@ class REX_GPU_XENOS_API XenosPresentation final : public IPresentationHost, publ
   std::unique_ptr<ImGuiOverlay> overlay_;
   ImDrawData* draw_data_ = nullptr;
   bool attached_ = false;
+  std::atomic<bool> paint_requested_{false};
+  bool overlay_was_active_ = false;
+  uint64_t last_guest_output_refreshes_ = 0;
   std::function<void()> paint_request_;
 };
 

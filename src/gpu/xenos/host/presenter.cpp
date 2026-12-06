@@ -259,6 +259,7 @@ bool Presenter::RefreshGuestOutput(
     guest_output_mailbox_writable_ = (3 - last_acquired - guest_output_mailbox_writable_) % 3;
   }
 
+  guest_output_refreshes_.fetch_add(1, std::memory_order_relaxed);
   overlay_paint_pacer_.SignalGuestOutput();
   PaintResult paint_result = PaintResult::kNotPresented;
   {
