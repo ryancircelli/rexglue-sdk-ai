@@ -36,6 +36,9 @@ class SpinWaitSettings final : public SettingOwner {
               Range{1, 1000000});
   REX_SETTING(u32, max_us, 200, "The longest a spinning guest thread sleeps in one poll",
               Range{1, 1000000});
+  REX_SETTING(bool, guest_hooks, true,
+              "Honour the game's declared poll and work-posted sites (manifest hooks rex_guest_poll and "
+              "rex_guest_work_posted); off makes both no-ops, for A/B runs on one build");
 };
 
 SpinWaitSettings& GetSpinWaitSettings() {
@@ -132,11 +135,14 @@ void NoteGuestPoll() {
 // live outside any namespace. Both are generic; the package names the guest addresses.
 
 /** The hooked instruction is a poll: a spin loop retried (e.g. a job taken and put back unrun). */
-REX_API void rex_guest_poll() { rex::kernel::NoteGuestPoll(); }
+REX_API void rex_guest_poll() {
+  if (rex::kernel::GetSpinWaitSettings().guest_hooks.Get()) rex::kernel::NoteGuestPoll();
+}
 
 /** The hooked instruction published new work (e.g. a job pushed by its producer): wake one parked poller. */
 REX_API void rex_guest_work_posted() {
   using namespace rex::kernel;
+  if (!GetSpinWaitSettings().guest_hooks.Get()) return;
   if (!g_work_sites.load(std::memory_order_relaxed)) g_work_sites.store(true, std::memory_order_relaxed);
   if (g_park.parked()) {
     g_kicks.fetch_add(1, std::memory_order_relaxed);
