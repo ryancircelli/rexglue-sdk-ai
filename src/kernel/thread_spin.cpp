@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include <rex/logging/log_category.h>
+#include <rex/platform.h>
 #include <rex/platform/thread.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -49,7 +50,9 @@ SpinWaitSettings& GetSpinWaitSettings() {
   return settings;
 }
 
-std::atomic<u64> g_polls{0}, g_backoffs{0}, g_slept_us{0};
+std::atomic<u64> g_polls{0}, g_backoffs{0}, g_slept_us{0}, g_kicks{0};
+std::atomic<bool> g_work_sites{false};  // a manifest declared rex_guest_work_posted and it ran
+PollPark g_park;
 std::atomic<u64> g_last_log_ns{0};
 thread_local SpinTracker t_tracker;
 
@@ -63,6 +66,23 @@ u64 NowNs() {
 [[maybe_unused]] const bool g_registered = (GetSpinWaitSettings(), true);
 
 }  // namespace
+
+void PollPark::Park(u32 us) {
+  std::unique_lock lock(mutex_);
+  const u64 seen = kicks_;
+  parked_.fetch_add(1, std::memory_order_relaxed);
+  cv_.wait_for(lock, std::chrono::microseconds(us), [&] { return kicks_ != seen; });
+  parked_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void PollPark::Kick() {
+  if (parked_.load(std::memory_order_relaxed) == 0) return;
+  {
+    std::lock_guard lock(mutex_);
+    ++kicks_;
+  }
+  cv_.notify_one();
+}
 
 u32 SpinTracker::OnPoll(u64 now_ns, const Config& c) {
   if (last_end_ns == 0 || now_ns < last_end_ns || now_ns - last_end_ns > c.gap_ns) {
@@ -88,12 +108,17 @@ void NoteGuestPoll() {
   if (us) {
     g_backoffs.fetch_add(1, std::memory_order_relaxed);
     g_slept_us.fetch_add(us, std::memory_order_relaxed);
-    rex::platform::SleepFor(std::chrono::microseconds(us));
+    // Without a declared work site nothing can kick, so keep the plain (precise) sleep.
+    if (g_work_sites.load(std::memory_order_relaxed)) {
+      g_park.Park(us);
+    } else {
+      rex::platform::SleepFor(std::chrono::microseconds(us));
+    }
     const u64 after = NowNs();
     u64 last = g_last_log_ns.load(std::memory_order_relaxed);
     if (after - last > 30'000'000'000ull && g_last_log_ns.compare_exchange_strong(last, after)) {
-      REXKRNL_INFO("[spin] {} polls, {} backoffs, {} ms slept", g_polls.load(), g_backoffs.load(),
-                   g_slept_us.load() / 1000);
+      REXKRNL_INFO("[spin] {} polls, {} backoffs, {} ms slept, {} work kicks", g_polls.load(),
+                   g_backoffs.load(), g_slept_us.load() / 1000, g_kicks.load());
     }
     t_tracker.OnReturn(after);
   } else {
@@ -102,3 +127,19 @@ void NoteGuestPoll() {
 }
 
 }  // namespace rex::kernel
+
+// Manifest hook targets ([[midasm_hook]] name = "..."), declared by codegen at file scope, so they
+// live outside any namespace. Both are generic; the package names the guest addresses.
+
+/** The hooked instruction is a poll: a spin loop retried (e.g. a job taken and put back unrun). */
+REX_API void rex_guest_poll() { rex::kernel::NoteGuestPoll(); }
+
+/** The hooked instruction published new work (e.g. a job pushed by its producer): wake one parked poller. */
+REX_API void rex_guest_work_posted() {
+  using namespace rex::kernel;
+  if (!g_work_sites.load(std::memory_order_relaxed)) g_work_sites.store(true, std::memory_order_relaxed);
+  if (g_park.parked()) {
+    g_kicks.fetch_add(1, std::memory_order_relaxed);
+    g_park.Kick();
+  }
+}

@@ -4,6 +4,9 @@
 
 #include "kernel/thread_spin.h"
 
+#include <chrono>
+#include <thread>
+
 using rex::kernel::SpinTracker;
 
 namespace {
@@ -69,4 +72,21 @@ REX_TEST_CASE("The first poll and a clock that steps back are not spins", "[kern
   t.OnReturn(5000);
   CHECK(t.OnPoll(4000, c) == 0);
   CHECK(t.run == 1);
+}
+
+REX_TEST_CASE("A kick ends a park early; with no kick the park times out", "[kernel][thread_spin]") {
+  using clock = std::chrono::steady_clock;
+  rex::kernel::PollPark park;
+  park.Kick();  // nobody parked: no effect on the next park
+  auto t0 = clock::now();
+  park.Park(2000);
+  CHECK(clock::now() - t0 >= std::chrono::microseconds(1900));
+
+  std::thread parked([&] { park.Park(2'000'000); });
+  while (park.parked() == 0) std::this_thread::yield();
+  t0 = clock::now();
+  park.Kick();
+  parked.join();
+  CHECK(clock::now() - t0 < std::chrono::milliseconds(500));
+  CHECK(park.parked() == 0);
 }

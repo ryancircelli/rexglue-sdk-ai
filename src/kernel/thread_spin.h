@@ -13,6 +13,10 @@
 
 #include <rex/types.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+
 namespace rex::kernel {
 
 /** The detector's state machine, free of clocks and sleeps so it can be tested. One per thread. */
@@ -33,9 +37,33 @@ struct SpinTracker {
 };
 
 /**
+ * Where a spinning thread sleeps. Park waits up to the given time; Kick ends one park early. A game
+ * that declares where it publishes work (manifest hook rex_guest_work_posted) wakes an idle worker as
+ * soon as there is something to take, so its pollers can sleep long without adding latency.
+ */
+class PollPark {
+ public:
+  /** Sleeps up to us microseconds, or until a Kick. */
+  void Park(u32 us);
+  /** Ends one park, if a thread is parked. One relaxed load when none is. */
+  void Kick();
+  u32 parked() const { return parked_.load(std::memory_order_relaxed); }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  u64 kicks_ = 0;
+  std::atomic<u32> parked_{0};
+};
+
+/**
  * Called by the guest's poll paths. Cheap when spin_wait.backoff is off; sleeps the calling thread
  * when the detector says it is spinning.
  */
 void NoteGuestPoll();
 
 }  // namespace rex::kernel
+
+/** Manifest [[midasm_hook]] targets (see thread_spin.cpp). */
+void rex_guest_poll();
+void rex_guest_work_posted();
