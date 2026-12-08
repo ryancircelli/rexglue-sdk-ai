@@ -401,6 +401,26 @@ REX_TEST_CASE("Save point restore splits live aliases into distinct saved object
   CHECK(Signaled(restored_second->event.get()));
 }
 
+REX_TEST_CASE("Rewind rebuilds wait objects while retired objects remain pinned",
+              "[kernel][savepoint]") {
+  ObjectTable table(nullptr);
+  const auto handle = table.Emplace<EventObject>(AddOptions{}, false, false);
+  REQUIRE(handle);
+  auto old = table.Get<EventObject>(*handle);
+  REQUIRE(old);
+  const Writer saved = Save(table);
+
+  Reader in{saved.bytes};
+  REQUIRE(table.RestoreState(in, {}, /*reuse_owned=*/false).empty());
+  auto restored = table.Get<EventObject>(*handle);
+  REQUIRE(restored);
+  CHECK(&*old != &*restored);
+  old->event->Set();
+  CHECK_FALSE(Signaled(restored->event.get()));
+  restored->event->Set();
+  CHECK(Signaled(restored->event.get()));
+}
+
 REX_TEST_CASE("Save point restore sets a live object of the same type in place",
               "[kernel][savepoint]") {
   ObjectTable table(nullptr);

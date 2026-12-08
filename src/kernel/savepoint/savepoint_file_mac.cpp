@@ -1808,8 +1808,10 @@ bool LoadFile(const std::string& path, bool launch) {
     // Keep live module objects (and their native libraries) while replacing their guest handles.
     const auto live_objects = Table().GetAll();
     std::vector<PendingModule> pending_modules;
-    if (std::string error =
-            Table().RestoreState(objects, FileLoadHooks(pending, live_objects, pending_modules));
+    // An old frozen guest thread may still be registered on its host wait object. Give the
+    // rewound title new wait queues so old sleepers cannot receive its signals.
+    if (std::string error = Table().RestoreState(
+            objects, FileLoadHooks(pending, live_objects, pending_modules), /*reuse_owned=*/launch);
         !error.empty()) {
       return LoadError("objects: " + error);
     }

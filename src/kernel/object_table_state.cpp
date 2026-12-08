@@ -396,7 +396,7 @@ std::string ObjectTable::SaveState(Writer& out, const StateHooks& hooks) {
   return {};
 }
 
-std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
+std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool reuse_owned) {
   struct Record {
     std::unique_ptr<KernelObject> fresh;
     KernelObject* kept = nullptr;
@@ -463,7 +463,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     if (!in.ok) {
       return "object record is damaged";
     }
-    if (OwnedType(type)) {
+    if (reuse_owned && OwnedType(type)) {
       std::shared_lock lock(mutex_);
       KernelObject* live = find_live(record);
       // Handles that were aliases in the live title can describe separate saved objects.
