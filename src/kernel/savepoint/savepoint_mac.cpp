@@ -160,6 +160,7 @@ void* ProbeMain(void*) {
     { auto pins = Table().GetAll(); }
     { auto pins = Registry().All(); }
     { std::lock_guard lock(g_vdswap_mutex); }  // the analysis asks IsAtVdSwapSafePoint
+    State().GetFileSystem()->WaitUnlocked();  // a parked file call would hang package reopening
     bool heaps_idle = Memory().GetPhysicalHeap()->IsIdle();
     for (u32 base : kVirtualHeaps) {
       if (BaseHeap* heap = Memory().LookupHeap(base)) {

@@ -107,6 +107,13 @@ Result<Node*> FileSystem::ResolveNode(std::string_view path) const {
   return node;
 }
 
+void FileSystem::WaitUnlocked() {
+  std::lock_guard lock(mutex_);
+  for (const auto& provider : providers_) {
+    std::lock_guard provider_lock(provider->GetMutex());
+  }
+}
+
 std::unique_lock<std::recursive_mutex> FileSystem::LockMount(std::string_view path) const {
   auto resolved = ResolveMount(path, false);
   if (!resolved) {

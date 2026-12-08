@@ -167,6 +167,9 @@ class IFileSystem : public NonCopyable {
 
   /** Returns the volume of the mount that owns a path, or kNoMount. */
   [[nodiscard]] virtual Result<VolumeStat> GetVolume(std::string_view path) = 0;
+
+  /** Blocks until no thread holds a file system lock. Last in the class to keep vtable slots. */
+  virtual void WaitUnlocked() {}
 };
 
 }  // namespace rex::filesystem

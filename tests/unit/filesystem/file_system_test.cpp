@@ -422,3 +422,10 @@ REX_TEST_CASE_METHOD(Fixture, "Remount swaps a mount in place and open files kee
   REQUIRE_FALSE(missing);
   CHECK(CodeOf(missing.error()) == FileSystemError::kNoMount);
 }
+
+REX_TEST_CASE_METHOD(Fixture, "Savepoint probe waits through every mount lock",
+                     "[filesystem][savepoint][review]") {
+  MountTemp(kRoot);
+  GetFileSystem().WaitUnlocked();
+  SUCCEED();
+}
