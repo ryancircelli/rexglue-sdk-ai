@@ -169,6 +169,10 @@ class REX_API SettingsRegistry final : public ISettingsRegistry {
 
   std::vector<std::string> GetRestartPending() const override;
 
+  /** Applies a Guide edit and saves it when the setting has no launch override. */
+  [[nodiscard]] Result<void> SetPreference(const std::filesystem::path& file, std::string_view name,
+                                           std::string_view text);
+
   [[nodiscard]] Result<void> Save(const std::filesystem::path& file) const override;
 
   [[nodiscard]] Result<void> Load(const std::filesystem::path& file,

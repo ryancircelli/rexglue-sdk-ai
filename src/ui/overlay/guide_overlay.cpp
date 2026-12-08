@@ -451,18 +451,9 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
   display.items = {
       Toggle(
           "Full Screen", [flag] { return WindowFullscreen(flag("ui.fullscreen")); },
-          [&settings](bool on) {
-            const SettingLayer previous_layer = [&] {
-              auto setting = settings.Find("ui.fullscreen");
-              return setting ? (*setting)->GetLayer() : SettingLayer::kDefault;
-            }();
+          [](bool on) {
             SetWindowFullscreen(on);
-            if (settings.SetText("ui.fullscreen", on ? "true" : "false") &&
-                previous_layer < SettingLayer::kEnvironment) {
-              const auto& config_file = REX_PATHS().config_file.Get();
-              if (!config_file.empty()) (void)settings.Save(config_file);
-            }
-            LogChange("Full Screen", on ? "on" : "off");
+            SetCvar("ui.fullscreen", "Full Screen", on ? "true" : "false");
           },
           "Switches between a window and full screen."),
       Cvar("gpu.vsync", "Vertical Sync"),
@@ -932,9 +923,8 @@ void GuideDialog::HandleButtons(uint32_t pressed, std::vector<guide::Item>& item
   }
   if (pressed & kA) Activate(item, 0);
   if ((pressed & kX) && !item.cvar.empty() && Enabled(item)) {
-    if (REX_SETTINGS().Reset(item.cvar)) {
-      auto setting = REX_SETTINGS().Find(item.cvar);
-      guide::LogChange(item.label, "default (" + (setting ? (*setting)->GetText() : std::string()) + ")");
+    if (auto setting = REX_SETTINGS().Find(item.cvar)) {
+      guide::SetCvar(item.cvar, item.label, (*setting)->GetDefaultText());
     }
   }
 }
