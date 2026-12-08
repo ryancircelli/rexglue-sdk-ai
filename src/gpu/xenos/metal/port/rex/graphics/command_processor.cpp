@@ -44,8 +44,8 @@
 #include "trace/frame_capture.h"
 #endif
 
-REXCVAR_DEFINE_BOOL(metal_type0_register_batching, false, "Metal",
-                    "Experimental: route sequential type-0 register writes through the backend range writer.");
+REXCVAR_DEFINE_BOOL(metal_type0_register_batching, true, "Metal",
+                    "Route sequential type-0 register writes through the backend range writer.");
 
 REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
 REXCVAR_DEFINE_BOOL(gpu_ring_reinit_sync, true, "GPU",
