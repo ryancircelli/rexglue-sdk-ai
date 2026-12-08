@@ -8,12 +8,18 @@
 #include <cstdio>
 
 #include <rex/logging/log_category.h>
+#include <rex/kernel/object/kernel_thread.h>
 #include <rex/platform.h>
 #include <rex/platform/thread.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 
 #include "kernel/categories.h"
+
+#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#define REX_POLL_ADDRESS_WAIT 1
+#endif
 
 namespace rex::kernel {
 
@@ -54,7 +60,6 @@ SpinWaitSettings& GetSpinWaitSettings() {
 }
 
 std::atomic<u64> g_polls{0}, g_backoffs{0}, g_slept_us{0}, g_kicks{0};
-std::atomic<bool> g_work_sites{false};  // a manifest declared rex_guest_work_posted and it ran
 PollPark g_park;
 std::atomic<u64> g_last_log_ns{0};
 thread_local SpinTracker t_tracker;
@@ -70,21 +75,36 @@ u64 NowNs() {
 
 }  // namespace
 
-void PollPark::Park(u32 us) {
-  std::unique_lock lock(mutex_);
-  const u64 seen = kicks_;
-  parked_.fetch_add(1, std::memory_order_relaxed);
-  cv_.wait_for(lock, std::chrono::microseconds(us), [&] { return kicks_ != seen; });
-  parked_.fetch_sub(1, std::memory_order_relaxed);
+u64 PollPark::generation() const {
+  static_assert(std::atomic_ref<u64>::is_always_lock_free);
+  return std::atomic_ref<const u64>(generation_).load(std::memory_order_seq_cst);
+}
+
+void PollPark::Park(u32 us, u64 seen) {
+#if defined(REX_POLL_ADDRESS_WAIT)
+  if (__builtin_available(macOS 14.4, *)) {
+    // Mach-suspended threads may be abandoned by save-state load. Keep all wait queue state
+    // in the OS so no abandoned thread can leave a userspace lock or waiter count behind.
+    os_sync_wait_on_address_with_timeout(&generation_, seen, sizeof(generation_), OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                         OS_CLOCK_MACH_ABSOLUTE_TIME, u64{us} * 1000);
+    return;
+  }
+#endif
+  // Keep stop and work latency bounded on hosts without a timed address wait.
+  if (generation() == seen) rex::platform::SleepFor(std::chrono::microseconds(std::min(us, 1000u)));
 }
 
 void PollPark::Kick() {
-  if (parked_.load(std::memory_order_relaxed) == 0) return;
-  {
-    std::lock_guard lock(mutex_);
-    ++kicks_;
+  std::atomic_ref<u64>(generation_).fetch_add(1, std::memory_order_seq_cst);
+#if defined(REX_POLL_ADDRESS_WAIT)
+  if (__builtin_available(macOS 14.4, *)) {
+    os_sync_wake_by_address_all(&generation_, sizeof(generation_), OS_SYNC_WAKE_BY_ADDRESS_NONE);
   }
-  cv_.notify_one();
+#endif
+}
+
+void WakeGuestPolls() {
+  g_park.Kick();
 }
 
 u32 SpinTracker::OnPoll(u64 now_ns, const Config& c) {
@@ -98,7 +118,7 @@ u32 SpinTracker::OnPoll(u64 now_ns, const Config& c) {
   return static_cast<u32>(std::min<u64>(sleep, c.max_sleep_us));
 }
 
-void NoteGuestPoll() {
+static void NotePoll(bool from_hook, u64 seen = 0) {
   auto& s = GetSpinWaitSettings();
   if (!s.backoff.Get()) return;
   SpinTracker::Config c;
@@ -111,9 +131,8 @@ void NoteGuestPoll() {
   if (us) {
     g_backoffs.fetch_add(1, std::memory_order_relaxed);
     g_slept_us.fetch_add(us, std::memory_order_relaxed);
-    // Without a declared work site nothing can kick, so keep the plain (precise) sleep.
-    if (g_work_sites.load(std::memory_order_relaxed)) {
-      g_park.Park(us);
+    if (from_hook) {
+      g_park.Park(us, seen);
     } else {
       rex::platform::SleepFor(std::chrono::microseconds(us));
     }
@@ -129,23 +148,30 @@ void NoteGuestPoll() {
   }
 }
 
-}  // namespace rex::kernel
-
-// Manifest hook targets ([[midasm_hook]] name = "..."), declared by codegen at file scope, so they
-// live outside any namespace. Both are generic; the package names the guest addresses.
-
-/** The hooked instruction is a poll: a spin loop retried (e.g. a job taken and put back unrun). */
-REX_API void rex_guest_poll() {
-  if (rex::kernel::GetSpinWaitSettings().guest_hooks.Get()) rex::kernel::NoteGuestPoll();
+void NoteGuestPoll() {
+  NotePoll(false);
 }
 
-/** The hooked instruction published new work (e.g. a job pushed by its producer): wake one parked poller. */
-REX_API void rex_guest_work_posted() {
+}  // namespace rex::kernel
+
+// Manifest hooks are called with no arguments and return no result. The save-state unwinder can
+// complete a suspended poll call by resuming the guest at the instruction after the call.
+void rex_guest_poll() {
+  using namespace rex::kernel;
+  const u64 generation = g_park.generation();
+  KernelThread::CheckStop();
+  if (GetSpinWaitSettings().guest_hooks.Get()) {
+    thread_local u64 previous_generation = generation;
+    const u64 seen = previous_generation;
+    previous_generation = generation;
+    NotePoll(true, seen);
+    KernelThread::CheckStop();
+  }
+}
+
+void rex_guest_work_posted() {
   using namespace rex::kernel;
   if (!GetSpinWaitSettings().guest_hooks.Get()) return;
-  if (!g_work_sites.load(std::memory_order_relaxed)) g_work_sites.store(true, std::memory_order_relaxed);
-  if (g_park.parked()) {
-    g_kicks.fetch_add(1, std::memory_order_relaxed);
-    g_park.Kick();
-  }
+  g_kicks.fetch_add(1, std::memory_order_relaxed);
+  g_park.Kick();
 }

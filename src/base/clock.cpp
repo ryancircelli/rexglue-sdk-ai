@@ -174,17 +174,8 @@ void RecomputeGuestTickRatioLocked() {
 }
 
 std::unique_lock<std::mutex> LockAndUpdateGuestClock() {
+  std::unique_lock lock(g_tick_mutex);
   const u64 host_tick_count = Clock::GetHostTickCount();
-  std::unique_lock<std::mutex> lock(g_tick_mutex, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    lock.lock();
-    return lock;
-  }
-  if (g_last_host_tick_count == 0) {
-    g_last_host_tick_count = host_tick_count;
-  }
-  const u64 host_tick_delta =
-      host_tick_count > g_last_host_tick_count ? host_tick_count - g_last_host_tick_count : 0;
   g_last_host_tick_count = host_tick_count;
   InitFrameLockLocked(host_tick_count);
   if (g_frame_lock.step) [[unlikely]] {
@@ -196,7 +187,6 @@ std::unique_lock<std::mutex> LockAndUpdateGuestClock() {
     g_last_guest_tick_count = std::max(g_last_guest_tick_count, g_frame_lock.base + locked);
     return lock;
   }
-  (void)host_tick_delta;
   if (g_fast.seq.load(std::memory_order_relaxed) == 0) {
     PublishLocked(host_tick_count, g_last_guest_tick_count);
   }

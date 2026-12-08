@@ -211,6 +211,7 @@ void KernelThread::RequestStop(i32 exit_code) {
   }
   { std::lock_guard lock(suspend_wait_->mutex); }
   suspend_wait_->cv.notify_all();
+  WakeGuestPolls();
 }
 
 u32 KernelThread::GetCurrentThreadHandle() {

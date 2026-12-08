@@ -409,14 +409,17 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
     const bool cxx_wait = native && callee.rfind("_Z", 0) == 0;
     const bool import = callee.find("GuestToHostThunk") != std::string::npos ||
                         callee.rfind("__imp__", 0) == 0;
-    if (!import && !native) {
+    // The poll hook has no arguments or return value, and only reads/waits on host state.
+    // Resume at the return PC, dropping the old host wait and preserving the guest ABI.
+    const bool guest_poll = callee == "_Z14rex_guest_pollv";
+    if (!import && !native && !guest_poll) {
       return "inside engine code " + callee + " (called from " + Sym(f[i0].pc) + ")";
     }
     const u64 bl = f[i0].pc - 4;
     if ((*reinterpret_cast<const u32*>(bl) & 0xFC000000u) != 0x94000000u) {
       return "import not called by bl";
     }
-    if (!cxx_wait && !StillWaiting(port, gp)) {
+    if (!cxx_wait && !guest_poll && !StillWaiting(port, gp)) {
       return "wait in transit at " + Sym(arm_thread_state64_get_pc(gp));
     }
     rec.blocked = 1;
@@ -428,7 +431,10 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
     rec.neon = neon_i0;
     arm_thread_state64_set_fp(rec.gp, f[i0].fp);
     arm_thread_state64_set_sp(rec.gp, f[i0].sp);
-    if (cxx_wait) {
+    if (guest_poll) {
+      rec.blocked = 3;
+      arm_thread_state64_set_pc_fptr(rec.gp, reinterpret_cast<void*>(f[i0].pc));
+    } else if (cxx_wait) {
       // Its arguments are gone (caller-saved), so resume just after the call as if the wait
       // returned true: a spurious wake, which a condition wait's callers re-check.
       // shortcut: assumes native waits return bool/int "woken" and tolerate spurious wakes.
@@ -1083,7 +1089,8 @@ std::string WriteFile(const std::string& path, u32 frame) {
       // move: retry for a moment where it waits, at most 60 tries or 15 s (tries too: a stopped
       // process must not end the retries). A native wait still blocked in the kernel is accepted
       // at once; waiting longer would resume it the same way.
-      const bool settled = rec.blocked == 1 || (rec.blocked == 2 && StillWaiting(port, gp));
+      const bool settled = rec.blocked == 1 || rec.blocked == 3 ||
+                           (rec.blocked == 2 && StillWaiting(port, gp));
       if (error.empty() && !settled && tries < 75 &&
           Clock::now() - retry_start < std::chrono::seconds(15)) {
         error = rec.blocked ? "woken in a native wait" : "running in game code";

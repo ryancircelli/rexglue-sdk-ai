@@ -11,11 +11,10 @@
  */
 #pragma once
 
+#include <rex/platform.h>
 #include <rex/types.h>
 
 #include <atomic>
-#include <condition_variable>
-#include <mutex>
 
 namespace rex::kernel {
 
@@ -37,24 +36,21 @@ struct SpinTracker {
 };
 
 /**
- * Where a spinning thread sleeps. Park waits up to the given time; Kick ends one park early. A game
- * that declares where it publishes work (manifest hook rex_guest_work_posted) wakes an idle worker as
- * soon as there is something to take, so its pollers can sleep long without adding latency.
+ * A generation shared by work publishers and workers. A worker samples it before retrying guest
+ * work, and can only park if the generation is still current at its next poll.
  */
 class PollPark {
  public:
-  /** Sleeps up to us microseconds, or until a Kick. */
-  void Park(u32 us);
-  /** Ends one park, if a thread is parked. One relaxed load when none is. */
+  u64 generation() const;
+  void Park(u32 us, u64 seen);
   void Kick();
-  u32 parked() const { return parked_.load(std::memory_order_relaxed); }
 
  private:
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  u64 kicks_ = 0;
-  std::atomic<u32> parked_{0};
+  alignas(std::atomic_ref<u64>::required_alignment) u64 generation_ = 0;
 };
+
+/** Wake guest poll hooks after publishing a thread stop request. */
+void WakeGuestPolls();
 
 /**
  * Called by the guest's poll paths. Cheap when spin_wait.backoff is off; sleeps the calling thread
@@ -65,5 +61,5 @@ void NoteGuestPoll();
 }  // namespace rex::kernel
 
 /** Manifest [[midasm_hook]] targets (see thread_spin.cpp). */
-void rex_guest_poll();
-void rex_guest_work_posted();
+REX_KERNEL_API void rex_guest_poll();
+REX_KERNEL_API void rex_guest_work_posted();
