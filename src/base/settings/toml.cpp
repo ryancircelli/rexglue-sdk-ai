@@ -1,4 +1,5 @@
 #include <format>
+#include <limits>
 #include <ranges>
 #include <sstream>
 
@@ -31,27 +32,32 @@ toml::table& TableFor(toml::table& root, std::string_view dotted_scope) {
   return *table;
 }
 
-void EraseSetting(toml::table& root, std::string_view name) {
-  std::vector<std::string> parts;
-  size_t start = 0;
-  while (start <= name.size()) {
-    const size_t dot = name.find('.', start);
-    parts.emplace_back(name.substr(start, dot == std::string_view::npos ? dot : dot - start));
-    if (dot == std::string_view::npos) break;
-    start = dot + 1;
+std::string KeyPath(std::string_view scope, std::string_view key) {
+  return scope.empty() ? std::string(key) : std::format("{}.{}", scope, key);
+}
+
+bool EraseSettings(toml::table& table, std::string_view scope,
+                   const std::set<std::string, std::less<>>& names) {
+  bool changed = false;
+  for (auto it = table.begin(); it != table.end();) {
+    auto&& [key, node] = *it;
+    const std::string name = KeyPath(scope, key.str());
+    if (auto* child = node.as_table()) {
+      if (EraseSettings(*child, name, names)) {
+        changed = true;
+        if (child->empty()) {
+          it = table.erase(it);
+          continue;
+        }
+      }
+    } else if (names.contains(name)) {
+      it = table.erase(it);
+      changed = true;
+      continue;
+    }
+    ++it;
   }
-  if (parts.empty()) return;
-  std::vector<toml::table*> parents{&root};
-  for (size_t i = 0; i + 1 < parts.size(); ++i) {
-    auto* child = parents.back()->get_as<toml::table>(parts[i]);
-    if (!child) return;
-    parents.push_back(child);
-  }
-  parents.back()->erase(parts.back());
-  for (size_t i = parts.size() - 1; i > 0; --i) {
-    if (!parents[i]->empty()) break;
-    parents[i - 1]->erase(parts[i - 1]);
-  }
+  return changed;
 }
 
 Result<std::string> ReadConfig(const std::filesystem::path& file) {
@@ -88,23 +94,39 @@ Result<void> WriteConfig(const std::filesystem::path& file, std::string_view sou
   return platform::WriteHostFile(target, source);
 }
 
-void WriteSetting(toml::table& table, std::string_view key, const SettingBase& setting) {
-  const std::string text = setting.GetText();
-  switch (setting.GetType()) {
-    case SettingType::kBool:
-      table.insert_or_assign(key, text == "true");
+void WriteSetting(toml::table& table, std::string_view key, SettingType type,
+                  std::string_view text) {
+  switch (type) {
+    case SettingType::kBool: {
+      bool value{};
+      detail::ParseSetting(text, value);
+      table.insert_or_assign(key, value);
       break;
+    }
     case SettingType::kI32:
-    case SettingType::kI64:
-      table.insert_or_assign(key, static_cast<i64>(std::stoll(text)));
+    case SettingType::kI64: {
+      i64 value{};
+      detail::ParseSetting(text, value);
+      table.insert_or_assign(key, value);
       break;
+    }
     case SettingType::kU32:
-    case SettingType::kU64:
-      table.insert_or_assign(key, static_cast<i64>(std::stoull(text)));
+    case SettingType::kU64: {
+      u64 value{};
+      detail::ParseSetting(text, value);
+      // TOML integers are signed 64-bit. The loader also accepts decimal strings.
+      if (value > static_cast<u64>(std::numeric_limits<i64>::max()))
+        table.insert_or_assign(key, detail::RenderSetting(value));
+      else
+        table.insert_or_assign(key, static_cast<i64>(value));
       break;
-    case SettingType::kF64:
-      table.insert_or_assign(key, std::stod(text));
+    }
+    case SettingType::kF64: {
+      f64 value{};
+      detail::ParseSetting(text, value);
+      table.insert_or_assign(key, value);
       break;
+    }
     default:
       table.insert_or_assign(key, text);
       break;
@@ -132,22 +154,29 @@ size_t ByteOffset(std::string_view source, toml::source_position position) {
   return offset;
 }
 
-const toml::node* PreferenceNode(const toml::table& table, std::string_view scope,
-                                 std::string_view canonical,
-                                 const std::map<std::string, std::string, std::less<>>& aliases) {
-  // Match the order and flattened key names used when loading the file.
-  const toml::node* result = nullptr;
+struct PreferenceLocation {
+  toml::node* node = nullptr;
+  toml::table* inline_table = nullptr;
+  std::string inline_scope;
+};
+
+PreferenceLocation FindPreference(toml::table& table, std::string_view scope,
+                                  const std::set<std::string, std::less<>>& names) {
+  // Match the traversal order and flattened names used when loading the file.
+  PreferenceLocation result;
   for (auto&& [key, node] : table) {
-    const std::string name =
-        scope.empty() ? std::string(key.str()) : std::format("{}.{}", scope, key.str());
-    if (const auto* child = node.as_table()) {
-      if (const auto* found = PreferenceNode(*child, name, canonical, aliases))
-        result = found;
-    } else {
-      const auto alias = aliases.find(name);
-      if (name == canonical || (alias != aliases.end() && alias->second == canonical)) {
-        result = &node;
+    const std::string name = KeyPath(scope, key.str());
+    if (auto* child = node.as_table()) {
+      auto found = FindPreference(*child, name, names);
+      if (found.node) {
+        if (child->is_inline()) {
+          found.inline_table = child;
+          found.inline_scope = name;
+        }
+        result = std::move(found);
       }
+    } else if (names.contains(name)) {
+      result = {&node, nullptr, {}};
     }
   }
   return result;
@@ -158,6 +187,32 @@ std::string ReplaceValue(std::string source, const toml::node& node, std::string
   const size_t end = ByteOffset(source, node.source().end);
   source.replace(start, end - start, value);
   return source;
+}
+
+constexpr auto kInlineFlags = toml::toml_formatter::default_flags &
+                              ~toml::format_flags::allow_multi_line_strings;
+
+void RemovePreference(std::string& source, const PreferenceLocation& location,
+                      const std::set<std::string, std::less<>>& names) {
+  if (auto* table = location.inline_table) {
+    const size_t start = ByteOffset(source, table->source().begin);
+    const size_t end = ByteOffset(source, table->source().end);
+    EraseSettings(*table, location.inline_scope, names);
+    std::ostringstream out;
+    out << toml::toml_formatter{*table, kInlineFlags};
+    source.replace(start, end - start, out.str());
+    return;
+  }
+
+  const size_t value_begin = ByteOffset(source, location.node->source().begin);
+  const size_t value_end = ByteOffset(source, location.node->source().end);
+  const size_t previous_newline = value_begin ? source.rfind('\n', value_begin - 1) : source.npos;
+  const size_t line_begin =
+      previous_newline == source.npos ? SourceStart(source) : previous_newline + 1;
+  const size_t newline = source.find('\n', value_end);
+  const size_t comment = source.find('#', value_end);
+  const size_t line_end = newline == source.npos ? source.size() : newline + 1;
+  source.erase(line_begin, std::min(comment, line_end) - line_begin);
 }
 
 bool HasInsertedValue(std::string_view source, std::string_view name) {
@@ -261,67 +316,105 @@ Result<void> CollectLeaves(const toml::table& table, const std::string& prefix,
 
 Result<void> SettingsRegistry::SetPreference(const std::filesystem::path& file,
                                              std::string_view name, std::string_view text) {
+  return EditPreference(file, name, text);
+}
+
+Result<void> SettingsRegistry::ResetPreference(const std::filesystem::path& file,
+                                               std::string_view name) {
+  return EditPreference(file, name, std::nullopt);
+}
+
+Result<void> SettingsRegistry::EditPreference(const std::filesystem::path& file,
+                                              std::string_view name,
+                                              std::optional<std::string_view> text) {
   std::lock_guard lock(state_->mutex);
-  auto found = Find(ResolveAlias(name));
-  if (!found)
-    return std::unexpected(found.error());
-  SettingBase& setting = **found;
-  const auto layer = setting.GetLayer();
-  if (layer == SettingLayer::kEnvironment || layer == SettingLayer::kCommandLine) {
-    return setting.SetText(layer, text);
-  }
-  REX_TRY_VOID(setting.SetText(SettingLayer::kRuntime, text));
-  if (file.empty() || setting.GetConstraints().no_save)
-    return Ok();
+  REX_TRY(auto setting, Find(ResolveAlias(name)));
+  const auto& title_default = setting->state_->title_default;
+  const auto baseline_layer = title_default ? SettingLayer::kTitle : SettingLayer::kDefault;
+  const bool session_only = setting->state_->launch_override.has_value();
+  const std::string baseline = title_default ? *title_default : setting->GetDefaultText();
+  const std::string_view value = text.value_or(baseline);
+  REX_TRY_VOID(setting->CheckWrite(SettingLayer::kRuntime, value));
+  const auto layer = text || session_only ? SettingLayer::kRuntime : baseline_layer;
+
+  if (file.empty() || session_only || (text && setting->GetConstraints().no_save))
+    return setting->StoreText(layer, value);
 
   REX_TRY(auto source, ReadConfig(file));
   REX_TRY(auto root, ParseConfig(source, file));
-  const std::string& canonical = setting.GetName();
-  const auto* existing = PreferenceNode(root, {}, canonical, state_->aliases);
-
-  toml::table rendered;
-  WriteSetting(rendered, "value", setting);
-  std::ostringstream printed;
-  constexpr auto flags = toml::toml_formatter::default_flags &
-                         ~toml::format_flags::allow_multi_line_strings;
-  printed << toml::toml_formatter{*rendered.get("value"), flags};
-  const std::string literal = printed.str();
-
-  if (existing && !existing->is_value()) {
-    return Err(ErrorCategory::kConfig,
-               std::format("{}: '{}' is not a scalar setting", file.string(), canonical));
+  const std::string& canonical = setting->GetName();
+  std::set<std::string, std::less<>> names{canonical};
+  for (const auto& [alias, target] : state_->aliases) {
+    if (target == canonical)
+      names.insert(alias);
   }
-  if (existing) {
-    source = ReplaceValue(std::move(source), *existing, literal);
-    REX_TRY_VOID(ParseConfig(source, file));
+  auto existing = FindPreference(root, {}, names);
+
+  if (!text) {
+    if (!existing.node)
+      return setting->StoreText(layer, value);
+
+    do {
+      RemovePreference(source, existing, names);
+      REX_TRY(auto parsed, ParseConfig(source, file));
+      root = std::move(parsed);
+      existing = FindPreference(root, {}, names);
+    } while (existing.node);
   } else {
-    auto edited = InsertValue(source, root, canonical, literal);
-    if (!edited) {
+    toml::table rendered;
+    WriteSetting(rendered, "value", setting->GetType(), value);
+    std::ostringstream printed;
+    printed << toml::toml_formatter{*rendered.get("value"), kInlineFlags};
+    const std::string literal = printed.str();
+
+    if (existing.node && !existing.node->is_value()) {
       return Err(ErrorCategory::kConfig,
-                 std::format("{}: could not insert '{}'", file.string(), canonical));
+                 std::format("{}: '{}' is not a scalar setting", file.string(), canonical));
     }
-    source = std::move(*edited);
+    if (existing.node) {
+      source = ReplaceValue(std::move(source), *existing.node, literal);
+      REX_TRY_VOID(ParseConfig(source, file));
+    } else {
+      auto edited = InsertValue(source, root, canonical, literal);
+      if (!edited) {
+        return Err(ErrorCategory::kConfig,
+                   std::format("{}: could not insert '{}'", file.string(), canonical));
+      }
+      source = std::move(*edited);
+    }
   }
-  return WriteConfig(file, source);
+  REX_TRY_VOID(WriteConfig(file, source));
+  return setting->StoreText(layer, value);
 }
 
 Result<void> SettingsRegistry::Save(const std::filesystem::path& file) const {
   std::lock_guard lock(state_->mutex);
   REX_TRY(auto source, ReadConfig(file));
   REX_TRY(auto root, ParseConfig(source, file));
-  for (auto& [name, setting] : state_->settings) {
+  std::set<std::string, std::less<>> erase_names;
+  std::vector<SettingBase*> write_settings;
+  for (const auto& [name, setting] : state_->settings) {
     const SettingLayer layer = setting->GetLayer();
-    const bool persistent_layer = layer == SettingLayer::kFile || layer == SettingLayer::kRuntime;
-    if (setting->GetConstraints().no_save ||
-        (persistent_layer && setting->GetText() == setting->GetDefaultText())) {
-      EraseSetting(root, name);
+    const bool persistent = !setting->state_->launch_override &&
+                            (layer == SettingLayer::kFile || layer == SettingLayer::kRuntime);
+    if (!persistent && !setting->GetConstraints().no_save)
       continue;
+    erase_names.insert(name);
+    if (!setting->GetConstraints().no_save &&
+        (setting->state_->title_default || setting->GetText() != setting->GetDefaultText())) {
+      write_settings.push_back(setting);
     }
-    if (!persistent_layer)
-      continue;
+  }
+  for (const auto& [alias, target] : state_->aliases) {
+    if (erase_names.contains(target))
+      erase_names.insert(alias);
+  }
+  EraseSettings(root, {}, erase_names);
+  for (const auto* setting : write_settings) {
+    const std::string_view name = setting->GetName();
     const size_t dot = name.rfind('.');
-    toml::table& table = TableFor(root, std::string_view(name).substr(0, dot));
-    WriteSetting(table, std::string_view(name).substr(dot + 1), *setting);
+    toml::table& table = TableFor(root, name.substr(0, dot));
+    WriteSetting(table, name.substr(dot + 1), setting->GetType(), setting->GetText());
   }
   std::ostringstream out;
   out << root << "\n";

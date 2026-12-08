@@ -47,6 +47,8 @@ struct SettingBase::State {
   SettingType type = SettingType::kBool;
   SettingConstraints constraints;
   SettingLayer layer = SettingLayer::kDefault;
+  std::optional<std::string> title_default;
+  std::optional<std::pair<SettingLayer, std::string>> launch_override;
   bool restart_pending = false;
 };
 

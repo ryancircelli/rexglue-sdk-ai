@@ -172,6 +172,9 @@ class REX_API SettingBase : public NonCopyable {
   friend class SettingOwner;
   friend class SettingsRegistry;
 
+  Result<void> CheckWrite(SettingLayer layer, std::string_view text) const;
+  Result<void> StoreText(SettingLayer layer, std::string_view text);
+
   virtual bool Store(std::string_view text) = 0;
   virtual void Publish() = 0;
   virtual std::string Render() const = 0;

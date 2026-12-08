@@ -162,7 +162,7 @@ Result<void> SettingBase::Check(std::string_view text) const {
   return Ok();
 }
 
-Result<void> SettingBase::SetText(SettingLayer layer, std::string_view text) {
+Result<void> SettingBase::CheckWrite(SettingLayer layer, std::string_view text) const {
   if (state_->layer == SettingLayer::kLock) {
     return Err(ErrorCategory::kConfig, std::format("{} is locked", state_->name));
   }
@@ -172,15 +172,27 @@ Result<void> SettingBase::SetText(SettingLayer layer, std::string_view text) {
   if (layer < state_->layer) {
     return Err(ErrorCategory::kConfig, std::format("{} is held by a higher layer", state_->name));
   }
-  if (auto checked = Check(text); !checked) {
-    return checked;
-  }
+  return Check(text);
+}
+
+Result<void> SettingBase::SetText(SettingLayer layer, std::string_view text) {
+  REX_TRY_VOID(CheckWrite(layer, text));
+  return StoreText(layer, text);
+}
+
+Result<void> SettingBase::StoreText(SettingLayer layer, std::string_view text) {
   const std::string before = Render();
   if (!Store(text)) {
     return Err(ErrorCategory::kConfig, std::format("{}: '{}' did not store", state_->name, text));
   }
   state_->layer = layer;
-  if (Render() == before) {
+  const std::string after = Render();
+  if (layer == SettingLayer::kTitle) {
+    state_->title_default = after;
+  } else if (layer == SettingLayer::kEnvironment || layer == SettingLayer::kCommandLine) {
+    state_->launch_override.emplace(layer, after);
+  }
+  if (after == before) {
     return Ok();
   }
   if (state_->constraints.life == SettingLife::kRestart && g_startup_frozen.load()) {
