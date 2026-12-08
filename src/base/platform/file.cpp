@@ -96,12 +96,15 @@ Result<std::vector<u8>> ReadHostFile(const std::filesystem::path& path, u64 offs
   return bytes;
 }
 
-Result<void> WriteHostFile(const std::filesystem::path& path, std::span<const u8> data) {
+namespace {
+
+Result<bool> WriteHostFileIf(const std::filesystem::path& path, std::span<const u8> data,
+                            const std::function<Result<bool>()>& check) {
   std::error_code ec;
   if (path.has_parent_path()) {
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) {
-      return Err(IOError("cannot create the folder of", path));
+      return Err<bool>(IOError("cannot create the folder of", path));
     }
   }
   // Each writer gets its own staging file. An exclusive open also leaves stale files untouched.
@@ -110,7 +113,7 @@ Result<void> WriteHostFile(const std::filesystem::path& path, std::span<const u8
   temp += std::format(".tmp.{:08x}{:08x}", random(), random());
   std::ofstream stream(temp, std::ios::binary | std::ios::noreplace);
   if (!stream) {
-    return Err(IOError("cannot open", temp));
+    return Err<bool>(IOError("cannot open", temp));
   }
   const auto permissions = std::filesystem::status(path, ec).permissions();
   if (!ec && permissions != std::filesystem::perms::unknown) {
@@ -118,7 +121,7 @@ Result<void> WriteHostFile(const std::filesystem::path& path, std::span<const u8
     if (ec) {
       stream.close();
       std::filesystem::remove(temp, ec);
-      return Err(IOError("cannot set permissions on", temp));
+      return Err<bool>(IOError("cannot set permissions on", temp));
     }
   }
   if (!data.empty()) {
@@ -128,19 +131,40 @@ Result<void> WriteHostFile(const std::filesystem::path& path, std::span<const u8
   stream.close();
   if (!stream) {
     std::filesystem::remove(temp, ec);
-    return Err(IOError("cannot write", temp));
+    return Err<bool>(IOError("cannot write", temp));
+  }
+  if (check) {
+    auto approved = check();
+    if (!approved || !*approved) {
+      std::filesystem::remove(temp, ec);
+      return approved;
+    }
   }
   std::filesystem::rename(temp, path, ec);
   if (ec) {
     std::filesystem::remove(temp, ec);
-    return Err(IOError("cannot replace", path));
+    return Err<bool>(IOError("cannot replace", path));
   }
+  return true;
+}
+
+}  // namespace
+
+Result<void> WriteHostFile(const std::filesystem::path& path, std::span<const u8> data) {
+  REX_TRY_VOID(WriteHostFileIf(path, data, {}));
   return Ok();
 }
 
 Result<void> WriteHostFile(const std::filesystem::path& path, std::string_view text) {
   return WriteHostFile(path,
                        std::span<const u8>(reinterpret_cast<const u8*>(text.data()), text.size()));
+}
+
+Result<bool> WriteHostFileIf(const std::filesystem::path& path, std::string_view text,
+                             const std::function<Result<bool>()>& check) {
+  return WriteHostFileIf(path,
+                         std::span<const u8>(reinterpret_cast<const u8*>(text.data()), text.size()),
+                         check);
 }
 
 std::filesystem::path ResolveEntryCase(const std::filesystem::path& parent, std::string_view name) {

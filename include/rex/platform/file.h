@@ -11,6 +11,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <span>
 #include <string>
@@ -113,6 +114,13 @@ REX_API std::filesystem::path GetUserFolder();
 /** Replaces a host file with text, as the span form does. */
 [[nodiscard]] REX_API Result<void> WriteHostFile(const std::filesystem::path& path,
                                                  std::string_view text);
+
+/** Stages text for atomic replacement, then calls check immediately before renaming it.
+ * Returns false when check declines the replacement. A failed check propagates its error.
+ */
+[[nodiscard]] REX_API Result<bool> WriteHostFileIf(const std::filesystem::path& path,
+                                                  std::string_view text,
+                                                  const std::function<Result<bool>()>& check);
 
 /**
  * Joins a name onto a folder, keeping the case of an existing entry that matches ignoring case.
