@@ -29,6 +29,7 @@
 #include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/graphics/metal/metal_pipeline_cache.h"
 #include "rex/graphics/metal/metal_render_target_cache.h"
+#include "rex/graphics/metal/metal_savepoint.h"
 #include "rex/graphics/metal/metal_texture_cache.h"
 #include "rex/graphics/metal/metal_vsync_lock.h"
 #include "rex/ui/metal/metal_provider.h"
@@ -48,8 +49,7 @@ bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& g
   auto& regs = graphics->register_file()->values;
   constexpr size_t kSwapBytes = 9 * sizeof(uint32_t);
   if (op == 0) {
-    // On the command-processor thread at its safe point: finish GPU work so the buffer is final.
-    if (!cp->DrainForCheckpoint()) {
+    if (!PrepareSavepointCapture(*cp)) {
       return false;
     }
     std::vector<uint8_t> ring(256);

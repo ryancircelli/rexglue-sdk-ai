@@ -54,6 +54,9 @@ class IUIDriver : public IDriver {
 
   virtual void CloseUIWindow() = 0;
 
+  /** Whether a successful OpenWindow created an interactive window. Call on the UI thread. */
+  virtual bool HasInteractiveWindow() const { return true; }
+
   virtual void SetTitle(std::string_view title) = 0;
 
   /**

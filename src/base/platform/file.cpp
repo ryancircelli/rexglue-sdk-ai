@@ -4,6 +4,7 @@
 #include <format>
 #include <fstream>
 #include <ios>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -103,21 +104,31 @@ Result<void> WriteHostFile(const std::filesystem::path& path, std::span<const u8
       return Err(IOError("cannot create the folder of", path));
     }
   }
+  // Each writer gets its own staging file. An exclusive open also leaves stale files untouched.
+  std::random_device random;
   std::filesystem::path temp = path;
-  temp += ".tmp";
-  {
-    std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
-    if (!stream) {
-      return Err(IOError("cannot open", temp));
+  temp += std::format(".tmp.{:08x}{:08x}", random(), random());
+  std::ofstream stream(temp, std::ios::binary | std::ios::noreplace);
+  if (!stream) {
+    return Err(IOError("cannot open", temp));
+  }
+  const auto permissions = std::filesystem::status(path, ec).permissions();
+  if (!ec && permissions != std::filesystem::perms::unknown) {
+    std::filesystem::permissions(temp, permissions, ec);
+    if (ec) {
+      stream.close();
+      std::filesystem::remove(temp, ec);
+      return Err(IOError("cannot set permissions on", temp));
     }
-    if (!data.empty() && !stream.write(reinterpret_cast<const char*>(data.data()),
-                                       static_cast<std::streamsize>(data.size()))) {
-      return Err(IOError("cannot write", temp));
-    }
-    stream.close();
-    if (!stream) {
-      return Err(IOError("cannot flush", temp));
-    }
+  }
+  if (!data.empty()) {
+    stream.write(reinterpret_cast<const char*>(data.data()),
+                 static_cast<std::streamsize>(data.size()));
+  }
+  stream.close();
+  if (!stream) {
+    std::filesystem::remove(temp, ec);
+    return Err(IOError("cannot write", temp));
   }
   std::filesystem::rename(temp, path, ec);
   if (ec) {

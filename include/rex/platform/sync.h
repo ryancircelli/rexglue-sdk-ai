@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -183,6 +184,9 @@ class REX_API Semaphore : public WaitHandle {
    * @return False when the count would pass maximum_count.
    */
   virtual bool Release(int release_count, int* out_previous_count) = 0;
+
+  /** Reads the current count without acquiring a permit or waking waiters. */
+  std::optional<int> QueryCount();
 };
 
 /** Mutant object modeled on the Win32 mutex. */

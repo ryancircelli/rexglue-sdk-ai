@@ -321,6 +321,42 @@ REX_TEST_CASE("Save point restores every table-owned object type at its handles 
   CHECK(table.OpenByName("manual").has_value());
 }
 
+REX_TEST_CASE("Save point captures a million semaphore permits in under 10 ms",
+              "[kernel][savepoint]") {
+  ObjectTable table(nullptr);
+  constexpr int kCount = 1'000'000;
+  constexpr int kLimit = kCount + 1;
+  const X_HANDLE sem = *table.Emplace<SemaphoreObject>(AddOptions{}, kCount, kLimit);
+  Writer saved;
+  const auto start = std::chrono::steady_clock::now();
+  const auto error = table.SaveState(saved);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  INFO(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() << " us");
+  REQUIRE(error.empty());
+  CHECK(elapsed < std::chrono::milliseconds(10));
+
+  // Check the live count independently of the query used by the writer.
+  int previous = -1;
+  REQUIRE(table.Get<SemaphoreObject>(sem)->Release(1, &previous));
+  CHECK(previous == kCount);
+
+  ObjectTable restored(nullptr);
+  Restore(restored, saved);
+  REQUIRE(restored.Get<SemaphoreObject>(sem)->Release(1, &previous));
+  CHECK(previous == kCount);
+
+  // A semaphore at its limit must also be captured without probing a permit.
+  const auto full = Save(table);
+  ObjectTable restored_full(nullptr);
+  Restore(restored_full, full);
+  const auto semaphore = restored_full.Get<SemaphoreObject>(sem);
+  REQUIRE(semaphore);
+  CHECK_FALSE(semaphore->Release(1, nullptr));
+  REQUIRE(Signaled(semaphore->semaphore.get()));
+  REQUIRE(semaphore->Release(1, &previous));
+  CHECK(previous == kCount);
+}
+
 REX_TEST_CASE("Save point restore over a slot holding another object, held pins stay valid",
               "[kernel][savepoint]") {
   ObjectTable table(nullptr);

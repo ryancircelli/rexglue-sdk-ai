@@ -7,6 +7,8 @@
  */
 #include <rex/ui/guide.h>
 
+#include "ui/overlay/guide_overlay.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -85,22 +87,6 @@ std::string CvarDescription(const std::string& name, std::string description) {
   return out;
 }
 
-void SetCvar(const std::string& name, const std::string& label, const std::string& value) {
-  const SettingBase* before = FindSetting(name);
-  const bool persist_change = !before || before->GetLayer() < SettingLayer::kEnvironment;
-  if (REX_SETTINGS().SetText(name, value)) {
-    LogChange(label, value);
-    const auto& config_file = REX_PATHS().config_file.Get();
-    if (persist_change && !config_file.empty()) {
-      if (auto saved = REX_SETTINGS().Save(config_file); !saved) {
-        REXUI_WARN("[guide] could not save {}: {}", config_file.string(), saved.error().message);
-      }
-    }
-  } else {
-    REXUI_WARN("[guide] {} = {} refused by setting {}", label, value, name);
-  }
-}
-
 bool ParseNumber(const std::string& text, double& out) {
   char* end = nullptr;
   out = std::strtod(text.c_str(), &end);
@@ -142,6 +128,14 @@ bool SetWindowFullscreen(bool on) {
   if (!set) return false;
   set(on);
   return true;
+}
+
+void SetCvar(std::string_view name, std::string_view label, std::string_view value) {
+  if (auto result = REX_SETTINGS().SetPreference(REX_PATHS().config_file.Get(), name, value)) {
+    LogChange(label, value);
+  } else {
+    REXUI_WARN("[guide] {} = {}: {}", label, value, result.error().GetDescription());
+  }
 }
 
 void LogChange(std::string_view label, std::string_view value) {

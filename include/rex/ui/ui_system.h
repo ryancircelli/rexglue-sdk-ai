@@ -162,7 +162,7 @@ REX_DECLARE_INTERFACE(IUISystem, 2)
    */
   virtual bool IsHeadless() const = 0;
 
-  /** Reports whether the window is open. Any thread. */
+  /** Reports whether an interactive window is open. Any thread. */
   virtual bool HasWindow() const = 0;
 
   /**
