@@ -77,6 +77,7 @@ struct UISystem::State {
   std::atomic<bool> started{false};
   std::atomic<bool> headless{true};
   std::atomic<bool> window_open{false};
+  std::atomic<bool> interactive_window_open{false};
   std::atomic<bool> focused{false};
   std::atomic<bool> stopping{false};
   std::atomic<bool> stopped{false};
