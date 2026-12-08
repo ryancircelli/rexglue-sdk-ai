@@ -54,14 +54,11 @@ bool SaveOwned(KernelObject& object, Writer& out) {
           out.Put<u8>(manual);
           out.Put<u8>(signaled);
         } else if constexpr (std::is_same_v<T, SemaphoreObject>) {
-          i32 count = 0;
-          while (Signaled(o.semaphore.get())) {
-            ++count;
+          const auto count = o.semaphore->QueryCount();
+          if (!count) {
+            return false;
           }
-          if (count) {
-            o.semaphore->Release(count, nullptr);
-          }
-          out.Put<i32>(count);
+          out.Put<i32>(*count);
           out.Put<u32>(o.maximum_count);
         } else if constexpr (std::is_same_v<T, MutantObject>) {
           std::lock_guard lock(o.state_mutex);

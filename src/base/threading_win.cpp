@@ -371,6 +371,24 @@ class Win32Semaphore : public Win32Handle<Semaphore> {
   }
 };
 
+std::optional<int> Semaphore::QueryCount() {
+  // The Win32 wait API has no non-consuming count query.
+  constexpr ULONG kSemaphoreBasicInformation = 0;
+  struct BasicInformation {
+    LONG current_count;
+    LONG maximum_count;
+  };
+  using QuerySemaphore = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
+  static const auto query = reinterpret_cast<QuerySemaphore>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySemaphore"));
+  BasicInformation info{};
+  if (!query || query(GetNativeHandle(), kSemaphoreBasicInformation, &info, sizeof(info),
+                      nullptr) < 0) {
+    return std::nullopt;
+  }
+  return info.current_count;
+}
+
 std::unique_ptr<Semaphore> Semaphore::Create(int initial_count, int maximum_count) {
   HANDLE handle = CreateSemaphore(nullptr, initial_count, maximum_count, nullptr);
   if (handle) {

@@ -939,6 +939,11 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
 
   bool Signal() override { return Release(1, nullptr); }
 
+  int GetCount() {
+    std::lock_guard lock(mutex_);
+    return count_;
+  }
+
   bool Release(int release_count, int* out_previous_count) {
     auto lock = std::unique_lock<std::mutex>(mutex_);
     if (release_count > maximum_count_ - count_) {
@@ -2084,6 +2089,14 @@ class PosixSemaphore : public PosixConditionHandle<Semaphore> {
     return handle_.Release(release_count, out_previous_count);
   }
 };
+
+std::optional<int> Semaphore::QueryCount() {
+  auto* semaphore = dynamic_cast<PosixSemaphore*>(this);
+  if (!semaphore) {
+    return std::nullopt;
+  }
+  return semaphore->GetCondition().GetCount();
+}
 
 std::unique_ptr<Semaphore> Semaphore::Create(int initial_count, int maximum_count) {
   if (initial_count < 0 || initial_count > maximum_count || maximum_count <= 0) {
