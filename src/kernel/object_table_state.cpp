@@ -472,9 +472,12 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
                    : hooks.restore ? hooks.restore(type, state)
                                    : nullptr;
     if (!record.fresh && !OwnedType(type) && state.ok) {
-      // Keep this process's object: the boot made it at the same handle.
-      std::shared_lock lock(mutex_);
-      KernelObject* live = find_live(record);
+      KernelObject* live = hooks.keep ? hooks.keep(type, state) : nullptr;
+      if (!live && state.ok) {
+        // Objects without a saved identity must already exist at the saved handle.
+        std::shared_lock lock(mutex_);
+        live = find_live(record);
+      }
       if (live && live->GetType() == type) {
         record.kept = live;
       } else if (hooks.drop_missing && hooks.drop_missing(type)) {
@@ -520,6 +523,12 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     std::unique_lock lock(mutex_);
     std::lock_guard name_lock(name_mutex_);
     std::unordered_map<KernelObject*, std::unique_ptr<KernelObject>> objects;
+    for (const Record& record : records) {
+      if (record.kept && (!objects_.contains(record.kept) ||
+                          !objects.emplace(record.kept, nullptr).second)) {
+        return "a kept object is missing or saved twice";
+      }
+    }
     std::vector<KernelObject*> by_record(count);
     for (u32 i = 0; i < count; ++i) {
       Record& record = records[i];
@@ -529,10 +538,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
       KernelObject* raw = record.kept;
       if (raw) {
         auto it = objects_.find(raw);
-        if (it == objects_.end() || objects.count(raw)) {
-          return "a kept object is saved twice";  // nothing changed yet
-        }
-        objects.emplace(raw, std::move(it->second));
+        objects.at(raw) = std::move(it->second);
         objects_.erase(it);
       } else {
         raw = record.fresh.get();

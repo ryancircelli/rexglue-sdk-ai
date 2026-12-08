@@ -50,6 +50,7 @@
 #include "kernel/dispatcher.h"
 #include "kernel/notification_broadcaster.h"
 #include "kernel/object_table.h"
+#include "kernel/savepoint/module_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
 #include "kernel/thread_registry.h"
@@ -60,10 +61,151 @@
 extern "C" uintptr_t __stack_chk_guard;  // libsystem_c, shared by every image in the process
 
 namespace rex::kernel::savepoint {
+
+bool SavedModules::Capture(ModuleRegistry& registry, ObjectTable& table) {
+  executable = registry.GetExecutable().value_or(0);
+  kernel = registry.GetKernelModules();
+  user = registry.GetUserModules();
+  for (X_HANDLE handle : user) {
+    auto module = table.Get<ModuleObject>(handle);
+    if (!module || module->path.empty()) {
+      return false;
+    }
+    user_paths.push_back(module->path);
+  }
+  return true;
+}
+
+void SavedModules::Write(Writer& out) const {
+  out.Put(executable);
+  out.Put(u32(kernel.size()));
+  for (X_HANDLE handle : kernel) {
+    out.Put(handle);
+  }
+  out.Put(u32(user.size()));
+  for (size_t i = 0; i < user.size(); ++i) {
+    out.Put(user[i]);
+    out.Str(user_paths[i]);
+  }
+}
+
+bool SavedModules::Read(Reader& in) {
+  executable = in.Get<X_HANDLE>();
+  const u32 kernel_count = in.Get<u32>();
+  if (!in.ok || kernel_count > 4096) {
+    return false;
+  }
+  kernel.resize(kernel_count);
+  for (X_HANDLE& handle : kernel) {
+    handle = in.Get<X_HANDLE>();
+  }
+  const u32 user_count = in.Get<u32>();
+  if (!in.ok || user_count > 4096) {
+    return false;
+  }
+  user.resize(user_count);
+  user_paths.resize(user_count);
+  for (size_t i = 0; i < user.size(); ++i) {
+    user[i] = in.Get<X_HANDLE>();
+    user_paths[i] = in.Str();
+    if (!in.ok || !user[i] || user_paths[i].empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string SavedModules::Prepare(ModuleRegistry& registry, ObjectTable& table) const {
+  // The loader writes guest image and loader-entry memory. Do this before replacing
+  // guest memory, and let the snapshot supply the DLL's initialized guest state.
+  const auto current = registry.GetUserModules();
+  const auto wanted = [&](std::string_view path) {
+    return std::ranges::any_of(user_paths, [&](const std::string& saved) {
+      return rex::string::utf8_equal_case(path, saved);
+    });
+  };
+  for (auto it = current.rbegin(); it != current.rend(); ++it) {
+    if (auto live = table.Get<ModuleObject>(*it); live && !wanted(live->path)) {
+      registry.UnloadUserModule(*it, false);
+    }
+  }
+  for (const std::string& path : user_paths) {
+    if (registry.FindUserModule(path)) {
+      continue;
+    }
+    if (auto loaded = registry.LoadUserModule(path, false); !loaded) {
+      return std::format("module {} did not load: {}", path, loaded.error().message);
+    }
+  }
+  return {};
+}
+
+bool SavedModules::Rebind(ModuleRegistry& registry, ObjectTable& table) {
+  const auto has_type = [&](X_HANDLE handle, ModuleType type) {
+    auto module = table.Get<ModuleObject>(handle);
+    return module && module->type == type;
+  };
+  if ((executable && !has_type(executable, ModuleType::kUser)) ||
+      !std::ranges::all_of(kernel, [&](X_HANDLE handle) {
+        return has_type(handle, ModuleType::kKernel);
+      })) {
+    return false;
+  }
+  for (size_t i = 0; i < user.size(); ++i) {
+    auto module = table.Get<ModuleObject>(user[i]);
+    if (!module || module->type != ModuleType::kUser ||
+        !rex::string::utf8_equal_case(module->path, user_paths[i])) {
+      return false;
+    }
+  }
+  registry.RestoreHandles(executable, std::move(kernel), std::move(user));
+  return true;
+}
+
+// A host function as {image file name, offset}: images load at another address next time.
+bool FuncToFile(const void* f, std::string& image, u64& offset) {
+  Dl_info info{};
+  if (!dladdr(f, &info) || !info.dli_fname) {
+    return false;
+  }
+  image = std::filesystem::path(info.dli_fname).filename().string();
+  offset = reinterpret_cast<u64>(f) - reinterpret_cast<u64>(info.dli_fbase);
+  return true;
+}
+const void* FuncFromFile(const std::string& image, u64 offset) {
+  for (u32 i = 0; i < _dyld_image_count(); ++i) {
+    const char* name = _dyld_get_image_name(i);
+    if (!name || std::filesystem::path(name).filename() != image) {
+      continue;
+    }
+    const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(i));
+    const u64 base = reinterpret_cast<u64>(header);
+    if (!header || header->magic != MH_MAGIC_64 || offset > std::numeric_limits<u64>::max() - base) {
+      return nullptr;
+    }
+    const u64 address = base + offset;
+    const auto* command = reinterpret_cast<const load_command*>(header + 1);
+    for (u32 n = 0; n < header->ncmds; ++n) {
+      if (command->cmd == LC_SEGMENT_64) {
+        const auto* segment = reinterpret_cast<const segment_command_64*>(command);
+        const u64 start = segment->vmaddr + _dyld_get_image_vmaddr_slide(i);
+        if ((segment->initprot & VM_PROT_EXECUTE) && address >= start &&
+            address - start < segment->vmsize) {
+          return reinterpret_cast<const void*>(address);
+        }
+      }
+      command = reinterpret_cast<const load_command*>(
+          reinterpret_cast<const u8*>(command) + command->cmdsize);
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
 namespace {
 
 constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
-constexpr u32 kVersion = 5;  // 2: XMA, 3: rooted file paths, 4: reserved bytes, 5: cache files
+constexpr u32 kVersion = 6;  // Loaded modules and their guest handles.
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
 constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
@@ -85,8 +227,8 @@ bool ImageUuid(const mach_header_64* h, u8 out[16]) {
   return false;
 }
 
-// The executable and every engine library beside it, read from the files: plugins load at
-// different times (the script pad library only with a route), so loaded images would not do.
+// The executable and its sibling libraries, including late-loaded game modules. The set of
+// loaded images varies by launch, so read the UUIDs from disk.
 bool BuildUuid(u8 out[16]) {
   std::memset(out, 0, 16);
   u8 uuid[16];
@@ -100,7 +242,7 @@ bool BuildUuid(u8 out[16]) {
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
     const std::string file = entry.path().filename().string();
-    if (!file.starts_with("librex") || !file.ends_with(".dylib")) {
+    if (!file.ends_with(".dylib")) {
       continue;
     }
     std::vector<u8> head(64 * 1024);
@@ -221,26 +363,6 @@ struct TextWindows {
     return v;
   }
 };
-
-// A host function as {image file name, offset}: images load at another address next time.
-bool FuncToFile(const void* f, std::string& image, u64& offset) {
-  Dl_info info{};
-  if (!dladdr(f, &info) || !info.dli_fname) {
-    return false;
-  }
-  image = std::filesystem::path(info.dli_fname).filename().string();
-  offset = reinterpret_cast<u64>(f) - reinterpret_cast<u64>(info.dli_fbase);
-  return true;
-}
-const void* FuncFromFile(const std::string& image, u64 offset) {
-  for (u32 i = 0; i < _dyld_image_count(); ++i) {
-    if (std::filesystem::path(_dyld_get_image_name(i)).filename() == image) {
-      return reinterpret_cast<const void*>(reinterpret_cast<u64>(_dyld_get_image_header(i)) +
-                                           offset);
-    }
-  }
-  return nullptr;
-}
 
 std::string Sym(u64 pc) {
   Dl_info info{};
@@ -566,6 +688,13 @@ KernelThread::SaveRecord GetSaveRecord(Reader& in) {
 // --- Object hooks --------------------------------------------------------------------------------
 enum : u8 { kHostThread = 0, kGuestThread = 1, kExitedThread = 2 };
 
+struct PendingModule {
+  ModuleObject* module = nullptr;
+  u32 hmodule_ptr = 0;
+  u32 guest_xex_header = 0;
+  std::vector<X_HANDLE> dependencies;
+};
+
 ObjectTable::StateHooks FileSaveHooks() {
   ObjectTable::StateHooks hooks;
   hooks.save = [](KernelObject& object, Writer& out) -> bool {
@@ -591,10 +720,18 @@ ObjectTable::StateHooks FileSaveHooks() {
         out.Put<u8>(file.is_synchronous);
         return true;
       }
-      case ObjectType::kModule:
-        // shortcut: only modules the boot loads come back (same handles); a title that loaded a
-        // module later fails to load the file instead of running without it.
-        return true;
+      case ObjectType::kModule: {
+        const auto& module = std::get<ModuleObject>(object.data);
+        out.Put(static_cast<u8>(module.type));
+        out.Str(module.path);
+        out.Put(module.hmodule_ptr);
+        out.Put(module.user.guest_xex_header);
+        out.Put(u32(module.user.dependencies.size()));
+        for (X_HANDLE handle : module.user.dependencies) {
+          out.Put(handle);
+        }
+        return !module.path.empty();
+      }
       case ObjectType::kXAM: {
         const IXAMObject& body = *std::get<XAMObject>(object.data).body;
         std::vector<u8> state;
@@ -617,7 +754,9 @@ struct PendingThread {
   KernelThread::SaveRecord record;
 };
 
-ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads) {
+ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads,
+                                     const std::vector<ObjectPin>& live_objects,
+                                     std::vector<PendingModule>& modules) {
   ObjectTable::StateHooks hooks;
   hooks.restore = [&threads](ObjectType type, Reader& in) -> std::unique_ptr<KernelObject> {
     switch (type) {
@@ -672,8 +811,44 @@ ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads) {
         return MakeObject<XAMObject>(std::move(body));
       }
       default:
-        return nullptr;  // modules: the boot's own at the same handle
+        return nullptr;
     }
+  };
+  hooks.keep = [&live_objects, &modules](ObjectType type, Reader& in) -> KernelObject* {
+    if (type != ObjectType::kModule) {
+      return nullptr;
+    }
+    const auto module_type = static_cast<ModuleType>(in.Get<u8>());
+    const std::string path = in.Str();
+    PendingModule pending;
+    pending.hmodule_ptr = in.Get<u32>();
+    pending.guest_xex_header = in.Get<u32>();
+    const u32 count = in.Get<u32>();
+    if (!in.ok || path.empty() || !pending.hmodule_ptr || count > 4096) {
+      in.ok = false;
+      return nullptr;
+    }
+    pending.dependencies.resize(count);
+    for (X_HANDLE& handle : pending.dependencies) {
+      handle = in.Get<X_HANDLE>();
+    }
+    if (!in.ok || !in.AtEnd()) {
+      in.ok = false;
+      return nullptr;
+    }
+    for (const ObjectPin& pin : live_objects) {
+      KernelObject& object = pin.GetKernelObject();
+      auto* module = std::get_if<ModuleObject>(&object.data);
+      if (module && module->type == module_type &&
+          rex::string::utf8_equal_case(module->path, path)) {
+        pending.module = module;
+        modules.push_back(std::move(pending));
+        return &object;
+      }
+    }
+    REXSYS_ERROR("[savepoint] load: module {} has no live counterpart", path);
+    in.ok = false;
+    return nullptr;
   };
   hooks.drop_missing = [](ObjectType type) { return type == ObjectType::kThread; };
   return hooks;
@@ -1016,6 +1191,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const auto exe = ExeRange();
   std::vector<ThreadRec> recs;
   Writer kernel;
+  SavedModules modules;
   std::vector<CacheFile> cache_files;
   const bool has_cache_root = !State().GetUserDataRoot().empty();
   Head head{};
@@ -1119,6 +1295,9 @@ std::string WriteFile(const std::string& path, u32 frame) {
     head.guard = u64(__stack_chk_guard);
     head.dpc_head = static_cast<Dispatcher&>(State().GetDPCQueue()).GetDPCListHead();
     head.gfx_interrupt = State().GetFunctionDispatcher()->GetGraphicsInterrupt();
+    if (!modules.Capture(static_cast<ModuleRegistry&>(State().GetModuleRegistry()), Table())) {
+      return "a loaded module has no path";
+    }
     // Procedure thunks hold host function pointers: saved as {image, offset}.
     const auto pools = State().GetFunctionDispatcher()->SaveThunks();
     kernel.Put(u32(pools.size()));
@@ -1231,6 +1410,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   header.Put(kVersion);
   header.Put(uuid, 16);
   header.Put(head);
+  modules.Write(header);
   const auto& heaps = CapturedHeaps();
   header.Put(u32(heaps.size()));
   for (const auto& [heap, state] : heaps) {
@@ -1408,6 +1588,11 @@ bool LoadFile(const std::string& path, bool launch) {
     return LoadError("the file is damaged (header)");
   }
 
+  SavedModules modules;
+  if (!modules.Read(in)) {
+    return LoadError("the file is damaged (module registry)");
+  }
+  auto& module_registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
   GuestAddressSpace& mem = Memory();
   ThreadRegistry& registry = Registry();
   FunctionDispatcher* dispatcher = State().GetFunctionDispatcher();
@@ -1436,6 +1621,10 @@ bool LoadFile(const std::string& path, bool launch) {
     FunctionDispatcher* d;
     ~Release() { d->HoldGraphicsInterrupts(false); }
   } release{dispatcher};
+
+  if (std::string error = modules.Prepare(module_registry, Table()); !error.empty()) {
+    return LoadError(error);
+  }
 
   // Guest memory: page tables, then committed regions and readable reserved bytes.
   const u32 heap_count = in.Get<u32>();
@@ -1559,7 +1748,7 @@ bool LoadFile(const std::string& path, bool launch) {
       const u64 offset = kernel.Get<u64>();
       func = reinterpret_cast<::PPCFunc*>(const_cast<void*>(FuncFromFile(image, offset)));
       if (!func) {
-        return LoadError("procedure thunk target " + image + " is not loaded");
+        return LoadError(std::format("procedure thunk target {}+{:X} is unavailable", image, offset));
       }
     }
   }
@@ -1587,9 +1776,24 @@ bool LoadFile(const std::string& path, bool launch) {
   std::vector<PendingThread> pending;
   {
     Reader objects = kernel.Block();
-    if (std::string error = Table().RestoreState(objects, FileLoadHooks(pending));
+    // Keep live module objects (and their native libraries) while replacing their guest handles.
+    const auto live_objects = Table().GetAll();
+    std::vector<PendingModule> pending_modules;
+    if (std::string error =
+            Table().RestoreState(objects, FileLoadHooks(pending, live_objects, pending_modules));
         !error.empty()) {
       return LoadError("objects: " + error);
+    }
+    if (!modules.Rebind(module_registry, Table())) {
+      return LoadError("module registry handles did not restore");
+    }
+    for (auto& saved : pending_modules) {
+      saved.module->hmodule_ptr = saved.hmodule_ptr;
+      saved.module->user.guest_xex_header = saved.guest_xex_header;
+      saved.module->user.dependencies = std::move(saved.dependencies);
+      // The dispatcher now owns the saved thunks. Future lookups can reuse them from its pools.
+      saved.module->kernel.thunk_cache.clear();
+      saved.module->user.thunk_cache.clear();
     }
   }
   NotificationBroadcaster::SavedState listeners;

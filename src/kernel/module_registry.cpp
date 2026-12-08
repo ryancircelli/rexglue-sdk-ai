@@ -170,6 +170,16 @@ void ModuleRegistry::EndLoad(const std::string& path) {
   loading_paths_.erase(string::StringKeyIgnoreCase(std::string_view(path)));
 }
 
+void ModuleRegistry::RestoreHandles(X_HANDLE executable, std::vector<X_HANDLE> kernel,
+                                    std::vector<X_HANDLE> user) {
+  std::lock_guard lock(mutex_);
+  // The restored object table already accounts for the references owned by these handles.
+  executable_ = executable;
+  kernel_modules_ = std::move(kernel);
+  user_modules_ = std::move(user);
+  generation_.fetch_add(1, std::memory_order_acq_rel);
+}
+
 void ModuleRegistry::Shutdown() {
   std::vector<X_HANDLE> kernel;
   std::vector<X_HANDLE> user;

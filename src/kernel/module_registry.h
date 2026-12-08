@@ -101,6 +101,10 @@ class ModuleRegistry final : public IModuleRegistry {
    */
   PPCFunc* ResolveExport(std::string_view library, u16 ordinal);
 
+  /** Adopts the registry's restored handles after the object table has been replaced. */
+  void RestoreHandles(X_HANDLE executable, std::vector<X_HANDLE> kernel,
+                      std::vector<X_HANDLE> user);
+
   /** Closes every handle the registry owns, user modules in reverse load order first. */
   void Shutdown();
 

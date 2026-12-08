@@ -40,6 +40,9 @@
 #include "kernel/kernel_fixture.h"
 #include "pe/pe_image.h"
 #include "kernel/title_state.h"
+#if defined(__APPLE__)
+#include "kernel/savepoint/module_state.h"
+#endif
 
 using rex::test::Caller;
 using rex::test::KernelFixture;
@@ -142,6 +145,56 @@ u32 CallFunction(rex::kernel::TitleRuntime& runtime) {
       rex::kernel::ThreadState::Get(), kFunctionAddress, args, 0));
 }
 }  // namespace
+
+#if defined(__APPLE__)
+REX_TEST_CASE("save points load a saved user module before resolving its native thunks",
+              "[kernel][savepoint][module]") {
+  using namespace rex::kernel;
+  using namespace rex::kernel::savepoint;
+  Writer file;
+  std::string image;
+  u64 offset = 0;
+  {
+    KernelFixture donor(PopulateImages);
+    donor.RunOnGuestThread([&](Caller& c) {
+      auto& runtime = c.GetRuntime();
+      RegisterImages(runtime);
+      auto& registry = static_cast<ModuleRegistry&>(runtime.GetModuleRegistry());
+      auto& table = static_cast<ObjectTable&>(runtime.GetObjectTable());
+      REQUIRE(registry.LoadUserModule(kPathA));
+      auto* target = StateOf(runtime).GetFunctionDispatcher()->GetFunction(kFunctionAddress);
+      REQUIRE(target);
+      REQUIRE(FuncToFile(reinterpret_cast<const void*>(target), image, offset));
+      SavedModules modules;
+      REQUIRE(modules.Capture(registry, table));
+      modules.Write(file);
+    });
+  }
+
+  KernelFixture restored(PopulateImages);
+  restored.RunOnGuestThread([&](Caller& c) {
+    auto& runtime = c.GetRuntime();
+    RegisterImages(runtime);
+    auto& registry = static_cast<ModuleRegistry&>(runtime.GetModuleRegistry());
+    auto& table = static_cast<ObjectTable&>(runtime.GetObjectTable());
+    auto* dispatcher = StateOf(runtime).GetFunctionDispatcher();
+    CHECK_FALSE(registry.FindUserModule("a.xex"));
+    CHECK_FALSE(dispatcher->GetFunction(kFunctionAddress));
+
+    Reader in{file.bytes};
+    SavedModules modules;
+    REQUIRE(modules.Read(in));
+    CHECK(in.AtEnd());
+    REQUIRE(modules.Prepare(registry, table).empty());
+
+    auto* target = dispatcher->GetFunction(kFunctionAddress);
+    REQUIRE(target);
+    CHECK(FuncFromFile(image, offset) == reinterpret_cast<const void*>(target));
+    CHECK_FALSE(FuncFromFile(image, ~u64{0}));
+    CHECK(CallFunction(runtime) == kResultA);
+  });
+}
+#endif
 
 REX_TEST_CASE("modules: a recompiled module loads again after it was unloaded",
               "[kernel][module]") {

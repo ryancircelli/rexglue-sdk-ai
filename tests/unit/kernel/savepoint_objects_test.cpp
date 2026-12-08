@@ -337,6 +337,43 @@ REX_TEST_CASE("Save point restore over a slot holding another object, held pins 
   CHECK(Signaled(held->semaphore.get()));
 }
 
+REX_TEST_CASE("Save point restore keeps an object by identity when its handle changed",
+              "[kernel][savepoint]") {
+  ObjectTable donor(nullptr);
+  const auto saved_handle = donor.Emplace<XAMObject>(AddOptions{"module identity", {}}, std::unique_ptr<IXAMObject>{});
+  REQUIRE(saved_handle);
+  ObjectTable::StateHooks hooks;
+  hooks.save = [](KernelObject& object, Writer& out) {
+    out.Str(object.name);
+    return true;
+  };
+  Writer saved;
+  REQUIRE(donor.SaveState(saved, hooks).empty());
+
+  ObjectTable live(nullptr);
+  const auto occupied = live.Emplace<EventObject>(AddOptions{}, true, false);
+  REQUIRE(occupied);
+  REQUIRE(*occupied == *saved_handle);
+  const auto live_handle = live.Emplace<XAMObject>(AddOptions{}, std::unique_ptr<IXAMObject>{});
+  REQUIRE(live_handle);
+  REQUIRE(*live_handle != *saved_handle);
+  auto kept = live.Get(*live_handle);
+  hooks.keep = [&](ObjectType type, Reader& in) -> KernelObject* {
+    if (type != ObjectType::kXAM || in.Str() != "module identity") {
+      in.ok = false;
+      return nullptr;
+    }
+    return &kept.GetKernelObject();
+  };
+
+  Reader in{saved.bytes};
+  REQUIRE(live.RestoreState(in, hooks).empty());
+  auto restored = live.Get(*saved_handle);
+  REQUIRE(restored);
+  CHECK(&restored.GetKernelObject() == &kept.GetKernelObject());
+  CHECK_FALSE(live.Get(*live_handle));
+}
+
 REX_TEST_CASE("Save point restore sets a live object of the same type in place",
               "[kernel][savepoint]") {
   ObjectTable table(nullptr);
