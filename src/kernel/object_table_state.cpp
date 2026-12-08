@@ -12,6 +12,7 @@
 #include <optional>
 #include <queue>
 #include <shared_mutex>
+#include <unordered_set>
 #include <utility>
 
 #include <format>
@@ -420,18 +421,21 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
            GetHandleSlot(handle) >= capacity;
   };
 
-  // This process's object for a record: at its first handle, else (every handle closed, or a
-  // guest-initialised object) through its guest block. Callers hold mutex_.
+  // A guest object block identifies the object even if its handles have been reused.
+  // Callers hold mutex_.
   const auto find_live = [&](const Record& record) -> KernelObject* {
-    if (Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front())) {
-      return slot->object;
+    if (record.guest_ptr) {
+      if (const auto it = block_objects_.find(record.guest_ptr); it != block_objects_.end()) {
+        return it->second;
+      }
     }
-    const auto it = record.guest_ptr ? block_objects_.find(record.guest_ptr) : block_objects_.end();
-    return it != block_objects_.end() ? it->second : nullptr;
+    Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front());
+    return slot ? slot->object : nullptr;
   };
   std::vector<Record> records(count);
   std::vector<PendingTimer> timers;
   std::vector<bool> used(capacity);
+  std::unordered_set<KernelObject*> kept_objects;
   for (Record& record : records) {
     const auto type = static_cast<ObjectType>(in.Get<u8>());
     record.name = in.Str();
@@ -462,7 +466,10 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     if (OwnedType(type)) {
       std::shared_lock lock(mutex_);
       KernelObject* live = find_live(record);
-      if (live && live->GetType() == type && ApplyOwned(*live, state, timers, false)) {
+      // Handles that were aliases in the live title can describe separate saved objects.
+      if (live && live->GetType() == type && !kept_objects.contains(live) &&
+          ApplyOwned(*live, state, timers, false)) {
+        kept_objects.insert(live);
         record.kept = live;
         record.apply = state;
         continue;
@@ -478,7 +485,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
         std::shared_lock lock(mutex_);
         live = find_live(record);
       }
-      if (live && live->GetType() == type) {
+      if (live && live->GetType() == type && kept_objects.insert(live).second) {
         record.kept = live;
       } else if (hooks.drop_missing && hooks.drop_missing(type)) {
         record.dropped = true;

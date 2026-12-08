@@ -374,6 +374,33 @@ REX_TEST_CASE("Save point restore keeps an object by identity when its handle ch
   CHECK_FALSE(live.Get(*live_handle));
 }
 
+REX_TEST_CASE("Save point restore splits live aliases into distinct saved objects",
+              "[kernel][savepoint]") {
+  ObjectTable donor(nullptr);
+  const auto first = donor.Emplace<EventObject>(AddOptions{}, true, false);
+  const auto second = donor.Emplace<EventObject>(AddOptions{}, true, true);
+  REQUIRE(first);
+  REQUIRE(second);
+  const Writer saved = Save(donor);
+
+  ObjectTable live(nullptr);
+  const auto original = live.Emplace<EventObject>(AddOptions{}, true, false);
+  REQUIRE(original);
+  const auto alias = live.Duplicate(*original);
+  REQUIRE(alias);
+  REQUIRE(*original == *first);
+  REQUIRE(*alias == *second);
+
+  Restore(live, saved);
+  auto restored_first = live.Get<EventObject>(*first);
+  auto restored_second = live.Get<EventObject>(*second);
+  REQUIRE(restored_first);
+  REQUIRE(restored_second);
+  CHECK(&*restored_first != &*restored_second);
+  CHECK_FALSE(Signaled(restored_first->event.get()));
+  CHECK(Signaled(restored_second->event.get()));
+}
+
 REX_TEST_CASE("Save point restore sets a live object of the same type in place",
               "[kernel][savepoint]") {
   ObjectTable table(nullptr);
