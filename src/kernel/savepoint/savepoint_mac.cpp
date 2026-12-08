@@ -300,7 +300,7 @@ std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
 
 namespace {
 
-std::vector<ThreadPin> ParkThreadsOnce() {
+std::vector<ThreadPin> ParkThreadsOnce(bool include_guests) {
   // Reserve while every thread is running. Growing this vector after a suspension can wait on
   // malloc locks owned by one of the threads we just parked.
   std::vector<ThreadPin> all = Registry().All();
@@ -308,7 +308,8 @@ std::vector<ThreadPin> ParkThreadsOnce() {
   parked.reserve(all.size());
   KernelThread* self = KernelThread::GetCallingThread();
   for (ThreadPin& pin : all) {
-    if (pin.GetThread() == self || !pin->GetThread()) {
+    if (pin.GetThread() == self || !pin->GetThread() ||
+        (!include_guests && pin->IsGuestThread())) {
       continue;
     }
     const mach_port_t port = PortOf(*pin);
@@ -328,12 +329,12 @@ void ResumeAll(std::vector<ThreadPin>& parked) {
 }
 
 // Empty + *busy: a parked thread kept holding a host lock for 3 s; every thread runs again.
-std::vector<ThreadPin> ParkThreads(bool* busy) {
+std::vector<ThreadPin> ParkThreads(bool* busy, bool include_guests = true) {
   *busy = false;
   StartProbe();
   const auto start = Clock::now();
   for (;;) {
-    std::vector<ThreadPin> parked = ParkThreadsOnce();
+    std::vector<ThreadPin> parked = ParkThreadsOnce(include_guests);
     if (ParkedLocksFree()) {
       return parked;
     }
@@ -442,11 +443,31 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
   return st;
 }
 
-// A load in the same process runs the file loader over this process: the running guest threads
-// stay parked for good (their host stacks hold waits and locks of the present, which a rewound
-// stack could not match) and the loader makes new ones from the file, as a fresh launch does.
-// shortcut: each load leaks the old guest threads (parked host threads and their objects); the
-// title monitor keeps waiting on the first main thread, so a title exit after a load is not seen.
+namespace {
+
+// Let the host stacks unwind while their original wait objects and guest memory still exist.
+bool RetireGuestThreads(std::vector<ThreadPin> threads) {
+  for (const auto& thread : threads) {
+    thread->RequestStop();
+    while (thread->GetSuspendCount() > 0 && thread->Resume() == X_STATUS_SUCCESS) {}
+  }
+  const auto until = Clock::now() + std::chrono::seconds(3);
+  for (const auto& thread : threads) {
+    auto result = rex::platform::Wait(thread->GetThread(), false, std::chrono::milliseconds(5));
+    while (result == rex::platform::WaitResult::kTimeout && Clock::now() < until) {
+      thread->ForceStop();
+      result = rex::platform::Wait(thread->GetThread(), false, std::chrono::milliseconds(5));
+    }
+    if (result != rex::platform::WaitResult::kSuccess) {
+      REXSYS_ERROR("[savepoint] guest thread {:08X} did not retire", thread->GetHandle());
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 std::string LoadInProcess(const std::string& path, u32 frame) {
   if (path.empty() || ::access(path.c_str(), R_OK) != 0) {
     return "error no savepoint (send savepoint save first)";
@@ -457,9 +478,14 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
   rex::ScopeGuard resume_apu;
   std::vector<ThreadPin> parked;
   rex::ScopeGuard module_fence;
-  size_t frozen = 0;
+  std::unique_lock rewind_lock(State().GetGuestRewindMutex(), std::defer_lock);
+  bool retiring = false;
+  size_t retired = 0;
   // The loader calls this once the whole file checked out: a bad file leaves the game running.
   const auto stop_title = [&]() -> std::string {
+    if (!rewind_lock.try_lock() || !State().IsTitleLaunched() || State().IsTerminatingTitle()) {
+      return "busy (the title is exiting)";
+    }
     REXSYS_INFO("[savepoint] rewind: parking audio");
     // Keep engine threads out of ParkThreads while the file loader restores audio state.
     if (apu && !apu_was_paused) {
@@ -482,21 +508,35 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
       ResumeAll(parked);
       return "busy (a timer or deferred callback is in progress; try again)";
     }
-    frozen = Registry().DetachGuestThreads();
-    std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
-    REXSYS_INFO("[savepoint] rewind: restoring {} after detaching {} guest threads", path, frozen);
+    State().SetRetiringGuestThreads(true);
+    retiring = true;
+    auto guests = Registry().All();
+    std::erase_if(guests, [](const auto& pin) { return !pin->IsGuestThread(); });
+    retired = guests.size();
+    ResumeAll(parked);
+    if (!RetireGuestThreads(std::move(guests))) {
+      return "a guest thread did not stop during rewind; restart the title";
+    }
+
+    parked = ParkThreads(&busy, /*include_guests=*/false);
+    if (busy || !dispatch.TryAbandonForRewind()) {
+      return "dispatch did not become idle during rewind; restart the title";
+    }
+    REXSYS_INFO("[savepoint] rewind: restoring {} after retiring {} guest threads", path, retired);
     return {};
   };
   std::string refused;
   const bool ok = LoadFile(path, false, &module_fence, stop_title, &refused);
   module_fence.Reset();
+  if (retiring) State().SetRetiringGuestThreads(false);
   ResumeAll(parked);  // the engine's own threads
   resume_apu.Reset();
+  if (rewind_lock.owns_lock()) rewind_lock.unlock();
   if (!refused.empty()) return "error " + refused;
   if (!ok) {
     return "error the load failed after the title's threads stopped (see the log); restart it";
   }
-  return std::format("ok load frame={} ms={:.1f} threads={}", frame, Ms(t0, Clock::now()), frozen);
+  return std::format("ok load frame={} ms={:.1f} threads={}", frame, Ms(t0, Clock::now()), retired);
 }
 
 // The control channel: a request waits for the command processor's next safe point.

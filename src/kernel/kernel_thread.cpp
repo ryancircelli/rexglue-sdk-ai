@@ -662,7 +662,9 @@ void KernelThread::Exit(int exit_code) {
 
 void KernelThread::Finish(int exit_code) {
   thread_state_->ClearStop();
-  if (!host_fn_ && !StateOf(*runtime_).IsTerminatingTitle()) {
+  const auto& title = StateOf(*runtime_);
+  const bool retiring = IsGuestThread() && title.IsRetiringGuestThreads();
+  if (!retiring && !host_fn_ && !title.IsTerminatingTitle()) {
     try {
       CallThreadNotifyRoutines(false);
     } catch (const rex::ThreadStop& stop) {
@@ -672,10 +674,12 @@ void KernelThread::Finish(int exit_code) {
   }
   exiting_ = true;
 
-  GetGuestObject<X_KTHREAD>()->terminated = 1;
-  RundownAPCs();
-  WriteExitState(static_cast<u32>(exit_code));
-  FreeStack();
+  if (!retiring) {
+    GetGuestObject<X_KTHREAD>()->terminated = 1;
+    RundownAPCs();
+    WriteExitState(static_cast<u32>(exit_code));
+    FreeStack();
+  }
   if (main_fiber_) {
     main_fiber_->Destroy();
     main_fiber_ = nullptr;

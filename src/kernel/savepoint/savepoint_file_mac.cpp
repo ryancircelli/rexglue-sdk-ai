@@ -953,6 +953,10 @@ struct Parked {
     bool abandoned;
   };
   std::vector<OwnedMutant> mutants;
+
+  ~Parked() {
+    if (port != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), port);
+  }
 };
 static_assert(offsetof(Parked, ready) == 8);
 
@@ -1814,8 +1818,8 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   if (stop_title) {
     if (std::string why = stop_title(); !why.empty()) return refuse(why);
   }
-  if (!registry.DropUnstartedGuestThreads()) {
-    return LoadError("a guest thread already ran");
+  if (!registry.DropStoppedGuestThreads()) {
+    return LoadError("a guest thread is still running");
   }
   // From here the boot's guest state is gone: a failure ends the title.
   // Park the audio worker before restoring clients: RestoreClients seeds each client's semaphore,
@@ -1967,8 +1971,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     // Keep live module objects (and their native libraries) while replacing their guest handles.
     const auto live_objects = Table().GetAll();
     std::vector<PendingModule> pending_modules;
-    // An old frozen guest thread may still be registered on its host wait object. Give the
-    // rewound title new wait queues so old sleepers cannot receive its signals.
+    // Keep the restored wait queues separate from the retired title's wait objects.
     if (std::string error = Table().RestoreState(
             objects, FileLoadHooks(pending, live_objects, pending_modules), /*reuse_owned=*/launch,
             &arm_timers);
@@ -2209,6 +2212,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   auto& dispatch = static_cast<Dispatcher&>(State().GetDPCQueue());
   if (dispatch.HasQueuedDPCs()) dispatch.PostDrain();
   if (module_fence) module_fence->Reset();
+  if (!launch) State().SetRetiringGuestThreads(false);
   // Every band is in place: start them together.
   for (const ThreadRec& rec : recs) {
     thread_resume(FindParked(rec.handle)->port);
