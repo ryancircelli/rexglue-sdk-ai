@@ -116,3 +116,11 @@ REX_TEST_CASE("XER operands and Xenia memory annotations are preserved",
   CHECK(specs[0].mem_inputs[0].address == "10001050");
   CHECK(specs[0].mem_inputs[0].data == std::vector<rex::u8>{0, 1, 2, 0});
 }
+
+REX_TEST_CASE("Malformed memory expectations are rejected with a source line",
+              "[rexglue][test_spec][ppc][canary]") {
+  auto specs = TryParse("test_a:\n  #_ MEMORY_OUT 0x10001050 123\n  blr\n");
+  REQUIRE_FALSE(specs);
+  CHECK(specs.error().message.find("line 2") != std::string::npos);
+  CHECK(specs.error().message.find("malformed memory expectation") != std::string::npos);
+}
