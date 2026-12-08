@@ -23,6 +23,20 @@ i64 Snapshot(std::string_view name) {
 }  // namespace
 #endif
 
+bool FpsCounterDialog::Draw(ImGuiIO& /*io*/) {
+  ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Always);
+  ImGui::SetNextWindowBgAlpha(0.45f);
+  constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav |
+                                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings;
+  if (ImGui::Begin("##fps_counter", nullptr, kFlags)) {
+    const auto stats = context_.frame_stats ? context_.frame_stats() : rex::gpu::FrameStats{};
+    ImGui::Text("%.0f FPS", stats.frame_count > 0 ? stats.fps : 0.0);
+  }
+  ImGui::End();
+  return true;
+}
+
 DebugOverlayDialog::DebugOverlayDialog(const ModuleOverlayContext& context) : context_(context) {}
 
 DebugOverlayDialog::~DebugOverlayDialog() {}

@@ -122,6 +122,11 @@ REX_UI_API Item CvarToggle(std::string name, std::string label = {}, std::string
 REX_UI_API Item CvarChoice(std::string name, std::vector<std::string> values,
                 std::vector<std::string> labels = {}, std::string label = {},
                 std::string description = {});
+// One row for several settings: labels[i] names bundles[i] (setting, value) pairs. Shows the bundle all its settings
+// currently match, else "Custom" (custom values are never rewritten); picking a bundle sets each of its settings.
+REX_UI_API Item CvarPreset(std::vector<std::string> labels,
+                           std::vector<std::vector<std::pair<std::string, std::string>>> bundles,
+                           std::string label, std::string description = {});
 REX_UI_API Item CvarSlider(std::string name, double min, double max, double step, std::string label = {},
                 std::string description = {}, std::string format = "%.0f");
 

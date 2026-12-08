@@ -43,6 +43,10 @@ REX_API void HandOver(const std::filesystem::path& binary, const LaunchRequest& 
 /// file removed; empty when the process was started normally.
 REX_API std::optional<LaunchRequest> TakeIncomingLaunch();
 
+/// The launch TakeIncomingLaunch returned, kept for the rest of the run (a game package restarting its
+/// own executable hands the same launch data on); empty when the process was started normally.
+REX_API std::optional<LaunchRequest> IncomingLaunch();
+
 /// The handover file format (exposed for tests).
 REX_API bool WriteLaunchFile(const std::filesystem::path& path, const LaunchRequest& request);
 REX_API std::optional<LaunchRequest> ReadLaunchFile(const std::filesystem::path& path);

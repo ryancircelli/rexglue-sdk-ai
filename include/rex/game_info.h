@@ -43,6 +43,9 @@ struct GuideSetting {
   std::vector<std::string> choices;
   std::vector<std::string> labels;  // shown instead of the choice values; empty = show the values
   std::string description;
+  // type "preset": one bundle per choice, each naming the same settings (setting name, value). The row shows the
+  // bundle every listed setting currently matches, or "Custom"; picking a bundle sets them all.
+  std::vector<std::vector<std::pair<std::string, std::string>>> presets;
 };
 
 struct GuidePageInfo {
@@ -52,6 +55,18 @@ struct GuidePageInfo {
   std::string type = "settings";
   std::string source;
   std::vector<GuideSetting> settings;
+};
+
+/// A guest value a package exposes as the setting guest.<name> ([[guest.variables]] in the manifest). While the
+/// setting holds a value the core keeps that value in guest memory every frame; empty or "default" leaves the
+/// game's own value (restored once when the player goes back to it).
+struct GuestVariableInfo {
+  std::string name;
+  std::string type;          // f32, i32, u32, u8 (u8 also takes on/off/true/false)
+  uint32_t address = 0;      // the value's address, or with `pointer` an offset added to the pointer
+  uint32_t pointer = 0;      // optional: address of a 32-bit guest pointer to the block holding the value
+  uint64_t module_hash = 0;  // optional: only while this module (patch-file hash) is loaded
+  std::string description;
 };
 
 struct GameInfo {
@@ -81,6 +96,8 @@ struct GameInfo {
   RendererProfile renderer;
   /// Optional per-title Guide pages, from [guide] in the game manifest.
   std::vector<GuidePageInfo> guide_pages;
+  /// Guest values exposed as settings, from [[guest.variables]] in the game manifest.
+  std::vector<GuestVariableInfo> guest_variables;
   /// First guest port the title's system link uses; the online relay carries
   /// three ports from here (the last one is the SDK's side channel).
   uint16_t first_link_port = 1000;
@@ -96,6 +113,7 @@ REX_BASE_API GameInfo& Game();
 ///   [defaults] cvar = value  (strings, booleans or numbers)
 ///   [[guide.pages]] title, description; [[guide.pages.settings]] label,
 ///     cvar, type (toggle or choice), choices (choice only), description
+///   [[guest.variables]] name, type, address, pointer, module_hash, description
 /// Keys a manifest leaves out keep their current value. Returns false and
 /// fills `error` on a syntax error or a key of the wrong type.
 REX_APP_API bool LoadGameManifest(std::string_view toml_text, GameInfo& info,

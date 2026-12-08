@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 
 #include <rex/logging/log_category.h>
@@ -232,6 +233,37 @@ Item CvarChoice(std::string name, std::vector<std::string> values, std::vector<s
       CvarDescription(name, std::move(description)));
   item.cvar = name;
   item.visible = [name] { return CvarExists(name); };
+  return item;
+}
+
+Item CvarPreset(std::vector<std::string> labels,
+                std::vector<std::vector<std::pair<std::string, std::string>>> bundles, std::string label,
+                std::string description) {
+  const size_t custom = bundles.size();
+  labels.resize(custom);
+  labels.push_back("Custom");
+  auto current = [bundles, custom] {
+    for (size_t i = 0; i < custom; ++i) {
+      if (std::all_of(bundles[i].begin(), bundles[i].end(),
+                      [](const auto& kv) { return CvarValue(kv.first) == kv.second; }))
+        return static_cast<int>(i);
+    }
+    return static_cast<int>(custom);
+  };
+  Item item = Choice(
+      label, labels, current,
+      [bundles, custom, current](int index) {
+        // "Custom" is only shown, never applied: stepping onto it skips to the bundle beyond it, so the
+        // player's own values change only when they pick a named preset.
+        if (index < 0) return;
+        if (static_cast<size_t>(index) >= custom) index = current() == 0 ? static_cast<int>(custom) - 1 : 0;
+        for (const auto& [name, value] : bundles[static_cast<size_t>(index)]) SetCvar(name, name, value);
+      },
+      std::move(description));
+  item.visible = [bundles] {
+    return !bundles.empty() && std::all_of(bundles[0].begin(), bundles[0].end(),
+                                           [](const auto& kv) { return CvarExists(kv.first); });
+  };
   return item;
 }
 

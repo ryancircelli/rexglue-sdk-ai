@@ -21,6 +21,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/title_paths.h>
 #include <rex/instance_env.h>
+#include <rex/game_info.h>
 #include <rex/kernel/game_patches.h>
 #include <rex/platform/file.h>
 #include <rex/kernel/runtime_settings.h>
@@ -690,6 +691,7 @@ Result<void> TitleState::Load() {
         rex::platform::GetExecutableFolder() / ".." / "Resources" / "patches", user_patches};
     if (!rs.patches_dir.Get().empty()) dirs.emplace_back(rs.patches_dir.Get());
     patches::Configure(std::move(dirs), user_patches / "enabled");
+    patches::ConfigureGuestVariables(rex::Game().guest_variables);
   }
   if (auto loaded = LoadKernel(); !loaded) {
     return fail(std::format("runtime load failed, {}", loaded.error().message));

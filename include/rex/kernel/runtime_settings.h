@@ -50,6 +50,9 @@ class REX_KERNEL_API RuntimeSettings final : public SettingOwner {
               "Resources/patches, <user data>/patches and patches_dir",
               kUntilLaunch);
   REX_SETTING(std::string, patches_dir, "", "Extra folder of game patch files", kUntilLaunch);
+  REX_SETTING(std::string, mod, "",
+              "The mod that is on: a folder name in <user data>/mods whose files replace the game's own "
+              "(read when the game next loads them). Empty = none");
   REX_SETTING(bool, ffmpeg_verbose, false, "Log FFmpeg messages for XMA decoding");
   REX_SETTING(u32, terminate_timeout_ms, 2000, "Time Unload waits for guest threads to exit",
               Range{0, 60000});

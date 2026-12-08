@@ -40,8 +40,10 @@
 #include <imgui_internal.h>  // RegisterUserTexture (Save States thumbnails)
 
 #include <rex/hid/input_system.h>
+#include <rex/instance_env.h>
 #include <rex/hid/pad.h>
 #include <rex/kernel/game_patches.h>
+#include <rex/platform/file.h>
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
 #include <rex/setting.h>
@@ -559,6 +561,38 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
   };
   RegisterPage(std::move(patches));
 
+  // Mod folders (rex/kernel/mods.h): one is on at a time; a game package adds its own rows (BO2: Restart Zombies) through
+  // the "mods" list provider.
+  Page mods;
+  mods.id = "rex.game.mods";
+  mods.title = "Mods";
+  mods.blade = std::string(kBladeGame);
+  mods.order = 910;
+  mods.description = "Mods: folders of files that replace the game's own. One is on at a time.";
+  mods.build = [] {
+    // Same folders as rex::mods (kernel): the player's, then the ones shipped in the app.
+    const auto root = rex::SharedFolder(std::filesystem::absolute(REX_PATHS().user_root.Get())) / "mods";
+    std::vector<std::string> values{""};
+    std::error_code ec;
+    for (const auto& dir : {root, rex::platform::GetExecutableFolder() / ".." / "Resources" / "mods"}) {
+      for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (e.is_directory(ec) && !name.starts_with(".")) values.push_back(name);
+      }
+    }
+    std::sort(values.begin() + 1, values.end());
+    values.erase(std::unique(values.begin() + 1, values.end()), values.end());
+    std::vector<std::string> labels = values;
+    labels[0] = "None";
+    std::vector<Item> items;
+    items.push_back(CvarChoice("runtime.mod", values, labels, "Mod",
+                               "The game reads the mod's files the next time it loads them (a new map). Put each "
+                               "mod in its own folder in " + root.string() + "."));
+    for (auto& item : BuildList("mods")) items.push_back(std::move(item));
+    return items;
+  };
+  RegisterPage(std::move(mods));
+
   Page leave;
   leave.id = "rex.leave";
   leave.title = "Leave Game";
@@ -598,7 +632,8 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
       continue;
     }
     for (const GuideSetting& row : declared.settings) {
-      Item item = row.type == "toggle"
+      Item item = row.type == "preset" ? CvarPreset(row.labels, row.presets, row.label, row.description)
+                  : row.type == "toggle"
                       ? CvarToggle(row.cvar, row.label, row.description)
                       : CvarChoice(row.cvar, row.choices, row.labels.empty() ? row.choices : row.labels, row.label, row.description);
       page.items.push_back(std::move(item));

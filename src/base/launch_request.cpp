@@ -25,6 +25,7 @@ namespace rex {
 namespace {
 std::mutex g_mutex;
 std::optional<LaunchRequest> g_request;
+std::optional<LaunchRequest> g_incoming;  // what TakeIncomingLaunch read
 constexpr char kEnvName[] = "REX_HANDOVER_FILE";
 constexpr char kMagic[8] = {'R', 'X', 'H', 'O', 'V', 'R', '0', '2'};
 }  // namespace
@@ -86,8 +87,11 @@ std::optional<LaunchRequest> TakeIncomingLaunch() {
   std::error_code ec;
   std::filesystem::remove(path, ec);
   if (!request) REXLOG_WARN("Handover file {} is unreadable; starting without launch data", path.string());
+  g_incoming = request;
   return request;
 }
+
+std::optional<LaunchRequest> IncomingLaunch() { return g_incoming; }
 
 void HandOver(const std::filesystem::path& binary, const LaunchRequest& request, char** argv) {
 #if defined(_WIN32)

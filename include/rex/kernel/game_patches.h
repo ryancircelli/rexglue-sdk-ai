@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 
+#include <rex/game_info.h>
 #include <rex/module.h>
 #include <rex/platform.h>
 
@@ -104,6 +105,10 @@ REX_KERNEL_API bool SetEnabled(size_t id, bool on, std::string* why = nullptr);
 // Once per frame: an enabled data patch whose bytes the game has since overwritten (a value in writable memory,
 // such as a setting the game re-applies) is written again; its saved bytes take the game's value, so off restores that.
 REX_KERNEL_API void HoldEnabled();
+// Guest values a package exposes as settings (manifest [[guest.variables]]): registers one string setting
+// guest.<name> per entry (saved like any setting). While a setting holds a value, HoldEnabled keeps it in guest
+// memory; empty or "default" leaves the game's value, and going back to it restores the value the game had.
+REX_KERNEL_API void ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars);
 // Guest memory at a mapped address (empty when not mapped), for logs and test tools.
 REX_KERNEL_API std::vector<uint8_t> Peek(uint32_t address, size_t size);
 

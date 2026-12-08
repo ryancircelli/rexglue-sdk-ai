@@ -39,6 +39,8 @@
 #include <rex/kernel/heap.h>
 #include <rex/kernel/module.h>
 #include <rex/logging/log_category.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 
 namespace rex::patches {
 
@@ -192,6 +194,15 @@ struct BuiltIn {
   std::atomic<bool>* flag;
 };
 
+struct GuestVar {
+  GuestVariableInfo info;
+  std::unique_ptr<Setting<std::string>> setting;
+  std::atomic<bool> changed{true};
+  std::vector<uint8_t> want;      // bytes to hold; empty = leave the game's value
+  std::vector<uint8_t> original;  // the game's bytes before the last write
+  uint32_t written_at = 0;        // where they were written (0 = nothing to restore)
+};
+
 struct State {
   std::mutex mutex;
   bool configured = false;
@@ -202,6 +213,7 @@ struct State {
   std::vector<std::unique_ptr<File>> files;
   std::vector<Module> modules;
   std::vector<std::unique_ptr<Live>> live;
+  std::vector<std::unique_ptr<GuestVar>> guest_vars;
 };
 
 State& S() {
@@ -583,10 +595,15 @@ bool SetEnabled(size_t id, bool on, std::string* why) {
   return true;
 }
 
+namespace {
+void HoldGuestVariables(State& s);
+}  // namespace
+
 void HoldEnabled() {
   auto& s = S();
   std::unique_lock lock(s.mutex, std::try_to_lock);
   if (!lock || !s.memory) return;
+  HoldGuestVariables(s);
   for (const auto& l : s.live) {
     if (!l->on || l->flag) continue;
     for (size_t i = 0; i < l->patch->writes.size(); ++i) {
@@ -597,6 +614,112 @@ void HoldEnabled() {
       WriteBytes(*l, w.address, w.bytes.data(), w.bytes.size());
     }
   }
+}
+
+// ---- Guest variables ---------------------------------------------------------------------------------------
+
+namespace {
+
+class GuestVariableOwner final : public SettingOwner {
+ public:
+  GuestVariableOwner() : SettingOwner("guest") {}
+};
+
+// Guest (big-endian) bytes for a setting text; empty when the text means "the game's own value".
+std::vector<uint8_t> GuestBytes(const std::string& type, const std::string& text, bool* bad) {
+  std::vector<uint8_t> out;
+  *bad = false;
+  if (text.empty() || text == "default") return out;
+  char* end = nullptr;
+  if (type == "f32") {
+    const float f = std::strtof(text.c_str(), &end);
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    PushBE(out, bits);
+  } else if (type == "u8") {
+    if (text == "on" || text == "true") return {1};
+    if (text == "off" || text == "false") return {0};
+    out.push_back(uint8_t(std::strtoul(text.c_str(), &end, 0)));
+  } else if (type == "i32") {
+    PushBE(out, uint32_t(int32_t(std::strtol(text.c_str(), &end, 0))));
+  } else {
+    PushBE(out, uint32_t(std::strtoul(text.c_str(), &end, 0)));
+  }
+  if (!end || end == text.c_str() || *end) {
+    *bad = true;
+    out.clear();
+  }
+  return out;
+}
+
+// Where the value sits now (0 = not reachable yet: module not loaded, pointer null or memory not committed).
+uint32_t GuestAddress(State& s, const GuestVariableInfo& v, size_t size) {
+  if (v.module_hash && std::none_of(s.modules.begin(), s.modules.end(),
+                                    [&](const Module& m) { return m.hash == v.module_hash; }))
+    return 0;
+  uint32_t at = v.address;
+  if (v.pointer) {
+    if (!Committed(s.memory, v.pointer, 4)) return 0;
+    const uint8_t* p = s.memory->TranslateVirtual(v.pointer);
+    const uint32_t base = uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3];
+    if (!base) return 0;
+    at += base;
+  }
+  return Committed(s.memory, at, size) ? at : 0;
+}
+
+void HoldGuestVariables(State& s) {
+  for (auto& g : s.guest_vars) {
+    if (g->changed.exchange(false)) {
+      bool bad = false;
+      g->want = GuestBytes(g->info.type, g->setting->Get(), &bad);
+      if (bad) REXLOG_WARN("[guest] {} = {} is not a {} value; left to the game", g->info.name, g->setting->Get(), g->info.type);
+      if (g->want.empty() && g->written_at) {
+        const size_t n = g->original.size();
+        if (GuestAddress(s, g->info, n) == g->written_at) {
+          std::memcpy(s.memory->TranslateVirtual(g->written_at), g->original.data(), n);
+          REXLOG_INFO("[guest] {} back to the game's value at {:08X}", g->info.name, g->written_at);
+        }
+        g->written_at = 0;
+      }
+    }
+    if (g->want.empty()) continue;
+    const uint32_t at = GuestAddress(s, g->info, g->want.size());
+    if (!at) continue;
+    uint8_t* p = s.memory->TranslateVirtual(at);
+    if (!std::memcmp(p, g->want.data(), g->want.size())) continue;
+    // The game wrote its own value (or this is the first write): keep it so "default" can restore it.
+    g->original.assign(p, p + g->want.size());
+    std::memcpy(p, g->want.data(), g->want.size());
+    if (g->written_at != at) REXLOG_INFO("[guest] {} = {} written at {:08X}", g->info.name, g->setting->Get(), at);
+    g->written_at = at;
+  }
+}
+
+}  // namespace
+
+void ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars) {
+  static GuestVariableOwner owner;
+  auto& s = S();
+  std::lock_guard lock(s.mutex);
+  if (!s.guest_vars.empty() || vars.empty()) return;
+  for (const auto& v : vars) {
+    auto g = std::make_unique<GuestVar>();
+    g->info = v;
+    const std::string help = v.description.empty() ? "Guest value " + v.name : v.description;
+    g->setting = std::make_unique<Setting<std::string>>(&owner, v.name, std::string("default"), help);
+    auto* raw = g.get();
+    // The guard lives as long as the process: the owner and its settings are never destroyed.
+    static std::vector<ScopeGuard> guards;
+    guards.push_back(raw->setting->OnChange([raw](const std::string&) { raw->changed = true; }));
+    s.guest_vars.push_back(std::move(g));
+  }
+  if (auto added = REX_SETTINGS().Register(owner); !added) {
+    REXLOG_WARN("[guest] variables not registered: {}", added.error().message);
+    s.guest_vars.clear();
+    return;
+  }
+  REXLOG_INFO("[guest] {} variable(s) from the game manifest", s.guest_vars.size());
 }
 
 std::vector<uint8_t> Peek(uint32_t address, size_t size) {

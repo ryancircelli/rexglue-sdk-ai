@@ -33,6 +33,7 @@ namespace {
 
 constexpr rex::ui::OverlayConfig kStandardOverlayEntries[] = {
     {"debug", {VirtualKey::kF3}, nullptr},
+    {"fps", {VirtualKey::kNone}, nullptr},
     {"console", {VirtualKey::kOem3}, nullptr},
     {"settings", {VirtualKey::kF4}, nullptr},
     {"achievements", {VirtualKey::kF7}, nullptr},

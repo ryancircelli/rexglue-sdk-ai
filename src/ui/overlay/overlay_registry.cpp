@@ -31,6 +31,7 @@ std::unique_ptr<IDialog> BuildStandard(const ModuleOverlayContext& context) {
 
 constexpr StandardEntry kStandardFactories[] = {
     {"debug", &BuildStandard<DebugOverlayDialog>},
+    {"fps", &BuildStandard<FpsCounterDialog>},
     {"console", &BuildStandard<ConsoleOverlayDialog>},
     {"settings", &BuildStandard<SettingsOverlayDialog>},
     {"achievements", &BuildStandard<AchievementsOverlayDialog>},
