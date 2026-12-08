@@ -412,7 +412,7 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
   g_snap = Snapshot{};
   if (!CallGraphicsHook(0, g_snap.gfx_state, g_snap.gfx_pages)) {
     ResumeAll(parked);
-    st.error = "the GPU state was not saved (no Metal save point hook)";
+    st.error = "the GPU state was not saved (checkpoint synchronization failed)";
     return st;
   }
   for (u32 base : kVirtualHeaps) {

@@ -1452,6 +1452,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
     tried_late = Clock::now() - retry_start >= std::chrono::seconds(15);
     forced = 0;
     st = CaptureInProcess(analyze);
+    if (st.error.starts_with("the GPU")) break;
     if (st.ok || st.error.starts_with("busy") || st.error.starts_with("the title")) {
       if (st.ok || tries >= 10) {
         break;
