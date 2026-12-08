@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // Test patch library. PATCH_TEXT selects the version.
 #include <rex/kernel/patch.h>
 

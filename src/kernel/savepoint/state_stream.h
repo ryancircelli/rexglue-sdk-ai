@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint/state_stream.h
  * @brief       Little-endian byte writer and bounds-checked reader for save point state

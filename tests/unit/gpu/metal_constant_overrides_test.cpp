@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 #include "rex/graphics/metal/metal_constant_overrides.h"
 #include <array>
 #include <cstdlib>

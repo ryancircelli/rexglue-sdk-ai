@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/codegen/conditional_branch_test.cpp
  * @brief       Conditional branches to the emitted function's own blocks

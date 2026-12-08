@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // Plain-main test: slot stub, original fallback, load/reload, fail-closed, unmatched entries.
 // argv[1] = patch lib v2, argv[2] = patch lib v3 (same source, different return), argv[3] = not-a-patch file
 #include <chrono>

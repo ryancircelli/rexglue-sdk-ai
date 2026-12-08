@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // Spin accounting for the deterministic benchmark (rex/platform/thread.h SpinScope): instructions a thread spends in yield and
 // spin loops grow with how long it waits, so they are counted apart and left out of the bench's work figure.
 #include <rex/platform/thread.h>

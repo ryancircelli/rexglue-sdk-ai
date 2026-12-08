@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """Classify the non-finite pixels each NaN-origin draw (from nanscan json) leaves in its readback:
 poison = all four channels 0xFFFFFFFF (rexgpu-replay fills the readback destination with 0xFF before its resolve;
 these pixels were never written by the resolve); other = real non-finite float values.

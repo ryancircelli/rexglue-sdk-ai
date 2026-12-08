@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // Guest texture layout and fetch-constant checks for fixes ported from Xenia
 // Canary (BSD-3-Clause).
 

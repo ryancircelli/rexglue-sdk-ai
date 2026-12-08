@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/hid/input_record_test.cpp
  * @brief       Report a Glitch input ring and its text (fork b51a8008 input_record_test).

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: 0BSD
 # rexglue_patchable_all(<recomp target>...): with REXGLUE_PATCHABLE_ALL=ON (test builds only, default OFF) every
 # recompiled function of the targets gets a hot-swap slot, so a patch library (rex/kernel/patch.h,
 # sdk/tools/build_patch_lib.sh) can replace any of them in a running game. Puts rex/kernel/patchable_all.h ahead of

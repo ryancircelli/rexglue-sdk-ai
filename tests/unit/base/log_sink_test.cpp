@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // The log file sink's repeat collapsing (base/log_repeat_collapser.h, base/collapsing_file_sink.h) and its per-session
 // size cap that cuts out the middle (base/capped_file_sink.h).
 #include "rex_test.h"

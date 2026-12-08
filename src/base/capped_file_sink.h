@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        base/capped_file_sink.h
  * @brief       A log file with a size cap that cuts out the middle, so the start and the end of a session survive

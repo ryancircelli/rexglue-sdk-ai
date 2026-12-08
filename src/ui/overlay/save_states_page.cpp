@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        ui/overlay/save_states_page.cpp
  * @brief       Guide > Game > Save States: save the running game to a slot on disk and load it back.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // Game patch files (rex/kernel/game_patches.h): the xenia-canary .patch.toml format, read unchanged.
 #include <catch2/catch_test_macros.hpp>
 

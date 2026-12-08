@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        ui/hidden_settings.h
  * @brief       Settings a title keeps out of the settings overlay.

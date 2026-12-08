@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * rexgpu-replay: replays a captured .xtr GPU trace through the Metal Xenos driver with no game running, and
  * writes per-draw render target readbacks plus a JSON record per draw (see the replay gate README).

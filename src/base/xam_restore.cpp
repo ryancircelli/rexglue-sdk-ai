@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        base/xam_restore.cpp
  * @brief       Save point restore functions for XAM objects, by tag.

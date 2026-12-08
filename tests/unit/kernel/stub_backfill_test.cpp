@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/kernel/stub_backfill_test.cpp
  * @brief       Kernel exports that were stubs now keep and return real state

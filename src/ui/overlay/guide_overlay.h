@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        ui/overlay/guide_overlay.h
  * @brief       The in-game Guide: a Blades-styled overlay opened by the

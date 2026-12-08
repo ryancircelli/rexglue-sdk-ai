@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // Deterministic benchmark pieces: the frame-locked guest clock (clock.frame_lock_hz) and spin
 // accounting (SpinScope). Its own binary: the lock reads its setting once, at the first clock use.
 #include <chrono>

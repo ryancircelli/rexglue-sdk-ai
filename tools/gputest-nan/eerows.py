@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """eerows.py OUT DRAW: per colour readback of DRAW, shape and row ranges fully/partly 0xEE."""
 import sys, json, numpy as np
 out, want = sys.argv[1], int(sys.argv[2])

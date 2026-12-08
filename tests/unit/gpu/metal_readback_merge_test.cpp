@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 #include "rex/graphics/metal/metal_readback_merge.h"
 #include <cstdlib>
 #include <iostream>

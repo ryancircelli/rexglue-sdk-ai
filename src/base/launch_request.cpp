@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        launch_request.cpp
  * @brief       A title's request for another executable of its package (rex/launch_request.h).

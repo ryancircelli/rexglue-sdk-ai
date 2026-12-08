@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """Map poisoned pixels of one readback back to byte offsets in the tiled resolve destination
 (same GetTiledOffset2D as frame_replay.cpp, 128bpp colour) and print the poisoned byte ranges.
 usage: poisonbytes.py NPY"""

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        game_api.h
  * @brief       Game registration: one binary, one title pack, hooks registered

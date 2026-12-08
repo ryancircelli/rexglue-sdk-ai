@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/kernel/xam_ui_backfill_test.cpp
  * @brief       Offline guide panels, XUI heap, NUI and portal answers ported from the stub backfill

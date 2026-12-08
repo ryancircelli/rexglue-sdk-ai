@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/kernel/live_peek_test.cpp
  * @brief       The live "peek" command reads guest memory for a test runner.

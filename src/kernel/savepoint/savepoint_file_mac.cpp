@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint/savepoint_file_mac.cpp
  * @brief       Save point files: written from a parked title, loaded by a fresh launch (macOS)

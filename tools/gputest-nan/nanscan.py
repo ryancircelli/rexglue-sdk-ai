@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """Per-draw NaN/Inf scan of a rexgpu-replay output dir (draws.jsonl + draws/*.npy, delta readbacks).
 
 usage: nanscan.py OUTDIR [--json out.json] [--top N]

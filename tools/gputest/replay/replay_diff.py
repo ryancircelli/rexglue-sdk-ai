@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """Compare two rexgpu-replay outputs draw by draw.
 
 Each replay directory holds draws.jsonl (one record per draw) and
