@@ -17,6 +17,7 @@
 #include <rex/kernel/heap.h>
 #include <rex/kernel/savepoint.h>
 #include <rex/types.h>
+#include <rex/utility.h>
 
 #include "kernel/xma/decoder.h"
 
@@ -113,7 +114,7 @@ std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
                                    std::chrono::milliseconds timeout);
 
 std::string WriteFile(const std::string& path, u32 frame);
-bool LoadFile(const std::string& path, bool launch = false);
+bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fence = nullptr);
 
 /** Pauses just the XMA worker while replacing its saved decoder state. */
 bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state);

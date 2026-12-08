@@ -26,6 +26,8 @@
 #include <rex/platform/sync.h>
 
 #include "kernel/object_table.h"
+#include "kernel/kernel_fixture.h"
+#include "kernel/title_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
 #include "temp_folder.h"
@@ -470,4 +472,24 @@ REX_TEST_CASE("Save point restore keeps a live object whose handles are all clos
   Reader in{saved.bytes};
   REQUIRE(table.RestoreState(in, hooks).empty());
   CHECK(&table.GetByAddress(0x1000).GetKernelObject() == live);
+}
+
+REX_TEST_CASE("A timer pinned by the old title is disarmed when rewind replaces it",
+              "[kernel][savepoint][review]") {
+  rex::test::KernelFixture fixture;
+  auto& runtime = fixture.GetRuntime();
+  auto* memory = StateOf(runtime).GetAddressSpace();
+  ObjectTable table(nullptr);
+  const auto handle = table.Emplace<TimerObject>(AddOptions{}, 0u);
+  REQUIRE(handle);
+  const Writer saved = Save(table);
+  auto old = table.Get<TimerObject>(*handle);
+  REQUIRE(old);
+  const u32 address = memory->SystemHeapAlloc(sizeof(X_KTIMER));
+  REQUIRE(address);
+  REQUIRE(old->SetDPC(runtime, address, -100'000'000, 100, 0) == X_STATUS_SUCCESS);
+  REQUIRE(old->NextExpiry());
+  Reader in{saved.bytes};
+  REQUIRE(table.RestoreState(in, {}, /*reuse_owned=*/false).empty());
+  CHECK_FALSE(old->NextExpiry());
 }

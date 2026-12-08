@@ -170,6 +170,46 @@ void ModuleRegistry::EndLoad(const std::string& path) {
   loading_paths_.erase(string::StringKeyIgnoreCase(std::string_view(path)));
 }
 
+bool ModuleRegistry::TryBeginSavepoint() {
+  std::unique_lock lock(mutex_, std::try_to_lock);
+  if (!lock || savepoint_owner_ != std::thread::id{} || active_operations_ || !loading_paths_.empty()) {
+    return false;
+  }
+  savepoint_owner_ = std::this_thread::get_id();
+  return true;
+}
+
+void ModuleRegistry::EndSavepoint() {
+  std::lock_guard lock(mutex_);
+  REX_ASSERT(savepoint_owner_ == std::this_thread::get_id());
+  savepoint_owner_ = {};
+}
+
+bool ModuleRegistry::BeginOperation() {
+  std::lock_guard lock(mutex_);
+  if (savepoint_owner_ != std::thread::id{} && savepoint_owner_ != std::this_thread::get_id()) {
+    return false;
+  }
+  ++active_operations_;
+  return true;
+}
+
+void ModuleRegistry::EndOperation() {
+  std::lock_guard lock(mutex_);
+  --active_operations_;
+}
+
+std::vector<const void*> ModuleRegistry::GetRecompiledImageAnchors() {
+  std::lock_guard lock(recompiled_mutex_);
+  std::vector<const void*> anchors;
+  for (const auto& [key, library] : module_libraries_) {
+    if (const void* symbol = library.GetRawSymbol("ReXRegisterModule")) {
+      anchors.push_back(symbol);
+    }
+  }
+  return anchors;
+}
+
 void ModuleRegistry::RestoreHandles(X_HANDLE executable, std::vector<X_HANDLE> kernel,
                                     std::vector<X_HANDLE> user) {
   std::lock_guard lock(mutex_);
@@ -393,6 +433,10 @@ PPCFunc* ModuleRegistry::ResolveExport(std::string_view library, u16 ordinal) {
 }
 
 Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool call_entry) {
+  if (!BeginOperation()) {
+    return Err<X_HANDLE>(StatusError(X_STATUS_UNSUCCESSFUL));
+  }
+  const rex::ScopeGuard operation([this] { EndOperation(); });
   auto name = rex::string::utf8_find_name_from_guest_path(raw_name);
   std::string path(raw_name);
   if (name == raw_name) {
@@ -557,6 +601,10 @@ Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool 
 }
 
 void ModuleRegistry::UnloadUserModule(X_HANDLE module_handle, bool call_entry) {
+  if (!BeginOperation()) {
+    return;
+  }
+  const rex::ScopeGuard operation([this] { EndOperation(); });
   auto module = table_.Get<ModuleObject>(module_handle);
   if (!module) {
     REXSYS_ERROR("UnloadUserModule: invalid module handle {:08X}", module_handle);

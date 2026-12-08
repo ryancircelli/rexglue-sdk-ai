@@ -38,6 +38,7 @@
 
 #include "kernel/dispatcher.h"
 #include "kernel/apu.h"
+#include "kernel/module_registry.h"
 #include "kernel/object_table.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
@@ -463,10 +464,25 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
     if (apu && !apu_was_paused) apu->SetPaused(false);
     return "error busy (a game thread kept holding a host lock; try again)";
   }
+  auto& modules = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
+  if (!modules.TryBeginSavepoint()) {
+    ResumeAll(parked);
+    if (apu && !apu_was_paused) apu->SetPaused(false);
+    return "error busy (a module load or unload is in progress; try again)";
+  }
+  rex::ScopeGuard module_fence([&] { modules.EndSavepoint(); });
+  auto& dispatch = static_cast<Dispatcher&>(State().GetDPCQueue());
+  if (!dispatch.TryAbandonForRewind()) {
+    module_fence.Reset();
+    ResumeAll(parked);
+    if (apu && !apu_was_paused) apu->SetPaused(false);
+    return "error busy (a timer or deferred callback is in progress; try again)";
+  }
   const size_t frozen = Registry().DetachGuestThreads();
   std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
   REXSYS_INFO("[savepoint] rewind: restoring {} after detaching {} guest threads", path, frozen);
-  const bool ok = LoadFile(path, false);
+  const bool ok = LoadFile(path, false, &module_fence);
+  module_fence.Reset();
   ResumeAll(parked);  // the engine's own threads
   if (apu && !apu_was_paused) apu->SetPaused(false);
   if (!ok) {

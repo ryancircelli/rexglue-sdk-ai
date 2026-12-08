@@ -175,6 +175,7 @@ class XMAContext {
     bool loop_start_skip_pending;
     u32 last_stored_read_offset;
     bool carry_valid;
+    bool double_buffered;
     u8 pending_output_limit;
     u8 pending_start_skip;
     bool allocated;

@@ -370,24 +370,20 @@ std::vector<OpenPackageRecord> ContentManager::SaveOpenPackages() const {
 }
 
 void ContentManager::RestoreOpenPackages(const std::vector<OpenPackageRecord>& packages) {
+  // Tear down the old namespace first. Reusing a device for a different package
+  // could otherwise collide with whichever root owned it in the abandoned title.
+  decltype(open_packages_) stale;
+  {
+    std::lock_guard lock(mutex_);
+    stale.swap(open_packages_);
+  }
+  stale.clear();
   for (const OpenPackageRecord& record : packages) {
     // Later packages must not reuse a restored device number.
     int count = device_count_.load();
     while (count < static_cast<int>(record.device_index) &&
            !device_count_.compare_exchange_weak(count, static_cast<int>(record.device_index))) {
     }
-    // A package still listed from before the load may have lost its mount (an in-process
-    // restart tears the file system down): drop it and mount the saved one again.
-    std::unique_ptr<ContentPackage> stale;
-    {
-      std::lock_guard lock(mutex_);
-      if (auto it = open_packages_.find(string::StringKeyIgnoreCase(record.root_name));
-          it != open_packages_.end()) {
-        stale = std::move(it->second);
-        open_packages_.erase(it);
-      }
-    }
-    stale.reset();
     // Mounting takes the file system's lock, so the package is made outside ours (as OpenContent does).
     auto package = std::make_unique<ContentPackage>(title_.file_system, record.device_index,
                                                     record.root_name, record.data,

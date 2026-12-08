@@ -99,6 +99,12 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
    */
   bool TrackTimerExpiry(std::weak_ptr<rex::platform::TimerQueueWaitItem> expiry);
 
+  /** Changes the timer generation and retires queued work from the parked title. */
+  bool TryAbandonForRewind();
+
+  u64 TimerGeneration() const { return timer_generation_.load(std::memory_order_acquire); }
+  void DispatchTimerExpiry(u64 generation, const std::function<void(void*)>& callback);
+
   /** Allocates the DPC stack and starts the dispatch thread unless it runs. */
   void Start();
 
@@ -141,11 +147,14 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   rex::platform::RankedMutex dispatch_mutex_{rex::platform::LockRank::kLeaf};
   std::condition_variable_any dispatch_cond_;
   std::list<rex::MoveOnlyFunction<void()>> dispatch_queue_;
+  bool dispatch_busy_ = false;
   std::atomic<bool> dispatch_thread_running_{false};
   X_HANDLE dispatch_thread_ = 0;
   rex::platform::RankedMutex expiry_mutex_{rex::platform::LockRank::kLeaf};
   std::vector<std::weak_ptr<rex::platform::TimerQueueWaitItem>> timer_expiries_;
   bool expiries_stopped_ = true;
+  std::mutex timer_callback_mutex_;
+  std::atomic<u64> timer_generation_{0};
 };
 
 }  // namespace rex::kernel

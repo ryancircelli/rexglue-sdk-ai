@@ -309,6 +309,35 @@ bool Dispatcher::TrackTimerExpiry(std::weak_ptr<rex::platform::TimerQueueWaitIte
   return true;
 }
 
+void Dispatcher::DispatchTimerExpiry(u64 generation,
+                                     const std::function<void(void*)>& callback) {
+  std::lock_guard lock(timer_callback_mutex_);
+  if (generation == TimerGeneration()) callback(nullptr);
+}
+
+bool Dispatcher::TryAbandonForRewind() {
+  std::vector<std::weak_ptr<rex::platform::TimerQueueWaitItem>> old_timers;
+  std::list<rex::MoveOnlyFunction<void()>> old_work;
+  {
+    // Timer callbacks may enqueue dispatch work. Use the same order and never wait
+    // for a lock that may be owned by a suspended title thread.
+    std::unique_lock callback(timer_callback_mutex_, std::try_to_lock);
+    if (!callback) return false;
+    std::unique_lock dispatch(dispatch_mutex_, std::try_to_lock);
+    if (!dispatch || dispatch_busy_ || draining_.load(std::memory_order_acquire)) return false;
+    std::unique_lock expiry(expiry_mutex_, std::try_to_lock);
+    if (!expiry) return false;
+    timer_generation_.fetch_add(1, std::memory_order_acq_rel);
+    old_timers.swap(timer_expiries_);
+    old_work.swap(dispatch_queue_);
+  }
+  // Never wait for a timer callback with the dispatch or callback locks held.
+  for (const auto& expiry : old_timers) {
+    if (auto item = expiry.lock()) item->Disarm();
+  }
+  return true;
+}
+
 void Dispatcher::Start() {
   if (dispatch_thread_running_) {
     return;
@@ -337,6 +366,7 @@ void Dispatcher::Start() {
       }
       auto fn = std::move(dispatch_queue_.front());
       dispatch_queue_.pop_front();
+      dispatch_busy_ = true;
       REXSYS_DEV("Dispatch thread processing queued item ({} remaining)", dispatch_queue_.size());
       lock.unlock();
       try {
@@ -350,6 +380,7 @@ void Dispatcher::Start() {
       }
       REXSYS_DEV("Dispatch thread completed item");
       lock.lock();
+      dispatch_busy_ = false;
     }
     return 0;
   });

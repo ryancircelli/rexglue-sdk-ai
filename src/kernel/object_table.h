@@ -112,12 +112,14 @@ class ObjectTable final : public IObjectTable {
    * Replaces the table with what SaveState wrote. Objects not kept are retired (pins keep them
    * alive for their users) without freeing their guest blocks: guest memory comes from the save
    * point. Armed timers arm again when the table has an owner. Callers keep guest threads stopped.
-   * Set reuse_owned to false when the old threads will never run again.
+   * Set reuse_owned to false when the old threads will never run again. Pass arm_timers to
+   * defer arming restored timers until their target threads and queues are installed.
    *
    * @return Empty, or why the state did not restore (the table is unchanged then).
    */
   [[nodiscard]] std::string RestoreState(savepoint::Reader& in, const StateHooks& hooks = {},
-                                         bool reuse_owned = true);
+                                         bool reuse_owned = true,
+                                         std::function<std::string()>* arm_timers = nullptr);
 
  private:
   struct Slot {

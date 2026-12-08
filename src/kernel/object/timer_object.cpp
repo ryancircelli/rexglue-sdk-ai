@@ -43,6 +43,12 @@ bool QueueExpiry(TimerObject& timer, TitleRuntime& runtime, i64 due_time, u32 sc
                             : rex::XSystemClock::FromFileTime(due_time) - rex::XSystemClock::now());
   const auto due = QueueClock::now() + std::chrono::duration_cast<QueueClock::duration>(wait);
   timer.armed.due = due;
+  // A callback armed before a rewind must not act on the restored title.
+  auto& dispatcher = static_cast<Dispatcher&>(StateOf(runtime).GetDPCQueue());
+  callback = [&dispatcher, generation = dispatcher.TimerGeneration(),
+              inner = std::move(callback)](void*) {
+    dispatcher.DispatchTimerExpiry(generation, inner);
+  };
   timer.expiry = scaled_period
                      ? rex::platform::QueueTimerRecurring(std::move(callback), nullptr, due,
                                                           std::chrono::milliseconds(scaled_period))

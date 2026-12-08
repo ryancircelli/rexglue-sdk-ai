@@ -396,7 +396,8 @@ std::string ObjectTable::SaveState(Writer& out, const StateHooks& hooks) {
   return {};
 }
 
-std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool reuse_owned) {
+std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool reuse_owned,
+                                      std::function<std::string()>* arm_timers) {
   struct Record {
     std::unique_ptr<KernelObject> fresh;
     KernelObject* kept = nullptr;
@@ -592,6 +593,8 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
     }
   }
   for (KernelObject* object : retired) {
+    // A pin can keep a retired timer alive; its expiry must not act on the restored title.
+    if (auto* timer = std::get_if<TimerObject>(&object->data)) timer->Cancel();
     Retire(object);
   }
   for (Record& record : records) {
@@ -599,15 +602,22 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
       ApplyOwned(*record.kept, *record.apply, timers, true);
     }
   }
-  if (owner_) {
-    for (const PendingTimer& pending : timers) {
-      auto& timer = std::get<TimerObject>(pending.object->data);
-      if (timer.Rearm(*owner_, -pending.remaining) != X_STATUS_SUCCESS) {
-        return "a timer did not arm again";
+  auto rearm = [owner = owner_, timers = std::move(timers)]() -> std::string {
+    if (owner) {
+      for (const PendingTimer& pending : timers) {
+        auto& timer = std::get<TimerObject>(pending.object->data);
+        if (timer.Rearm(*owner, -pending.remaining) != X_STATUS_SUCCESS) {
+          return "a timer did not arm again";
+        }
       }
     }
+    return {};
+  };
+  if (arm_timers) {
+    *arm_timers = std::move(rearm);
+    return {};
   }
-  return {};
+  return rearm();
 }
 
 }  // namespace rex::kernel

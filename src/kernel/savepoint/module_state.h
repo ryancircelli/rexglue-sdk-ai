@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <rex/xam/content_manager.h>
+
 #include "kernel/module_registry.h"
 #include "kernel/savepoint/state_stream.h"
 
@@ -22,7 +24,9 @@ struct SavedModules {
   bool Capture(ModuleRegistry& registry, ObjectTable& table);
   void Write(Writer& out) const;
   bool Read(Reader& in);
-  std::string Prepare(ModuleRegistry& registry, ObjectTable& table) const;
+  std::string Prepare(ModuleRegistry& registry, ObjectTable& table,
+                      rex::xam::IContentManager& content,
+                      const std::vector<rex::xam::OpenPackageRecord>& packages) const;
   bool Rebind(ModuleRegistry& registry, ObjectTable& table);
 };
 

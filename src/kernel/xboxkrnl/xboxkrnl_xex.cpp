@@ -21,6 +21,7 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/types/status.h>
 #include "kernel/stub_log.h"
+#include "kernel/module_registry.h"
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
 #include <rex/kernel/types/xex.h>
@@ -118,7 +119,12 @@ u32 XexLoadImage_entry(MappedString module_name, [[maybe_unused]] u32 module_fla
   X_STATUS result = X_STATUS_UNSUCCESSFUL;
 
   auto& runtime = kernel::GetCurrent();
-  auto& modules = runtime.GetModuleRegistry();
+  auto& modules = static_cast<ModuleRegistry&>(runtime.GetModuleRegistry());
+  if (!modules.BeginOperation()) {
+    *hmodule_ptr = 0;
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  const rex::ScopeGuard operation([&] { modules.EndOperation(); });
   u32 hmodule = 0;
   {
     std::lock_guard lock(modules.GetLoadCountMutex());
@@ -151,8 +157,14 @@ u32 XexLoadImage_entry(MappedString module_name, [[maybe_unused]] u32 module_fla
 }
 
 u32 XexUnloadImage_entry(MappedVoid hmodule) {
-  const X_HANDLE module_handle = ModuleObject::FromHModule(kernel::GetCurrent(), hmodule);
-  auto module = kernel::GetCurrent().GetObjectTable().Get<ModuleObject>(module_handle);
+  auto& runtime = kernel::GetCurrent();
+  auto& modules = static_cast<ModuleRegistry&>(runtime.GetModuleRegistry());
+  if (!modules.BeginOperation()) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  const rex::ScopeGuard operation([&] { modules.EndOperation(); });
+  const X_HANDLE module_handle = ModuleObject::FromHModule(runtime, hmodule);
+  auto module = runtime.GetObjectTable().Get<ModuleObject>(module_handle);
   if (!module) {
     return X_STATUS_INVALID_HANDLE;
   }
@@ -163,13 +175,13 @@ u32 XexUnloadImage_entry(MappedVoid hmodule) {
   // Decrement and check under the lock so concurrent unloads cannot both see 0 and double free.
   bool last_ref;
   {
-    std::lock_guard lock(kernel::GetCurrent().GetModuleRegistry().GetLoadCountMutex());
+    std::lock_guard lock(modules.GetLoadCountMutex());
     auto ldr_data = hmodule.As<X_LDR_DATA_TABLE_ENTRY*>();
     last_ref = (--ldr_data->load_count == 0);
   }
 
   if (last_ref) {
-    kernel::GetCurrent().GetModuleRegistry().UnloadUserModule(module_handle);
+    modules.UnloadUserModule(module_handle);
   }
 
   return X_STATUS_SUCCESS;
