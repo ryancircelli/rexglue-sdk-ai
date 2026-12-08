@@ -18,8 +18,10 @@
 #include <fstream>
 #include <format>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <limits>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -231,6 +233,8 @@ bool ImageUuid(const mach_header_64* h, u8 out[16]) {
   return false;
 }
 
+}  // namespace
+
 // The executable and its sibling libraries, including late-loaded game modules. The set of
 // loaded images varies by launch, so read the UUIDs from disk.
 bool BuildUuid(u8 out[16]) {
@@ -267,6 +271,8 @@ bool BuildUuid(u8 out[16]) {
   }
   return true;
 }
+
+namespace {
 
 // --- The executable ------------------------------------------------------------------------------
 
@@ -1692,13 +1698,84 @@ struct SnapshotPrefix {
   }
 };
 
+// The rest of the file, read without changing anything so that a cut or padded file is refused
+// while the title still runs.
+struct SnapshotBody {
+  struct SavedHeap {
+    u32 base = 0;
+    bool physical = false;
+    BaseHeap::PageState state;
+  };
+  struct SavedRegion {
+    u32 space, base, size, protect;
+    const u8* data;
+  };
+  std::vector<SavedHeap> heaps;
+  std::vector<SavedRegion> regions;
+  std::span<const u8> gfx_state, gfx_pages;
+  Reader kernel;
+  bool has_cache_root = false;
+  std::vector<std::pair<std::filesystem::path, std::span<const u8>>> caches;
+  std::vector<ThreadRec> recs;
+
+  std::string Read(Reader& in) {
+    const u32 heap_count = in.Get<u32>();
+    for (u32 i = 0; i < heap_count && in.ok; ++i) {
+      SavedHeap& heap = heaps.emplace_back();
+      heap.base = in.Get<u32>();
+      heap.physical = in.Get<u8>();
+      heap.state.unreserved_page_count = in.Get<u32>();
+      const u32 pages = in.Get<u32>();
+      if (const u8* p = in.Take(size_t(pages) * 8)) {
+        heap.state.pages.resize(pages);
+        std::memcpy(heap.state.pages.data(), p, size_t(pages) * 8);
+      }
+    }
+    if (!in.ok) return "the file is damaged (heaps)";
+    const u32 region_count = in.Get<u32>();
+    for (u32 i = 0; i < region_count && in.ok; ++i) {
+      SavedRegion region{};
+      region.space = in.Get<u32>();
+      region.base = in.Get<u32>();
+      region.size = in.Get<u32>();
+      region.protect = in.Get<u32>();
+      region.data = in.Take(region.size);
+      if (!region.data || region.space > 2) return "the file is damaged (regions)";
+      regions.push_back(region);
+    }
+    if (!in.ok) return "the file is damaged (regions)";
+    const u32 gfx_state_size = in.Get<u32>();
+    if (const u8* p = in.Take(gfx_state_size)) gfx_state = {p, gfx_state_size};
+    const u32 gfx_pages_size = in.Get<u32>();
+    if (const u8* p = in.Take(gfx_pages_size)) gfx_pages = {p, gfx_pages_size};
+    kernel = in.Block();
+    has_cache_root = in.Get<u8>() != 0;
+    const u32 cache_count = in.Get<u32>();
+    if (cache_count > (1u << 20)) return "the file has too many cache files";
+    for (u32 i = 0; i < cache_count && in.ok; ++i) {
+      std::filesystem::path relative_path = rex::string::to_path(in.Str());
+      const u32 size = in.Get<u32>();
+      if (const u8* p = in.Take(size)) caches.emplace_back(std::move(relative_path), std::span{p, size});
+    }
+    const u32 rec_count = in.Get<u32>();
+    for (u32 i = 0; i < rec_count && in.ok; ++i) {
+      recs.push_back(GetRec(in));
+    }
+    if (!in.ok || in.Get<u32>() != kEnd || !in.AtEnd() || !kernel.ok) {
+      return "the file is damaged (state)";
+    }
+    return {};
+  }
+};
+
 }  // namespace
 
 std::string Check(const std::string& path) {
   const MappedSavepoint map(path);
   if (!map.error.empty()) return map.error;
   auto in = map.Read();
-  return SnapshotPrefix{}.Read(in);
+  if (std::string error = SnapshotPrefix{}.Read(in); !error.empty()) return error;
+  return SnapshotBody{}.Read(in);
 }
 
 bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state) {
@@ -1709,15 +1786,22 @@ bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& 
   return restored;
 }
 
-bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fence) {
+bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fence,
+              const std::function<std::string()>& stop_title, std::string* refused) {
   const auto t0 = Clock::now();
+  // Until stop_title has run nothing changed: report a refusal, the title keeps running.
+  const auto refuse = [&](const std::string& why) {
+    if (refused) *refused = why;
+    return LoadError(why);
+  };
+  // One open serves the check and the load, so the file cannot be swapped between them.
   const MappedSavepoint map(path);
-  if (!map.error.empty()) return LoadError(map.error);
+  if (!map.error.empty()) return refuse(map.error);
   auto in = map.Read();
   SnapshotPrefix snapshot;
-  if (std::string error = snapshot.Read(in); !error.empty()) {
-    return LoadError(error);
-  }
+  if (std::string error = snapshot.Read(in); !error.empty()) return refuse(error);
+  SnapshotBody body;
+  if (std::string error = body.Read(in); !error.empty()) return refuse(error);
   const auto& head = snapshot.head;
   auto& modules = snapshot.modules;
   auto& module_registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
@@ -1725,7 +1809,10 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   ThreadRegistry& registry = Registry();
   FunctionDispatcher* dispatcher = State().GetFunctionDispatcher();
   if (head.dpc_head != static_cast<Dispatcher&>(State().GetDPCQueue()).GetDPCListHead()) {
-    return LoadError("the kernel's DPC list moved (another boot order)");
+    return refuse("the kernel's DPC list moved (another boot order)");
+  }
+  if (stop_title) {
+    if (std::string why = stop_title(); !why.empty()) return refuse(why);
   }
   if (!registry.DropUnstartedGuestThreads()) {
     return LoadError("a guest thread already ran");
@@ -1779,32 +1866,19 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   }
 
   // Guest memory: page tables, then committed regions and readable reserved bytes.
-  const u32 heap_count = in.Get<u32>();
-  for (u32 i = 0; i < heap_count && in.ok; ++i) {
-    const u32 base = in.Get<u32>();
-    const bool physical = in.Get<u8>();
-    BaseHeap::PageState state;
-    state.unreserved_page_count = in.Get<u32>();
-    state.pages.resize(in.Get<u32>());
-    if (const u8* p = in.Take(state.pages.size() * 8)) {
-      std::memcpy(state.pages.data(), p, state.pages.size() * 8);
-    }
-    BaseHeap* heap = physical ? mem.GetPhysicalHeap() : mem.LookupHeap(base);
-    if (!in.ok || !heap || heap->GetHeapBase() != base || !heap->RestorePageState(state)) {
-      return LoadError(std::format("heap {:08X} does not match", base));
+  for (const auto& saved : body.heaps) {
+    BaseHeap* heap = saved.physical ? mem.GetPhysicalHeap() : mem.LookupHeap(saved.base);
+    if (!heap || heap->GetHeapBase() != saved.base || !heap->RestorePageState(saved.state)) {
+      return LoadError(std::format("heap {:08X} does not match", saved.base));
     }
   }
   const auto tables = mem.GetFunctionTableRanges();
-  const u32 region_count = in.Get<u32>();
   u64 bytes = 0;
-  for (u32 i = 0; i < region_count && in.ok; ++i) {
-    const u32 space = in.Get<u32>(), base = in.Get<u32>(), size = in.Get<u32>(),
-              protect = in.Get<u32>();
-    const u8* data = in.Take(size);
+  for (const auto& [space, base, size, protect, data] : body.regions) {
     const bool physical = space == 1;
     const bool reserved_bytes = space == 2;
     BaseHeap* heap = physical ? mem.GetPhysicalHeap() : mem.LookupHeap(base);
-    if (!data || !heap || space > 2) {
+    if (!heap) {
       return LoadError("the file is damaged (regions)");
     }
     u8* dst = (physical ? mem.GetPhysicalMembase() : mem.GetVirtualMembase()) + base;
@@ -1846,36 +1920,14 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   for (BaseHeap* heap : AllHeaps()) {
     SyncHeapAccess(heap);
   }
-  const u32 gfx_state_size = in.Get<u32>();
-  const u8* gfx_state_p = in.Take(gfx_state_size);
-  const u32 gfx_pages_size = in.Get<u32>();
-  const u8* gfx_pages_p = in.Take(gfx_pages_size);
-  Reader kernel = in.Block();
-  const bool has_cache_root = in.Get<u8>() != 0;
-  const u32 cache_count = in.Get<u32>();
-  if (cache_count > (1u << 20)) return LoadError("the file has too many cache files");
+  Reader& kernel = body.kernel;
+  auto& recs = body.recs;
   std::vector<CacheFile> cache_files;
-  cache_files.reserve(cache_count);
-  for (u32 i = 0; i < cache_count && in.ok; ++i) {
-    CacheFile cache;
-    cache.relative_path = rex::string::to_path(in.Str());
-    const u32 size = in.Get<u32>();
-    const u8* data = in.Take(size);
-    if (!data) break;
-    cache.data.assign(data, data + size);
-    cache_files.push_back(std::move(cache));
+  cache_files.reserve(body.caches.size());
+  for (const auto& [relative_path, data] : body.caches) {
+    cache_files.push_back({relative_path, {data.begin(), data.end()}});
   }
-  std::vector<ThreadRec> recs(in.Get<u32>());
-  for (ThreadRec& rec : recs) {
-    if (!in.ok) {
-      break;
-    }
-    rec = GetRec(in);
-  }
-  if (!in.ok || in.Get<u32>() != kEnd || !kernel.ok) {
-    return LoadError("the file is damaged (state)");
-  }
-  if (!RestoreCacheFiles(State().GetUserDataRoot(), has_cache_root, cache_files)) {
+  if (!RestoreCacheFiles(State().GetUserDataRoot(), body.has_cache_root, cache_files)) {
     return LoadError("writable cache partitions did not restore");
   }
 
@@ -1984,8 +2036,8 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     if (!restored) return LoadError("XMA decoder state does not fit this process");
   }
   {
-    std::vector<u8> gfx_state(gfx_state_p, gfx_state_p + gfx_state_size);
-    std::vector<u8> gfx_pages(gfx_pages_p, gfx_pages_p + gfx_pages_size);
+    std::vector<u8> gfx_state(body.gfx_state.begin(), body.gfx_state.end());
+    std::vector<u8> gfx_pages(body.gfx_pages.begin(), body.gfx_pages.end());
     if (!CallGraphicsHook(launch ? 2 : 1, gfx_state, gfx_pages)) {
       return LoadError("the GPU state did not restore");
     }

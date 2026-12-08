@@ -113,8 +113,17 @@ std::string RunAnalysisWhileParked(const std::function<std::string()>& analysis,
                                    const std::function<void()>& resume,
                                    std::chrono::milliseconds timeout);
 
+/** The fingerprint a file carries: the executable and its sibling libraries. */
+bool BuildUuid(u8 out[16]);
+
 std::string WriteFile(const std::string& path, u32 frame);
-bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fence = nullptr);
+/**
+ * Loads a file. The whole file is read and checked first, then `stop_title` (when given) stops
+ * the running title; a non-empty string from it refuses the load. A refusal, reported in
+ * `refused`, leaves the title as it was. A failure after that ends the title.
+ */
+bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fence = nullptr,
+              const std::function<std::string()>& stop_title = {}, std::string* refused = nullptr);
 
 /** Pauses just the XMA worker while replacing its saved decoder state. */
 bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state);

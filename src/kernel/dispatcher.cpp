@@ -323,6 +323,9 @@ bool Dispatcher::TryAbandonForRewind() {
     // for a lock that may be owned by a suspended title thread.
     std::unique_lock callback(timer_callback_mutex_, std::try_to_lock);
     if (!callback) return false;
+    // The load checks the DPC list after the title's threads are detached for good.
+    std::unique_lock dpc(dpc_mutex_, std::try_to_lock);
+    if (!dpc) return false;
     std::unique_lock dispatch(dispatch_mutex_, std::try_to_lock);
     if (!dispatch || dispatch_busy_ || draining_.load(std::memory_order_acquire)) return false;
     std::unique_lock expiry(expiry_mutex_, std::try_to_lock);

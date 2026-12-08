@@ -99,6 +99,8 @@ bool SavepointHook(void* gfx, int op, std::vector<u8>& state, std::vector<u8>& g
   ::rex::stream::ByteStream ring_stream(state.data() + 4, ring_len);
   const bool ok = cp->Restore(&ring_stream);
   std::memcpy(regs, state.data() + 4 + ring_len, sizeof(regs));
+  // First on the worker: no draw may reuse bindings made from the registers after the save.
+  cp->CallInThread([cp] { cp->OnRegistersRestoredExternally(); });
   // The callbacks below are queued while the worker is still held and waited for at the end:
   // restored guest threads must not run before them (the page copy would overwrite their writes).
   cp->CallInThread([cp] { cp->InvalidateGpuMemory(); });

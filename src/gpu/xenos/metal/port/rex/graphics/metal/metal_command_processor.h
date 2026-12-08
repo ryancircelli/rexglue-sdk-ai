@@ -87,6 +87,8 @@ class MetalCommandProcessor final : public CommandProcessor {
   void SyncGpuOutputToGuest(bool discard);
   bool PauseForCheckpoint(bool drain = true);
   void ResumeFromCheckpoint();
+  // The register file was replaced without WriteRegister (save-point restore, trace replay).
+  void OnRegistersRestoredExternally() override;
   // [ring-reinit] FABLE2_RING_REINIT_FIX (docs/boot-hang-20261008.md "Fix"): called from the
   // guest thread around VdInitializeRingBuffer so the re-init cannot replay old ring packets.
   // ParkRingForReinit waits (bounded) until the worker has consumed everything up to the
@@ -520,7 +522,6 @@ class MetalCommandProcessor final : public CommandProcessor {
 #endif
 
   void WriteRegister(uint32_t index, uint32_t value) override;
-  void OnRegistersRestoredExternally() override { ++draw_consts_input_epoch_; }
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                              uint32_t num_registers) override;
   void WriteRegisterRangeFromRing(rex::gpu::v10::ringv10::RingBuffer* ring, uint32_t base,

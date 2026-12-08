@@ -14616,6 +14616,22 @@ void MetalCommandProcessor::UpdateSystemConstantValues(
 }  // namespace gpu
 }  // namespace xe
 
+void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally() {
+  // Nothing derived from the replaced values may survive: bindings, fetch reuse, draw constants,
+  // samplers (epoch keyed) and texture bindings (in-sync bits).
+  ++draw_consts_input_epoch_;
+  ++fetch_value_epoch_;
+  ++fetch_constants_generation_;
+  DxbcShader::FetchConstantDwordMask all;
+  all.fill(UINT32_MAX);
+  DirtyFetchConstantDwords(all);
+  if (texture_cache_) {
+    texture_cache_->TextureFetchConstantsWritten(0, 31);
+  }
+  bindless_cache_key_.valid = false;
+  InvalidateFrameTransientBindings();
+}
+
 bool rex::gpu::v10::metal::MetalCommandProcessor::DrainForCheckpoint() {
   EndCommandBuffer();
   const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);

@@ -26,6 +26,12 @@
 #include "kernel_fixture.h"
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
+#include "kernel/dispatcher.h"
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <pthread.h>
+#endif
 
 using rex::u32;
 using rex::u64;
@@ -356,3 +362,55 @@ REX_TEST_CASE("Queueing a DPC that sits in a write watched page keeps the lock o
     CHECK(g_runs == 1);
   });
 }
+
+#if defined(__APPLE__)
+REX_TEST_CASE("A rewind refuses while a parked thread holds the DPC list",
+              "[kernel][dpc][savepoint][review]") {
+  Reset();
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto& dispatch = static_cast<rex::kernel::Dispatcher&>(StateOf(c.GetRuntime()).GetDPCQueue());
+    const u32 dpc = BuildDPC(c, &CountingDPC);
+    std::atomic<bool> stop{false};
+    // A host thread inserting and removing the DPC holds the list lock most of the time.
+    std::thread worker([&] {
+      while (!stop) {
+        dispatch.Queue(dpc, 0, 0);
+        dispatch.Remove(dpc);
+      }
+    });
+    const mach_port_t port = pthread_mach_thread_np(worker.native_handle());
+    int parked_holding = 0;
+    int abandoned_while_held = 0;
+    for (int i = 0; i < 2000 && parked_holding < 3; ++i) {
+      REQUIRE(thread_suspend(port) == KERN_SUCCESS);
+      std::atomic<bool> listed{false};
+      std::thread look([&] {
+        (void)dispatch.HasQueuedDPCs();
+        listed = true;
+      });
+      const auto wait_listed = [&](std::chrono::milliseconds limit) {
+        const auto until = std::chrono::steady_clock::now() + limit;
+        while (!listed && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+      };
+      wait_listed(std::chrono::milliseconds(100));
+      if (!listed) {
+        // The rewind would detach this thread for good and then wait on the list itself.
+        const bool abandoned = dispatch.TryAbandonForRewind();
+        wait_listed(std::chrono::seconds(1));  // a slow start is not a held lock
+        if (!listed) {
+          ++parked_holding;
+          if (abandoned) ++abandoned_while_held;
+        }
+      }
+      thread_resume(port);
+      look.join();
+    }
+    stop = true;
+    worker.join();
+    dispatch.Remove(dpc);
+    CHECK(parked_holding > 0);
+    CHECK(abandoned_while_held == 0);
+  });
+}
+#endif

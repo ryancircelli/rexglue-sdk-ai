@@ -394,6 +394,10 @@ void ContentManager::RestoreOpenPackages(const std::vector<OpenPackageRecord>& p
   }
 }
 
+void ContentManager::WaitUnlocked() const {
+  std::lock_guard lock(mutex_);
+}
+
 Result<void> ContentManager::CloseContent(const std::string_view root_name) {
   std::string open_root_name;
   {

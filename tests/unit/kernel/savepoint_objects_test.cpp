@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <thread>
 
 #include <rex/kernel/object/event_object.h>
@@ -89,6 +90,48 @@ REX_TEST_CASE("Save point header check reports missing and malformed files", "[k
   CHECK(savepoint::Check(malformed.string()) == "not a save point file");
 #else
   CHECK(savepoint::Check("unavailable.sp") == "save points are not in this engine build");
+#endif
+}
+
+REX_TEST_CASE("A save point cut or padded after its header is refused before the title stops",
+              "[kernel][savepoint][review]") {
+#if defined(__APPLE__)
+  rex::test::TempFolder folder("rex_savepoint_cut_");
+  u8 uuid[16];
+  REQUIRE(savepoint::BuildUuid(uuid));
+  Writer file;
+  file.Put("REXSP3\0\0", 8);
+  file.Put<u32>(8);  // format version
+  file.Put(uuid, 16);
+  for (int i = 0; i < 6; ++i) file.Put<u64>(0);  // head
+  for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // executable, kernel and user modules, packages
+  file.Put<u32>(1);                                // one native image
+  file.Str("unit_tests");
+  file.Put<u64>(0x100000000);
+  const size_t prefix = file.bytes.size();
+  file.Put<u32>(0);  // heaps
+  file.Put<u32>(0);  // regions
+  file.Put<u32>(0);  // graphics state
+  file.Put<u32>(0);  // graphics pages
+  file.Block([] {});  // kernel objects
+  file.Put<u8>(0);    // no cache root
+  file.Put<u32>(0);   // cache files
+  file.Put<u32>(0);   // threads
+  file.Put<u32>(0x21444E45);  // END!
+  const auto check = [&](const char* name, std::span<const u8> bytes) {
+    const auto path = folder.path / name;
+    std::ofstream(path, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    return savepoint::Check(path.string());
+  };
+  const std::span<const u8> whole{file.bytes};
+  CHECK(check("whole.sp", whole) == "");
+  CHECK(check("prefix.sp", whole.first(prefix)) == "the file is damaged (heaps)");
+  CHECK(check("no-end.sp", whole.first(whole.size() - 4)) == "the file is damaged (state)");
+  CHECK(check("no-kernel.sp", whole.first(prefix + 18)) == "the file is damaged (state)");
+  std::vector<u8> padded(file.bytes);
+  padded.push_back(0);
+  CHECK(check("padded.sp", padded) == "the file is damaged (state)");
 #endif
 }
 
