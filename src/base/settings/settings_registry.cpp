@@ -339,6 +339,7 @@ void SettingsRegistry::EndSession() {
     if (setting->Store(setting->RenderDefault())) {
       setting->state_->layer = SettingLayer::kDefault;
       setting->state_->restart_pending = false;
+      setting->state_->text_before_runtime.reset();
       setting->Publish();
       setting->Notify();
     }
@@ -346,6 +347,7 @@ void SettingsRegistry::EndSession() {
   state_->waiting.clear();
   state_->awaiting.clear();
   state_->notices.clear();
+  state_->config_baselines.clear();
   state_->env_active = false;
   g_startup_frozen = false;
   g_launch_frozen = false;

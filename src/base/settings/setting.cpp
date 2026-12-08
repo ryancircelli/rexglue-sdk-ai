@@ -185,6 +185,8 @@ Result<void> SettingBase::StoreText(SettingLayer layer, std::string_view text) {
   if (!Store(text)) {
     return Err(ErrorCategory::kConfig, std::format("{}: '{}' did not store", state_->name, text));
   }
+  if (layer == SettingLayer::kRuntime && state_->layer != SettingLayer::kRuntime)
+    state_->text_before_runtime = before;
   state_->layer = layer;
   const std::string after = Render();
   if (layer == SettingLayer::kTitle) {

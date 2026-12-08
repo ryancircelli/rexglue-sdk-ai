@@ -542,6 +542,51 @@ REX_TEST_CASE("settings: Guide saves preserve unrelated bytes", "[base][settings
 }
 
 #ifndef _WIN32
+REX_TEST_CASE("settings: a stale bulk save preserves another process's preferences",
+              "[base][settings]") {
+  rex::test::TempFolder folder;
+  const auto file = folder.path / "shared.toml";
+  const auto link = folder.path / "shared-link.toml";
+  std::ofstream(file) << "[audio]\ncount = 6\nflag = true\ngain = 1.5\n";
+  std::filesystem::create_symlink(file.filename(), link);
+
+  RunInInit([&] {
+    AudioOwner audio;
+    auto& settings = REX_SETTINGS();
+    REQUIRE(settings.Register(audio));
+    REQUIRE(settings.Load(file, SettingLayer::kFile));
+    REQUIRE(settings.SetPreference(file, "audio.gain", "0.5"));
+    REQUIRE(settings.SetText("audio.wide", "42"));
+
+    const pid_t child = fork();
+    if (child == 0) {
+      const auto updated = settings.SetPreference(link, "audio.count", "12");
+      const auto reset = settings.ResetPreference(link, "audio.flag");
+      const auto replaced = settings.SetPreference(link, "audio.gain", "0.75");
+      _exit(updated && reset && replaced ? 0 : 1);
+    }
+    REQUIRE(child > 0);
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+
+    REQUIRE(settings.Save(link));
+    const auto saved = ReadSettings(file);
+    CHECK(saved.find("count = 12") != std::string::npos);
+    CHECK(saved.find("flag") == std::string::npos);
+    CHECK(saved.find("gain = 0.75") != std::string::npos);
+    CHECK(saved.find("wide = 42") != std::string::npos);
+    CHECK(std::filesystem::is_symlink(link));
+
+    auto updated = saved;
+    updated.replace(updated.find("wide = 42"), 9, "wide = 43");
+    std::ofstream(file) << updated;
+    REQUIRE(settings.Save(file));
+    CHECK(ReadSettings(file) == updated);
+  });
+}
+
 REX_TEST_CASE("settings: concurrent Guide writers preserve both edits", "[base][settings]") {
   rex::test::TempFolder folder;
   const auto file = folder.path / "shared.toml";

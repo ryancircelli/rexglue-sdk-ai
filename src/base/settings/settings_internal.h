@@ -48,6 +48,7 @@ struct SettingBase::State {
   SettingConstraints constraints;
   SettingLayer layer = SettingLayer::kDefault;
   std::optional<std::string> title_default;
+  std::optional<std::string> text_before_runtime;
   std::optional<std::pair<SettingLayer, std::string>> launch_override;
   bool restart_pending = false;
 };
@@ -66,6 +67,9 @@ struct SettingsRegistry::State {
   std::map<std::string, std::string, std::less<>> aliases;
   std::map<std::string, std::array<std::optional<std::string>, kSettingLayerCount>, std::less<>>
       waiting;
+  // Last local values loaded from or successfully saved to each config.
+  using ConfigValues = std::map<std::string, std::string, std::less<>>;
+  std::map<std::filesystem::path, ConfigValues> config_baselines;
   std::vector<std::string> notices;
   std::set<std::string, std::less<>> awaiting;
   bool env_active = false;
