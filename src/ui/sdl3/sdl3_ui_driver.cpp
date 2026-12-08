@@ -555,6 +555,10 @@ bool SDL3UIDriver::HasDisplay() const {
   return driver && std::strcmp(driver, "dummy") != 0;
 }
 
+bool SDL3UIDriver::HasInteractiveWindow() const {
+  return state_->window != nullptr;
+}
+
 Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   State& s = *state_;
   if (s.window || s.window_id) {

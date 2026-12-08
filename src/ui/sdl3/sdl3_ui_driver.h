@@ -53,6 +53,7 @@ class SDL3UIDriver final : public IUIDriver, public SettingOwner {
   bool HasDisplay() const override;
   [[nodiscard]] Result<void> OpenWindow(const WindowConfig& config) override;
   void CloseUIWindow() override;
+  bool HasInteractiveWindow() const override;
   void SetTitle(std::string_view title) override;
   void SetSize(u32 width, u32 height) override;
   void SetLimits(u32 min_width, u32 min_height, AspectRatio ratio) override;

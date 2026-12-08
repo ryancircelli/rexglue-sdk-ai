@@ -72,7 +72,7 @@ bool UISystem::IsHeadless() const {
 }
 
 bool UISystem::HasWindow() const {
-  return state_->window_open.load();
+  return state_->interactive_window_open.load();
 }
 
 bool UISystem::IsFocused() const {
@@ -273,6 +273,7 @@ void UISystem::State::OpenWindow() {
     headless = true;
     return;
   }
+  interactive_window_open = driver->HasInteractiveWindow();
   window_open = true;
   focused = driver->HasFocus();
   const ui::WindowSize size = driver->GetWindowSize();
@@ -405,6 +406,7 @@ void UISystem::State::CloseWindow() {
   }
   imgui.reset();
   overlay_visible_count = 0;
+  interactive_window_open = false;
   window_open = false;
   driver->CloseUIWindow();
 }
