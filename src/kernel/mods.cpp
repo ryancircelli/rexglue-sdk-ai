@@ -8,10 +8,8 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
-#include <map>
-#include <mutex>
 #include <string>
-#include <tuple>
+#include <vector>
 
 #include <rex/instance_env.h>
 #include <rex/kernel/heap.h>
@@ -57,52 +55,69 @@ fs::path FindNoCase(fs::path dir, std::string_view relative) {
   return dir;
 }
 
-struct Loaded {
-  fs::file_time_type mtime;
-  uintmax_t size;
-  uint32_t address;
+constexpr uint32_t kReplacementTag = 0x53444F4D;  // "MODS"
+
+struct alignas(16) Replacement {
+  uint32_t tag;
+  uint32_t asset;
+  uint32_t size;
 };
-std::mutex g_mutex;
-std::map<std::string, Loaded> g_loaded;  // key: mod + '/' + relative (lower case)
 }  // namespace
 
 fs::path Root() { return rex::SharedFolder(fs::absolute(REX_PATHS().user_root.Get())) / "mods"; }
 fs::path BundledRoot() { return rex::platform::GetExecutableFolder() / ".." / "Resources" / "mods"; }
 
-uint32_t LoadFile(std::string_view relative, uint8_t* base, uint32_t* size_out) {
+uint32_t LoadFile(std::string_view relative, uint8_t* base, uint32_t asset, uint32_t* size_out) {
+  if (size_out) *size_out = 0;
   const std::string mod = kernel::GetRuntimeSettings().mod.Get();
   if (mod.empty() || mod.find_first_of("/\\") != std::string::npos || mod == "..") return 0;
   fs::path file = FindNoCase(Root() / mod, relative);
   if (file.empty()) file = FindNoCase(BundledRoot() / mod, relative);
   std::error_code ec;
   if (file.empty() || !fs::is_regular_file(file, ec)) return 0;
-  const auto mtime = fs::last_write_time(file, ec);
   const auto size = fs::file_size(file, ec);
   if (ec || size == 0 || size > 64u << 20) return 0;
 
-  std::lock_guard lock(g_mutex);
-  const std::string key = Lower(mod + "/" + std::string(relative));
-  if (size_out) *size_out = static_cast<uint32_t>(size);
-  if (auto it = g_loaded.find(key); it != g_loaded.end() && it->second.mtime == mtime && it->second.size == size)
-    return it->second.address;
   auto* runtime = kernel::TitleState::GetActive();
   if (!runtime) return 0;
-  // Never freed: the game may still point at an older copy, and mods are small.
-  const uint32_t address = runtime->GetGuestHeap().SystemHeapAlloc(static_cast<uint32_t>(size) + 1, 0x10);
-  if (!address) {
-    REXLOG_WARN("[mods] {}: no guest memory for {} ({} bytes)", mod, relative, size);
-    return 0;
-  }
+  std::vector<char> data(static_cast<size_t>(size));
   std::ifstream in(file, std::ios::binary);
-  in.read(reinterpret_cast<char*>(base + address), static_cast<std::streamsize>(size));
-  if (!in) {
+  if (!in.read(data.data(), static_cast<std::streamsize>(size))) {
     REXLOG_WARN("[mods] {}: could not read {}", mod, file.string());
     return 0;
   }
-  base[address + size] = 0;
-  g_loaded[key] = {mtime, size, address};
+
+  // The game's script VM may still reference an older asset. The title heap owns all copies.
+  const uint32_t bytes = static_cast<uint32_t>(size);
+  const uint32_t allocation =
+      runtime->GetGuestHeap().SystemHeapAlloc(sizeof(Replacement) + bytes + 1, alignof(Replacement));
+  if (!allocation) {
+    REXLOG_WARN("[mods] {}: no guest memory for {} ({} bytes)", mod, relative, size);
+    return 0;
+  }
+  const Replacement replacement{kReplacementTag, asset, bytes};
+  std::memcpy(base + allocation, &replacement, sizeof(replacement));
+  const uint32_t address = allocation + sizeof(Replacement);
+  std::memcpy(base + address, data.data(), bytes);
+  base[address + bytes] = 0;
+  if (size_out) *size_out = bytes;
   REXLOG_INFO("[mods] {}: {} ({} bytes) at {:08X}", mod, relative, size, address);
   return address;
+}
+
+bool IsLoadedFile(uint32_t address, uint32_t size, uint32_t asset) {
+  if (address <= sizeof(Replacement) || !size || address % alignof(Replacement) != 0) return false;
+  auto* runtime = kernel::TitleState::GetActive();
+  if (!runtime) return false;
+  const uint32_t allocation = address - sizeof(Replacement);
+  if (!runtime->GetGuestHeap().IsAddressMapped(allocation) ||
+      !runtime->GetGuestHeap().IsAddressMapped(address - 1))
+    return false;
+  const uint8_t* start = runtime->GetMembase().GetBase() + allocation;
+  Replacement replacement{};
+  std::memcpy(&replacement, start, sizeof(replacement));
+  return replacement.tag == kReplacementTag && replacement.asset == asset &&
+         replacement.size == size;
 }
 
 }  // namespace rex::mods

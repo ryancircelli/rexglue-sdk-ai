@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <rex/kernel/game_patches.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/thread_state.h>
 #include <rex/logging/log_category.h>
@@ -170,7 +171,7 @@ void* ProbeMain(void*) {
         heaps_idle = heaps_idle && heap->IsIdle();
       }
     }
-    if (heaps_idle) {
+    if (heaps_idle && patches::GuestStateIdle()) {
       g_probe_done.store(gen);
     }
   }

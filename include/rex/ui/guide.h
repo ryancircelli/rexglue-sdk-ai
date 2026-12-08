@@ -61,6 +61,8 @@ struct Item {
   std::vector<std::string> choices;
   std::function<int()> get_index;
   std::function<void(int)> set_index;
+  std::string unmatched_choice;  // displayed when get_index returns -1
+  bool log_choice = true;         // false when the setter reports successful changes
   // kSlider
   double min = 0.0;
   double max = 1.0;
@@ -163,6 +165,7 @@ using ListProvider = std::function<std::vector<Item>()>;
 using ListEnterCallback = std::function<void()>;
 REX_UI_API void RegisterListProvider(std::string source, ListProvider provider,
                                      ListEnterCallback on_enter = {});
+REX_UI_API bool HasListProvider(std::string_view source);
 REX_UI_API void UnregisterListProvider(std::string_view source);
 REX_UI_API void EnterList(std::string_view source);
 REX_UI_API std::vector<Item> BuildList(std::string_view source);

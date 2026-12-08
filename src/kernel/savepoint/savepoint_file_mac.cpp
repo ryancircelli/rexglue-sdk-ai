@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <rex/kernel/game_patches.h>
 #include <rex/chrono.h>
 #include <rex/filesystem/file_system.h>
 #include <rex/kernel/function_dispatcher.h>
@@ -66,6 +67,7 @@ constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
 constexpr u32 kVersion = 5;  // 2: XMA, 3: rooted file paths, 4: reserved bytes, 5: cache files
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
+constexpr u32 kGuestVariables = 0x52415647;  // "GVAR"
 constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
 
 using Clock = std::chrono::steady_clock;
@@ -1015,6 +1017,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   }
   const auto exe = ExeRange();
   std::vector<ThreadRec> recs;
+  std::vector<patches::GuestVariableBackup> guest_variables;
   Writer kernel;
   std::vector<CacheFile> cache_files;
   const bool has_cache_root = !State().GetUserDataRoot().empty();
@@ -1183,6 +1186,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       kernel.Put(u32(state.contexts.size()));
       kernel.Put(state.contexts.data(), state.contexts.size() * sizeof(state.contexts[0]));
     }
+    guest_variables = patches::CaptureGuestVariableBackups();
     error = CaptureCacheFiles(State().GetUserDataRoot(), cache_files);
     if (!error.empty()) {
       return error;
@@ -1272,6 +1276,16 @@ std::string WriteFile(const std::string& path, u32 frame) {
   threads.Put(u32(recs.size()));
   for (const ThreadRec& rec : recs) {
     PutRec(threads, rec);
+  }
+  if (!guest_variables.empty()) {
+    threads.Put(kGuestVariables);
+    threads.Put(u32(guest_variables.size()));
+    for (const auto& value : guest_variables) {
+      threads.Str(value.name);
+      threads.Put(value.address);
+      threads.Str({reinterpret_cast<const char*>(value.original.data()), value.original.size()});
+      threads.Str({reinterpret_cast<const char*>(value.applied.data()), value.applied.size()});
+    }
   }
   threads.Put(kEnd);
   put(threads.bytes.data(), threads.bytes.size());
@@ -1531,7 +1545,25 @@ bool LoadFile(const std::string& path, bool launch) {
     }
     rec = GetRec(in);
   }
-  if (!in.ok || in.Get<u32>() != kEnd || !kernel.ok) {
+  std::vector<patches::GuestVariableBackup> guest_variables;
+  u32 tag = in.Get<u32>();
+  if (tag == kGuestVariables) {
+    const u32 count = in.Get<u32>();
+    if (count > 4096) return LoadError("the file has too many guest variable backups");
+    for (u32 i = 0; i < count && in.ok; ++i) {
+      auto name = in.Str();
+      const u32 address = in.Get<u32>();
+      const auto original = in.Str();
+      const auto applied = in.Str();
+      if ((original.size() != 1 && original.size() != 4) || original.size() != applied.size()) {
+        return LoadError("the file has an invalid guest variable backup");
+      }
+      guest_variables.push_back({std::move(name), address, {original.begin(), original.end()},
+                                 {applied.begin(), applied.end()}});
+    }
+    tag = in.Get<u32>();
+  }
+  if (!in.ok || tag != kEnd || !kernel.ok) {
     return LoadError("the file is damaged (state)");
   }
   if (!RestoreCacheFiles(State().GetUserDataRoot(), has_cache_root, cache_files)) {
@@ -1820,6 +1852,7 @@ bool LoadFile(const std::string& path, bool launch) {
     }
     ++resumed;
   }
+  patches::RestoreGuestVariableBackups(guest_variables);
   // Every band is in place: start them together.
   for (const ThreadRec& rec : recs) {
     thread_resume(FindParked(rec.handle)->port);

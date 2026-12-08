@@ -485,6 +485,7 @@ void TitleState::Shutdown() {
   }
   StopThreads();
   DetachSystems();
+  patches::OnTitleUnloaded();
   DestroySubsystems();
   EndServing();
   function_dispatcher_.reset();
@@ -691,7 +692,6 @@ Result<void> TitleState::Load() {
         rex::platform::GetExecutableFolder() / ".." / "Resources" / "patches", user_patches};
     if (!rs.patches_dir.Get().empty()) dirs.emplace_back(rs.patches_dir.Get());
     patches::Configure(std::move(dirs), user_patches / "enabled");
-    patches::ConfigureGuestVariables(rex::Game().guest_variables);
   }
   if (auto loaded = LoadKernel(); !loaded) {
     return fail(std::format("runtime load failed, {}", loaded.error().message));

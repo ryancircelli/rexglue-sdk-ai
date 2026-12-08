@@ -24,8 +24,10 @@
 #include <rex/kernel/game_patches.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -199,8 +201,8 @@ struct GuestVar {
   std::unique_ptr<Setting<std::string>> setting;
   std::atomic<bool> changed{true};
   std::vector<uint8_t> want;      // bytes to hold; empty = leave the game's value
-  std::vector<uint8_t> original;  // the game's bytes before the last write
-  uint32_t written_at = 0;        // where they were written (0 = nothing to restore)
+  GuestVariableBackup backup{};
+  ScopeGuard change_guard;
 };
 
 struct State {
@@ -457,7 +459,7 @@ bool Configured() {
 void OnModuleLoaded(kernel::GuestAddressSpace* mem, const kernel::XEXModule& xex, uint32_t title_id) {
   auto& s = S();
   std::lock_guard lock(s.mutex);
-  if (!s.configured) return;
+  if (!s.configured && s.guest_vars.empty()) return;
   s.memory = mem;
 
   const uint32_t base = xex.GetBaseAddress();
@@ -659,13 +661,50 @@ uint32_t GuestAddress(State& s, const GuestVariableInfo& v, size_t size) {
     return 0;
   uint32_t at = v.address;
   if (v.pointer) {
-    if (!Committed(s.memory, v.pointer, 4)) return 0;
-    const uint8_t* p = s.memory->TranslateVirtual(v.pointer);
+    if (v.pointer > std::numeric_limits<uint32_t>::max() - 3) return 0;
+    const uint8_t* p = s.memory->TryTranslateVirtual<const uint8_t*>(v.pointer);
+    if (!p || !s.memory->TryTranslateVirtual<const uint8_t*>(v.pointer + 3)) return 0;
     const uint32_t base = uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3];
-    if (!base) return 0;
+    if (!base || at > std::numeric_limits<uint32_t>::max() - base) return 0;
     at += base;
   }
-  return Committed(s.memory, at, size) ? at : 0;
+  if (!at || at > std::numeric_limits<uint32_t>::max() - (size - 1)) return 0;
+  return s.memory->TryTranslateVirtual<const uint8_t*>(at) &&
+                 s.memory->TryTranslateVirtual<const uint8_t*>(at + uint32_t(size - 1))
+             ? at
+             : 0;
+}
+
+// Protect each page independently, since a value can straddle pages with different permissions.
+bool WriteGuestValue(State& s, uint32_t address, const std::vector<uint8_t>& value) {
+  std::array<std::pair<uint32_t, uint32_t>, 4> opened{};
+  size_t count = 0;
+  auto restore = ScopeGuard([&] {
+    while (count) {
+      const auto [at, protection] = opened[--count];
+      s.memory->LookupHeap(at)->Protect(at, 1, protection);
+    }
+  });
+  for (size_t i = 0; i < value.size();) {
+    const uint32_t at = address + uint32_t(i);
+    auto* heap = s.memory->LookupHeap(at);
+    if (!heap) return false;
+    uint32_t previous = 0;
+    if (!heap->Protect(at, 1, kernel::kMemoryProtectRead | kernel::kMemoryProtectWrite,
+                       &previous))
+      return false;
+    opened[count++] = {at, previous};
+    const uint32_t page_size = heap->GetPageSize();
+    i += page_size - (at % page_size);
+  }
+  std::memcpy(s.memory->TranslateVirtual(address), value.data(), value.size());
+  return true;
+}
+
+bool BackupMatches(State& s, const GuestVariableInfo& info, const GuestVariableBackup& backup) {
+  return backup.address && GuestAddress(s, info, backup.applied.size()) == backup.address &&
+         std::memcmp(s.memory->TranslateVirtual(backup.address), backup.applied.data(),
+                     backup.applied.size()) == 0;
 }
 
 void HoldGuestVariables(State& s) {
@@ -673,53 +712,104 @@ void HoldGuestVariables(State& s) {
     if (g->changed.exchange(false)) {
       bool bad = false;
       g->want = GuestBytes(g->info.type, g->setting->Get(), &bad);
-      if (bad) REXLOG_WARN("[guest] {} = {} is not a {} value; left to the game", g->info.name, g->setting->Get(), g->info.type);
-      if (g->want.empty() && g->written_at) {
-        const size_t n = g->original.size();
-        if (GuestAddress(s, g->info, n) == g->written_at) {
-          std::memcpy(s.memory->TranslateVirtual(g->written_at), g->original.data(), n);
-          REXLOG_INFO("[guest] {} back to the game's value at {:08X}", g->info.name, g->written_at);
-        }
-        g->written_at = 0;
+      if (bad) {
+        REXLOG_WARN("[guest] {} = {} is not a {} value; left to the game", g->info.name,
+                    g->setting->Get(), g->info.type);
       }
     }
-    if (g->want.empty()) continue;
+    if (!BackupMatches(s, g->info, g->backup)) g->backup = {};
+    if (g->want.empty()) {
+      if (g->backup.address && WriteGuestValue(s, g->backup.address, g->backup.original)) {
+        REXLOG_INFO("[guest] {} back to the game's value at {:08X}", g->info.name, g->backup.address);
+        g->backup = {};
+      }
+      continue;
+    }
     const uint32_t at = GuestAddress(s, g->info, g->want.size());
     if (!at) continue;
-    uint8_t* p = s.memory->TranslateVirtual(at);
-    if (!std::memcmp(p, g->want.data(), g->want.size())) continue;
-    // The game wrote its own value (or this is the first write): keep it so "default" can restore it.
-    g->original.assign(p, p + g->want.size());
-    std::memcpy(p, g->want.data(), g->want.size());
-    if (g->written_at != at) REXLOG_INFO("[guest] {} = {} written at {:08X}", g->info.name, g->setting->Get(), at);
-    g->written_at = at;
+    const uint8_t* current = s.memory->TranslateVirtual(at);
+    if (std::memcmp(current, g->want.data(), g->want.size()) == 0) continue;
+
+    const bool first = !g->backup.address;
+    auto original = first ? std::vector<uint8_t>(current, current + g->want.size())
+                          : g->backup.original;
+    if (WriteGuestValue(s, at, g->want)) {
+      g->backup = {g->info.name, at, std::move(original), g->want};
+      if (first) {
+        REXLOG_INFO("[guest] {} = {} written at {:08X}", g->info.name, g->setting->Get(), at);
+      }
+    }
   }
 }
 
 }  // namespace
 
-void ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars) {
+Result<void> ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars) {
   static GuestVariableOwner owner;
   auto& s = S();
   std::lock_guard lock(s.mutex);
-  if (!s.guest_vars.empty() || vars.empty()) return;
+  if (!s.guest_vars.empty() || vars.empty()) return Ok();
   for (const auto& v : vars) {
     auto g = std::make_unique<GuestVar>();
     g->info = v;
     const std::string help = v.description.empty() ? "Guest value " + v.name : v.description;
     g->setting = std::make_unique<Setting<std::string>>(&owner, v.name, std::string("default"), help);
     auto* raw = g.get();
-    // The guard lives as long as the process: the owner and its settings are never destroyed.
-    static std::vector<ScopeGuard> guards;
-    guards.push_back(raw->setting->OnChange([raw](const std::string&) { raw->changed = true; }));
+    g->change_guard = g->setting->OnChange([raw](const std::string&) { raw->changed = true; });
     s.guest_vars.push_back(std::move(g));
   }
   if (auto added = REX_SETTINGS().Register(owner); !added) {
-    REXLOG_WARN("[guest] variables not registered: {}", added.error().message);
     s.guest_vars.clear();
-    return;
+    return added;
   }
   REXLOG_INFO("[guest] {} variable(s) from the game manifest", s.guest_vars.size());
+  return Ok();
+}
+
+bool GuestStateIdle() {
+  return std::unique_lock(S().mutex, std::try_to_lock).owns_lock();
+}
+
+std::vector<GuestVariableBackup> CaptureGuestVariableBackups() {
+  auto& s = S();
+  std::lock_guard lock(s.mutex);
+  std::vector<GuestVariableBackup> backups;
+  for (const auto& g : s.guest_vars) {
+    if (s.memory && BackupMatches(s, g->info, g->backup)) backups.push_back(g->backup);
+  }
+  return backups;
+}
+
+void RestoreGuestVariableBackups(const std::vector<GuestVariableBackup>& backups) {
+  auto& s = S();
+  std::lock_guard lock(s.mutex);
+  for (auto& g : s.guest_vars) {
+    g->backup = {};
+    if (!s.memory) continue;
+    const size_t size = g->info.type == "u8" ? 1 : 4;
+    for (const auto& backup : backups) {
+      if (backup.name == g->info.name && backup.original.size() == size &&
+          backup.applied.size() == size && BackupMatches(s, g->info, backup)) {
+        g->backup = backup;
+        break;
+      }
+    }
+  }
+  if (s.memory) HoldGuestVariables(s);
+}
+
+void OnTitleUnloaded() {
+  auto& s = S();
+  std::lock_guard lock(s.mutex);
+  for (const auto& l : s.live) {
+    if (l->flag) l->flag->store(false);
+  }
+  s.live.clear();
+  s.modules.clear();
+  s.files.clear();
+  s.configured = false;
+  s.memory = nullptr;
+  for (auto& g : s.guest_vars) g->backup = {};
 }
 
 std::vector<uint8_t> Peek(uint32_t address, size_t size) {

@@ -14,9 +14,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <set>
 #include <unordered_map>
 
+#include <rex/game_info.h>
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
 #include <rex/setting.h>
@@ -236,30 +236,71 @@ Item CvarChoice(std::string name, std::vector<std::string> values, std::vector<s
   return item;
 }
 
+namespace {
+
+template <typename T>
+bool EqualSettingText(std::string_view lhs, std::string_view rhs) {
+  T a{}, b{};
+  return detail::ParseSetting(lhs, a) && detail::ParseSetting(rhs, b) && a == b;
+}
+
+bool MatchesPreset(const std::string& name, std::string_view value) {
+  const auto* setting = FindSetting(name);
+  if (!setting) return false;
+  const auto current = setting->GetText();
+  if (current == value) return true;
+  switch (setting->GetType()) {
+    case SettingType::kBool: return EqualSettingText<bool>(current, value);
+    case SettingType::kI32:
+    case SettingType::kI64: return EqualSettingText<i64>(current, value);
+    case SettingType::kU32:
+    case SettingType::kU64: return EqualSettingText<u64>(current, value);
+    case SettingType::kF64: return EqualSettingText<f64>(current, value);
+    case SettingType::kString:
+      if (name.starts_with("guest.")) {
+        for (const auto& var : Game().guest_variables) {
+          if (std::string_view(name).substr(6) == var.name && var.type == "u8") {
+            auto bool_alias = [](std::string_view text) {
+              if (text == "on" || text == "true") return std::string_view("1");
+              if (text == "off" || text == "false") return std::string_view("0");
+              return text;
+            };
+            return EqualSettingText<u32>(bool_alias(current), bool_alias(value));
+          }
+        }
+      }
+      return false;
+    default: return false;
+  }
+}
+
+}  // namespace
+
 Item CvarPreset(std::vector<std::string> labels,
-                std::vector<std::vector<std::pair<std::string, std::string>>> bundles, std::string label,
-                std::string description) {
-  const size_t custom = bundles.size();
-  labels.resize(custom);
-  labels.push_back("Custom");
-  auto current = [bundles, custom] {
-    for (size_t i = 0; i < custom; ++i) {
+                std::vector<std::vector<std::pair<std::string, std::string>>> bundles,
+                std::string label, std::string description) {
+  labels.resize(bundles.size());
+  auto current = [bundles] {
+    for (size_t i = 0; i < bundles.size(); ++i) {
       if (std::all_of(bundles[i].begin(), bundles[i].end(),
-                      [](const auto& kv) { return CvarValue(kv.first) == kv.second; }))
+                      [](const auto& kv) { return MatchesPreset(kv.first, kv.second); }))
         return static_cast<int>(i);
     }
-    return static_cast<int>(custom);
+    return -1;
   };
   Item item = Choice(
       label, labels, current,
-      [bundles, custom, current](int index) {
-        // "Custom" is only shown, never applied: stepping onto it skips to the bundle beyond it, so the
-        // player's own values change only when they pick a named preset.
-        if (index < 0) return;
-        if (static_cast<size_t>(index) >= custom) index = current() == 0 ? static_cast<int>(custom) - 1 : 0;
-        for (const auto& [name, value] : bundles[static_cast<size_t>(index)]) SetCvar(name, name, value);
+      [bundles, labels, label](int index) {
+        if (index < 0 || static_cast<size_t>(index) >= bundles.size()) return;
+        if (auto result = REX_SETTINGS().SetPreferences(REX_PATHS().config_file.Get(), bundles[index])) {
+          LogChange(label, labels[index]);
+        } else {
+          REXUI_WARN("[guide] {} = {}: {}", label, labels[index], result.error().GetDescription());
+        }
       },
       std::move(description));
+  item.unmatched_choice = "Custom";
+  item.log_choice = false;
   item.visible = [bundles] {
     return !bundles.empty() && std::all_of(bundles[0].begin(), bundles[0].end(),
                                            [](const auto& kv) { return CvarExists(kv.first); });
@@ -359,6 +400,11 @@ void RegisterListProvider(std::string source, ListProvider provider, ListEnterCa
   if (source.empty() || !provider) return;
   std::lock_guard lock(RegistryMutex());
   ListProviders()[std::move(source)] = {std::move(provider), std::move(on_enter)};
+}
+
+bool HasListProvider(std::string_view source) {
+  std::lock_guard lock(RegistryMutex());
+  return ListProviders().contains(std::string(source));
 }
 
 void UnregisterListProvider(std::string_view source) {

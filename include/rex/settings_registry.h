@@ -13,6 +13,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -174,6 +175,11 @@ class REX_API SettingsRegistry final : public ISettingsRegistry {
   [[nodiscard]] Result<void> SetPreference(const std::filesystem::path& file, std::string_view name,
                                            std::string_view text);
 
+  /** Applies a preset after validating every edit and saves its preferences in one write. */
+  [[nodiscard]] Result<void> SetPreferences(
+      const std::filesystem::path& file,
+      std::span<const std::pair<std::string, std::string>> edits);
+
   /** Removes a Guide preference and restores the title or engine default. */
   [[nodiscard]] Result<void> ResetPreference(const std::filesystem::path& file, std::string_view name);
 
@@ -189,8 +195,9 @@ class REX_API SettingsRegistry final : public ISettingsRegistry {
   static Result<void> SetRegisteredText(SettingBase& setting, SettingLayer layer,
                                         std::string_view text);
 
-  Result<void> EditPreference(const std::filesystem::path& file, std::string_view name,
-                              std::optional<std::string_view> text);
+  using PreferenceEdit = std::pair<std::string_view, std::optional<std::string_view>>;
+  Result<void> EditPreferences(const std::filesystem::path& file,
+                               std::span<const PreferenceEdit> edits);
 
   /** Returns every setting to its default, unlocks it and forgets waiting values. */
   void EndSession();

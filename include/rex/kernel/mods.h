@@ -21,10 +21,12 @@ REX_KERNEL_API std::filesystem::path Root();
 // Mods shipped with the app (Resources/mods); a file in the player's folder of the same name wins.
 REX_KERNEL_API std::filesystem::path BundledRoot();
 
-// Guest address of the on mod's copy of `relative` ('/' or '\' separated, matched without case), loaded into guest
-// memory once per mod, file and modification time; 0 when no mod is on or it has no such file. `base` is the guest
-// memory base the hook was given; `size`, when given, receives the file's size. Logs "[mods] <mod>: <relative> (<n>
-// bytes) at <addr>" when it loads one.
-REX_KERNEL_API uint32_t LoadFile(std::string_view relative, uint8_t* base, uint32_t* size = nullptr);
+// Loads a fresh mutable copy of the active mod's file for a guest asset. The game may link or
+// modify it in place. The copy belongs to the title's guest heap and survives save-state rewind.
+REX_KERNEL_API uint32_t LoadFile(std::string_view relative, uint8_t* base, uint32_t asset,
+                                uint32_t* size = nullptr);
+
+// Checks the guest allocation's marker. No host-side cache survives a rewind or asset reload.
+REX_KERNEL_API bool IsLoadedFile(uint32_t address, uint32_t size, uint32_t asset);
 
 }  // namespace rex::mods

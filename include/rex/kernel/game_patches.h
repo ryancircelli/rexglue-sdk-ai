@@ -35,6 +35,7 @@
 #include <rex/game_info.h>
 #include <rex/module.h>
 #include <rex/platform.h>
+#include <rex/result.h>
 
 namespace rex::kernel {
 class GuestAddressSpace;
@@ -108,7 +109,20 @@ REX_KERNEL_API void HoldEnabled();
 // Guest values a package exposes as settings (manifest [[guest.variables]]): registers one string setting
 // guest.<name> per entry (saved like any setting). While a setting holds a value, HoldEnabled keeps it in guest
 // memory; empty or "default" leaves the game's value, and going back to it restores the value the game had.
-REX_KERNEL_API void ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars);
+REX_KERNEL_API Result<void> ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars);
+
+// Guest bytes shadowed by a live preference. Save files carry these alongside guest memory,
+// so a newly launched process can still put the game's own value back.
+struct GuestVariableBackup {
+  std::string name;
+  uint32_t address;
+  std::vector<uint8_t> original;
+  std::vector<uint8_t> applied;
+};
+std::vector<GuestVariableBackup> CaptureGuestVariableBackups();
+void RestoreGuestVariableBackups(const std::vector<GuestVariableBackup>& backups);
+bool GuestStateIdle();
+void OnTitleUnloaded();
 // Guest memory at a mapped address (empty when not mapped), for logs and test tools.
 REX_KERNEL_API std::vector<uint8_t> Peek(uint32_t address, size_t size);
 
