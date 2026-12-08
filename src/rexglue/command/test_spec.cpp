@@ -1,6 +1,8 @@
 #include "test_spec.h"
 
 #include <charconv>
+#include <cctype>
+#include <cstdlib>
 #include <format>
 #include <optional>
 
@@ -12,18 +14,48 @@ namespace {
 
 std::vector<u8> ParseHexBytes(const std::string& hex) {
   std::vector<u8> result;
-  for (size_t i = 0; i < hex.size(); i += 2) {
-    if (i + 1 >= hex.size())
-      break;
-    if (hex[i] == ' ') {
-      i--;
-      continue;
+  // Xenia's bracketed annotations are byte-pair sliced, including punctuation.
+  if (hex.find('[') != std::string::npos || hex.find(',') != std::string::npos) {
+    size_t i = 0;
+    while (i < hex.size()) {
+      while (i < hex.size() && hex[i] == ' ')
+        ++i;
+      if (i >= hex.size())
+        break;
+      auto pair = hex.substr(i, 2);
+      result.push_back(static_cast<u8>(std::strtoul(pair.c_str(), nullptr, 16)));
+      i += 2;
     }
-    u8 val = 0;
-    std::from_chars(&hex[i], &hex[i + 2], val, 16);
-    result.push_back(val);
+    return result;
+  }
+  size_t i = 0;
+  while (i < hex.size()) {
+    while (i < hex.size() && (std::isspace(static_cast<unsigned char>(hex[i])) || hex[i] == ',' ||
+                              hex[i] == '[' || hex[i] == ']'))
+      ++i;
+    if (i == hex.size())
+      break;
+    size_t end = i;
+    while (end < hex.size() && std::isxdigit(static_cast<unsigned char>(hex[end])))
+      ++end;
+    if (end == i || (end - i) % 2 != 0)
+      return {};
+    for (size_t byte = i; byte < end; byte += 2) {
+      u8 val = 0;
+      auto parsed = std::from_chars(hex.data() + byte, hex.data() + byte + 2, val, 16);
+      if (parsed.ec != std::errc{})
+        return {};
+      result.push_back(val);
+    }
+    i = end;
   }
   return result;
+}
+
+std::string NormalizeHexAddress(std::string address) {
+  if (address.starts_with("0x") || address.starts_with("0X"))
+    address.erase(0, 2);
+  return address;
 }
 
 /** The source lists the four words high to low, vec_values stores them low to high. */
@@ -53,6 +85,8 @@ RegValue ParseRegisterDirective(const std::string& line, size_t directive_idx) {
   RegValue rv;
   rv.reg = std::move(reg);
   rv.value = line.substr(sp2 + 1);
+  if (rv.reg == "xer")
+    rv.value = NormalizeHexAddress(rv.value);
   rv.is_float = (line.find('.', sp2) != std::string::npos);
   return rv;
 }
@@ -61,7 +95,7 @@ MemValue ParseMemoryDirective(const std::string& line, size_t directive_idx) {
   auto sp1 = line.find(' ', directive_idx);
   auto sp2 = line.find(' ', sp1 + 1);
   MemValue mv;
-  mv.address = line.substr(sp1 + 1, sp2 - sp1 - 1);
+  mv.address = NormalizeHexAddress(line.substr(sp1 + 1, sp2 - sp1 - 1));
   mv.data = ParseHexBytes(line.substr(sp2 + 1));
   return mv;
 }

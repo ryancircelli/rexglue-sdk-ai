@@ -64,6 +64,9 @@ nlohmann::json SerializeRegisters(const std::vector<RegValue>& regs) {
     if (rv.reg == "cr") {
       reg["type"] = "cr";
       reg["value"] = rv.value;
+    } else if (rv.reg == "xer") {
+      reg["type"] = "xer";
+      reg["value"] = rv.value;
     } else if (rv.is_vector) {
       reg["type"] = "vector";
       reg["values"] = {rv.vec_values[3], rv.vec_values[2], rv.vec_values[1], rv.vec_values[0]};

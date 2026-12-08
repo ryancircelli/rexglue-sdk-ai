@@ -13,6 +13,7 @@
 #include "temp_folder.h"
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "rexglue/command/test_recompiler.h"
@@ -66,9 +67,20 @@ REX_TEST_CASE("Recompiling tests writes the generated files", "[rexglue][recompi
   WriteBlr(folder.path / "instr_add.bin");
   WriteText(folder.path / "instr_add.map", "00000000 T test_add\n");
   WriteText(folder.path / "instr_add.s",
-            "test_add:\n  #_ REGISTER_IN r3 1\n  blr\n  #_ REGISTER_OUT r3 1\n");
+            "test_add:\n  #_ REGISTER_IN r3 1\n"
+            "  #_ REGISTER_IN xer 0xE0000000\n"
+            "  #_ MEMORY_IN 0x10001050 01020304 05060708\n"
+            "  blr\n  #_ REGISTER_OUT r3 1\n"
+            "  #_ REGISTER_OUT xer 0xA0000000\n"
+            "  #_ MEMORY_OUT 10001058 0a0b0c0d\n");
   const fs::path out = folder.path / "out";
   REQUIRE(rexglue::cli::RecompileTests(folder.path.string(), folder.path.string(), out.string()));
   CHECK(fs::exists(out / "ppc_config.h"));
   CHECK(fs::exists(out / "ppc_test_cases_0.cpp"));
+  std::ifstream generated(out / "ppc_test_cases_0.cpp");
+  const std::string generated_text((std::istreambuf_iterator<char>(generated)), {});
+  CHECK(generated_text.find("ctx.xer.so = (0xE0000000u >> 31) & 1;") != std::string::npos);
+  CHECK(generated_text.find("ctx.xer.so) << 31") != std::string::npos);
+  CHECK(generated_text.find("memory[0x10001050 + 0x0] = 0x01;") != std::string::npos);
+  CHECK(generated_text.find("memory[0x10001058 + 0x3] == 0x0D") != std::string::npos);
 }
