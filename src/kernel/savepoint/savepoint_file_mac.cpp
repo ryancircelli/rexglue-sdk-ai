@@ -55,6 +55,7 @@
 #include "kernel/object_table.h"
 #include "kernel/savepoint/module_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
+#include "kernel/savepoint/slot_writer.h"
 #include "kernel/savepoint/state_stream.h"
 #include "kernel/thread_registry.h"
 #include "kernel/title_state.h"
@@ -1467,10 +1468,10 @@ std::string WriteFile(const std::string& path, u32 frame) {
 
   std::error_code ec;
   std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-  const std::string tmp = path + ".tmp";
-  std::FILE* file = std::fopen(tmp.c_str(), "wb");
+  SavepointSlotWriter writer(path);
+  std::FILE* file = writer.file();
   if (!file) {
-    return "error cannot write " + tmp;
+    return "error cannot open save slot for writing " + path;
   }
   bool ok = true;
   auto put = [&](const void* data, size_t size) {
@@ -1541,9 +1542,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   }
   threads.Put(kEnd);
   put(threads.bytes.data(), threads.bytes.size());
-  ok = std::fclose(file) == 0 && ok;
-  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
-    std::remove(tmp.c_str());
+  if (!writer.Publish(ok)) {
     return "error writing " + path + " failed";
   }
   const auto t2 = Clock::now();
@@ -1686,11 +1685,11 @@ struct SnapshotPrefix {
       return "the file is damaged (native images)";
     }
     images.resize(image_count);
-    std::unordered_set<std::string> names;
+    std::unordered_set<std::string> image_names;
     for (auto& [name, base] : images) {
       name = in.Str();
       base = in.Get<u64>();
-      if (!in.ok || name.empty() || !base || !names.insert(name).second) {
+      if (!in.ok || name.empty() || !base || !image_names.insert(name).second) {
         return "the file is damaged (native images)";
       }
     }
