@@ -147,6 +147,16 @@ u32 CallFunction(rex::kernel::TitleRuntime& runtime) {
 }  // namespace
 
 #if defined(__APPLE__)
+REX_TEST_CASE("save points recognize an out-of-line ARM64 switch table address",
+              "[kernel][savepoint]") {
+  using rex::kernel::savepoint::ResolveArm64PageAddress;
+  CHECK(ResolveArm64PageAddress(0x102FFFC30, 0x90007E77, 0x910E22F7) ==
+        0x103FCB388ull);
+  CHECK(ResolveArm64PageAddress(0x100002280, 0xF0FFFFE0, 0x91001000) ==
+        0x100001004ull);
+  CHECK_FALSE(ResolveArm64PageAddress(0x102FFFC30, 0x90007E77, 0x910E22F8));
+}
+
 REX_TEST_CASE("save points load a saved user module before resolving its native thunks",
               "[kernel][savepoint][module]") {
   using namespace rex::kernel;

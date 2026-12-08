@@ -205,7 +205,7 @@ const void* FuncFromFile(const std::string& image, u64 offset) {
 namespace {
 
 constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
-constexpr u32 kVersion = 6;  // Loaded modules and their guest handles.
+constexpr u32 kVersion = 7;  // Loaded modules and rooted content-package paths.
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
 constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
@@ -345,16 +345,41 @@ std::unordered_map<X_HANDLE, std::pair<u64, u64>> g_tls;  // guest thread handle
 struct TextWindows {
   i64 delta;
   std::vector<std::pair<u64, u64>> w;
+  std::vector<u64> table_bases;
   void Add(u64 old_pc) {
     Dl_info info{};
-    if (!old_pc || !dladdr(reinterpret_cast<void*>(old_pc + delta), &info) || !info.dli_saddr) {
+    if (!old_pc || !dladdr(reinterpret_cast<void*>(old_pc + delta), &info) ||
+        info.dli_fbase != _dyld_get_image_header(0) || !info.dli_saddr) {
       return;
     }
     const u64 start = reinterpret_cast<u64>(info.dli_saddr) - delta;
-    // shortcut: the function end is unknown; 256 KB covers its inline tables.
+    // The compiler can place a switch table far from the function that uses it.
+    // Recognize addresses explicitly materialized by the active frame's instructions.
+    const u64 current_pc = old_pc + delta;
+    const u64 current_start = start + delta;
+    const auto* instructions = reinterpret_cast<const u32*>(current_start);
+    if (current_pc < current_start || current_pc - current_start > 0x40000) {
+      return;
+    }
+    const size_t count = (current_pc - current_start) / sizeof(u32);
+    for (size_t i = 1; i < count; ++i) {
+      if (auto target = ResolveArm64PageAddress(current_start + (i - 1) * sizeof(u32),
+                                               instructions[i - 1], instructions[i])) {
+        const u64 address = *target;
+        Dl_info target_info{};
+        if (dladdr(reinterpret_cast<const void*>(address), &target_info) &&
+            target_info.dli_fbase == info.dli_fbase) {
+          table_bases.push_back(address - delta);
+        }
+      }
+    }
+    // Keep the existing window for inline switches and addresses formed less directly.
     w.push_back({start, start + 0x40000});
   }
   u64 operator()(u64 v) const {
+    if (std::ranges::find(table_bases, v) != table_bases.end()) {
+      return v + delta;
+    }
     for (auto [lo, hi] : w) {
       if (v >= lo && v < hi) {
         return v + delta;
@@ -1327,7 +1352,8 @@ std::string WriteFile(const std::string& path, u32 frame) {
     for (const auto& package : packages) {
       kernel.Str(package.root_name);
       kernel.Put(package.device_index);
-      kernel.Str(package.package_path);
+      PutRootedPath(kernel, State().GetUserDataRoot(),
+                    rex::string::to_path(package.package_path));
       kernel.Put(package.data);
       kernel.Put(package.license);
     }
@@ -1616,12 +1642,14 @@ bool LoadFile(const std::string& path, bool launch) {
       if (resume) apu->SetPaused(false);
     }
   } resume_apu{apu, apu && !apu_was_paused};
+  if (!launch) REXSYS_INFO("[savepoint] rewind: draining graphics interrupts");
   dispatcher->HoldGraphicsInterrupts(true);
   struct Release {
     FunctionDispatcher* d;
     ~Release() { d->HoldGraphicsInterrupts(false); }
   } release{dispatcher};
 
+  if (!launch) REXSYS_INFO("[savepoint] rewind: preparing saved modules");
   if (std::string error = modules.Prepare(module_registry, Table()); !error.empty()) {
     return LoadError(error);
   }
@@ -1760,7 +1788,8 @@ bool LoadFile(const std::string& path, bool launch) {
   for (auto& package : packages) {
     package.root_name = kernel.Str();
     package.device_index = kernel.Get<u32>();
-    package.package_path = kernel.Str();
+    package.package_path =
+        rex::string::PathToUTF8(GetRootedPath(kernel, State().GetUserDataRoot()));
     package.data = kernel.Get<rex::kernel::XCONTENT_AGGREGATE_DATA>();
     package.license = kernel.Get<u32>();
   }
@@ -1966,7 +1995,7 @@ bool LoadFile(const std::string& path, bool launch) {
       std::memcpy(dst + o, &n, 8);
     }
     // Return addresses: walk the frame records (now in the new band) from the innermost frame.
-    TextWindows tw{i64(exe.first - head.exe_lo), {}};
+    TextWindows tw{i64(exe.first - head.exe_lo), {}, {}};
     tw.Add(arm_thread_state64_get_pc(rec.gp));
     std::vector<u64> ret_slots;
     for (u64 r = rl(arm_thread_state64_get_fp(rec.gp)); r && r != rec.record + sd;) {

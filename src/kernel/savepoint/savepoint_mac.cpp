@@ -451,10 +451,12 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
     return "error " + why;  // before parking: a bad file must leave the game running
   }
   const auto t0 = Clock::now();
+  REXSYS_INFO("[savepoint] rewind: parking audio");
   APU* apu = State().GetAPU();
   const bool apu_was_paused = apu && apu->IsPaused();
   // Keep engine threads out of ParkThreads while the file loader restores audio state.
   if (apu && !apu_was_paused) apu->SetPaused(true);
+  REXSYS_INFO("[savepoint] rewind: parking title threads");
   bool busy = false;
   std::vector<ThreadPin> parked = ParkThreads(&busy);
   if (busy) {
@@ -463,6 +465,7 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
   }
   const size_t frozen = Registry().DetachGuestThreads();
   std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
+  REXSYS_INFO("[savepoint] rewind: restoring {} after detaching {} guest threads", path, frozen);
   const bool ok = LoadFile(path, false);
   ResumeAll(parked);  // the engine's own threads
   if (apu && !apu_was_paused) apu->SetPaused(false);
