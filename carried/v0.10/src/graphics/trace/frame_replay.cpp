@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 /**
  * Offline replay of a .xtr trace with per-draw render target readback.
  * See frame_replay.h for attribution.

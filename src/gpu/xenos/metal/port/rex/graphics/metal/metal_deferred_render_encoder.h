@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 // Render encoder recording for a second encode thread
 // (metal_encode_thread).
 //

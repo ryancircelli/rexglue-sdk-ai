@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 // Generated with `spirv-as` from the R4G4B4A4 texture load shader.
 #if 0
 ; SPIR-V

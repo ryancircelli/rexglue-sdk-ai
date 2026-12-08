@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 // Derived from texture_load_r5g6b5_rgba8_scaled with the R4G4B4A4 transform.
 #if 0
 ; SPIR-V

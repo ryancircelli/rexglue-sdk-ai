@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 // Frame dumps for comparing renderers (metal_frame_dump).
 //
 // Saves the guest output (the image the game swaps to the screen, before host

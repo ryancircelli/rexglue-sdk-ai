@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 /**
  * rexgpu-replay: replays a captured .xtr GPU trace through a GPU plugin with
  * no game running, and writes per-draw render target readbacks plus a JSON
