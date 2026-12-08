@@ -1926,7 +1926,6 @@ class MetalCommandProcessor final : public CommandProcessor {
   }
 
   TraceWriter trace_writer_{nullptr};
-  bool type0_register_batching_active_ = false;
   uint64_t diagnostic_swap_count_ = 0;
 
   // Memexport tracking for shared memory invalidation.
