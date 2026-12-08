@@ -135,6 +135,47 @@ REX_TEST_CASE("A save point cut or padded after its header is refused before the
 #endif
 }
 
+REX_TEST_CASE("Save point Check refuses a missing XEX without stopping the title",
+              "[kernel][savepoint][review]") {
+#if defined(__APPLE__)
+  rex::test::KernelFixture title([](const auto& root) {
+    std::ofstream(root / "child.xex") << "child module";
+  });
+  rex::test::TempFolder folder("rex_savepoint_missing_xex_");
+  u8 uuid[16];
+  REQUIRE(savepoint::BuildUuid(uuid));
+  Writer file;
+  file.Put("REXSP3\0\0", 8);
+  file.Put<u32>(8);
+  file.Put(uuid, 16);
+  for (int i = 0; i < 6; ++i) file.Put<u64>(0);
+  file.Put<u32>(0);  // executable
+  file.Put<u32>(0);  // kernel modules
+  file.Put<u32>(1);  // user modules
+  file.Put<u32>(0x100);
+  file.Str("game:\\child.xex");
+  file.Put<u32>(0);  // content packages
+  file.Put<u32>(1);
+  file.Str("unit_tests");
+  file.Put<u64>(0x100000000);
+  for (int i = 0; i < 5; ++i) file.Put<u32>(0);  // heaps, regions, graphics, kernel block
+  file.Put<u8>(0);    // no cache root
+  file.Put<u32>(0);   // cache files
+  file.Put<u32>(0);   // threads
+  file.Put<u32>(0x21444E45);
+  const auto checkpoint = folder.path / "checkpoint.sp";
+  std::ofstream(checkpoint, std::ios::binary)
+      .write(reinterpret_cast<const char*>(file.bytes.data()), std::streamsize(file.bytes.size()));
+  REQUIRE(savepoint::Check(checkpoint.string()).empty());
+  REQUIRE(std::filesystem::remove(title.GetRoot() / "child.xex"));
+
+  CHECK(savepoint::Check(checkpoint.string()) == "saved module is unavailable: game:\\child.xex");
+  bool guest_ran = false;
+  title.RunOnGuestThread([&](auto&) { guest_ran = true; });
+  CHECK(guest_ran);
+#endif
+}
+
 REX_TEST_CASE("A blocked save point analysis resumes parked threads before returning",
               "[kernel][savepoint]") {
 #if defined(__APPLE__)

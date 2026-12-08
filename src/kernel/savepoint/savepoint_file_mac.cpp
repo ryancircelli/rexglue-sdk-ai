@@ -40,7 +40,7 @@
 #include <unistd.h>
 
 #include <rex/chrono.h>
-#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/file_system_factory.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/thread_state.h>
@@ -53,6 +53,7 @@
 #include "kernel/dispatcher.h"
 #include "kernel/notification_broadcaster.h"
 #include "kernel/object_table.h"
+#include "kernel/rexkernel_module.h"
 #include "kernel/savepoint/module_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/slot_writer.h"
@@ -1700,6 +1701,48 @@ struct SnapshotPrefix {
     }
     return {};
   }
+
+  std::string CheckModules() const {
+    if (modules.user_paths.empty() && packages.empty()) return {};
+    if (!TitleState::GetActive()) return "there is no active title to check the saved dependencies";
+
+    auto& live_fs = *State().GetFileSystem();
+    auto package_fs = packages.empty() ? nullptr : GetKernelServices()->file_system->Create();
+    std::vector<std::string> package_devices;
+    for (const auto& package : packages) {
+      auto device = std::format("\\Device\\Content\\{}\\", package.device_index);
+      auto source = rex::string::to_path(package.package_path);
+      std::error_code ec;
+      const auto type = std::filesystem::is_directory(source, ec)
+                            ? filesystem::ProviderType::kHostDirectory
+                            : filesystem::ProviderType::kSTFS;
+      const filesystem::MountEntry mount{
+          .path = device,
+          .type = type,
+          .source = source,
+          .null_paths = {},
+      };
+      if (!package_fs->Mount(mount) || !package_fs->Link(package.root_name + ":", device)) {
+        return "saved content package cannot be mounted: " + package.package_path;
+      }
+      package_devices.push_back(std::move(device));
+    }
+
+    for (const auto& path : modules.user_paths) {
+      // Recorded paths are canonical device paths. Resolve packaged XEX files against the
+      // saved mounts: the live title can be using another package under the same device id.
+      const auto belongs_to_package = [&](const std::string& device) {
+        return rex::string::utf8_starts_with_case(path, device);
+      };
+      const bool saved_package = package_fs &&
+          (package_fs->FindLink(path) || std::ranges::any_of(package_devices, belongs_to_package));
+      auto& fs = saved_package ? *package_fs : live_fs;
+      if (!fs.Open(path, {.require_file = true})) {
+        return "saved module is unavailable: " + path;
+      }
+    }
+    return {};
+  }
 };
 
 // The rest of the file, read without changing anything so that a cut or padded file is refused
@@ -1778,8 +1821,10 @@ std::string Check(const std::string& path) {
   const MappedSavepoint map(path);
   if (!map.error.empty()) return map.error;
   auto in = map.Read();
-  if (std::string error = SnapshotPrefix{}.Read(in); !error.empty()) return error;
-  return SnapshotBody{}.Read(in);
+  SnapshotPrefix snapshot;
+  if (std::string error = snapshot.Read(in); !error.empty()) return error;
+  if (std::string error = SnapshotBody{}.Read(in); !error.empty()) return error;
+  return snapshot.CheckModules();
 }
 
 bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state) {
@@ -1806,6 +1851,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   if (std::string error = snapshot.Read(in); !error.empty()) return refuse(error);
   SnapshotBody body;
   if (std::string error = body.Read(in); !error.empty()) return refuse(error);
+  if (std::string error = snapshot.CheckModules(); !error.empty()) return refuse(error);
   const auto& head = snapshot.head;
   auto& modules = snapshot.modules;
   auto& module_registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
