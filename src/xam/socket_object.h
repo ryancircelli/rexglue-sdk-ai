@@ -145,6 +145,8 @@ struct SocketObject final : kernel::IXAMObject {
    * bound to the same port. shortcut: socket options and queued data are not kept.
    */
   bool SaveState(std::vector<u8>& out) const override;
+  void OnRetire() override;
+  void OnRestore() override;
 
   SocketAddressFamily af;
   SocketType type;
@@ -155,6 +157,8 @@ struct SocketObject final : kernel::IXAMObject {
   bool nonblocking = false;
   /** Guest port from Bind, 0 until then; a save point binds it again on restore. */
   mutable u16 bound_port = 0;
+  /** Saved port to bind after the previous object table has released its sockets. */
+  u16 restore_bound_port = 0;
   /** Event that Prepare binds to the native socket for readiness waits. */
   std::unique_ptr<rex::platform::Event> event;
   /** True once Cancel ran. Every later call fails, and the native socket stays open. */
