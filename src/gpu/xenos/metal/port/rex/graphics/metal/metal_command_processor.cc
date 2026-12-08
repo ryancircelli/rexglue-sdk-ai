@@ -1059,7 +1059,9 @@ PipelineAttachmentFormats ResolvePipelineAttachmentFormats(
   result.depth_format = MTL::PixelFormatInvalid;
   result.stencil_format = MTL::PixelFormatInvalid;
 
-  if (render_target_cache) {
+  // A pass descriptor rebuilds every field below, so only read the cache
+  // without one (this ran per draw and its result was thrown away).
+  if (render_target_cache && !pass_descriptor) {
     for (uint32_t i = 0; i < 4; ++i) {
       if (MTL::Texture* rt = render_target_cache->GetColorTargetForDraw(i)) {
         result.color_formats[i] = rt->pixelFormat();
