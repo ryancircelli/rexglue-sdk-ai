@@ -12,6 +12,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -173,6 +174,9 @@ class REX_API SettingsRegistry final : public ISettingsRegistry {
   [[nodiscard]] Result<void> SetPreference(const std::filesystem::path& file, std::string_view name,
                                            std::string_view text);
 
+  /** Removes a Guide preference and restores the title or engine default. */
+  [[nodiscard]] Result<void> ResetPreference(const std::filesystem::path& file, std::string_view name);
+
   [[nodiscard]] Result<void> Save(const std::filesystem::path& file) const override;
 
   [[nodiscard]] Result<void> Load(const std::filesystem::path& file,
@@ -181,6 +185,12 @@ class REX_API SettingsRegistry final : public ISettingsRegistry {
  private:
   friend REX_API SettingsRegistry& GetSettingsRegistry();
   friend class ProcessSettingsControl;
+
+  static Result<void> SetRegisteredText(SettingBase& setting, SettingLayer layer,
+                                        std::string_view text);
+
+  Result<void> EditPreference(const std::filesystem::path& file, std::string_view name,
+                              std::optional<std::string_view> text);
 
   /** Returns every setting to its default, unlocks it and forgets waiting values. */
   void EndSession();

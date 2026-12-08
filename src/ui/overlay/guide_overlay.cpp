@@ -452,8 +452,8 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
       Toggle(
           "Full Screen", [flag] { return WindowFullscreen(flag("ui.fullscreen")); },
           [](bool on) {
-            SetWindowFullscreen(on);
-            SetCvar("ui.fullscreen", "Full Screen", on ? "true" : "false");
+            if (SetCvar("ui.fullscreen", "Full Screen", on ? "true" : "false"))
+              SetWindowFullscreen(on);
           },
           "Switches between a window and full screen."),
       Cvar("gpu.vsync", "Vertical Sync"),
@@ -923,8 +923,12 @@ void GuideDialog::HandleButtons(uint32_t pressed, std::vector<guide::Item>& item
   }
   if (pressed & kA) Activate(item, 0);
   if ((pressed & kX) && !item.cvar.empty() && Enabled(item)) {
-    if (auto setting = REX_SETTINGS().Find(item.cvar)) {
-      guide::SetCvar(item.cvar, item.label, (*setting)->GetDefaultText());
+    auto& settings = REX_SETTINGS();
+    if (auto result = settings.ResetPreference(REX_PATHS().config_file.Get(), item.cvar)) {
+      if (auto setting = settings.Find(item.cvar))
+        guide::LogChange(item.label, "default (" + (*setting)->GetText() + ")");
+    } else {
+      REXUI_WARN("[guide] {} reset: {}", item.label, result.error().GetDescription());
     }
   }
 }

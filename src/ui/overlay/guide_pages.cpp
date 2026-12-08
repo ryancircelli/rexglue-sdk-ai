@@ -130,12 +130,14 @@ bool SetWindowFullscreen(bool on) {
   return true;
 }
 
-void SetCvar(std::string_view name, std::string_view label, std::string_view value) {
+bool SetCvar(std::string_view name, std::string_view label, std::string_view value) {
   if (auto result = REX_SETTINGS().SetPreference(REX_PATHS().config_file.Get(), name, value)) {
     LogChange(label, value);
+    return true;
   } else {
     REXUI_WARN("[guide] {} = {}: {}", label, value, result.error().GetDescription());
   }
+  return false;
 }
 
 void LogChange(std::string_view label, std::string_view value) {

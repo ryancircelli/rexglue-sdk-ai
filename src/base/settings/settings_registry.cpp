@@ -114,9 +114,7 @@ Result<void> SettingsRegistry::Register(SettingOwner& owner) {
         const auto& layer = layers[i];
         if (!layer)
           continue;
-        if (setting->GetLayer() > static_cast<SettingLayer>(i))
-          continue;
-        if (auto r = setting->SetText(static_cast<SettingLayer>(i), *layer); !r) {
+        if (auto r = SetRegisteredText(*setting, static_cast<SettingLayer>(i), *layer); !r) {
           state_->notices.push_back(r.error().GetDescription());
         }
       }
@@ -124,10 +122,8 @@ Result<void> SettingsRegistry::Register(SettingOwner& owner) {
     if (!state_->env_active)
       continue;
     if (auto env = EnvText(state_->aliases, name)) {
-      if (setting->GetLayer() <= SettingLayer::kEnvironment) {
-        if (auto r = setting->SetText(SettingLayer::kEnvironment, *env); !r) {
-          state_->notices.push_back(r.error().GetDescription());
-        }
+      if (auto r = SetRegisteredText(*setting, SettingLayer::kEnvironment, *env); !r) {
+        state_->notices.push_back(r.error().GetDescription());
       }
     }
   }
@@ -149,9 +145,7 @@ void SettingsRegistry::ApplyEnvironment() {
   state_->env_active = true;
   for (auto& [name, setting] : state_->settings) {
     if (auto env = EnvText(state_->aliases, name)) {
-      if (setting->GetLayer() > SettingLayer::kEnvironment)
-        continue;
-      if (auto r = setting->SetText(SettingLayer::kEnvironment, *env); !r) {
+      if (auto r = SetRegisteredText(*setting, SettingLayer::kEnvironment, *env); !r) {
         state_->notices.push_back(r.error().GetDescription());
       }
     }
@@ -161,10 +155,18 @@ void SettingsRegistry::ApplyEnvironment() {
 void SettingsRegistry::Unregister(SettingOwner& owner) {
   std::lock_guard lock(state_->mutex);
   for (SettingBase* setting : owner.state_->settings) {
+    const auto remember = [&](SettingLayer layer, const std::string& text) {
+      state_->waiting[setting->GetName()][static_cast<size_t>(layer)] = text;
+    };
+    if (setting->state_->title_default)
+      remember(SettingLayer::kTitle, *setting->state_->title_default);
+    if (setting->state_->launch_override) {
+      const auto& [layer, text] = *setting->state_->launch_override;
+      remember(layer, text);
+    }
     if (setting->GetLayer() != SettingLayer::kDefault &&
         setting->GetLayer() != SettingLayer::kLock) {
-      state_->waiting[setting->GetName()][static_cast<size_t>(setting->GetLayer())] =
-          setting->GetText();
+      remember(setting->GetLayer(), setting->GetText());
     }
     state_->settings.erase(setting->GetName());
   }
@@ -230,6 +232,22 @@ bool SettingsRegistry::ApplyOldLogFile(SettingLayer layer, std::string_view name
   return true;
 }
 
+Result<void> SettingsRegistry::SetRegisteredText(SettingBase& setting, SettingLayer layer,
+                                                 std::string_view text) {
+  if (layer >= setting.GetLayer())
+    return setting.SetText(layer, text);
+
+  // A manifest can arrive after a file or launch value has already taken precedence.
+  if (layer == SettingLayer::kTitle && setting.Check(text))
+    setting.state_->title_default = text;
+  // Environment processing can follow registration of a waiting command-line value.
+  if ((layer == SettingLayer::kEnvironment || layer == SettingLayer::kCommandLine) &&
+      !setting.state_->launch_override && setting.Check(text)) {
+    setting.state_->launch_override.emplace(layer, text);
+  }
+  return Ok();
+}
+
 Result<void> SettingsRegistry::SetText(SettingLayer layer, std::string_view name,
                                        std::string_view text) {
   if (Result<void> converted = Ok(); ApplyOldLogFile(layer, name, text, converted)) {
@@ -246,11 +264,7 @@ Result<void> SettingsRegistry::SetText(SettingLayer layer, std::string_view name
     state_->notices.push_back(std::format("{} is now {}", name, resolved));
   }
   if (auto it = state_->settings.find(resolved); it != state_->settings.end()) {
-    SettingBase* setting = it->second;
-    if (layer < setting->GetLayer()) {
-      return Ok();
-    }
-    return setting->SetText(layer, text);
+    return SetRegisteredText(*it->second, layer, text);
   }
   state_->waiting[resolved][static_cast<size_t>(layer)] = std::string(text);
   state_->awaiting.insert(resolved);

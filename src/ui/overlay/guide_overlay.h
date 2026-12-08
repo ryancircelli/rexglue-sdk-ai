@@ -30,7 +30,7 @@ struct ImTextureData;
 
 namespace rex::ui::guide {
 
-void SetCvar(std::string_view name, std::string_view label, std::string_view value);
+bool SetCvar(std::string_view name, std::string_view label, std::string_view value);
 
 }  // namespace rex::ui::guide
 

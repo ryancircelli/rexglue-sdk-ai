@@ -12,6 +12,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #ifndef _WIN32
@@ -41,6 +42,7 @@ class AudioOwner final : public rex::SettingOwner {
   REX_SETTING(rex::i32, count, 3, "Count");
   REX_SETTING(std::string, mode, "fast", "Mode", rex::Allowed("fast", "slow"));
   REX_SETTING(bool, flag, false, "Flag");
+  REX_SETTING(rex::u64, wide, 0, "Unsigned 64-bit value");
 };
 
 class NoSaveOwner final : public rex::SettingOwner {
@@ -384,11 +386,13 @@ REX_TEST_CASE("settings: save excludes environment overrides and writes runtime 
       CHECK(text.str().find("count = 8") == std::string::npos);
     }
     REQUIRE(REX_SETTINGS().SetText("audio.count", "9"));
+    REQUIRE(REX_SETTINGS().SetText("audio.gain", "0.5"));
     REQUIRE(REX_SETTINGS().Save(file));
     std::ifstream in(file);
     std::stringstream text;
     text << in.rdbuf();
-    CHECK(text.str().find("count = 9") != std::string::npos);
+    CHECK(text.str().find("count =") == std::string::npos);
+    CHECK(text.str().find("gain = 0.5") != std::string::npos);
     REQUIRE(REX_SETTINGS().SetText("audio.count", "3"));
     REQUIRE(REX_SETTINGS().Save(file));
     std::ifstream reset_in(file);
@@ -409,6 +413,8 @@ REX_TEST_CASE("settings: Guide edits of launch overrides are session-only", "[ba
     REQUIRE(settings.Load(file, SettingLayer::kFile));
     REQUIRE(settings.SetText(SettingLayer::kEnvironment, "audio.count", "8"));
     REQUIRE(settings.SetText(SettingLayer::kCommandLine, "audio.flag", "true"));
+    REQUIRE(settings.SetText("audio.count", "11"));
+    REQUIRE(settings.SetText("audio.flag", "false"));
     REQUIRE(settings.SetPreference(file, "audio.count", "9"));
     REQUIRE(settings.SetPreference(file, "audio.count", "10"));
     REQUIRE(settings.SetPreference(file, "audio.flag", "false"));
@@ -421,6 +427,93 @@ REX_TEST_CASE("settings: Guide edits of launch overrides are session-only", "[ba
     CHECK(saved.find("gain = 0.5") != std::string::npos);
     REQUIRE(settings.Save(file));
     CHECK(ReadSettings(file).find("count = 6") != std::string::npos);
+  });
+  std::filesystem::remove(file);
+}
+
+REX_TEST_CASE("settings: Guide Reset removes preferences and restores title defaults",
+              "[base][settings]") {
+  const auto file = TempFile("rex_settings_guide_reset.toml");
+  const std::string before =
+      "# Owner preferences\r\n\"audio.count\" = 8\r\n"
+      "legacy_count = 9 # Reset only the value\r\n"
+      "audio = { count = 7, unknown = 'keep' }\r\n";
+  std::ofstream(file, std::ios::binary) << before;
+  RunInInit([&] {
+    AudioOwner audio;
+    auto& settings = REX_SETTINGS();
+    REQUIRE(settings.Register(audio));
+    settings.AddAlias("legacy_count", "audio.count");
+    REQUIRE(settings.Load(file, SettingLayer::kFile));
+    REQUIRE(settings.SetText(SettingLayer::kTitle, "audio.count", "12"));
+    REQUIRE(settings.ResetPreference(file, "audio.count"));
+    CHECK(audio.count.Get() == 12);
+    CHECK(audio.count.GetLayer() == SettingLayer::kTitle);
+    const auto saved = ReadSettings(file);
+    CHECK(saved.starts_with("# Owner preferences\r\n"));
+    CHECK(saved.find("# Reset only the value") != std::string::npos);
+    CHECK(saved.find("count") == std::string::npos);
+    CHECK(saved.find("unknown") != std::string::npos);
+    REQUIRE(settings.Load(file, SettingLayer::kFile));
+    CHECK(audio.count.Get() == 12);
+    REQUIRE(settings.SetPreference(file, "audio.count", "3"));
+    REQUIRE(settings.Save(file));
+    CHECK(ReadSettings(file).find("count = 3") != std::string::npos);
+  });
+  std::filesystem::remove(file);
+  RunInInit([&] {
+    AudioOwner audio;
+    auto& settings = REX_SETTINGS();
+    REQUIRE(settings.Register(audio));
+    REQUIRE(settings.ResetPreference(file, "audio.count"));
+    CHECK_FALSE(std::filesystem::exists(file));
+  });
+}
+
+REX_TEST_CASE("settings: Save migrates aliases and removes aliases for defaults",
+              "[base][settings]") {
+  const auto file = TempFile("rex_settings_save_aliases.toml");
+  std::ofstream(file) << "\"legacy.flag\" = true\n"
+                        "[legacy]\ncount = 9\nunknown = 'keep'\n";
+  RunInInit([&] {
+    AudioOwner audio;
+    auto& settings = REX_SETTINGS();
+    REQUIRE(settings.Register(audio));
+    settings.AddAlias("legacy.count", "audio.count");
+    settings.AddAlias("legacy.flag", "audio.flag");
+    REQUIRE(settings.Load(file, SettingLayer::kFile));
+    CHECK(audio.count.Get() == 9);
+    CHECK(audio.flag.Get());
+    REQUIRE(settings.SetText("audio.count", "7"));
+    REQUIRE(settings.SetText("audio.flag", "false"));
+    REQUIRE(settings.Save(file));
+    const auto saved = ReadSettings(file);
+    CHECK(saved.find("[legacy]\nunknown =") != std::string::npos);
+    CHECK(saved.find("flag") == std::string::npos);
+    REQUIRE(settings.Load(file));
+    CHECK(audio.count.Get() == 7);
+    CHECK_FALSE(audio.flag.Get());
+  });
+  std::filesystem::remove(file);
+}
+
+REX_TEST_CASE("settings: unsigned preferences above the TOML integer limit round trip",
+              "[base][settings]") {
+  const auto file = TempFile("rex_settings_u64.toml");
+  std::filesystem::remove(file);
+  RunInInit([&] {
+    AudioOwner audio;
+    auto& settings = REX_SETTINGS();
+    REQUIRE(settings.Register(audio));
+    REQUIRE(settings.SetPreference(file, "audio.wide", "9223372036854775807"));
+    CHECK(ReadSettings(file).find(" = 9223372036854775807") != std::string::npos);
+    REQUIRE(settings.SetPreference(file, "audio.wide", "9223372036854775808"));
+    REQUIRE(settings.Load(file));
+    CHECK(audio.wide.Get() == (rex::u64{1} << 63));
+    REQUIRE(settings.SetText("audio.wide", "18446744073709551615"));
+    REQUIRE(settings.Save(file));
+    REQUIRE(settings.Load(file));
+    CHECK(audio.wide.Get() == std::numeric_limits<rex::u64>::max());
   });
   std::filesystem::remove(file);
 }
@@ -486,6 +579,8 @@ REX_TEST_CASE("settings: save preserves invalid TOML for recovery", "[base][sett
     auto& settings = REX_SETTINGS();
     REQUIRE(settings.Register(audio));
     REQUIRE_FALSE(settings.SetPreference(file, "audio.count", "7"));
+    CHECK(audio.count.Get() == 3);
+    CHECK(audio.count.GetLayer() == SettingLayer::kDefault);
     CHECK(ReadSettings(file) == before);
     REQUIRE_FALSE(settings.Save(file));
     CHECK(ReadSettings(file) == before);
@@ -510,11 +605,14 @@ REX_TEST_CASE("settings: short writes preserve the existing file", "[base][setti
     const auto handler = std::signal(SIGXFSZ, SIG_IGN);
     REQUIRE(handler != SIG_ERR);
     const int limited_ok = setrlimit(RLIMIT_FSIZE, &limited);
+    const auto edit = limited_ok == 0 ? settings.SetPreference(file, "audio.count", "7") : rex::Ok();
     const auto saved = limited_ok == 0 ? settings.Save(file) : rex::Ok();
     const int restored = setrlimit(RLIMIT_FSIZE, &original);
     std::signal(SIGXFSZ, handler);
     REQUIRE(limited_ok == 0);
     REQUIRE(restored == 0);
+    CHECK_FALSE(edit);
+    CHECK(audio.count.Get() == 12);
     REQUIRE_FALSE(saved);
     CHECK(ReadSettings(file) == before);
   });
