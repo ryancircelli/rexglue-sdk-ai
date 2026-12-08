@@ -1283,7 +1283,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
     for (const auto& value : guest_variables) {
       threads.Str(value.name);
       threads.Put(value.address);
-      threads.Str({reinterpret_cast<const char*>(value.original.data()), value.original.size()});
+      threads.Str({reinterpret_cast<const char*>(value.game_value.data()), value.game_value.size()});
       threads.Str({reinterpret_cast<const char*>(value.applied.data()), value.applied.size()});
     }
   }
@@ -1553,12 +1553,12 @@ bool LoadFile(const std::string& path, bool launch) {
     for (u32 i = 0; i < count && in.ok; ++i) {
       auto name = in.Str();
       const u32 address = in.Get<u32>();
-      const auto original = in.Str();
+      const auto game_value = in.Str();
       const auto applied = in.Str();
-      if ((original.size() != 1 && original.size() != 4) || original.size() != applied.size()) {
+      if ((game_value.size() != 1 && game_value.size() != 4) || game_value.size() != applied.size()) {
         return LoadError("the file has an invalid guest variable backup");
       }
-      guest_variables.push_back({std::move(name), address, {original.begin(), original.end()},
+      guest_variables.push_back({std::move(name), address, {game_value.begin(), game_value.end()},
                                  {applied.begin(), applied.end()}});
     }
     tag = in.Get<u32>();

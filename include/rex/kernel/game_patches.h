@@ -116,7 +116,7 @@ REX_KERNEL_API Result<void> ConfigureGuestVariables(const std::vector<GuestVaria
 struct GuestVariableBackup {
   std::string name;
   uint32_t address;
-  std::vector<uint8_t> original;
+  std::vector<uint8_t> game_value;
   std::vector<uint8_t> applied;
 };
 std::vector<GuestVariableBackup> CaptureGuestVariableBackups();

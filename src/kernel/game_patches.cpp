@@ -719,7 +719,7 @@ void HoldGuestVariables(State& s) {
     }
     if (!BackupMatches(s, g->info, g->backup)) g->backup = {};
     if (g->want.empty()) {
-      if (g->backup.address && WriteGuestValue(s, g->backup.address, g->backup.original)) {
+      if (g->backup.address && WriteGuestValue(s, g->backup.address, g->backup.game_value)) {
         REXLOG_INFO("[guest] {} back to the game's value at {:08X}", g->info.name, g->backup.address);
         g->backup = {};
       }
@@ -732,7 +732,7 @@ void HoldGuestVariables(State& s) {
 
     const bool first = !g->backup.address;
     auto original = first ? std::vector<uint8_t>(current, current + g->want.size())
-                          : g->backup.original;
+                          : g->backup.game_value;
     if (WriteGuestValue(s, at, g->want)) {
       g->backup = {g->info.name, at, std::move(original), g->want};
       if (first) {
@@ -788,7 +788,7 @@ void RestoreGuestVariableBackups(const std::vector<GuestVariableBackup>& backups
     if (!s.memory) continue;
     const size_t size = g->info.type == "u8" ? 1 : 4;
     for (const auto& backup : backups) {
-      if (backup.name == g->info.name && backup.original.size() == size &&
+      if (backup.name == g->info.name && backup.game_value.size() == size &&
           backup.applied.size() == size && BackupMatches(s, g->info, backup)) {
         g->backup = backup;
         break;
