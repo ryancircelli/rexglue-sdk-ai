@@ -43,15 +43,12 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
   [[nodiscard]] Result<X_HANDLE> Launch(std::unique_ptr<KernelThread> thread) override;
 
   /**
-   * Save point load at launch: drops the guest threads, which must not have run yet (the boot
-   * main thread), without touching guest memory the load replaces. False when one has run.
+   * Drops the unstarted boot threads or the retired threads of an in-process rewind.
+   * Guest memory is supplied by the snapshot. Returns false if a guest is still running.
    */
-  bool DropUnstartedGuestThreads();
-  /**
-   * Takes every guest thread out of the registry for a load in the same process; the caller has
-   * them parked and they stay so (never freed: their stacks still use them). Returns the count.
-   */
-  size_t DetachGuestThreads();
+  bool DropStoppedGuestThreads();
+  /** Returns the title main thread, including its replacement after a rewind. */
+  ThreadPin FindMainGuestThread();
   /**
    * Publishes a thread from KernelThread::FromSaveRecord. Its handle and object come from the
    * restored object table; its host thread is created suspended and is the loader's to resume.

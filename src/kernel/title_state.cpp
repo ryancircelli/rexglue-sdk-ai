@@ -817,9 +817,22 @@ void TitleState::StartMainThread(X_HANDLE main_thread) {
     // Guide, so closing it sends nothing and the title would stay paused.
     notifier_->BroadcastNotification(0x9, 0);
   }
-  monitor_ = platform::Spawn("Title Monitor", [this, main_thread](const std::stop_token&) {
-    GetThreadRegistry().GetObjectWaiter().WaitGuestObject(main_thread, 0, 0, 0, nullptr);
-    kernel::CloseOwned(GetObjectTable(), main_thread);
+  monitor_ = platform::Spawn("Title Monitor", [this](const std::stop_token&) {
+    std::unique_lock rewind_lock(guest_rewind_mutex_);
+    auto main = thread_registry_->FindMainGuestThread();
+    while (main) {
+      rewind_lock.unlock();
+      rex::platform::Wait(main->GetThread(), false, std::chrono::milliseconds::max());
+      rewind_lock.lock();
+      auto current = thread_registry_->FindMainGuestThread();
+      if (current.GetThread() == main.GetThread()) {
+        kernel::CloseOwned(GetObjectTable(), main->GetHandle());
+        break;
+      }
+      main = std::move(current);
+    }
+    title_launched_.store(false, std::memory_order_release);
+    rewind_lock.unlock();
     ReportTitleExit(TitleExitReason::kNormalExit);
   });
 }

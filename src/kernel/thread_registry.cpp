@@ -114,7 +114,8 @@ Result<X_HANDLE> ThreadRegistry::Launch(std::unique_ptr<KernelThread> thread) {
   bool published = false;
   {
     std::unique_lock lock(mutex_);
-    if (!raw->IsGuestThread() || !StateOf(runtime_).IsTerminatingTitle()) {
+    if (!raw->IsGuestThread() ||
+        (!StateOf(runtime_).IsTerminatingTitle() && !StateOf(runtime_).IsRetiringGuestThreads())) {
       threads_.emplace(raw->GetThreadID(), std::move(thread));
       published = true;
     }
@@ -129,7 +130,7 @@ Result<X_HANDLE> ThreadRegistry::Launch(std::unique_ptr<KernelThread> thread) {
   return handle;
 }
 
-bool ThreadRegistry::DropUnstartedGuestThreads() {
+bool ThreadRegistry::DropStoppedGuestThreads() {
   std::vector<std::unique_ptr<KernelThread>> dropped;
   {
     std::unique_lock lock(mutex_);
@@ -166,32 +167,15 @@ bool ThreadRegistry::DropUnstartedGuestThreads() {
   return true;
 }
 
-size_t ThreadRegistry::DetachGuestThreads() {
-  std::vector<KernelThread*> detached;
-  {
-    std::unique_lock lock(mutex_);
-    for (auto it = threads_.begin(); it != threads_.end();) {
-      if (it->second->IsGuestThread()) {
-        detached.push_back(it->second.release());
-        it = threads_.erase(it);
-      } else {
-        ++it;
-      }
+ThreadPin ThreadRegistry::FindMainGuestThread() {
+  std::shared_lock lock(mutex_);
+  for (const auto& [id, thread] : threads_) {
+    if (thread->IsGuestThread() && thread->IsMainThread()) {
+      thread->pins.Pin();
+      return ThreadPin(thread.get());
     }
   }
-  for (KernelThread* thread : detached) {
-    // As DropUnstartedGuestThreads: the restore must not close a restored thread with this id.
-    if (auto ref = table_.Get<ThreadRef>(thread->GetHandle())) {
-      ref->thread_id = 0;
-    }
-    // A parked thread stays queued on the objects it waits on, and an object kept by the load
-    // would hand it the signals its restored successor waits for (BO2's audio mixer after a load).
-    if (thread->GetThread() && !rex::platform::RefuseGrants(*thread->GetThread())) {
-      REXSYS_WARN("[savepoint] parked thread {:08X} still takes signals of its wait",
-                   thread->GetHandle());
-    }
-  }
-  return detached.size();
+  return {};
 }
 
 X_STATUS ThreadRegistry::AdoptRestored(std::unique_ptr<KernelThread> thread) {

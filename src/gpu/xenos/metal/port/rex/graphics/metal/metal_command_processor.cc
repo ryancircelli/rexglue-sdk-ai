@@ -10964,24 +10964,25 @@ void MetalCommandProcessor::ServeReadWatch(uint32_t start, uint32_t length) {
   }
 }
 
-void MetalCommandProcessor::SyncGpuOutputToGuest(bool discard) {
-  if (!read_watch_active_) return;
+bool MetalCommandProcessor::SyncGpuOutputToGuest(bool discard) {
+  if (!read_watch_active_) return true;
+  // Checkpoint capture has already committed and drained the tracked submissions.
+  // A guest suspended for capture might hold this lock. Leave all watches intact
+  // and let the caller resume the guests if the lock or a resolve is unavailable.
+  std::unique_lock lock(read_watch_mutex_, std::try_to_lock);
+  if (!lock) return false;
   if (!discard) {
-    EndRenderEncoder(RenderEncoderEndReason::kResolveNeedsBoundary);
-    FlushCommandBufferAndWait(5000000000ULL, "read-watch savepoint");
-    uint32_t checkpoint_drain_retries = 0;
-    while (!DrainForCheckpoint()) {
-      REXLOG_WARN(
-          "Metal read-watch savepoint: GPU checkpoint drain timed out; "
-          "retrying before copying guest output (retry {})",
-          ++checkpoint_drain_retries);
+    const uint64_t completed = GetCompletedSubmission();
+    if (std::ranges::any_of(read_watch_ranges_, [completed](const auto& range) {
+          return range.submission > completed;
+        })) {
+      return false;
     }
+    ReadWatchRetireLocked(0, UINT32_MAX, completed, true);
+  } else {
+    ReadWatchRetireLocked(0, UINT32_MAX, 0, false);
   }
-  std::lock_guard<std::mutex> lock(read_watch_mutex_);
-  if (!discard) {
-    ReadWatchRetireLocked(0, UINT32_MAX, GetCompletedSubmission(), true);
-  }
-  ReadWatchRetireLocked(0, UINT32_MAX, 0, false);
+  return true;
 }
 
 void MetalCommandProcessor::NoteMorphReadback(const uint8_t* data,
@@ -14633,8 +14634,8 @@ void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally(
 }
 
 bool rex::gpu::v10::metal::MetalCommandProcessor::DrainForCheckpoint() {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   EndCommandBuffer();
-  const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(5);
   while (completed_command_buffers_.load(std::memory_order_acquire)<submission_current_ ||
          pending_completion_handlers_.load(std::memory_order_acquire)!=0) {
     if (std::chrono::steady_clock::now()>=until) return false;

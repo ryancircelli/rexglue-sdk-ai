@@ -350,6 +350,13 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   /** Logs debug text the title printed, in the title category. */
   void WriteTitleDebugString(std::string_view text) override;
 
+  std::mutex& GetGuestRewindMutex() { return guest_rewind_mutex_; }
+  void SetRetiringGuestThreads(bool retiring) {
+    retiring_guest_threads_.store(retiring, std::memory_order_release);
+  }
+  bool IsRetiringGuestThreads() const {
+    return retiring_guest_threads_.load(std::memory_order_acquire);
+  }
   bool IsTerminatingTitle() const { return terminating_title_.load(std::memory_order_acquire); }
 
   /**
@@ -424,6 +431,8 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   ppc::PPCImage image_{};
   bool has_image_ = false;
   bool running_ = false;
+  std::mutex guest_rewind_mutex_;
+  std::atomic<bool> retiring_guest_threads_{false};
   std::jthread monitor_;
 
   /** A main thread created by Launch whose start the launch hold may defer. */

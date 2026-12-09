@@ -84,7 +84,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool DrainForCheckpoint();
   // Save points: before a capture GPU output must reach guest RAM (discard false); after a
   // rewind it is dropped (true).
-  void SyncGpuOutputToGuest(bool discard);
+  bool SyncGpuOutputToGuest(bool discard);
   bool PauseForCheckpoint(bool drain = true);
   void ResumeFromCheckpoint();
   // The register file was replaced without WriteRegister (save-point restore, trace replay).

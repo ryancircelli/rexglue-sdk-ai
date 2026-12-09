@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint/savepoint_file_mac.cpp
  * @brief       Save point files: written from a parked title, loaded by a fresh launch (macOS)
@@ -41,7 +40,7 @@
 #include <unistd.h>
 
 #include <rex/chrono.h>
-#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/file_system_factory.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/thread_state.h>
@@ -54,8 +53,10 @@
 #include "kernel/dispatcher.h"
 #include "kernel/notification_broadcaster.h"
 #include "kernel/object_table.h"
+#include "kernel/rexkernel_module.h"
 #include "kernel/savepoint/module_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
+#include "kernel/savepoint/slot_writer.h"
 #include "kernel/savepoint/state_stream.h"
 #include "kernel/thread_registry.h"
 #include "kernel/title_state.h"
@@ -953,6 +954,10 @@ struct Parked {
     bool abandoned;
   };
   std::vector<OwnedMutant> mutants;
+
+  ~Parked() {
+    if (port != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), port);
+  }
 };
 static_assert(offsetof(Parked, ready) == 8);
 
@@ -1289,9 +1294,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const bool apu_was_paused = apu && apu->IsPaused();
   // Park the audio worker before CaptureInProcess suspends every registry thread. If we pause
   // from its while_parked hook, SetPaused waits for a worker that is already Mach-suspended.
-  if (apu && !apu_was_paused && !apu->SetPaused(true)) {
-    return "error busy (the audio worker stayed in a game callback; try again)";
-  }
+  if (apu && !apu_was_paused) apu->SetPaused(true);
   auto analyze = [&]() -> std::string {
     recs.clear();
     kernel = {};
@@ -1454,6 +1457,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
     tried_late = Clock::now() - retry_start >= std::chrono::seconds(15);
     forced = 0;
     st = CaptureInProcess(analyze);
+    if (st.error.starts_with("the GPU")) break;
     if (st.ok || st.error.starts_with("busy") || st.error.starts_with("the title")) {
       if (st.ok || tries >= 10) {
         break;
@@ -1470,10 +1474,10 @@ std::string WriteFile(const std::string& path, u32 frame) {
 
   std::error_code ec;
   std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-  const std::string tmp = path + ".tmp";
-  std::FILE* file = std::fopen(tmp.c_str(), "wb");
+  SavepointSlotWriter writer(path);
+  std::FILE* file = writer.file();
   if (!file) {
-    return "error cannot write " + tmp;
+    return "error cannot open save slot for writing " + path;
   }
   bool ok = true;
   auto put = [&](const void* data, size_t size) {
@@ -1544,9 +1548,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
   }
   threads.Put(kEnd);
   put(threads.bytes.data(), threads.bytes.size());
-  ok = std::fclose(file) == 0 && ok;
-  if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
-    std::remove(tmp.c_str());
+  if (!writer.Publish(ok)) {
     return "error writing " + path + " failed";
   }
   const auto t2 = Clock::now();
@@ -1689,12 +1691,54 @@ struct SnapshotPrefix {
       return "the file is damaged (native images)";
     }
     images.resize(image_count);
-    std::unordered_set<std::string> seen_images;
+    std::unordered_set<std::string> image_names;
     for (auto& [name, base] : images) {
       name = in.Str();
       base = in.Get<u64>();
-      if (!in.ok || name.empty() || !base || !seen_images.insert(name).second) {
+      if (!in.ok || name.empty() || !base || !image_names.insert(name).second) {
         return "the file is damaged (native images)";
+      }
+    }
+    return {};
+  }
+
+  std::string CheckModules() const {
+    if (modules.user_paths.empty() && packages.empty()) return {};
+    if (!TitleState::GetActive()) return "there is no active title to check the saved dependencies";
+
+    auto& live_fs = *State().GetFileSystem();
+    auto package_fs = packages.empty() ? nullptr : GetKernelServices()->file_system->Create();
+    std::vector<std::string> package_devices;
+    for (const auto& package : packages) {
+      auto device = std::format("\\Device\\Content\\{}\\", package.device_index);
+      auto source = rex::string::to_path(package.package_path);
+      std::error_code ec;
+      const auto type = std::filesystem::is_directory(source, ec)
+                            ? filesystem::ProviderType::kHostDirectory
+                            : filesystem::ProviderType::kSTFS;
+      const filesystem::MountEntry mount{
+          .path = device,
+          .type = type,
+          .source = source,
+          .null_paths = {},
+      };
+      if (!package_fs->Mount(mount) || !package_fs->Link(package.root_name + ":", device)) {
+        return "saved content package cannot be mounted: " + package.package_path;
+      }
+      package_devices.push_back(std::move(device));
+    }
+
+    for (const auto& path : modules.user_paths) {
+      // Recorded paths are canonical device paths. Resolve packaged XEX files against the
+      // saved mounts: the live title can be using another package under the same device id.
+      const auto belongs_to_package = [&](const std::string& device) {
+        return rex::string::utf8_starts_with_case(path, device);
+      };
+      const bool saved_package = package_fs &&
+          (package_fs->FindLink(path) || std::ranges::any_of(package_devices, belongs_to_package));
+      auto& fs = saved_package ? *package_fs : live_fs;
+      if (!fs.Open(path, {.require_file = true})) {
+        return "saved module is unavailable: " + path;
       }
     }
     return {};
@@ -1777,8 +1821,10 @@ std::string Check(const std::string& path) {
   const MappedSavepoint map(path);
   if (!map.error.empty()) return map.error;
   auto in = map.Read();
-  if (std::string error = SnapshotPrefix{}.Read(in); !error.empty()) return error;
-  return SnapshotBody{}.Read(in);
+  SnapshotPrefix snapshot;
+  if (std::string error = snapshot.Read(in); !error.empty()) return error;
+  if (std::string error = SnapshotBody{}.Read(in); !error.empty()) return error;
+  return snapshot.CheckModules();
 }
 
 bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state) {
@@ -1805,6 +1851,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   if (std::string error = snapshot.Read(in); !error.empty()) return refuse(error);
   SnapshotBody body;
   if (std::string error = body.Read(in); !error.empty()) return refuse(error);
+  if (std::string error = snapshot.CheckModules(); !error.empty()) return refuse(error);
   const auto& head = snapshot.head;
   auto& modules = snapshot.modules;
   auto& module_registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
@@ -1817,8 +1864,8 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   if (stop_title) {
     if (std::string why = stop_title(); !why.empty()) return refuse(why);
   }
-  if (!registry.DropUnstartedGuestThreads()) {
-    return LoadError("a guest thread already ran");
+  if (!registry.DropStoppedGuestThreads()) {
+    return LoadError("a guest thread is still running");
   }
   // From here the boot's guest state is gone: a failure ends the title.
   // Park the audio worker before restoring clients: RestoreClients seeds each client's semaphore,
@@ -1826,9 +1873,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   // installed, preventing SetPaused from reaching its worker fence and the graphics restore hook.
   APU* apu = State().GetAPU();
   const bool apu_was_paused = apu && apu->IsPaused();
-  if (apu && !apu_was_paused && !apu->SetPaused(true)) {
-    return LoadError("the audio worker stayed in a game callback");
-  }
+  if (apu && !apu_was_paused) apu->SetPaused(true);
   struct ResumeAPU {
     APU* apu;
     bool resume;
@@ -1972,8 +2017,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     // Keep live module objects (and their native libraries) while replacing their guest handles.
     const auto live_objects = Table().GetAll();
     std::vector<PendingModule> pending_modules;
-    // An old frozen guest thread may still be registered on its host wait object. Give the
-    // rewound title new wait queues so old sleepers cannot receive its signals.
+    // Keep the restored wait queues separate from the retired title's wait objects.
     if (std::string error = Table().RestoreState(
             objects, FileLoadHooks(pending, live_objects, pending_modules), /*reuse_owned=*/launch,
             &arm_timers);
@@ -2214,6 +2258,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   auto& dispatch = static_cast<Dispatcher&>(State().GetDPCQueue());
   if (dispatch.HasQueuedDPCs()) dispatch.PostDrain();
   if (module_fence) module_fence->Reset();
+  if (!launch) State().SetRetiringGuestThreads(false);
   // Every band is in place: start them together.
   for (const ThreadRec& rec : recs) {
     thread_resume(FindParked(rec.handle)->port);

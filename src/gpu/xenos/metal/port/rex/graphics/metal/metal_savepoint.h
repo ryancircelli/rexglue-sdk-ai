@@ -9,8 +9,7 @@ bool PrepareSavepointCapture(CommandProcessor& cp) {
   if (!cp.DrainForCheckpoint()) {
     return false;
   }
-  cp.SyncGpuOutputToGuest(false);
-  return true;
+  return cp.SyncGpuOutputToGuest(false);
 }
 
 }  // namespace rex::gpu::v10::metal

@@ -8,6 +8,7 @@ namespace {
 
 struct SavepointProcessor {
   bool can_drain = true;
+  bool can_sync = true;
   bool drained = false;
   int guest_value = 0;
 
@@ -16,10 +17,12 @@ struct SavepointProcessor {
     return drained;
   }
 
-  void SyncGpuOutputToGuest(bool discard) {
+  bool SyncGpuOutputToGuest(bool discard) {
     REQUIRE(drained);
     REQUIRE_FALSE(discard);
+    if (!can_sync) return false;
     guest_value = 42;
+    return true;
   }
 };
 
@@ -34,6 +37,11 @@ REX_TEST_CASE("Metal save-point capture flushes watched resolves into guest RAM"
   }
   SECTION("a failed drain aborts capture") {
     cp.can_drain = false;
+    CHECK_FALSE(rex::gpu::v10::metal::PrepareSavepointCapture(cp));
+    CHECK(cp.guest_value == 0);
+  }
+  SECTION("a stalled watched resolve aborts capture after the first drain") {
+    cp.can_sync = false;
     CHECK_FALSE(rex::gpu::v10::metal::PrepareSavepointCapture(cp));
     CHECK(cp.guest_value == 0);
   }
