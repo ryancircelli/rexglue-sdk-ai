@@ -77,7 +77,7 @@ u64 NowNs() {
 
 u64 PollPark::generation() const {
   static_assert(std::atomic_ref<u64>::is_always_lock_free);
-  return std::atomic_ref<const u64>(generation_).load(std::memory_order_seq_cst);
+  return std::atomic_ref<u64>(const_cast<u64&>(generation_)).load(std::memory_order_seq_cst);
 }
 
 void PollPark::Park(u32 us, u64 seen) {
