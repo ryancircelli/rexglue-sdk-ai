@@ -164,7 +164,9 @@ void KernelThread::ThrowStop() {
   throw rex::ThreadStop{GetCallingThread()->stop_exit_code_.load(std::memory_order_acquire)};
 }
 
+#if defined(__APPLE__)
 extern "C" u64 rex_sp_park(void* parked);  // savepoint_file_mac.cpp
+#endif
 
 bool KernelThread::ForceStop() {
   rex::platform::Thread* thread = nullptr;
@@ -180,10 +182,17 @@ bool KernelThread::ForceStop() {
   while (thread->Resume()) {}
   const auto in_code = [](u64 pc, void* context) {
     const auto* thread = static_cast<KernelThread*>(context);
+    if (thread->exiting_ || !thread->thread_state_->IsStopRequested()) {
+      return false;
+    }
+#if defined(__APPLE__)
     // A restored thread still spinning in its park frame carries unwind info too.
     const u64 park = reinterpret_cast<u64>(&rex_sp_park);
-    return !thread->exiting_ && thread->thread_state_->IsStopRequested() &&
-           (rex::ppc::IsRecompiledCode(pc) || (pc >= park && pc < park + 0x100));
+    if (pc >= park && pc < park + 0x100) {
+      return true;
+    }
+#endif
+    return rex::ppc::IsRecompiledCode(pc);
   };
   return thread->Redirect(in_code, this, &ThrowStop);
 }

@@ -8,10 +8,12 @@
 
 #include "rex_test.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <semaphore>
 #include <span>
 #include <thread>
 
@@ -24,16 +26,25 @@
 #include <rex/kernel/object/timer_object.h>
 #include <rex/kernel/object/xam_object.h>
 #include <rex/kernel/savepoint.h>
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/platform/thread.h>
 #include <rex/memory/virtual_memory.h>
 #include <rex/platform/sync.h>
 
 #include "kernel/object_table.h"
+#include "kernel/apu.h"
+#include "kernel/dispatcher.h"
 #include "kernel/kernel_fixture.h"
 #include "kernel/title_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
 #include "temp_folder.h"
 #include "test_memory.h"
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include "kernel/savepoint/restored_thread_suspensions_mac.h"
+#endif
 
 using namespace rex::kernel;
 using rex::kernel::savepoint::Reader;
@@ -88,7 +99,160 @@ class RestoreOrderXAM final : public IXAMObject {
   bool original_;
 };
 
+#if defined(__APPLE__)
+// The second region fails at the guest memory restore, before anything can replace the table.
+void WritePartialRestore(const std::filesystem::path& path, u32 address, u8 value) {
+  u8 uuid[16];
+  REQUIRE(savepoint::BuildUuid(uuid));
+  Writer file;
+  file.Put("REXSP3\0\0", 8);
+  file.Put<u32>(8);
+  file.Put(uuid, 16);
+  for (int i = 0; i < 4; ++i) file.Put<u64>(0);
+  auto& dispatcher = static_cast<Dispatcher&>(savepoint::State().GetDPCQueue());
+  file.Put<u64>(dispatcher.GetDPCListHead());
+  file.Put<u64>(0);  // graphics interrupt
+  for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // modules and packages
+  file.Put<u32>(1);
+  file.Str(std::filesystem::path(_dyld_get_image_name(0)).filename().string());
+  file.Put(reinterpret_cast<u64>(_dyld_get_image_header(0)));
+  file.Put<u32>(0);  // heaps
+  file.Put<u32>(2);  // regions
+  file.Put<u32>(0);  // virtual memory
+  file.Put(address);
+  file.Put<u32>(1);
+  file.Put<u32>(kMemoryProtectRead | kMemoryProtectWrite);
+  file.Put(value);
+  file.Put<u32>(0);
+  file.Put<u32>(0x7F000000);  // no guest heap at this address
+  file.Put<u32>(1);
+  file.Put<u32>(0);
+  file.Put<u8>(0);
+  for (int i = 0; i < 3; ++i) file.Put<u32>(0);  // graphics and kernel blocks
+  file.Put<u8>(0);  // cache root
+  file.Put<u32>(0);  // cache files
+  file.Put<u32>(0);  // threads
+  file.Put<u32>(0x21444E45);
+  REQUIRE(std::ofstream(path, std::ios::binary)
+              .write(reinterpret_cast<const char*>(file.bytes.data()), file.bytes.size()));
+}
+
+class ReceiveCompletionXAM final : public IXAMObject {
+ public:
+  ReceiveCompletionXAM(u8& guest_byte, u8& observed)
+      : guest_byte_(guest_byte), observed_(observed) {}
+  u32 GetTag() const override { return 0; }
+  void OnRetire() override {
+    observed_ = guest_byte_;
+    guest_byte_ = 0xBB;
+  }
+
+ private:
+  u8& guest_byte_;
+  u8& observed_;
+};
+
+std::binary_semaphore callback_entered(0);
+std::binary_semaphore release_callback(0);
+std::atomic<bool> block_next_callback{false};
+
+void BlockSavepointAudioCallback(PPCContext&, u8*) {
+  if (!block_next_callback.exchange(false)) return;
+  callback_entered.release();
+  release_callback.acquire();
+}
+#endif
+
 }  // namespace
+
+#if defined(__APPLE__)
+REX_TEST_CASE("Rewind retires pending XAM completions before copying guest memory",
+              "[kernel][savepoint][review]") {
+  rex::test::KernelFixture fixture;
+  rex::test::TempFolder folder("rex_savepoint_receive_");
+  const auto path = folder.path / "receive.sp";
+  auto& memory = savepoint::Memory();
+  const u32 address = memory.SystemHeapAlloc(0x4000, 0x4000);
+  REQUIRE(address);
+  auto& target = *memory.TranslateVirtual<u8*>(address);
+  target = 0xAA;
+  u8 observed = 0;
+  auto& table = savepoint::Table();
+  const auto handle = table.AddXAMObject(std::make_unique<ReceiveCompletionXAM>(target, observed),
+                                         AddOptions{});
+  REQUIRE(handle);
+  const rex::ScopeGuard close([&] { (void)table.Close(*handle); });
+  WritePartialRestore(path, address, 0xCC);
+
+  CHECK_FALSE(savepoint::LoadFile(path.string(), false));
+  CHECK(observed == 0xAA);
+  CHECK(target == 0xCC);
+}
+
+REX_TEST_CASE("A busy audio callback aborts save and fresh restore before capture or mutation",
+              "[kernel][savepoint][apu][review]") {
+  rex::test::KernelFixture fixture;
+  rex::test::TempFolder folder("rex_savepoint_busy_apu_");
+  auto& state = savepoint::State();
+  REQUIRE(state.AttachSystems(nullptr, nullptr, nullptr, nullptr, &fixture.GetAudio(), {}));
+  auto* apu = state.GetAPU();
+  REQUIRE(apu);
+  const u32 callback = state.GetFunctionDispatcher()->AllocateThunk(&BlockSavepointAudioCallback, 0);
+  REQUIRE(callback);
+  block_next_callback = true;
+  REQUIRE(apu->RegisterClient(callback, 0));
+  const rex::ScopeGuard unblock([] { release_callback.release(); });
+  REQUIRE(callback_entered.try_acquire_for(std::chrono::seconds(3)));
+
+  const auto output = folder.path / "busy.sp";
+  CHECK(savepoint::WriteFile(output.string(), 0) ==
+        "error busy (the audio worker stayed in a game callback; try again)");
+  CHECK_FALSE(std::filesystem::exists(output));
+
+  auto& memory = savepoint::Memory();
+  const u32 address = memory.SystemHeapAlloc(0x4000, 0x4000);
+  REQUIRE(address);
+  auto& target = *memory.TranslateVirtual<u8*>(address);
+  target = 0xAA;
+  WritePartialRestore(output, address, 0xCC);
+  CHECK_FALSE(savepoint::LoadAtLaunch(output.string()));
+  CHECK(target == 0xAA);
+  CHECK_FALSE(apu->IsPaused());
+}
+
+REX_TEST_CASE("Aborting a restore releases every acquired Mach suspension",
+              "[kernel][savepoint][review]") {
+  std::binary_semaphore entered(0);
+  std::binary_semaphore release(0);
+  mach_port_t port = MACH_PORT_NULL;
+  auto worker = rex::platform::Spawn("Restore suspension test", [&](const std::stop_token&) {
+    port = mach_thread_self();
+    entered.release();
+    release.acquire();
+  });
+  const rex::ScopeGuard unblock([&] { release.release(); });
+  REQUIRE(entered.try_acquire_for(std::chrono::seconds(3)));
+  const auto suspend_count = [&] {
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    REQUIRE(thread_info(port, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info),
+                        &count) == KERN_SUCCESS);
+    return info.suspend_count;
+  };
+  const auto original = suspend_count();
+  const rex::ScopeGuard remove_test_suspend([&] {
+    if (suspend_count() > original) thread_resume(port);
+    mach_port_deallocate(mach_task_self(), port);
+  });
+  {
+    savepoint::RestoredThreadSuspensions suspensions(2);
+    REQUIRE(suspensions.Suspend(port));
+    CHECK(suspend_count() == original + 1);
+    CHECK_FALSE(suspensions.Suspend(MACH_PORT_NULL));
+  }
+  CHECK(suspend_count() == original);
+}
+#endif
 
 REX_TEST_CASE("Save point state stream reads back and stops at the end",
               "[kernel][savepoint]") {

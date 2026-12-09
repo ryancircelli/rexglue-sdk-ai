@@ -395,8 +395,20 @@ std::string ObjectTable::SaveState(Writer& out, const StateHooks& hooks) {
   return {};
 }
 
+void ObjectTable::RetireXAMObjects(std::span<KernelObject* const> kept) {
+  // A pending socket receive releases its table reference during retirement. Keep each
+  // object pinned and release the table lock before invoking its retirement hook.
+  for (ObjectPin& pin : GetAll()) {
+    if (auto* xam = std::get_if<XAMObject>(&pin.GetData()); xam && xam->body &&
+        std::ranges::find(kept, &pin.GetKernelObject()) == kept.end()) {
+      xam->body->OnRetire();
+    }
+  }
+}
+
 std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool reuse_owned,
-                                      std::function<std::string()>* arm_timers) {
+                                      std::function<std::string()>* arm_timers,
+                                      bool xam_already_retired) {
   struct Record {
     std::unique_ptr<KernelObject> fresh;
     KernelObject* kept = nullptr;
@@ -544,22 +556,8 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
       kept_list.push_back(record.kept);
     }
   }
-  std::vector<IXAMObject*> retiring_xam;
-  {
-    std::shared_lock lock(mutex_);
-    for (auto& [raw, owned] : objects_) {
-      if (std::any_of(records.begin(), records.end(), [raw](const Record& record) {
-            return record.kept == raw;
-          })) {
-        continue;
-      }
-      if (auto* xam = std::get_if<XAMObject>(&raw->data); xam && xam->body) {
-        retiring_xam.push_back(xam->body.get());
-      }
-    }
-  }
-  for (IXAMObject* xam : retiring_xam) {
-    xam->OnRetire();
+  if (!xam_already_retired) {
+    RetireXAMObjects(kept_list);
   }
 
   std::vector<KernelObject*> retired;

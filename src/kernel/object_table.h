@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -108,18 +109,23 @@ class ObjectTable final : public IObjectTable {
    */
   [[nodiscard]] std::string SaveState(savepoint::Writer& out, const StateHooks& hooks = {});
 
+  /** Stops external XAM work while the retiring title's guest memory and object table are live. */
+  void RetireXAMObjects(std::span<KernelObject* const> kept = {});
+
   /**
    * Replaces the table with what SaveState wrote. Objects not kept are retired (pins keep them
    * alive for their users) without freeing their guest blocks: guest memory comes from the save
    * point. Armed timers arm again when the table has an owner. Callers keep guest threads stopped.
    * Set reuse_owned to false when the old threads will never run again. Pass arm_timers to
    * defer arming restored timers until their target threads and queues are installed.
+   * Set xam_already_retired when the caller retired XAM objects before replacing guest memory.
    *
    * @return Empty, or why the state did not restore (the table is unchanged then).
    */
   [[nodiscard]] std::string RestoreState(savepoint::Reader& in, const StateHooks& hooks = {},
                                          bool reuse_owned = true,
-                                         std::function<std::string()>* arm_timers = nullptr);
+                                         std::function<std::string()>* arm_timers = nullptr,
+                                         bool xam_already_retired = false);
 
  private:
   struct Slot {

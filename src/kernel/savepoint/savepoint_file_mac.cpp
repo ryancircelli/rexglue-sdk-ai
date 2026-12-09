@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint/savepoint_file_mac.cpp
  * @brief       Save point files: written from a parked title, loaded by a fresh launch (macOS)
@@ -55,6 +56,7 @@
 #include "kernel/object_table.h"
 #include "kernel/rexkernel_module.h"
 #include "kernel/savepoint/module_state.h"
+#include "kernel/savepoint/restored_thread_suspensions_mac.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/slot_writer.h"
 #include "kernel/savepoint/state_stream.h"
@@ -944,6 +946,7 @@ ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads,
 struct Parked {
   u64 fp = 0;                 // offset 0: the park frame (written by rex_sp_park)
   std::atomic<u32> ready{0};  // offset 8: set once parked
+  std::atomic<u32> canceled{0};  // offset 12: return without entering the saved guest frame
   mach_port_t port = 0;
   std::pair<u64, u64> tls{0, 0};
   X_HANDLE handle = 0;
@@ -960,6 +963,7 @@ struct Parked {
   }
 };
 static_assert(offsetof(Parked, ready) == 8);
+static_assert(offsetof(Parked, canceled) == 12);
 
 }  // namespace
 }  // namespace rex::kernel::savepoint
@@ -1175,13 +1179,18 @@ __asm__(
     "  mov w9, #1\n"
     "  add x10, x0, #8\n"
     "  stlr w9, [x10]\n"
+    "  add x10, x0, #12\n"
     "1:\n"
     "  yield\n"  // user mode, no syscall: the loader replaces this state
-    "  b 1b\n"
+    "  ldar w9, [x10]\n"
+    "  cbz w9, 1b\n"
+    "  mov w0, #0\n"
+    "  b 3f\n"
     "  nop\n"  // an unwinder looks up return address - 1: keep it inside this frame
     "Lrex_sp_landing:\n"
     "  sub sp, x29, #144\n"
     "  bl _rex_sp_exit_code\n"
+    "3:\n"
     "  ldp x29, x30, [sp, #144]\n"
     "  ldp x20, x19, [sp, #128]\n"
     "  ldp x22, x21, [sp, #112]\n"
@@ -1294,7 +1303,9 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const bool apu_was_paused = apu && apu->IsPaused();
   // Park the audio worker before CaptureInProcess suspends every registry thread. If we pause
   // from its while_parked hook, SetPaused waits for a worker that is already Mach-suspended.
-  if (apu && !apu_was_paused) apu->SetPaused(true);
+  if (apu && !apu_was_paused && !apu->SetPaused(true)) {
+    return "error busy (the audio worker stayed in a game callback; try again)";
+  }
   auto analyze = [&]() -> std::string {
     recs.clear();
     kernel = {};
@@ -1864,16 +1875,14 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   if (stop_title) {
     if (std::string why = stop_title(); !why.empty()) return refuse(why);
   }
-  if (!registry.DropStoppedGuestThreads()) {
-    return LoadError("a guest thread is still running");
-  }
-  // From here the boot's guest state is gone: a failure ends the title.
   // Park the audio worker before restoring clients: RestoreClients seeds each client's semaphore,
   // which can wake a guest callback. A callback may block while the saved thread state is not yet
   // installed, preventing SetPaused from reaching its worker fence and the graphics restore hook.
   APU* apu = State().GetAPU();
   const bool apu_was_paused = apu && apu->IsPaused();
-  if (apu && !apu_was_paused) apu->SetPaused(true);
+  if (apu && !apu_was_paused && !apu->SetPaused(true)) {
+    return LoadError("the audio worker stayed in a game callback");
+  }
   struct ResumeAPU {
     APU* apu;
     bool resume;
@@ -1881,6 +1890,10 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
       if (resume) apu->SetPaused(false);
     }
   } resume_apu{apu, apu && !apu_was_paused};
+  if (!registry.DropStoppedGuestThreads()) {
+    return LoadError("a guest thread is still running");
+  }
+  // From here the boot's guest state is gone: a failure ends the title.
   if (!launch) REXSYS_INFO("[savepoint] rewind: draining graphics interrupts");
   dispatcher->HoldGraphicsInterrupts(true);
   struct Release {
@@ -1888,6 +1901,9 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     ~Release() { d->HoldGraphicsInterrupts(false); }
   } release{dispatcher};
 
+  // File loads rebuild every XAM object. Join old receives while their guest buffers are
+  // still mapped and their completions can release references in the original table.
+  Table().RetireXAMObjects();
   for (const auto& package : snapshot.packages) {
     REXSYS_INFO("[savepoint] load: content package {}: -> \\Device\\Content\\{} ({})",
                 package.root_name, package.device_index, package.package_path);
@@ -2020,7 +2036,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     // Keep the restored wait queues separate from the retired title's wait objects.
     if (std::string error = Table().RestoreState(
             objects, FileLoadHooks(pending, live_objects, pending_modules), /*reuse_owned=*/launch,
-            &arm_timers);
+            &arm_timers, /*xam_already_retired=*/true);
         !error.empty()) {
       return LoadError("objects: " + error);
     }
@@ -2093,6 +2109,16 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   }
 
   // Threads: rebuild each over its restored guest blocks, let it park, move its band in, go.
+  RestoredThreadSuspensions suspensions(recs.size());
+  bool start_restored_threads = false;
+  // Cancel park frames before releasing the Mach suspensions during error unwinding.
+  const rex::ScopeGuard cancel_restore([&] {
+    if (start_restored_threads) return;
+    std::lock_guard lock(g_parked_mutex);
+    for (const auto& parked : g_parked) {
+      parked->canceled.store(1, std::memory_order_release);
+    }
+  });
   {
     std::lock_guard lock(g_parked_mutex);
     g_parked.clear();
@@ -2182,7 +2208,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
       ctx->detour_frame = reinterpret_cast<decltype(ctx->detour_frame)>(
           rl(reinterpret_cast<u64>(ctx->detour_frame)));
     }
-    if (thread_suspend(pk->port) != KERN_SUCCESS) {
+    if (!suspensions.Suspend(pk->port)) {
       return LoadError(std::format("thread {:08X} did not suspend", rec.handle));
     }
     u8* dst = reinterpret_cast<u8*>(new_top - rec.band.size());
@@ -2246,10 +2272,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     arm_thread_state64_set_lr_fptr(gp, reinterpret_cast<void*>(code(arm_thread_state64_get_lr(rec.gp))));
     arm_thread_state64_set_pc_fptr(gp, reinterpret_cast<void*>(code(arm_thread_state64_get_pc(rec.gp))));
     arm_neon_state64_t neon = rec.neon;
-    if (thread_set_state(pk->port, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&gp),
-                         ARM_THREAD_STATE64_COUNT) != KERN_SUCCESS ||
-        thread_set_state(pk->port, ARM_NEON_STATE64, reinterpret_cast<thread_state_t>(&neon),
-                         ARM_NEON_STATE64_COUNT) != KERN_SUCCESS) {
+    if (!suspensions.Install(gp, neon)) {
       return LoadError(std::format("thread {:08X} state was refused", rec.handle));
     }
     ++resumed;
@@ -2260,9 +2283,8 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   if (module_fence) module_fence->Reset();
   if (!launch) State().SetRetiringGuestThreads(false);
   // Every band is in place: start them together.
-  for (const ThreadRec& rec : recs) {
-    thread_resume(FindParked(rec.handle)->port);
-  }
+  start_restored_threads = true;
+  suspensions.Start();
   REXSYS_INFO("[savepoint] loaded {}: {} MB, {} threads, {:.0f} ms", path, bytes >> 20, resumed,
               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
   return true;

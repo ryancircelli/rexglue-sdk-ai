@@ -319,8 +319,8 @@ void SocketObject::OnRestore() {
 
 void SocketObject::OnRetire() {
   Cancel();
-  // CancelReceive must run while this object is still in ObjectTable so its completion can
-  // release its reference. Restore invokes OnRetire before swapping tables, then OnRestore after.
+  // CancelReceive needs the old guest buffers and the old ObjectTable. File restore invokes
+  // OnRetire before replacing either and calls OnRestore after the table swap.
   CancelReceive();
   socket = {};
   bound_port = 0;
