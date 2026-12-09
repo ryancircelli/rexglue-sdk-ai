@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/kernel/savepoint_objects_test.cpp
  *

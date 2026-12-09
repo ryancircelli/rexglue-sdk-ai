@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 /**
  * rex_gpu_trace_replay plugin export. See include/rex/graphics/trace/replay_api.h.
  */

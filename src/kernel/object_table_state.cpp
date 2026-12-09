@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/object_table_state.cpp
  * @brief       Save point state of the kernel object table

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        game_info.h
  * @brief       Facts about the running title that SDK code reads without

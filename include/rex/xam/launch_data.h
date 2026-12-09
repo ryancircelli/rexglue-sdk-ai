@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        rex/xam/launch_data.h
  * @brief       Initial XAM loader launch data supplied by the host application.

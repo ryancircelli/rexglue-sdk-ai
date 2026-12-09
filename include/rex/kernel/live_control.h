@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/live_control.h
  * @brief       Commands for a running test game: settings, console commands, patch swaps, time scale

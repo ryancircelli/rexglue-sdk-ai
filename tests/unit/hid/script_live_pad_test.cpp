@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        hid/script_live_pad_test.cpp
  * @brief       Live pad layer of the script pads (fork 4e2679e7): press, hold, stick, trigger, release.

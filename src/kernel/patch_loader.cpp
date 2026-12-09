@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/patch_loader.cpp
  * @brief       Slot table and loader for hot-reloadable patch libraries

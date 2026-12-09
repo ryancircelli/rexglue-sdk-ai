@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        ui/overlay/guide_overlay.cpp
  * @brief       The in-game Guide overlay. See ui/overlay/guide_overlay.h.

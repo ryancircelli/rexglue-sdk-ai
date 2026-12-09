@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/patchable_all.h
  * @brief       Test builds: every recompiled function gets a hot-swap slot

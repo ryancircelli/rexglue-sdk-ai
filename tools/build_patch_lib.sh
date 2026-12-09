@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: 0BSD
 # Rebuild only a game's patch library (seconds, no relink of the game).
 # usage: build_patch_lib.sh OUT.dylib SDK_INCLUDE_DIR [extra clang++ flags / sources...]
 # Run it under buildq (nice 15). A running game with patch_reload=true picks the

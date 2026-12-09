@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        game_manifest.cpp
  * @brief       Title manifest reader (rex/game_info.h).

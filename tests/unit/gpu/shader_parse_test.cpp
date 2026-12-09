@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // ALU microcode parsing checks for fixes ported from Xenia Canary
 // (BSD-3-Clause).
 

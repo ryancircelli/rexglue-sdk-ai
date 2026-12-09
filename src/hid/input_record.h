@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        hid/input_record.h
  * @brief       Pad input ring for "Report a Glitch" (ported from the fork, b51a8008).

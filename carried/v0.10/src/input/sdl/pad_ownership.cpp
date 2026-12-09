@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 #include <rex/input/sdl/pad_ownership.h>
 #include <rex/instance_env.h>
 

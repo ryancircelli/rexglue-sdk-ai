@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        base/collapsing_file_sink.h
  * @brief       The log file sink: one capped file per session, runs of identical lines collapsed

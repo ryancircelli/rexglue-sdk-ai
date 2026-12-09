@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 // Shipped shader prebuild (tools/mac/shader_prebuild.py): build-time-compiled
 // shader state that cuts the first-launch seed.
 //

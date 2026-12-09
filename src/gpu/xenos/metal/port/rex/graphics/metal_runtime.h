@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 #pragma once
 
 #if defined(__APPLE__)

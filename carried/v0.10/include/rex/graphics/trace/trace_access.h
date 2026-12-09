@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 /**
  * Narrow accessor that lets the trace capture / replay code reach the
  * CommandProcessor internals it needs (register file, gamma ramp, memory)

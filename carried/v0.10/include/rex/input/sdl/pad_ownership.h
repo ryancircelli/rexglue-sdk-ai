@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 /**
  * Cross-process ownership for local SDL pads shared by BO2 instances.
  */

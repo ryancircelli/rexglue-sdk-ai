@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint/savepoint_internal.h
  * @brief       Save point pieces shared by the in-process and file halves (macOS)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 #include "apu/audio_telemetry.h"
 
 namespace rex::apu::telemetry {

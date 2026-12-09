@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/patch.h
  * @brief       Patch-code library ABI and slot table for hot-reloadable hooks

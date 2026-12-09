@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 // Build: clang++ -std=c++17 -fobjc-arc half_bits_tile_test.mm -framework Metal -framework Foundation -o half_bits_tile_test
 // Synthetic test: do all 65536 half bit patterns survive an RGBA16Float
 // attachment load into tile memory, read in a tile kernel as half4 and

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """replay-gate: picture-regression gate over saved GPU traces (no game boot).
 
   gate.py check  BUILD_DIR [--only A,B] [--jobs N] [--direct | --per-trace]

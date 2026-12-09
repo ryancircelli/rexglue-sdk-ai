@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 // Generated with `xb buildshaders`.
 #if 0
 ; SPIR-V

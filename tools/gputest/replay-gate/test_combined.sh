@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: 0BSD
 # Self-test of the combined (one runq job) form; no game, no GPU, ~10 s.
 # A stand-in runq runs the inner command (or drops it), a stand-in rexgpu-replay fails every trace.
 set -e

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint/savepoint_stub.cpp
  * @brief       Save points where they are not supported: every request is refused

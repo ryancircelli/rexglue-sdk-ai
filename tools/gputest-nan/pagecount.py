@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """Count all-0xFF vs all-0xEE pixels in every colour readback of a replay out dir
 (REX_GPU_TRACE_POISON_GPU=1 runs: 0xEE = resolve skipped the page, 0xFF = guest poison uploaded).
 usage: pagecount.py OUTDIR"""

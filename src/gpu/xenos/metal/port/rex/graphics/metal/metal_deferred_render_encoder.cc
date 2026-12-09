@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 // Render encoder recording for a second encode thread. See
 // metal_deferred_render_encoder.h; threading design after mtld3d
 // (licenses/mtld3d-LICENSE).

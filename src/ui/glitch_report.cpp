@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        ui/glitch_report.cpp
  * @brief       "Report a Glitch" (fork b51a8008 + review fixes f525883b).

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 #include "rex/graphics/metal/metal_archive_segments.h"
 #include <cstdlib>
 #include <iostream>

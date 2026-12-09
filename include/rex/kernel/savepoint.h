@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint.h
  * @brief       Save points: the whole running title saved and loaded, in the same process or

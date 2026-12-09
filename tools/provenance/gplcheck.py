@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """Fail if a tree carries any line found only in the GPL BO2 port's own commits.
 
 The line set lives outside this repository as SHA-256 hashes of normalised lines

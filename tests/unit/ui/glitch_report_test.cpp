@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/ui/glitch_report_test.cpp
  * @brief       Report a Glitch folder naming, retention, log tail and PNG (fork b51a8008, f525883b).

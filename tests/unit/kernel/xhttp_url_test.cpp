@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        tests/unit/kernel/xhttp_url_test.cpp
  * @brief       XHttp URL crack/create helpers

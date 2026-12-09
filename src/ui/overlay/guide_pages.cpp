@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        ui/overlay/guide_pages.cpp
  * @brief       Guide page registry and item builders. See rex/ui/guide.h.

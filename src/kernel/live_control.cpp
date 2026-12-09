@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/live_control.cpp
  * @brief       Commands for a running test game (see rex/kernel/live_control.h)

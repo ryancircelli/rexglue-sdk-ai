@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        rex/platform/code_scope.h
  * @brief       Game code and host code marks that decide where a suspended thread parks

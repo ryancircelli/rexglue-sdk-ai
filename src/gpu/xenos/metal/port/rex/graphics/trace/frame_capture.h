@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 /**
  * GPU frame capture: records N frames of the PM4 stream plus the guest memory
  * the GPU reads into a Xenia compatible .xtr file.

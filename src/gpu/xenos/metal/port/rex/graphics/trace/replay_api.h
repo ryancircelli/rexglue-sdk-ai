@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 /**
  * C ABI for offline replay of a .xtr GPU trace through a GPU plugin.
  *

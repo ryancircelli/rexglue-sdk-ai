@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        base/log_repeat_collapser.h
  * @brief       Collapses runs of identical log lines into "last message repeated N times"

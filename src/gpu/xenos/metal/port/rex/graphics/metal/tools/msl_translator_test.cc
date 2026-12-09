@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: 0BSD
 """Compare frame-stage and audio timing from two runs' frame CSVs and logs."""
 import argparse
 import csv

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        xam/xhttp_url.h
  * @brief       Pure URL helpers behind NetDll_XHttpCrackUrl / XHttpCreateUrl

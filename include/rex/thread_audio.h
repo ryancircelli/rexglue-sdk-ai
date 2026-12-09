@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * Scheduling class for the threads that produce sound.
  *

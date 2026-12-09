@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        kernel/savepoint/savepoint_mac.cpp
  * @brief       Save points on macOS: parking threads, the in-process save point, the control

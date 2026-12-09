@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 // REXGLUE_PATCHABLE_ALL: every DEFINE_REX_FUNC body sits behind a slot, and direct __imp__ calls go through it too.
 #include <cstdint>
 #include <cstdio>

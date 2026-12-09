@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: 0BSD
 /**
  * @file        ui/hidden_settings.cpp
  * @brief       The settings HideSettingsInMenu keeps out of the settings overlay.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: 0BSD
+
 // Frame dumps for comparing renderers; see metal_frame_dump.h.
 
 #include "rex/graphics/metal/metal_frame_dump.h"
