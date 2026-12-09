@@ -119,7 +119,7 @@ REX_DECLARE_INTERFACE(ISettingsRegistry, 1)
   virtual std::vector<std::string> GetRestartPending() const = 0;
 
   /**
-   * Writes every saved setting that differs from its default to a TOML file.
+   * Saves local preference changes to a known config, or exports current settings to a new path.
    *
    * @return Ok, or an error when the file cannot be written.
    */

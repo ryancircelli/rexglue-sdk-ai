@@ -18,6 +18,8 @@
 #ifndef _WIN32
 #include <csignal>
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <rex/logging/logger.h>
@@ -538,6 +540,98 @@ REX_TEST_CASE("settings: Guide saves preserve unrelated bytes", "[base][settings
   });
   std::filesystem::remove(file);
 }
+
+#ifndef _WIN32
+REX_TEST_CASE("settings: a stale bulk save preserves another process's preferences",
+              "[base][settings]") {
+  rex::test::TempFolder folder;
+  const auto file = folder.path / "shared.toml";
+  const auto link = folder.path / "shared-link.toml";
+  std::ofstream(file) << "[audio]\ncount = 6\nflag = true\ngain = 1.5\n";
+  std::filesystem::create_symlink(file.filename(), link);
+
+  RunInInit([&] {
+    AudioOwner audio;
+    auto& settings = REX_SETTINGS();
+    REQUIRE(settings.Register(audio));
+    REQUIRE(settings.Load(file, SettingLayer::kFile));
+    REQUIRE(settings.SetPreference(file, "audio.gain", "0.5"));
+    REQUIRE(settings.SetText("audio.wide", "42"));
+
+    const pid_t child = fork();
+    if (child == 0) {
+      const auto updated = settings.SetPreference(link, "audio.count", "12");
+      const auto reset = settings.ResetPreference(link, "audio.flag");
+      const auto replaced = settings.SetPreference(link, "audio.gain", "0.75");
+      _exit(updated && reset && replaced ? 0 : 1);
+    }
+    REQUIRE(child > 0);
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+
+    REQUIRE(settings.Save(link));
+    const auto saved = ReadSettings(file);
+    CHECK(saved.find("count = 12") != std::string::npos);
+    CHECK(saved.find("flag") == std::string::npos);
+    CHECK(saved.find("gain = 0.75") != std::string::npos);
+    CHECK(saved.find("wide = 42") != std::string::npos);
+    CHECK(std::filesystem::is_symlink(link));
+
+    auto updated = saved;
+    updated.replace(updated.find("wide = 42"), 9, "wide = 43");
+    std::ofstream(file) << updated;
+    REQUIRE(settings.Save(file));
+    CHECK(ReadSettings(file) == updated);
+  });
+}
+
+REX_TEST_CASE("settings: concurrent Guide writers preserve both edits", "[base][settings]") {
+  rex::test::TempFolder folder;
+  const auto file = folder.path / "shared.toml";
+  const auto link = folder.path / "linked.toml";
+  // Leave enough work between reading and publishing for unlocked writers to overlap.
+  const std::string comment = "#" + std::string(1024 * 1024, 'x') + "\n";
+  std::ofstream(file) << comment << "[audio]\ncount = 3\nflag = false\n";
+  std::filesystem::create_symlink(file.filename(), link);
+
+  RunInInit([&] {
+    AudioOwner audio;
+    auto& settings = REX_SETTINGS();
+    REQUIRE(settings.Register(audio));
+    int ready[2];
+    REQUIRE(pipe(ready) == 0);
+    const pid_t child = fork();
+    if (child == 0) {
+      close(ready[0]);
+      const char start = 's';
+      if (write(ready[1], &start, 1) != 1)
+        _exit(1);
+      close(ready[1]);
+      const auto result = settings.SetPreference(link, "audio.flag", "true");
+      _exit(result ? 0 : 1);
+    }
+    close(ready[1]);
+    char start = 0;
+    const auto received = read(ready[0], &start, 1);
+    close(ready[0]);
+    REQUIRE(child > 0);
+    const auto result = settings.SetPreference(file, "audio.count", "12");
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    REQUIRE(received == 1);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+    REQUIRE(result);
+  });
+
+  CHECK(std::filesystem::is_symlink(link));
+  const auto edited = ReadSettings(file);
+  REQUIRE(edited.starts_with(comment));
+  CHECK(edited.substr(comment.size()) == "[audio]\ncount = 12\nflag = true\n");
+}
+#endif
 
 REX_TEST_CASE("settings: Guide edits preserve legacy and inline TOML", "[base][settings]") {
   const auto file = TempFile("rex_settings_guide_layouts.toml");

@@ -6,8 +6,19 @@
 #include <toml++/toml.hpp>
 
 #include <rex/platform/file.h>
+#include <rex/string/text.h>
+#include <rex/utility.h>
 
 #include "base/settings/settings_internal.h"
+
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace rex {
 
@@ -60,18 +71,25 @@ bool EraseSettings(toml::table& table, std::string_view scope,
   return changed;
 }
 
-Result<std::string> ReadConfig(const std::filesystem::path& file) {
+using ConfigSource = std::optional<std::string>;
+
+Result<ConfigSource> ReadConfig(const std::filesystem::path& file) {
   std::error_code ec;
   const auto type = std::filesystem::symlink_status(file, ec).type();
   if (type == std::filesystem::file_type::not_found)
-    return std::string();
-  if (ec || !std::filesystem::is_regular_file(file, ec)) {
-    return Err<std::string>(ErrorCategory::kIO, std::format("cannot read {}", file.string()));
+    return ConfigSource{};
+  if (ec || type != std::filesystem::file_type::regular) {
+    return Err<ConfigSource>(ErrorCategory::kIO,
+                             std::format("cannot read {}", string::PathToUTF8(file)));
   }
   auto data = platform::ReadHostFile(file);
-  if (!data)
+  if (!data) {
+    // An external editor can delete the target after the type check.
+    if (std::filesystem::symlink_status(file, ec).type() == std::filesystem::file_type::not_found)
+      return ConfigSource{};
     return std::unexpected(data.error());
-  return std::string(data->begin(), data->end());
+  }
+  return ConfigSource(std::in_place, data->begin(), data->end());
 }
 
 Result<toml::table> ParseConfig(std::string_view source, const std::filesystem::path& file) {
@@ -83,15 +101,114 @@ Result<toml::table> ParseConfig(std::string_view source, const std::filesystem::
   }
 }
 
-Result<void> WriteConfig(const std::filesystem::path& file, std::string_view source) {
-  // Resolve a symlink so writing through the config path preserves the original link.
+Result<std::filesystem::path> ResolveConfig(const std::filesystem::path& file) {
+  using Path = std::filesystem::path;
   std::error_code ec;
-  const auto target =
-      std::filesystem::is_symlink(file, ec) ? std::filesystem::canonical(file, ec) : file;
-  if (target.empty()) {
-    return Err(ErrorCategory::kIO, std::format("cannot resolve {}", file.string()));
+  const auto absolute = std::filesystem::absolute(file, ec);
+  if (!ec) {
+    // A dangling config symlink is an error. An ordinary missing file can be created.
+    const auto type = std::filesystem::symlink_status(absolute, ec).type();
+    if (!ec || type == std::filesystem::file_type::not_found) {
+      auto target = type == std::filesystem::file_type::symlink
+                        ? std::filesystem::canonical(absolute, ec)
+                        : std::filesystem::weakly_canonical(absolute, ec);
+      if (!ec)
+        return target;
+    }
   }
-  return platform::WriteHostFile(target, source);
+  return Err<Path>(ErrorCategory::kIO, std::format("cannot resolve {}", string::PathToUTF8(file)));
+}
+
+class ConfigLock : NonCopyable {
+ public:
+  Result<void> Acquire(const std::filesystem::path& target) {
+    std::error_code ec;
+    std::filesystem::create_directories(target.parent_path(), ec);
+    if (ec) {
+      return Err(ErrorCategory::kIO,
+                 std::format("cannot create the folder of {}", string::PathToUTF8(target)));
+    }
+    auto path = target;
+    // Keep the sidecar across transactions so waiting writers share the same lock
+    // even when the TOML is replaced by rename.
+    path += ".lock";
+#if REX_PLATFORM_WIN32
+    handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
+    OVERLAPPED region{};
+    if (handle_ != INVALID_HANDLE_VALUE && LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0,
+                                                      &region)) {
+      return Ok();
+    }
+#else
+    fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+    if (fd_ >= 0) {
+      int status;
+      do {
+        status = flock(fd_, LOCK_EX);
+      } while (status != 0 && errno == EINTR);
+      if (status == 0)
+        return Ok();
+    }
+#endif
+    return Err(ErrorCategory::kIO, std::format("cannot lock {}", string::PathToUTF8(path)));
+  }
+
+  ~ConfigLock() {
+#if REX_PLATFORM_WIN32
+    if (handle_ != INVALID_HANDLE_VALUE)
+      CloseHandle(handle_);
+#else
+    if (fd_ >= 0)
+      close(fd_);
+#endif
+  }
+
+ private:
+#if REX_PLATFORM_WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
+};
+
+template <typename Edit>
+Result<std::filesystem::path> UpdateConfig(const std::filesystem::path& file, Edit edit) {
+  constexpr int kMaxAttempts = 4;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    REX_TRY(auto target, ResolveConfig(file));
+    ConfigLock lock;
+    REX_TRY_VOID(lock.Acquire(target));
+    REX_TRY(auto locked_target, ResolveConfig(file));
+    if (locked_target != target)
+      continue;
+
+    REX_TRY(auto source, ReadConfig(target));
+    auto updated = edit(target, source ? std::string_view(*source) : std::string_view{});
+    const auto still_current = [&]() -> Result<bool> {
+      REX_TRY(auto current_target, ResolveConfig(file));
+      if (current_target != target)
+        return false;
+      REX_TRY(auto current, ReadConfig(target));
+      return current == source;
+    };
+    // Editors without the sidecar lock can still change the file. Recheck after
+    // staging the replacement to keep the interval before rename as short as possible.
+    auto replaced = updated && *updated
+                        ? platform::WriteHostFileIf(target, **updated, still_current)
+                        : still_current();
+    if (!replaced)
+      return std::unexpected(replaced.error());
+    if (*replaced) {
+      if (!updated)
+        return std::unexpected(updated.error());
+      return target;
+    }
+  }
+  return Err<std::filesystem::path>(
+      ErrorCategory::kIO,
+      std::format("{} changed repeatedly while saving", string::PathToUTF8(file)));
 }
 
 void WriteSetting(toml::table& table, std::string_view key, SettingType type,
@@ -288,6 +405,42 @@ std::optional<std::string> InsertValue(std::string_view source, const toml::tabl
   return std::nullopt;
 }
 
+Result<ConfigSource> EditPreferenceSource(
+    std::string_view original, const std::filesystem::path& file, std::string_view canonical,
+    const std::set<std::string, std::less<>>& names, const std::optional<std::string>& literal) {
+  REX_TRY(auto root, ParseConfig(original, file));
+  auto existing = FindPreference(root, {}, names);
+
+  if (!literal) {
+    if (!existing.node)
+      return ConfigSource{};
+
+    std::string source(original);
+    do {
+      RemovePreference(source, existing, names);
+      REX_TRY(auto parsed, ParseConfig(source, file));
+      root = std::move(parsed);
+      existing = FindPreference(root, {}, names);
+    } while (existing.node);
+    return ConfigSource(std::move(source));
+  }
+
+  if (existing.node && !existing.node->is_value()) {
+    return Err<ConfigSource>(
+        ErrorCategory::kConfig,
+        std::format("{}: '{}' is not a scalar setting", file.string(), canonical));
+  }
+  if (existing.node) {
+    auto source = ReplaceValue(std::string(original), *existing.node, *literal);
+    REX_TRY_VOID(ParseConfig(source, file));
+    return ConfigSource(std::move(source));
+  }
+  if (auto edited = InsertValue(original, root, canonical, *literal))
+    return edited;
+  return Err<ConfigSource>(ErrorCategory::kConfig,
+                           std::format("{}: could not insert '{}'", file.string(), canonical));
+}
+
 Result<void> CollectLeaves(const toml::table& table, const std::string& prefix,
                            const std::filesystem::path& file,
                            std::vector<std::pair<std::string, std::string>>& out) {
@@ -340,91 +493,91 @@ Result<void> SettingsRegistry::EditPreference(const std::filesystem::path& file,
   if (file.empty() || session_only || (text && setting->GetConstraints().no_save))
     return setting->StoreText(layer, value);
 
-  REX_TRY(auto source, ReadConfig(file));
-  REX_TRY(auto root, ParseConfig(source, file));
   const std::string& canonical = setting->GetName();
   std::set<std::string, std::less<>> names{canonical};
   for (const auto& [alias, target] : state_->aliases) {
     if (target == canonical)
       names.insert(alias);
   }
-  auto existing = FindPreference(root, {}, names);
-
-  if (!text) {
-    if (!existing.node)
-      return setting->StoreText(layer, value);
-
-    do {
-      RemovePreference(source, existing, names);
-      REX_TRY(auto parsed, ParseConfig(source, file));
-      root = std::move(parsed);
-      existing = FindPreference(root, {}, names);
-    } while (existing.node);
-  } else {
+  std::optional<std::string> literal;
+  if (text) {
     toml::table rendered;
     WriteSetting(rendered, "value", setting->GetType(), value);
     std::ostringstream printed;
     printed << toml::toml_formatter{*rendered.get("value"), kInlineFlags};
-    const std::string literal = printed.str();
-
-    if (existing.node && !existing.node->is_value()) {
-      return Err(ErrorCategory::kConfig,
-                 std::format("{}: '{}' is not a scalar setting", file.string(), canonical));
-    }
-    if (existing.node) {
-      source = ReplaceValue(std::move(source), *existing.node, literal);
-      REX_TRY_VOID(ParseConfig(source, file));
-    } else {
-      auto edited = InsertValue(source, root, canonical, literal);
-      if (!edited) {
-        return Err(ErrorCategory::kConfig,
-                   std::format("{}: could not insert '{}'", file.string(), canonical));
-      }
-      source = std::move(*edited);
-    }
+    literal = std::move(printed).str();
   }
-  REX_TRY_VOID(WriteConfig(file, source));
-  return setting->StoreText(layer, value);
+  REX_TRY(auto target, UpdateConfig(file, [&](const auto&, std::string_view source) {
+    return EditPreferenceSource(source, file, canonical, names, literal);
+  }));
+  REX_TRY_VOID(setting->StoreText(layer, value));
+  state_->config_baselines[target].insert_or_assign(canonical, setting->GetText());
+  return Ok();
 }
 
 Result<void> SettingsRegistry::Save(const std::filesystem::path& file) const {
   std::lock_guard lock(state_->mutex);
-  REX_TRY(auto source, ReadConfig(file));
-  REX_TRY(auto root, ParseConfig(source, file));
-  std::set<std::string, std::less<>> erase_names;
-  std::vector<SettingBase*> write_settings;
-  for (const auto& [name, setting] : state_->settings) {
-    const SettingLayer layer = setting->GetLayer();
-    const bool persistent = !setting->state_->launch_override &&
-                            (layer == SettingLayer::kFile || layer == SettingLayer::kRuntime);
-    if (!persistent && !setting->GetConstraints().no_save)
-      continue;
-    erase_names.insert(name);
-    if (!setting->GetConstraints().no_save &&
-        (setting->state_->title_default || setting->GetText() != setting->GetDefaultText())) {
-      write_settings.push_back(setting);
+  State::ConfigValues saved;
+  const auto edit = [&](const std::filesystem::path& target,
+                        std::string_view source) -> Result<ConfigSource> {
+    saved.clear();
+    const auto baseline = state_->config_baselines.find(target);
+    const bool merge = baseline != state_->config_baselines.end();
+    REX_TRY(auto root, ParseConfig(source, file));
+    std::set<std::string, std::less<>> erase_names;
+    std::vector<const SettingBase*> write_settings;
+    for (const auto& [name, setting] : state_->settings) {
+      const auto layer = setting->GetLayer();
+      const bool no_save = setting->GetConstraints().no_save;
+      if (!no_save) {
+        if (setting->state_->launch_override ||
+            (layer != SettingLayer::kRuntime && (merge || layer != SettingLayer::kFile))) {
+          continue;
+        }
+        auto text = setting->GetText();
+        if (merge) {
+          const auto previous = baseline->second.find(name);
+          if (previous != baseline->second.end() ? text == previous->second
+                                                 : setting->state_->text_before_runtime == text) {
+            continue;
+          }
+        }
+        if (setting->state_->title_default || text != setting->GetDefaultText())
+          write_settings.push_back(setting);
+        saved.emplace(name, std::move(text));
+      }
+      erase_names.insert(name);
     }
-  }
-  for (const auto& [alias, target] : state_->aliases) {
-    if (erase_names.contains(target))
-      erase_names.insert(alias);
-  }
-  EraseSettings(root, {}, erase_names);
-  for (const auto* setting : write_settings) {
-    const std::string_view name = setting->GetName();
-    const size_t dot = name.rfind('.');
-    toml::table& table = TableFor(root, name.substr(0, dot));
-    WriteSetting(table, name.substr(dot + 1), setting->GetType(), setting->GetText());
-  }
-  std::ostringstream out;
-  out << root << "\n";
-  return WriteConfig(file, out.str());
+    for (const auto& [alias, name] : state_->aliases) {
+      if (erase_names.contains(name))
+        erase_names.insert(alias);
+    }
+    const bool erased = EraseSettings(root, {}, erase_names);
+    if (merge && !erased && write_settings.empty())
+      return ConfigSource{};
+    for (const auto* setting : write_settings) {
+      const std::string_view name = setting->GetName();
+      const size_t dot = name.rfind('.');
+      toml::table& table = TableFor(root, name.substr(0, dot));
+      WriteSetting(table, name.substr(dot + 1), setting->GetType(), saved.at(setting->GetName()));
+    }
+    std::ostringstream out;
+    out << root << "\n";
+    return ConfigSource(std::move(out).str());
+  };
+  REX_TRY(auto target, UpdateConfig(file, edit));
+  auto& baseline = state_->config_baselines[target];
+  for (auto& [name, text] : saved)
+    baseline.insert_or_assign(name, std::move(text));
+  return Ok();
 }
 
 Result<void> SettingsRegistry::Load(const std::filesystem::path& file, SettingLayer layer) {
+  std::lock_guard lock(state_->mutex);
+  REX_TRY(auto target, ResolveConfig(file));
   toml::table parsed;
   try {
-    parsed = toml::parse_file(file.string());
+    parsed = toml::parse_file(target.string());
   } catch (const toml::parse_error& error) {
     return Err(ErrorCategory::kConfig,
                std::format("{}: {}", file.string(), std::string(error.description())));
@@ -435,6 +588,13 @@ Result<void> SettingsRegistry::Load(const std::filesystem::path& file, SettingLa
     if (auto r = SetText(layer, name, text); !r) {
       return Err(ErrorCategory::kConfig,
                  std::format("{}: {}", file.string(), r.error().GetDescription()));
+    }
+  }
+  auto& baseline = state_->config_baselines[target];
+  for (const auto& [name, text] : leaves) {
+    if (auto found = state_->settings.find(ResolveAlias(name)); found != state_->settings.end() &&
+        found->second->GetLayer() == layer) {
+      baseline.insert_or_assign(found->first, found->second->GetText());
     }
   }
   return Ok();
