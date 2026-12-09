@@ -30,6 +30,10 @@ class IXAMObject {
    * from. False (the default) = the object cannot be saved.
    */
   virtual bool SaveState(std::vector<u8>& /*out*/) const { return false; }
+  /** Releases external resources before this object leaves a restored object table. */
+  virtual void OnRetire() {}
+  /** Called after a restored object table has retired its previous host objects. */
+  virtual void OnRestore() {}
 };
 
 /** Rebuilds a saved XAM object from SaveState's bytes (nullptr = cannot). */

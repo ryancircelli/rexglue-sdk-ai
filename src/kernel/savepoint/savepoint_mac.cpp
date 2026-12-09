@@ -463,7 +463,7 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
     REXSYS_INFO("[savepoint] rewind: parking audio");
     // Keep engine threads out of ParkThreads while the file loader restores audio state.
     if (apu && !apu_was_paused) {
-      apu->SetPaused(true);
+      if (!apu->SetPaused(true)) return "busy (the audio worker stayed in a game callback; try again)";
       resume_apu = rex::ScopeGuard([apu] { apu->SetPaused(false); });
     }
     REXSYS_INFO("[savepoint] rewind: parking title threads");

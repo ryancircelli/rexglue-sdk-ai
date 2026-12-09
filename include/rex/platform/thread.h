@@ -275,6 +275,15 @@ class REX_API Thread : public WaitHandle {
   std::string name_;
 };
 
+/**
+ * Takes a thread that will never run again (a guest thread a save-point load leaves parked) out of
+ * the hand-off of signals: an auto-reset event, semaphore or mutant it waits on goes to the next
+ * waiter instead of to it.
+ *
+ * @return False when the thread was stopped while holding its wait's lock; its wait is unchanged.
+ */
+REX_API bool RefuseGrants(Thread& thread);
+
 namespace detail {
 
 /** Adds the calling thread to the host thread registry until it exits. */

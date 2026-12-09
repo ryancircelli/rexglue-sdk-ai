@@ -290,16 +290,7 @@ const bool kSocketRestoreRegistered = (kernel::RegisterXAMRestore(
       }
       socket->secure = saved.secure;
       socket->nonblocking = saved.nonblocking;
-      if (saved.bound_port) {
-        N_XSOCKADDR_IN name;
-        name.sin_family = saved.af;
-        name.sin_port = saved.bound_port;
-        name.sin_addr = 0;
-        std::memset(name.x_sin_zero, 0, sizeof(name.x_sin_zero));
-        if (kernel::XFAILED(socket->Bind(&name, sizeof(name)))) {
-          REXSYS_WARN("[savepoint] socket: port {} did not bind again", saved.bound_port);
-        }
-      }
+      socket->restore_bound_port = saved.bound_port;
       return socket;
     }), true);
 }  // namespace
@@ -309,6 +300,30 @@ bool SocketObject::SaveState(std::vector<u8>& out) const {
   const auto* bytes = reinterpret_cast<const u8*>(&saved);
   out.insert(out.end(), bytes, bytes + sizeof(saved));
   return true;
+}
+
+void SocketObject::OnRestore() {
+  if (!restore_bound_port) {
+    return;
+  }
+  N_XSOCKADDR_IN name;
+  name.sin_family = af;
+  name.sin_port = restore_bound_port;
+  name.sin_addr = 0;
+  std::memset(name.x_sin_zero, 0, sizeof(name.x_sin_zero));
+  if (kernel::XFAILED(Bind(&name, sizeof(name)))) {
+    REXSYS_WARN("[savepoint] socket: port {} did not bind again", restore_bound_port);
+  }
+  restore_bound_port = 0;
+}
+
+void SocketObject::OnRetire() {
+  Cancel();
+  // CancelReceive must run while this object is still in ObjectTable so its completion can
+  // release its reference. Restore invokes OnRetire before swapping tables, then OnRestore after.
+  CancelReceive();
+  socket = {};
+  bound_port = 0;
 }
 
 SocketObject::SocketObject(SocketAddressFamily af_in, SocketType type_in, SocketProtocol proto_in)

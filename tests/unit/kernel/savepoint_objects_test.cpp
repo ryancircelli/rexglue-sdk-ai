@@ -57,6 +57,36 @@ void Restore(ObjectTable& table, const Writer& saved) {
   CHECK(in.AtEnd());
 }
 
+struct XAMRestoreOrder {
+  int old_destroyed = 0;
+  bool old_retired = false;
+  bool restored_after_retire = false;
+};
+
+class RestoreOrderXAM final : public IXAMObject {
+ public:
+  static constexpr u32 kTag = 0x52535452;
+  RestoreOrderXAM(XAMRestoreOrder& order, bool original) : order_(order), original_(original) {}
+  ~RestoreOrderXAM() override {
+    if (original_) {
+      ++order_.old_destroyed;
+    }
+  }
+  u32 GetTag() const override { return kTag; }
+  void OnRetire() override {
+    if (original_) {
+      order_.old_retired = true;
+    }
+  }
+  void OnRestore() override {
+    order_.restored_after_retire = order_.old_retired && order_.old_destroyed == 1;
+  }
+
+ private:
+  XAMRestoreOrder& order_;
+  bool original_;
+};
+
 }  // namespace
 
 REX_TEST_CASE("Save point state stream reads back and stops at the end",
@@ -533,6 +563,30 @@ REX_TEST_CASE("Save point restore leaves the table unchanged on a damaged state"
   CHECK_FALSE(table.RestoreState(in).empty());
   CHECK(table.Get<EventObject>(handle));
   CHECK(table.OpenByName("Keep").has_value());
+}
+
+REX_TEST_CASE("Save point restores XAM objects after retiring the old table",
+              "[kernel][savepoint]") {
+  ObjectTable table(nullptr);
+  XAMRestoreOrder order;
+  REQUIRE(table.AddXAMObject(std::make_unique<RestoreOrderXAM>(order, true), {}).has_value());
+  ObjectTable::StateHooks hooks;
+  hooks.save = [](KernelObject&, Writer& out) {
+    out.Put<u32>(1);
+    return true;
+  };
+  hooks.restore = [&order](ObjectType type, Reader& in) -> std::unique_ptr<KernelObject> {
+    if (type != ObjectType::kXAM || in.Get<u32>() != 1) {
+      return nullptr;
+    }
+    return MakeObject<RestoreOrderXAM>(order, false);
+  };
+  Writer saved;
+  REQUIRE(table.SaveState(saved, hooks).empty());
+  Reader in{saved.bytes};
+  REQUIRE(table.RestoreState(in, hooks).empty());
+  CHECK(order.old_destroyed == 1);
+  CHECK(order.restored_after_retire);
 }
 
 REX_TEST_CASE("Save point restore keeps a live object whose handles are all closed",

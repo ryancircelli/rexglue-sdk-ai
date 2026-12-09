@@ -7,6 +7,7 @@
  * @remarks     Object save/restore follows the Xenia object Save/Restore design (Xenia project).
  */
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <optional>
@@ -407,6 +408,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
     bool owns_guest_block;
     bool workspace;
     bool dropped = false;  // not rebuilt, and this process has no such object (drop_missing)
+    bool restored = false;
   };
   const u32 capacity = in.Get<u32>();
   const u32 last_free = in.Get<u32>();
@@ -495,6 +497,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
       return std::format("object type {} at {:08X} did not restore", static_cast<int>(type),
                          record.handles.empty() ? 0u : record.handles.front());
     }
+    record.restored = bool(record.fresh);
   }
 
   std::vector<std::pair<std::string, X_HANDLE>> names(in.Get<u32>());
@@ -523,7 +526,43 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
     return "object table state is damaged";
   }
 
+  // Tear down external state while the old objects are still members of this table. Some XAM
+  // objects hold pointer references (for example, a pending socket receive) that must be
+  // released through Dereference before the table swap makes those objects unreachable.
+  std::vector<KernelObject*> kept_objects;
+  {
+    std::shared_lock lock(mutex_);
+    for (const Record& record : records) {
+      if (!record.kept) {
+        continue;
+      }
+      if (!objects_.contains(record.kept) ||
+          std::find(kept_objects.begin(), kept_objects.end(), record.kept) != kept_objects.end()) {
+        return "a kept object is saved twice";
+      }
+      kept_objects.push_back(record.kept);
+    }
+  }
+  std::vector<IXAMObject*> retiring_xam;
+  {
+    std::shared_lock lock(mutex_);
+    for (auto& [raw, owned] : objects_) {
+      if (std::any_of(records.begin(), records.end(), [raw](const Record& record) {
+            return record.kept == raw;
+          })) {
+        continue;
+      }
+      if (auto* xam = std::get_if<XAMObject>(&raw->data); xam && xam->body) {
+        retiring_xam.push_back(xam->body.get());
+      }
+    }
+  }
+  for (IXAMObject* xam : retiring_xam) {
+    xam->OnRetire();
+  }
+
   std::vector<KernelObject*> retired;
+  std::vector<KernelObject*> restored;
   {
     std::unique_lock lock(mutex_);
     std::lock_guard name_lock(name_mutex_);
@@ -549,6 +588,9 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
         raw = record.fresh.get();
         raw->destroy = [](KernelObject* object) noexcept { delete object; };
         objects.emplace(raw, std::move(record.fresh));
+        if (record.restored) {
+          restored.push_back(raw);
+        }
       }
       raw->memory = memory_;
       raw->name = record.name;
@@ -593,6 +635,11 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
     // A pin can keep a retired timer alive; its expiry must not act on the restored title.
     if (auto* timer = std::get_if<TimerObject>(&object->data)) timer->Cancel();
     Retire(object);
+  }
+  for (KernelObject* object : restored) {
+    if (auto* xam = std::get_if<XAMObject>(&object->data); xam && xam->body) {
+      xam->body->OnRestore();
+    }
   }
   for (Record& record : records) {
     if (record.apply) {
