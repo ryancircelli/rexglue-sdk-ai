@@ -1,8 +1,11 @@
 #include "test_spec.h"
 
 #include <charconv>
+#include <cctype>
+#include <cstdlib>
 #include <format>
 #include <optional>
+#include <regex>
 
 #include <rex/string/text.h>
 
@@ -10,20 +13,52 @@ namespace rexglue::cli {
 
 namespace {
 
-std::vector<u8> ParseHexBytes(const std::string& hex) {
+std::optional<std::vector<u8>> ParseHexBytes(const std::string& hex) {
   std::vector<u8> result;
-  for (size_t i = 0; i < hex.size(); i += 2) {
-    if (i + 1 >= hex.size())
-      break;
-    if (hex[i] == ' ') {
-      i--;
-      continue;
+  // Xenia memory annotations use explicit [HH, HH] byte pairs.
+  if (hex.find('[') != std::string::npos || hex.find(',') != std::string::npos || hex.find(']') != std::string::npos) {
+    static const std::regex kXeniaBytes(R"(^\s*\[(?:\s*[0-9a-fA-F]{2}\s*,)*\s*[0-9a-fA-F]{2}\s*\]\s*$)");
+    if (!std::regex_match(hex, kXeniaBytes))
+      return std::nullopt;
+    for (size_t i = hex.find('[') + 1; i < hex.find(']');) {
+      while (i < hex.size() && (std::isspace(static_cast<unsigned char>(hex[i])) || hex[i] == ',')) ++i;
+      if (i >= hex.find(']')) break;
+      u8 value = 0;
+      auto parsed = std::from_chars(hex.data() + i, hex.data() + i + 2, value, 16);
+      if (parsed.ec != std::errc{}) return std::nullopt;
+      result.push_back(value);
+      i += 2;
     }
-    u8 val = 0;
-    std::from_chars(&hex[i], &hex[i + 2], val, 16);
-    result.push_back(val);
+    return result;
   }
-  return result;
+  size_t i = 0;
+  while (i < hex.size()) {
+    while (i < hex.size() && (std::isspace(static_cast<unsigned char>(hex[i])) || hex[i] == ',' ||
+                              hex[i] == '[' || hex[i] == ']'))
+      ++i;
+    if (i == hex.size())
+      break;
+    size_t end = i;
+    while (end < hex.size() && std::isxdigit(static_cast<unsigned char>(hex[end])))
+      ++end;
+    if (end == i || (end - i) % 2 != 0)
+      return std::nullopt;
+    for (size_t byte = i; byte < end; byte += 2) {
+      u8 val = 0;
+      auto parsed = std::from_chars(hex.data() + byte, hex.data() + byte + 2, val, 16);
+      if (parsed.ec != std::errc{})
+        return std::nullopt;
+      result.push_back(val);
+    }
+    i = end;
+  }
+  return result.empty() ? std::nullopt : std::optional<std::vector<u8>>(std::move(result));
+}
+
+std::string NormalizeHexAddress(std::string address) {
+  if (address.starts_with("0x") || address.starts_with("0X"))
+    address.erase(0, 2);
+  return address;
 }
 
 /** The source lists the four words high to low, vec_values stores them low to high. */
@@ -53,28 +88,39 @@ RegValue ParseRegisterDirective(const std::string& line, size_t directive_idx) {
   RegValue rv;
   rv.reg = std::move(reg);
   rv.value = line.substr(sp2 + 1);
+  if (rv.reg == "xer")
+    rv.value = NormalizeHexAddress(rv.value);
   rv.is_float = (line.find('.', sp2) != std::string::npos);
   return rv;
 }
 
-MemValue ParseMemoryDirective(const std::string& line, size_t directive_idx) {
+std::optional<MemValue> ParseMemoryDirective(const std::string& line, size_t directive_idx) {
   auto sp1 = line.find(' ', directive_idx);
   auto sp2 = line.find(' ', sp1 + 1);
+  if (sp1 == std::string::npos || sp2 == std::string::npos)
+    return std::nullopt;
   MemValue mv;
-  mv.address = line.substr(sp1 + 1, sp2 - sp1 - 1);
-  mv.data = ParseHexBytes(line.substr(sp2 + 1));
+  mv.address = NormalizeHexAddress(line.substr(sp1 + 1, sp2 - sp1 - 1));
+  auto data = ParseHexBytes(line.substr(sp2 + 1));
+  if (!data)
+    return std::nullopt;
+  mv.data = std::move(*data);
   return mv;
 }
 
-void ApplyDirective(const std::string& line, std::string_view reg_token, std::string_view mem_token,
+bool ApplyDirective(const std::string& line, std::string_view reg_token, std::string_view mem_token,
                     std::vector<RegValue>& regs, std::vector<MemValue>& mems) {
   if (line.size() <= 1 || line[1] != '_')
-    return;
+    return true;
   if (auto idx = line.find(reg_token); idx != std::string::npos) {
     regs.push_back(ParseRegisterDirective(line, idx));
   } else if (auto idx2 = line.find(mem_token); idx2 != std::string::npos) {
-    mems.push_back(ParseMemoryDirective(line, idx2));
+    auto value = ParseMemoryDirective(line, idx2);
+    if (!value)
+      return false;
+    mems.push_back(std::move(*value));
   }
+  return true;
 }
 
 }  // namespace
@@ -103,8 +149,10 @@ rex::Result<std::vector<TestSpec>> ParseTestSpecs(
 
   std::string line;
   bool in_block_comment = false;
+  size_t line_number = 0;
   auto read_line = [&]() -> bool {
     while (std::getline(in, line)) {
+      ++line_number;
       line = rex::string::TrimString(line);
       if (in_block_comment) {
         auto end = line.find("*/");
@@ -145,8 +193,11 @@ rex::Result<std::vector<TestSpec>> ParseTestSpecs(
       continue;
     if (line[0] == '#') {
       if (spec) {
-        ApplyDirective(line, "REGISTER_IN", "MEMORY_IN", spec->inputs, spec->mem_inputs);
-        ApplyDirective(line, "REGISTER_OUT", "MEMORY_OUT", spec->outputs, spec->mem_outputs);
+        if (!ApplyDirective(line, "REGISTER_IN", "MEMORY_IN", spec->inputs, spec->mem_inputs) ||
+            !ApplyDirective(line, "REGISTER_OUT", "MEMORY_OUT", spec->outputs, spec->mem_outputs)) {
+          return rex::Err<std::vector<TestSpec>>(rex::ErrorCategory::kValidation,
+              std::format("line {}: malformed memory expectation", line_number));
+        }
       }
       continue;
     }

@@ -88,3 +88,39 @@ REX_TEST_CASE("A label that is not a test falls through to the test above",
   REQUIRE(specs.size() == 1);
   CHECK(specs[0].outputs.size() == 1);
 }
+
+REX_TEST_CASE("Memory directives accept byte and word oriented hex", "[rexglue][test_spec][ppc]") {
+  const auto specs = Parse(
+      "test_a:\n  #_ MEMORY_IN 0x10001050 01020304 05060708\n"
+      "  #_ MEMORY_OUT 10001058 0a 0b 0c 0d\n  blr\n");
+  REQUIRE(specs.size() == 1);
+  REQUIRE(specs[0].mem_inputs.size() == 1);
+  CHECK(specs[0].mem_inputs[0].address == "10001050");
+  CHECK(specs[0].mem_inputs[0].data == std::vector<rex::u8>{1, 2, 3, 4, 5, 6, 7, 8});
+  REQUIRE(specs[0].mem_outputs.size() == 1);
+  CHECK(specs[0].mem_outputs[0].data == std::vector<rex::u8>{10, 11, 12, 13});
+}
+
+REX_TEST_CASE("XER operands and Xenia memory annotations are preserved",
+              "[rexglue][test_spec][ppc][canary]") {
+  const auto specs = Parse(
+      "test_a:\n  #_ REGISTER_IN xer 0xE0000000\n"
+      "  #_ MEMORY_IN 0x10001050 [01, 02]\n"
+      "  #_ REGISTER_OUT xer 0xA0000000\n  blr\n");
+  REQUIRE(specs.size() == 1);
+  REQUIRE(specs[0].inputs.size() == 1);
+  CHECK(specs[0].inputs[0].reg == "xer");
+  CHECK(specs[0].inputs[0].value == "E0000000");
+  CHECK(specs[0].outputs[0].value == "A0000000");
+  REQUIRE(specs[0].mem_inputs.size() == 1);
+  CHECK(specs[0].mem_inputs[0].address == "10001050");
+  CHECK(specs[0].mem_inputs[0].data == std::vector<rex::u8>{0, 1, 2, 0});
+}
+
+REX_TEST_CASE("Malformed memory expectations are rejected with a source line",
+              "[rexglue][test_spec][ppc][canary]") {
+  auto specs = TryParse("test_a:\n  #_ MEMORY_OUT 0x10001050 123\n  blr\n");
+  REQUIRE_FALSE(specs);
+  CHECK(specs.error().message.find("line 2") != std::string::npos);
+  CHECK(specs.error().message.find("malformed memory expectation") != std::string::npos);
+}
