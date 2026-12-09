@@ -459,7 +459,8 @@ bool RetireGuestThreads(std::vector<ThreadPin> threads) {
       result = rex::platform::Wait(thread->GetThread(), false, std::chrono::milliseconds(5));
     }
     if (result != rex::platform::WaitResult::kSuccess) {
-      REXSYS_ERROR("[savepoint] guest thread {:08X} did not retire", thread->GetHandle());
+      REXSYS_ERROR("[savepoint] guest thread {:08X} did not retire (guest suspend count {})", thread->GetHandle(),
+                   thread->GetSuspendCount());
       return false;
     }
   }

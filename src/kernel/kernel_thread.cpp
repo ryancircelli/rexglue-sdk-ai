@@ -164,6 +164,8 @@ void KernelThread::ThrowStop() {
   throw rex::ThreadStop{GetCallingThread()->stop_exit_code_.load(std::memory_order_acquire)};
 }
 
+extern "C" u64 rex_sp_park(void* parked);  // savepoint_file_mac.cpp
+
 bool KernelThread::ForceStop() {
   rex::platform::Thread* thread = nullptr;
   {
@@ -174,10 +176,14 @@ bool KernelThread::ForceStop() {
     return false;
   }
   while (GetSuspendCount() > 0 && Resume() == X_STATUS_SUCCESS) {}
+  // A restored thread can sit in the platform's suspend wait while its guest count is zero.
+  while (thread->Resume()) {}
   const auto in_code = [](u64 pc, void* context) {
     const auto* thread = static_cast<KernelThread*>(context);
+    // A restored thread still spinning in its park frame carries unwind info too.
+    const u64 park = reinterpret_cast<u64>(&rex_sp_park);
     return !thread->exiting_ && thread->thread_state_->IsStopRequested() &&
-           rex::ppc::IsRecompiledCode(pc);
+           (rex::ppc::IsRecompiledCode(pc) || (pc >= park && pc < park + 0x100));
   };
   return thread->Redirect(in_code, this, &ThrowStop);
 }
