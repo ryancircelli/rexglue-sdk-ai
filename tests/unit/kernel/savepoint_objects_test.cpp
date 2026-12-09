@@ -260,6 +260,35 @@ REX_TEST_CASE("Capture reports the handle of a guest-suspended thread",
   using rex::test::Caller;
   rex::test::KernelFixture fixture;
   fixture.RunOnGuestThread([](Caller& caller) {
+    std::binary_semaphore entered(0);
+    std::binary_semaphore release(0);
+    const u32 handle = caller.Spawn([&](Caller&) {
+      entered.release();
+      release.acquire();
+    });
+    const rex::ScopeGuard close([&] { caller.Kernel("NtClose", {handle}); });
+    rex::ScopeGuard unblock([&] { release.release(); });
+    REQUIRE(entered.try_acquire_for(std::chrono::seconds(3)));
+    REQUIRE(caller.Kernel("NtSuspendThread", {handle, 0}) == X_STATUS_SUCCESS);
+
+    const auto capture = savepoint::CaptureInProcess();
+    CHECK_FALSE(capture.ok);
+    CHECK(capture.error == std::format("busy (guest thread {:08X} is suspended; try again)", handle));
+
+    const u32 previous_count = caller.Alloc(4);
+    CHECK(caller.Kernel("NtResumeThread", {handle, previous_count}) == X_STATUS_SUCCESS);
+    CHECK(caller.Load32(previous_count) == 1);
+    unblock.Reset();
+    CHECK(caller.Kernel("NtWaitForSingleObjectEx", {handle, 1, 0, caller.AllocQuad(-30000000)}) ==
+          X_STATUS_SUCCESS);
+  });
+}
+
+REX_TEST_CASE("Capture reaches analysis with a guest thread created suspended",
+              "[kernel][savepoint]") {
+  using rex::test::Caller;
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& caller) {
     const u32 handle_ptr = caller.Alloc(4);
     const u32 body = Caller::RegisterBody([](Caller&) {});
     REQUIRE(caller.Kernel("ExCreateThread",
@@ -268,9 +297,8 @@ REX_TEST_CASE("Capture reports the handle of a guest-suspended thread",
     const u32 handle = caller.Load32(handle_ptr);
     const rex::ScopeGuard close([&] { caller.Kernel("NtClose", {handle}); });
 
-    const auto capture = savepoint::CaptureInProcess();
-    CHECK_FALSE(capture.ok);
-    CHECK(capture.error == std::format("busy (guest thread {:08X} is suspended; try again)", handle));
+    const auto capture = savepoint::CaptureInProcess([] { return "analysis reached"; });
+    CHECK(capture.error == "analysis reached");
 
     const u32 previous_count = caller.Alloc(4);
     CHECK(caller.Kernel("NtResumeThread", {handle, previous_count}) == X_STATUS_SUCCESS);

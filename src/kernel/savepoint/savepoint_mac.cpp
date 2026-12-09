@@ -385,9 +385,9 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
     return st;
   }
   for (ThreadPin& pin : parked) {
-    if (pin->IsGuestThread() && pin->GetSuspendCount() != 0) {
-      // shortcut: a guest-suspended thread waits inside its suspend machinery, which a load
-      // cannot rebuild; save again once the title resumed it.
+    if (pin->IsGuestThread() && !pin->IsExiting() && pin->GetSuspendCount() != 0 &&
+        (pin->IsRunning() || !(pin->GetCreationParams()->creation_flags & kXCreateSuspended))) {
+      // Only a thread suspended from creation can be rebuilt without its host suspend frames.
       const X_HANDLE handle = pin->GetHandle();
       ResumeAll(parked);
       st.error = std::format("busy (guest thread {:08X} is suspended; try again)", handle);

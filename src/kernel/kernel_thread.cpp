@@ -522,7 +522,7 @@ X_STATUS KernelThread::CreateHostThread(u8 cpu_index) {
         exit_code = restore_park_(*this);
       } else {
         if (guest_thread_) {
-          savepoint::NoteGuestThreadStart(handle_);
+          savepoint::NoteGuestThreadStart(thread_id_);
         }
         exit_code = Execute();
       }
@@ -615,6 +615,9 @@ X_STATUS KernelThread::CreateRestored() {
     std::lock_guard lock(stop_mutex_);
     thread_state_ = std::make_unique<kernel::ThreadState>(thread_id_, stack_base_, pcr_address_,
                                                           GetAddressSpace(), runtime_);
+    if (!restore_park_) {
+      thread_state_->GetContext()->r1.u64 = stack_base_ - rex::ppc::kLinkageSize;
+    }
   }
   // The register file moved: the restored PCR still points at the saved process's one.
   GetAddressSpace()->TranslateVirtual<X_KPCR*>(pcr_address_)->host_stash =
