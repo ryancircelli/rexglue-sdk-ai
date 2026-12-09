@@ -530,7 +530,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
   // Tear down external state while the old objects are still members of this table. Some XAM
   // objects hold pointer references (for example, a pending socket receive) that must be
   // released through Dereference before the table swap makes those objects unreachable.
-  std::vector<KernelObject*> kept_objects;
+  std::vector<KernelObject*> kept_list;
   {
     std::shared_lock lock(mutex_);
     for (const Record& record : records) {
@@ -538,10 +538,10 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
         continue;
       }
       if (!objects_.contains(record.kept) ||
-          std::find(kept_objects.begin(), kept_objects.end(), record.kept) != kept_objects.end()) {
+          std::find(kept_list.begin(), kept_list.end(), record.kept) != kept_list.end()) {
         return "a kept object is saved twice";
       }
-      kept_objects.push_back(record.kept);
+      kept_list.push_back(record.kept);
     }
   }
   std::vector<IXAMObject*> retiring_xam;
