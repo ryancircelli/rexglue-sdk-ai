@@ -1689,11 +1689,11 @@ struct SnapshotPrefix {
       return "the file is damaged (native images)";
     }
     images.resize(image_count);
-    std::unordered_set<std::string> names;
+    std::unordered_set<std::string> seen_images;
     for (auto& [name, base] : images) {
       name = in.Str();
       base = in.Get<u64>();
-      if (!in.ok || name.empty() || !base || !names.insert(name).second) {
+      if (!in.ok || name.empty() || !base || !seen_images.insert(name).second) {
         return "the file is damaged (native images)";
       }
     }
