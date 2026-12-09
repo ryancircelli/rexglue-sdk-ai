@@ -347,6 +347,29 @@ REX_TEST_CASE("An auto-reset set goes to the thread already waiting, not a later
   REQUIRE(result.load() == int(WaitResult::kSuccess));
 }
 
+// A save-point load leaves the title's old threads parked in their waits; the restored threads wait
+// on the same kept objects later, so the oldest-waiter hand-off must skip the parked ones.
+REX_TEST_CASE("An auto-reset set skips an older waiter that refuses grants", "[base][posix_wait]") {
+  auto event = Event::CreateAutoResetEvent(false);
+  std::atomic<bool> parked_waiting{false};
+  auto parked = Thread::Create({}, [&] {
+    parked_waiting = true;
+    (void)rex::platform::Wait(event.get(), false, 10s);
+  });
+  REQUIRE(parked != nullptr);
+  REQUIRE(WaitUntil([&] { return parked_waiting.load(); }));
+  std::this_thread::sleep_for(50ms);  // queued first, as the thread a load parked
+  std::atomic<int> successor{-1};
+  std::thread later([&] { successor = int(rex::platform::Wait(event.get(), false, 3s)); });
+  std::this_thread::sleep_for(50ms);
+  REQUIRE(rex::platform::RefuseGrants(*parked));
+  event->Set();
+  later.join();
+  CHECK(successor.load() == int(WaitResult::kSuccess));
+  event->Set();  // with no grantable waiter the event stays set and the parked wait takes it
+  REQUIRE(rex::platform::Wait(parked.get(), false, 12s) == WaitResult::kSuccess);
+}
+
 REX_TEST_CASE("A pulse releases every thread waiting on a manual-reset event and leaves it clear",
               "[base][posix_wait]") {
   auto event = Event::CreateManualResetEvent(false);

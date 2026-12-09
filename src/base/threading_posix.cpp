@@ -423,6 +423,21 @@ class Waiter {
     return true;
   }
 
+  /**
+   * Ends the wait of a thread that will never run again, so objects hand their signals to the next
+   * waiter. A grant it already holds is dropped. False when its lock is held (the thread was
+   * stopped inside a grant), which leaves the wait as it was.
+   */
+  bool TryRefuse() {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) {
+      return false;
+    }
+    grantable_ = false;
+    grant_ = nullptr;
+    return true;
+  }
+
   void Wake() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++sequence_;
@@ -2203,6 +2218,8 @@ class PosixThread : public PosixConditionHandle<Thread> {
 
   void WaitSuspended() { handle_.WaitSuspended(); }
 
+  bool RefuseGrants() { return handle_.GetWaiter().TryRefuse(); }
+
   bool SuspendIf(RedirectFilter filter, void* context) override {
     return handle_.SuspendIf(filter, context);
   }
@@ -2337,6 +2354,10 @@ void Thread::Exit(int exit_code) {
     REXSYS_FATAL("Thread::Exit called on a thread that Thread::Create did not start");
   }
   throw ThreadStop{exit_code};
+}
+
+bool RefuseGrants(Thread& thread) {
+  return static_cast<PosixThread&>(thread).RefuseGrants();
 }
 
 void SetCurrentThreadName(const std::string_view name) {

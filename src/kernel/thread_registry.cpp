@@ -184,6 +184,12 @@ size_t ThreadRegistry::DetachGuestThreads() {
     if (auto ref = table_.Get<ThreadRef>(thread->GetHandle())) {
       ref->thread_id = 0;
     }
+    // A parked thread stays queued on the objects it waits on, and an object kept by the load
+    // would hand it the signals its restored successor waits for (BO2's audio mixer after a load).
+    if (thread->GetThread() && !rex::platform::RefuseGrants(*thread->GetThread())) {
+      REXSYS_WARN("[savepoint] parked thread {:08X} still takes signals of its wait",
+                   thread->GetHandle());
+    }
   }
   return detached.size();
 }

@@ -454,7 +454,9 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
   APU* apu = State().GetAPU();
   const bool apu_was_paused = apu && apu->IsPaused();
   // Keep engine threads out of ParkThreads while the file loader restores audio state.
-  if (apu && !apu_was_paused) apu->SetPaused(true);
+  if (apu && !apu_was_paused && !apu->SetPaused(true)) {
+    return "error busy (the audio worker stayed in a game callback; try again)";
+  }
   bool busy = false;
   std::vector<ThreadPin> parked = ParkThreads(&busy);
   if (busy) {

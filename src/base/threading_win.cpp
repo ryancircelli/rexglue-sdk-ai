@@ -706,6 +706,11 @@ void Thread::Exit(int exit_code) {
   ExitThread(exit_code);
 }
 
+// Windows objects have no grant queue to take a thread out of.
+bool RefuseGrants(Thread&) {
+  return true;
+}
+
 // Windows suspends through SuspendThread, which has no safe point to defer to; the marks do nothing.
 HostCodeScope::HostCodeScope() = default;
 HostCodeScope::~HostCodeScope() = default;

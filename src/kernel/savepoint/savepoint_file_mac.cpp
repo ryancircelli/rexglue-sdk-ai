@@ -1027,7 +1027,9 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const bool apu_was_paused = apu && apu->IsPaused();
   // Park the audio worker before CaptureInProcess suspends every registry thread. If we pause
   // from its while_parked hook, SetPaused waits for a worker that is already Mach-suspended.
-  if (apu && !apu_was_paused) apu->SetPaused(true);
+  if (apu && !apu_was_paused && !apu->SetPaused(true)) {
+    return "error busy (the audio worker stayed in a game callback; try again)";
+  }
   auto analyze = [&]() -> std::string {
     recs.clear();
     kernel = {};
@@ -1423,7 +1425,9 @@ bool LoadFile(const std::string& path, bool launch) {
   // installed, preventing SetPaused from reaching its worker fence and the graphics restore hook.
   APU* apu = State().GetAPU();
   const bool apu_was_paused = apu && apu->IsPaused();
-  if (apu && !apu_was_paused) apu->SetPaused(true);
+  if (apu && !apu_was_paused && !apu->SetPaused(true)) {
+    return LoadError("the audio worker stayed in a game callback");
+  }
   struct ResumeAPU {
     APU* apu;
     bool resume;

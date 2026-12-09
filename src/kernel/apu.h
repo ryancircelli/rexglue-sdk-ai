@@ -13,6 +13,7 @@
 #include <array>
 #include <vector>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
@@ -103,8 +104,15 @@ class APU : public NonCopyable {
    */
   void SubmitFrame(u32 index, u32 samples_ptr);
 
-  /** Parks or resumes the worker and the XMA decoder. A repeated value returns at once. */
-  void SetPaused(bool paused);
+  /**
+   * Parks or resumes the worker and the XMA decoder. A repeated value returns at once.
+   *
+   * @return False when the worker stayed inside a title callback for kParkTimeout (the callback
+   *         waits on the title); nothing is paused then.
+   */
+  bool SetPaused(bool paused);
+
+  static constexpr std::chrono::seconds kParkTimeout{3};
 
   bool IsPaused() const { return paused_.load(); }
 
@@ -153,9 +161,10 @@ class APU : public NonCopyable {
   std::array<platform::WaitHandle*, kMaxClients + 1> wait_handles_{};
   std::mutex pause_mutex_;
   std::atomic<bool> paused_{false};
-  bool parked_ = false;
-  platform::Fence pause_fence_;
-  std::unique_ptr<platform::Event> resume_event_;
+  std::mutex park_mutex_;
+  std::condition_variable park_cv_;
+  bool park_requested_ = false;  // park_mutex_
+  bool worker_parked_ = false;   // park_mutex_
   std::thread credit_pacer_;
   std::mutex pacer_mutex_;
   std::condition_variable pacer_wake_;

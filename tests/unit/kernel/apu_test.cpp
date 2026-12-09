@@ -259,6 +259,37 @@ void WaitingClientCallback(PPCContext& ctx, rex::u8* base) {
 
 }  // namespace
 
+REX_TEST_CASE("APU pause gives up on a worker blocked in its title callback", "[kernel]") {
+  rex::test::KernelFixture fixture;
+  g_in_callback.store(false);
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    const rex::u32 handle_ptr = c.Alloc(4);
+    CHECKED_ELSE(c.Kernel("NtCreateEvent", {handle_ptr, 0, 0, 0}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    g_callback_event.store(c.Load32(handle_ptr));
+  });
+  const rex::u32 callback = StateOf(fixture.GetRuntime())
+                                .GetFunctionDispatcher()
+                                ->AllocateThunk(&WaitingClientCallback, 0);
+  rex::apu::IAudioSystem* audio = &fixture.GetAudio();
+  rex::kernel::APU apu(fixture.GetRuntime(), audio);
+  REQUIRE(apu.Setup());
+  REQUIRE(apu.RegisterClient(callback, 0));
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!g_in_callback.load() && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  REQUIRE(g_in_callback.load());
+  const auto start = std::chrono::steady_clock::now();
+  CHECK_FALSE(apu.SetPaused(true));
+  CHECK(std::chrono::steady_clock::now() - start < rex::kernel::APU::kParkTimeout + std::chrono::seconds(2));
+  CHECK_FALSE(apu.IsPaused());
+  CHECK_FALSE(apu.GetXMADecoder().IsPaused());
+  apu.Shutdown();
+}
+
 REX_TEST_CASE("APU shutdown stops a worker blocked in its title callback", "[kernel][shutdown]") {
   rex::test::KernelFixture fixture;
   g_in_callback.store(false);

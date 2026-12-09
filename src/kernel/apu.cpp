@@ -54,7 +54,6 @@ APU::APU(TitleRuntime& runtime, rex::apu::IAudioSystem* audio)
   shutdown_event_ = platform::Event::CreateAutoResetEvent(false);
   wait_handles_[kMaxClients] = shutdown_event_.get();
   xma_decoder_ = std::make_unique<XMADecoder>(StateOf(runtime).GetFunctionDispatcher());
-  resume_event_ = platform::Event::CreateAutoResetEvent(false);
 }
 
 APU::~APU() {
@@ -161,9 +160,13 @@ void APU::WorkerMain() {
     }
 
     if (result.first == platform::WaitResult::kSuccess && result.second == kMaxClients) {
-      if (paused_) {
-        pause_fence_.Signal();
-        platform::Wait(resume_event_.get(), false);
+      // Decided under park_mutex_, so a SetPaused that gave up cannot leave the worker parked.
+      std::unique_lock lock(park_mutex_);
+      if (park_requested_) {
+        worker_parked_ = true;
+        park_cv_.notify_all();
+        park_cv_.wait(lock, [this] { return !park_requested_; });
+        worker_parked_ = false;
       }
       continue;
     }
@@ -266,10 +269,11 @@ void APU::StopWorker() {
       shutdown_event_->Set();
     }
     paused_ = false;
-    if (parked_) {
-      parked_ = false;
-      resume_event_->Set();
+    {
+      std::lock_guard lock(park_mutex_);
+      park_requested_ = false;
     }
+    park_cv_.notify_all();
   }
   if (worker_thread_) {
     {
@@ -380,10 +384,10 @@ u32 APU::GetOutputChannels() const {
   return audio_ ? audio_->GetOutputChannels() : 2;
 }
 
-void APU::SetPaused(bool paused) {
+bool APU::SetPaused(bool paused) {
   std::lock_guard pause_lock(pause_mutex_);
   if (paused_ == paused) {
-    return;
+    return true;
   }
   {
     std::lock_guard pacer_lock(pacer_mutex_);
@@ -396,18 +400,33 @@ void APU::SetPaused(bool paused) {
   }
   if (paused) {
     if (worker_running_) {
+      std::unique_lock lock(park_mutex_);
+      park_requested_ = true;
       shutdown_event_->Set();
-      pause_fence_.Wait();
-      parked_ = true;
+      if (!park_cv_.wait_for(lock, kParkTimeout, [this] { return worker_parked_; })) {
+        // The worker is inside a title callback that waits on the title: undo the pause.
+        park_requested_ = false;
+        lock.unlock();
+        {
+          std::lock_guard pacer_lock(pacer_mutex_);
+          paused_ = false;
+        }
+        pacer_wake_.notify_all();
+        REXAPU_WARN("the audio worker stayed in a title callback for {} s; audio was not paused",
+                    kParkTimeout.count());
+        return false;
+      }
     }
     xma_decoder_->Pause();
   } else {
-    if (parked_) {
-      parked_ = false;
-      resume_event_->Set();
+    {
+      std::lock_guard lock(park_mutex_);
+      park_requested_ = false;
     }
+    park_cv_.notify_all();
     xma_decoder_->Resume();
   }
+  return true;
 }
 
 u32 APU::CountCredits(u32 index) {
