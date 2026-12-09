@@ -26,6 +26,8 @@
 #include <rex/kernel/object/symbolic_link_object.h>
 #include <rex/kernel/object/timer_object.h>
 #include <rex/kernel/object/xam_object.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_registry.h>
 #include <rex/kernel/savepoint.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/types/thread.h>
@@ -305,6 +307,59 @@ REX_TEST_CASE("Capture reaches analysis with a guest thread created suspended",
     CHECK(caller.Load32(previous_count) == 1);
     CHECK(caller.Kernel("NtWaitForSingleObjectEx", {handle, 1, 0, caller.AllocQuad(-30000000)}) ==
           X_STATUS_SUCCESS);
+  });
+}
+
+REX_TEST_CASE("A thread waiting in its own suspend is saved and adopts its count when loaded",
+              "[kernel][savepoint]") {
+  using rex::test::Caller;
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([&fixture](Caller& caller) {
+    // Runs the body's NtSuspendThread(self) after `go`; out receives the previous count.
+    auto run = [&](bool adopt, bool resume_first) {
+      std::binary_semaphore go(0);
+      std::atomic<u32> self{0};
+      const u32 out = caller.Alloc(4);
+      caller.Store32(out, 0xDEAD);
+      const u32 handle = caller.Spawn([&](Caller& t) {
+        go.acquire();
+        t.Kernel("NtSuspendThread", {self.load(), out});
+      });
+      const rex::ScopeGuard close([&] { caller.Kernel("NtClose", {handle}); });
+      self = handle;
+      auto pin = fixture.GetRuntime().GetThreadRegistry().FindByHandle(handle);
+      REQUIRE(pin);
+      if (adopt) {  // what a load leaves: the saved X_KTHREAD already counts the suspend
+        pin->GetGuestObject<X_KTHREAD>()->suspend_count = 1;
+        pin->AdoptSelfSuspend();
+      }
+      const u32 previous_count = caller.Alloc(4);
+      if (resume_first) {
+        CHECK(caller.Kernel("NtResumeThread", {handle, previous_count}) == X_STATUS_SUCCESS);
+        CHECK(caller.Load32(previous_count) == 1);
+      }
+      go.release();
+      if (!resume_first) {
+        for (int i = 0; i < 3000 && !pin->IsSelfSuspendWaiting(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        INFO("count " << pin->GetSuspendCount() << " out " << std::hex << caller.Load32(out)
+                      << " running " << pin->IsRunning() << " exiting " << pin->IsExiting());
+        REQUIRE(pin->IsSelfSuspendWaiting());
+        CHECK(pin->GetSuspendCount() == 1);
+        const auto capture = savepoint::CaptureInProcess([] { return "analysis reached"; });
+        CHECK(capture.error == "analysis reached");
+        CHECK(caller.Kernel("NtResumeThread", {handle, previous_count}) == X_STATUS_SUCCESS);
+        CHECK(caller.Load32(previous_count) == 1);
+      }
+      CHECK(caller.Kernel("NtWaitForSingleObjectEx", {handle, 1, 0, caller.AllocQuad(-30000000)}) ==
+            X_STATUS_SUCCESS);
+      CHECK(caller.Load32(out) == 0);
+      CHECK(pin->GetSuspendCount() == 0);
+    };
+    run(false, false);
+    run(true, false);
+    run(true, true);  // a resume before the thread is back in its suspend is not lost
   });
 }
 #endif

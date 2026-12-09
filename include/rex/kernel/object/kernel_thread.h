@@ -187,6 +187,16 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   bool IsRunning() const { return running_; }
   /** Set once the thread has begun to finish; it runs no guest code after. */
   bool IsExiting() const { return exiting_; }
+  /** True while the thread waits in its own NtSuspendThread for a resume (read with threads parked). */
+  bool IsSelfSuspendWaiting() const {
+    return self_suspend_waiting_.load(std::memory_order_acquire) &&
+           suspend_deferred_.load(std::memory_order_acquire);
+  }
+  /**
+   * For a loaded thread saved while IsSelfSuspendWaiting: its restored X_KTHREAD already counts
+   * that suspend, so the NtSuspendThread it issues again waits for it instead of adding another.
+   */
+  void AdoptSelfSuspend();
 
   u32 GetThreadID() const { return thread_id_; }
 
@@ -381,6 +391,9 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   std::unique_ptr<SuspendWait> suspend_wait_;
   /** True when Suspend could not stop the thread, which suspends itself at its next CheckStop. */
   std::atomic<bool> suspend_deferred_{false};
+  std::atomic<bool> self_suspend_waiting_{false};
+  /** The count SelfSuspend returns when it adopts a loaded suspend; -1 when there is none. */
+  i32 adopted_suspend_previous_ = -1;
 
   mutable std::mutex thread_lock_; /**< Guards thread_name_, crash_name_ and the host thread name. */
 

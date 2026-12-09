@@ -463,6 +463,7 @@ struct ThreadRec {
   X_HANDLE handle = 0;
   u32 thread_id = 0;  // the key: a closed handle's value can be reused by a later thread
   u32 blocked = 0;  // 0 running, 1 import restarted at its bl, 2 native wait resumed as woken
+  u32 self_suspend = 0;  // blocked in its own NtSuspendThread: the restart adopts the saved count
   std::string import;  // kImportEntry: the exported import symbol, resolved again at load
   arm_thread_state64_t gp{};
   arm_neon_state64_t neon{};
@@ -731,6 +732,7 @@ void PutRec(Writer& out, const ThreadRec& rec) {
   out.Put(rec.thread_id);
   out.Put(rec.blocked);
   if (rec.blocked == ThreadRec::kUnstarted) return;
+  out.Put(rec.self_suspend);
   if (rec.blocked == ThreadRec::kImportEntry) out.Str(rec.import);
   out.Put(&rec.gp, sizeof(rec.gp));
   out.Put(&rec.neon, sizeof(rec.neon));
@@ -747,6 +749,7 @@ ThreadRec GetRec(Reader& in) {
   rec.thread_id = in.Get<u32>();
   rec.blocked = in.Get<u32>();
   if (rec.blocked == ThreadRec::kUnstarted) return rec;
+  rec.self_suspend = in.Get<u32>();
   if (rec.blocked == ThreadRec::kImportEntry) {
     rec.import = in.Str();
     if (!rec.import.starts_with("__imp__")) in.ok = false;
@@ -1408,6 +1411,12 @@ std::string WriteFile(const std::string& path, u32 frame) {
       if (error.empty() && !settled && tries < 75 &&
           Clock::now() - retry_start < std::chrono::seconds(15)) {
         error = rec.blocked ? "woken in a native wait" : "running in game code";
+      }
+      if (error.empty() && thread.IsSelfSuspendWaiting()) {
+        rec.self_suspend = 1;
+        if (rec.blocked != 1 && rec.blocked != ThreadRec::kImportEntry) {
+          error = "suspended itself outside an import call";
+        }
       }
       if (!error.empty()) {
         return std::format("thread {:08X} ({}): {}", thread.GetHandle(), thread.GetName(), error);
@@ -2224,6 +2233,12 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     Parked* pk = FindParked(rec.thread_id);
     if (!pin || !pk || !pin->GetThread() || !pin->GetThreadState()) {
       return LoadError(std::format("thread {:08X} has no restored thread", rec.handle));
+    }
+    if (rec.self_suspend) {
+      if (pin->GetSuspendCount() == 0) {
+        return LoadError(std::format("thread {:08X} lost its saved suspend", rec.handle));
+      }
+      pin->AdoptSelfSuspend();
     }
     pin->GetThread()->Resume();
     const auto until = Clock::now() + std::chrono::seconds(5);
