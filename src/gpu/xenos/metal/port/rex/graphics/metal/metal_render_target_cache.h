@@ -216,6 +216,9 @@ class MetalRenderTargetCache final : public RenderTargetCache {
               const Shader& vertex_shader) override;
 
   // Metal-specific methods
+  uint64_t RenderPassDescriptorGen() const {
+    return render_pass_descriptor_gen_;
+  }
   MTL::RenderPassDescriptor* GetRenderPassDescriptor(
       uint32_t expected_sample_count = 1,
       bool fallback_depth_attachment_required = false);
@@ -910,6 +913,9 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   // Render pass descriptor cache
   MTL::RenderPassDescriptor* cached_render_pass_descriptor_ = nullptr;
   bool render_pass_descriptor_dirty_ = true;
+  // Bumped whenever GetRenderPassDescriptor builds a new descriptor (the only
+  // place its attachments are set).
+  uint64_t render_pass_descriptor_gen_ = 0;
   uint32_t cached_render_pass_descriptor_sample_count_ = 0;
   bool cached_render_pass_descriptor_fallback_depth_required_ = false;
 

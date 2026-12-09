@@ -2151,6 +2151,7 @@ bool MetalCommandProcessor::SetupContext() {
   const auto setup_rt_start = std::chrono::steady_clock::now();
 
   // Initialize render target cache
+  attachment_formats_gen_ = 0;  // Generations restart with the new cache.
   render_target_cache_ = std::make_unique<MetalRenderTargetCache>(
       *register_file_, *memory_, &trace_writer_, res_scale_x, res_scale_y,
       *this);
@@ -4969,16 +4970,26 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   }
   MTL::RenderPassDescriptor* pass_desc_for_fmts =
       current_render_pass_descriptor_;
+  // The cache's descriptor only changes attachments when rebuilt, so its
+  // formats are reused until the next rebuild (saves ~14 Objective-C calls a
+  // draw).
+  uint64_t fmts_gen = 0;
   if (render_target_cache_) {
     if (MTL::RenderPassDescriptor* cache_desc =
             render_target_cache_->GetRenderPassDescriptor(
                 1, fallback_depth_attachment_required)) {
       pass_desc_for_fmts = cache_desc;
+      fmts_gen = render_target_cache_->RenderPassDescriptorGen();
     }
   }
-  auto attachment_formats = ResolvePipelineAttachmentFormats(
-      render_target_cache_.get(), pass_desc_for_fmts,
-      pixel_shader_writes_depth_for_fmts, "Pipeline");
+  if (!fmts_gen || fmts_gen != attachment_formats_gen_ ||
+      pixel_shader_writes_depth_for_fmts) {
+    attachment_formats_ = ResolvePipelineAttachmentFormats(
+        render_target_cache_.get(), pass_desc_for_fmts,
+        pixel_shader_writes_depth_for_fmts, "Pipeline");
+    attachment_formats_gen_ = fmts_gen;
+  }
+  const PipelineAttachmentFormats attachment_formats = attachment_formats_;
 
   // Derive the shared rendering key (color mask, blend, alpha-to-mask) once
   // for all pipeline paths instead of re-reading registers in each method.

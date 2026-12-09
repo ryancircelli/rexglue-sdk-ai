@@ -1341,6 +1341,10 @@ class MetalCommandProcessor final : public CommandProcessor {
   // a deferred encoder, tile resolves and draw-pass transfers record into it
   // instead of draining it (TileResolveRenderEncoder, transfers call site).
   bool encode_nosync_active_ = false;
+  // Attachment formats of the render target cache's descriptor generation
+  // attachment_formats_gen_ (0 = not cached).
+  PipelineAttachmentFormats attachment_formats_ = {};
+  uint64_t attachment_formats_gen_ = 0;
   MTL::CommandBuffer* current_command_buffer_ = nullptr;
   // Wraps the real render encoder; with metal_encode_thread its calls are
   // replayed on a second thread (see metal_deferred_render_encoder.h).

@@ -4036,6 +4036,7 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
     return nullptr;
   }
   cached_render_pass_descriptor_->retain();
+  ++render_pass_descriptor_gen_;
   cached_render_pass_descriptor_sample_count_ = expected_sample_count;
   cached_render_pass_descriptor_fallback_depth_required_ =
       fallback_depth_attachment_required;
