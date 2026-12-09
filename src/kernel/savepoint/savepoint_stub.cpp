@@ -17,7 +17,7 @@ void AtSafePoint(u32) {}
 
 void VdSwapSafePoint(X_HANDLE) {}
 
-void NoteGuestThreadStart(X_HANDLE) {}
+void NoteGuestThreadStart(u32) {}
 
 std::string Check(const std::string&) {
   return "save points are not in this engine build (macOS only)";

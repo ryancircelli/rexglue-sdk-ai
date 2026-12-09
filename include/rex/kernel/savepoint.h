@@ -56,6 +56,6 @@ REX_KERNEL_API std::string Check(const std::string& path);
 REX_KERNEL_API bool LoadAtLaunch(const std::string& path);
 
 /** A guest thread calls this as it starts, so a save point knows its thread-local block. */
-REX_KERNEL_API void NoteGuestThreadStart(X_HANDLE handle);
+REX_KERNEL_API void NoteGuestThreadStart(u32 thread_id);
 
 }  // namespace rex::kernel::savepoint

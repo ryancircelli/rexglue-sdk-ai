@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 #include <format>
 #include <vector>
@@ -522,7 +523,7 @@ X_STATUS KernelThread::CreateHostThread(u8 cpu_index) {
         exit_code = restore_park_(*this);
       } else {
         if (guest_thread_) {
-          savepoint::NoteGuestThreadStart(handle_);
+          savepoint::NoteGuestThreadStart(thread_id_);
         }
         exit_code = Execute();
       }
@@ -615,6 +616,9 @@ X_STATUS KernelThread::CreateRestored() {
     std::lock_guard lock(stop_mutex_);
     thread_state_ = std::make_unique<kernel::ThreadState>(thread_id_, stack_base_, pcr_address_,
                                                           GetAddressSpace(), runtime_);
+    if (!restore_park_) {
+      thread_state_->GetContext()->r1.u64 = stack_base_ - rex::ppc::kLinkageSize;
+    }
   }
   // The register file moved: the restored PCR still points at the saved process's one.
   GetAddressSpace()->TranslateVirtual<X_KPCR*>(pcr_address_)->host_stash =
@@ -1105,7 +1109,8 @@ X_STATUS KernelThread::Resume(u32* out_suspend_count) {
   if (previous > 1) {
     return X_STATUS_SUCCESS;
   }
-  if (suspend_deferred_.exchange(false, std::memory_order_acq_rel)) {
+  // A loaded thread not yet back in its own suspend is running: SelfSuspend sees the count.
+  if (suspend_deferred_.exchange(false, std::memory_order_acq_rel) || adopted_suspend_previous_ >= 0) {
     suspend_wait_->cv.notify_all();
     return X_STATUS_SUCCESS;
   }
@@ -1148,15 +1153,28 @@ u32 KernelThread::SelfSuspend() {
   u32 previous = 0;
   {
     std::unique_lock lock(suspend_wait_->mutex);
-    previous = guest_thread->suspend_count;
-    guest_thread->suspend_count = static_cast<u8>(previous + 1);
-    if (previous == 0 && guest_thread->suspend_count != 0) {
-      suspend_deferred_.store(true, std::memory_order_release);
+    if (adopted_suspend_previous_ >= 0) {
+      // The count already includes this suspend; a resume since the load has taken it back.
+      previous = static_cast<u32>(std::exchange(adopted_suspend_previous_, -1));
+      suspend_deferred_.store(guest_thread->suspend_count != 0, std::memory_order_release);
+    } else {
+      previous = guest_thread->suspend_count;
+      guest_thread->suspend_count = static_cast<u8>(previous + 1);
+      if (previous == 0 && guest_thread->suspend_count != 0) {
+        suspend_deferred_.store(true, std::memory_order_release);
+      }
     }
+    self_suspend_waiting_.store(true, std::memory_order_release);
     WaitForResume(lock);
+    self_suspend_waiting_.store(false, std::memory_order_release);
   }
   CheckStop();
   return previous;
+}
+
+void KernelThread::AdoptSelfSuspend() {
+  std::lock_guard lock(suspend_wait_->mutex);
+  adopted_suspend_previous_ = GetGuestObject<X_KTHREAD>()->suspend_count - 1;
 }
 
 void KernelThread::TakeDeferredSuspend() {

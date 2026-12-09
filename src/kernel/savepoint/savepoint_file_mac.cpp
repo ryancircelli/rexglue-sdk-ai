@@ -376,7 +376,7 @@ std::pair<u64, u64> ExeTlsBlock() {
 }
 
 std::mutex g_tls_mutex;
-std::unordered_map<X_HANDLE, std::pair<u64, u64>> g_tls;  // guest thread handle -> its block
+std::unordered_map<u32, std::pair<u64, u64>> g_tls;  // guest thread id -> its block
 
 // Switch jump tables sit inside their function's code. An old-image value inside a function on the
 // thread's own call chain is such a pointer and moves with the image; other values in the image
@@ -458,8 +458,13 @@ bool InSystemLib(u64 pc) {
 // file, game image); a blocked thread restarts at the `bl` into its import, so the wait is issued
 // again. The oldest band frame returns into the park frame, which ends the thread as Execute does.
 struct ThreadRec {
+  static constexpr u32 kUnstarted = 3;  // created suspended, with no guest call stack yet
+  static constexpr u32 kImportEntry = 4;  // import re-entered with its caller's frame
   X_HANDLE handle = 0;
+  u32 thread_id = 0;  // the key: a closed handle's value can be reused by a later thread
   u32 blocked = 0;  // 0 running, 1 import restarted at its bl, 2 native wait resumed as woken
+  u32 self_suspend = 0;  // blocked in its own NtSuspendThread: the restart adopts the saved count
+  std::string import;  // kImportEntry: the exported import symbol, resolved again at load
   arm_thread_state64_t gp{};
   arm_neon_state64_t neon{};
   u64 band_lo = 0, band_top = 0, record = 0, ctx = 0;
@@ -613,13 +618,25 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
       return "inside engine code " + callee + " (called from " + Sym(f[i0].pc) + ")";
     }
     const u64 bl = f[i0].pc - 4;
-    if ((*reinterpret_cast<const u32*>(bl) & 0xFC000000u) != 0x94000000u) {
-      return "import not called by bl";
+    const u32 instruction = *reinterpret_cast<const u32*>(bl);
+    if ((instruction & 0xFC000000u) != 0x94000000u) {
+      // Reached through a pointer or a guest wrapper that tail-called the import (e.g. one that
+      // set up the import's arguments in ctx): calling again would rerun the wrapper. Re-enter the
+      // import itself with the caller's frame, as the tail call did; its arguments are in ctx.
+      Dl_info entry{};
+      if (callee.rfind("__imp__", 0) == 0 &&
+          dladdr(reinterpret_cast<void*>(f[i0 - 1].pc - 1), &entry) && entry.dli_sname &&
+          entry.dli_saddr && dlsym(RTLD_DEFAULT, entry.dli_sname) == entry.dli_saddr) {
+        rec.import = entry.dli_sname;
+      } else {
+        return std::format("cannot restart {} from {} (instruction {:08X})", callee, Sym(bl),
+                           instruction);
+      }
     }
     if (!cxx_wait && !StillWaiting(port, gp)) {
       return "wait in transit at " + Sym(arm_thread_state64_get_pc(gp));
     }
-    rec.blocked = 1;
+    rec.blocked = rec.import.empty() ? 1 : ThreadRec::kImportEntry;
     rec.gp = at_i0;
     // FPCR/FPSR are thread state, not unwindable callee-saved registers. Preserve them from the
     // parked thread while using the unwound D8-D15 values for the guest frame.
@@ -638,7 +655,13 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
     } else {
       rec.gp.__x[0] = reinterpret_cast<u64>(ctx);
       rec.gp.__x[1] = reinterpret_cast<u64>(Memory().GetVirtualMembase());
-      arm_thread_state64_set_pc_fptr(rec.gp, reinterpret_cast<void*>(bl));
+      if (rec.import.empty()) {
+        arm_thread_state64_set_pc_fptr(rec.gp, reinterpret_cast<void*>(bl));
+      } else {
+        // pc is set at load from the import's name; lr returns behind the caller's call.
+        arm_thread_state64_set_lr_fptr(rec.gp, reinterpret_cast<void*>(f[i0].pc));
+        arm_thread_state64_set_pc_fptr(rec.gp, reinterpret_cast<void*>(f[i0].pc));
+      }
     }
     rec.gp.__cpsr = gp.__cpsr;
   } else {
@@ -706,7 +729,11 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
 
 void PutRec(Writer& out, const ThreadRec& rec) {
   out.Put(rec.handle);
+  out.Put(rec.thread_id);
   out.Put(rec.blocked);
+  if (rec.blocked == ThreadRec::kUnstarted) return;
+  out.Put(rec.self_suspend);
+  if (rec.blocked == ThreadRec::kImportEntry) out.Str(rec.import);
   out.Put(&rec.gp, sizeof(rec.gp));
   out.Put(&rec.neon, sizeof(rec.neon));
   for (u64 v : {rec.band_lo, rec.band_top, rec.record, rec.ctx, rec.tls_lo, rec.tls_hi}) {
@@ -719,7 +746,15 @@ void PutRec(Writer& out, const ThreadRec& rec) {
 ThreadRec GetRec(Reader& in) {
   ThreadRec rec;
   rec.handle = in.Get<u32>();
+  rec.thread_id = in.Get<u32>();
   rec.blocked = in.Get<u32>();
+  if (rec.blocked == ThreadRec::kUnstarted) return rec;
+  rec.self_suspend = in.Get<u32>();
+  if (rec.blocked == ThreadRec::kImportEntry) {
+    rec.import = in.Str();
+    if (!rec.import.starts_with("__imp__")) in.ok = false;
+  }
+  if (rec.blocked > ThreadRec::kImportEntry) in.ok = false;
   if (const u8* p = in.Take(sizeof(rec.gp))) {
     std::memcpy(&rec.gp, p, sizeof(rec.gp));
   }
@@ -949,7 +984,7 @@ struct Parked {
   std::atomic<u32> canceled{0};  // offset 12: return without entering the saved guest frame
   mach_port_t port = 0;
   std::pair<u64, u64> tls{0, 0};
-  X_HANDLE handle = 0;
+  u32 thread_id = 0;
   struct OwnedMutant {
     ObjectPin pin;
     u32 owner;
@@ -1267,10 +1302,10 @@ void SyncHeapAccess(BaseHeap* heap) {
 
 }  // namespace
 
-void NoteGuestThreadStart(X_HANDLE handle) {
+void NoteGuestThreadStart(u32 thread_id) {
   const auto block = ExeTlsBlock();
   std::lock_guard lock(g_tls_mutex);
-  g_tls[handle] = block;
+  g_tls[thread_id] = block;
 }
 
 std::string WriteFile(const std::string& path, u32 frame) {
@@ -1320,6 +1355,16 @@ std::string WriteFile(const std::string& path, u32 frame) {
         continue;
       }
       if (AnalysisAbandoned()) return kAbandoned;  // the threads run again: no stack walks
+      if (!thread.IsRunning() && (thread.GetCreationParams()->creation_flags & kXCreateSuspended) &&
+          thread.GetSuspendCount() != 0) {
+        // The restored guest KTHREAD already carries the suspend count. Save no host startup stack.
+        ThreadRec rec;
+        rec.handle = thread.GetHandle();
+        rec.thread_id = thread.GetThreadID();
+        rec.blocked = ThreadRec::kUnstarted;
+        recs.push_back(std::move(rec));
+        continue;
+      }
       if (!thread.IsRunning() || !thread.GetThread() || !thread.GetThreadState()) {
         return std::format("guest thread {:08X} has not started", thread.GetHandle());
       }
@@ -1361,10 +1406,17 @@ std::string WriteFile(const std::string& path, u32 frame) {
       // move: retry for a moment where it waits, at most 60 tries or 15 s (tries too: a stopped
       // process must not end the retries). A native wait still blocked in the kernel is accepted
       // at once; waiting longer would resume it the same way.
-      const bool settled = rec.blocked == 1 || (rec.blocked == 2 && StillWaiting(port, gp));
+      const bool settled = rec.blocked == 1 || rec.blocked == ThreadRec::kImportEntry ||
+                           (rec.blocked == 2 && StillWaiting(port, gp));
       if (error.empty() && !settled && tries < 75 &&
           Clock::now() - retry_start < std::chrono::seconds(15)) {
         error = rec.blocked ? "woken in a native wait" : "running in game code";
+      }
+      if (error.empty() && thread.IsSelfSuspendWaiting()) {
+        rec.self_suspend = 1;
+        if (rec.blocked != 1 && rec.blocked != ThreadRec::kImportEntry) {
+          error = "suspended itself outside an import call";
+        }
       }
       if (!error.empty()) {
         return std::format("thread {:08X} ({}): {}", thread.GetHandle(), thread.GetName(), error);
@@ -1376,9 +1428,10 @@ std::string WriteFile(const std::string& path, u32 frame) {
                     rec.blocked ? "woken in a native wait" : "running in game code", tries);
       }
       rec.handle = thread.GetHandle();
+      rec.thread_id = thread.GetThreadID();
       {
         std::lock_guard lock(g_tls_mutex);
-        if (auto it = g_tls.find(rec.handle); it != g_tls.end()) {
+        if (auto it = g_tls.find(rec.thread_id); it != g_tls.end()) {
           rec.tls_lo = it->second.first;
           rec.tls_hi = it->second.second;
         }
@@ -1577,10 +1630,10 @@ namespace {
 std::mutex g_parked_mutex;
 std::vector<std::unique_ptr<Parked>> g_parked;
 
-Parked* FindParked(X_HANDLE handle) {
+Parked* FindParked(u32 thread_id) {
   std::lock_guard lock(g_parked_mutex);
   for (auto& parked : g_parked) {
-    if (parked->handle == handle) {
+    if (parked->thread_id == thread_id) {
       return parked.get();
     }
   }
@@ -1588,7 +1641,7 @@ Parked* FindParked(X_HANDLE handle) {
 }
 
 int ParkRestored(KernelThread& self) {
-  Parked* pk = FindParked(self.GetHandle());
+  Parked* pk = FindParked(self.GetThreadID());
   if (!pk) {
     return 0;
   }
@@ -1609,7 +1662,7 @@ int ParkRestored(KernelThread& self) {
   pk->tls = ExeTlsBlock();
   {
     std::lock_guard lock(g_tls_mutex);
-    g_tls[self.GetHandle()] = pk->tls;
+    g_tls[self.GetThreadID()] = pk->tls;
   }
   return int(rex_sp_park(pk));
 }
@@ -2108,7 +2161,11 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     }
   }
 
-  // Threads: rebuild each over its restored guest blocks, let it park, move its band in, go.
+  // Threads: rebuild each over its restored guest blocks and transplant any saved stack band.
+  std::unordered_set<u32> unstarted;
+  for (const auto& rec : recs) {
+    if (rec.blocked == ThreadRec::kUnstarted) unstarted.insert(rec.thread_id);
+  }
   RestoredThreadSuspensions suspensions(recs.size());
   bool start_restored_threads = false;
   // Cancel park frames before releasing the Mach suspensions during error unwinding.
@@ -2123,8 +2180,9 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     std::lock_guard lock(g_parked_mutex);
     g_parked.clear();
     for (const PendingThread& p : pending) {
+      if (unstarted.contains(p.record.thread_id)) continue;
       auto parked = std::make_unique<Parked>();
-      parked->handle = p.record.handle;
+      parked->thread_id = p.record.thread_id;
       g_parked.push_back(std::move(parked));
     }
   }
@@ -2143,13 +2201,15 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     if (it == pending.end()) {
       continue;
     }
-    if (Parked* pk = FindParked(it->record.handle)) {
+    if (Parked* pk = FindParked(it->record.thread_id)) {
       pk->mutants.push_back({std::move(pin), owner, holds, mutant.abandoned.load()});
     }
   }
   TitleRuntime& runtime = *TitleState::GetActive();
   for (const PendingThread& p : pending) {
-    if (registry.AdoptRestored(KernelThread::FromSaveRecord(runtime, p.record, ParkRestored)) !=
+    std::function<int(KernelThread&)> park;
+    if (!unstarted.contains(p.record.thread_id)) park = ParkRestored;
+    if (registry.AdoptRestored(KernelThread::FromSaveRecord(runtime, p.record, std::move(park))) !=
         X_STATUS_SUCCESS) {
       return LoadError(std::format("thread {:08X} was not recreated", p.record.handle));
     }
@@ -2160,12 +2220,25 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   for (const ThreadRec& rec : recs) {
     // By id: a running thread's handles may all be closed.
     const auto pending_it = std::find_if(pending.begin(), pending.end(), [&](const PendingThread& p) {
-      return p.record.handle == rec.handle;
+      return p.record.thread_id == rec.thread_id;
     });
     ThreadPin pin = pending_it == pending.end() ? ThreadPin{} : registry.Find(pending_it->record.thread_id);
-    Parked* pk = FindParked(rec.handle);
+    if (rec.blocked == ThreadRec::kUnstarted) {
+      if (!pin || !(pin->GetCreationParams()->creation_flags & kXCreateSuspended) ||
+          pin->GetSuspendCount() == 0) {
+        return LoadError(std::format("thread {:08X} has no restored startup suspension", rec.handle));
+      }
+      continue;
+    }
+    Parked* pk = FindParked(rec.thread_id);
     if (!pin || !pk || !pin->GetThread() || !pin->GetThreadState()) {
       return LoadError(std::format("thread {:08X} has no restored thread", rec.handle));
+    }
+    if (rec.self_suspend) {
+      if (pin->GetSuspendCount() == 0) {
+        return LoadError(std::format("thread {:08X} lost its saved suspend", rec.handle));
+      }
+      pin->AdoptSelfSuspend();
     }
     pin->GetThread()->Resume();
     const auto until = Clock::now() + std::chrono::seconds(5);
@@ -2270,7 +2343,14 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     arm_thread_state64_set_fp(gp, rl(arm_thread_state64_get_fp(rec.gp)));
     arm_thread_state64_set_sp(gp, rl(arm_thread_state64_get_sp(rec.gp)));
     arm_thread_state64_set_lr_fptr(gp, reinterpret_cast<void*>(code(arm_thread_state64_get_lr(rec.gp))));
-    arm_thread_state64_set_pc_fptr(gp, reinterpret_cast<void*>(code(arm_thread_state64_get_pc(rec.gp))));
+    u64 pc = code(arm_thread_state64_get_pc(rec.gp));
+    if (rec.blocked == ThreadRec::kImportEntry) {
+      pc = reinterpret_cast<u64>(dlsym(RTLD_DEFAULT, rec.import.c_str()));
+      if (!pc) {
+        return LoadError(std::format("thread {:08X} waits in missing import {}", rec.handle, rec.import));
+      }
+    }
+    arm_thread_state64_set_pc_fptr(gp, reinterpret_cast<void*>(pc));
     arm_neon_state64_t neon = rec.neon;
     if (!suspensions.Install(gp, neon)) {
       return LoadError(std::format("thread {:08X} state was refused", rec.handle));
