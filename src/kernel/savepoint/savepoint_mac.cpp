@@ -35,9 +35,11 @@
 #include <rex/kernel/thread_state.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory/virtual_memory.h>
+#include <rex/xam/content_manager.h>
 
 #include "kernel/dispatcher.h"
 #include "kernel/apu.h"
+#include "kernel/module_registry.h"
 #include "kernel/object_table.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
@@ -159,6 +161,8 @@ void* ProbeMain(void*) {
     { auto pins = Table().GetAll(); }
     { auto pins = Registry().All(); }
     { std::lock_guard lock(g_vdswap_mutex); }  // the analysis asks IsAtVdSwapSafePoint
+    State().GetFileSystem()->WaitUnlocked();  // a parked file call would hang package reopening
+    State().GetContentManager().WaitUnlocked();  // so would a parked content call (thumbnails)
     bool heaps_idle = Memory().GetPhysicalHeap()->IsIdle();
     for (u32 base : kVirtualHeaps) {
       if (BaseHeap* heap = Memory().LookupHeap(base)) {
@@ -447,25 +451,48 @@ std::string LoadInProcess(const std::string& path, u32 frame) {
   if (path.empty() || ::access(path.c_str(), R_OK) != 0) {
     return "error no savepoint (send savepoint save first)";
   }
-  if (std::string why = Check(path); !why.empty()) {
-    return "error " + why;  // before parking: a bad file must leave the game running
-  }
   const auto t0 = Clock::now();
   APU* apu = State().GetAPU();
   const bool apu_was_paused = apu && apu->IsPaused();
-  // Keep engine threads out of ParkThreads while the file loader restores audio state.
-  if (apu && !apu_was_paused) apu->SetPaused(true);
-  bool busy = false;
-  std::vector<ThreadPin> parked = ParkThreads(&busy);
-  if (busy) {
-    if (apu && !apu_was_paused) apu->SetPaused(false);
-    return "error busy (a game thread kept holding a host lock; try again)";
-  }
-  const size_t frozen = Registry().DetachGuestThreads();
-  std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
-  const bool ok = LoadFile(path, false);
+  rex::ScopeGuard resume_apu;
+  std::vector<ThreadPin> parked;
+  rex::ScopeGuard module_fence;
+  size_t frozen = 0;
+  // The loader calls this once the whole file checked out: a bad file leaves the game running.
+  const auto stop_title = [&]() -> std::string {
+    REXSYS_INFO("[savepoint] rewind: parking audio");
+    // Keep engine threads out of ParkThreads while the file loader restores audio state.
+    if (apu && !apu_was_paused) {
+      apu->SetPaused(true);
+      resume_apu = rex::ScopeGuard([apu] { apu->SetPaused(false); });
+    }
+    REXSYS_INFO("[savepoint] rewind: parking title threads");
+    bool busy = false;
+    parked = ParkThreads(&busy);
+    if (busy) return "busy (a game thread kept holding a host lock; try again)";
+    auto& modules = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
+    if (!modules.TryBeginSavepoint()) {
+      ResumeAll(parked);
+      return "busy (a module load or unload is in progress; try again)";
+    }
+    module_fence = rex::ScopeGuard([&modules] { modules.EndSavepoint(); });
+    auto& dispatch = static_cast<Dispatcher&>(State().GetDPCQueue());
+    if (!dispatch.TryAbandonForRewind()) {
+      module_fence.Reset();
+      ResumeAll(parked);
+      return "busy (a timer or deferred callback is in progress; try again)";
+    }
+    frozen = Registry().DetachGuestThreads();
+    std::erase_if(parked, [](const ThreadPin& pin) { return pin->IsGuestThread(); });
+    REXSYS_INFO("[savepoint] rewind: restoring {} after detaching {} guest threads", path, frozen);
+    return {};
+  };
+  std::string refused;
+  const bool ok = LoadFile(path, false, &module_fence, stop_title, &refused);
+  module_fence.Reset();
   ResumeAll(parked);  // the engine's own threads
-  if (apu && !apu_was_paused) apu->SetPaused(false);
+  resume_apu.Reset();
+  if (!refused.empty()) return "error " + refused;
   if (!ok) {
     return "error the load failed after the title's threads stopped (see the log); restart it";
   }

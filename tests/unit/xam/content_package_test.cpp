@@ -10,10 +10,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "rex_test.h"
 
@@ -331,3 +340,48 @@ REX_TEST_CASE("A save point reopens an open package at its device and later pack
     REQUIRE(manager.CloseContent("dlc"));
   });
 }
+
+#if defined(__APPLE__)
+REX_TEST_CASE("A content call stuck in host I/O holds the save point probe",
+              "[xam][content][savepoint][review]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    rex::kernel::XCONTENT_AGGREGATE_DATA data{};
+    data.device_id = 1;
+    data.content_type = rex::kernel::XContentType::kSavedGame;
+    data.title_id = 0x12345678;
+    data.SetFileName("slot1");
+    data.SetDisplayName(u"Slot");
+    REQUIRE(manager.SetContentThumbnail(0, data, {1, 2, 3}));
+    std::filesystem::path thumbnail;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(fixture.GetRoot())) {
+      if (entry.path().filename() == "__thumbnail.png") thumbnail = entry.path();
+    }
+    REQUIRE_FALSE(thumbnail.empty());
+    std::filesystem::remove(thumbnail);
+    // Reading a FIFO blocks in open() until a writer comes: the manager's lock stays held.
+    REQUIRE(::mkfifo(thumbnail.c_str(), 0600) == 0);
+    std::atomic<bool> read_done{false};
+    std::thread reader([&] {
+      (void)manager.GetContentThumbnail(0, data);
+      read_done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::atomic<bool> waited{false};
+    std::thread probe([&] {
+      manager.WaitUnlocked();
+      waited = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // A park that froze the reader here would leave the lock held for good, so the probe must wait.
+    CHECK_FALSE(waited);
+    REQUIRE_FALSE(read_done);
+    const int fd = ::open(thumbnail.c_str(), O_WRONLY);
+    ::close(fd);
+    reader.join();
+    probe.join();
+    CHECK(waited);
+  });
+}
+#endif

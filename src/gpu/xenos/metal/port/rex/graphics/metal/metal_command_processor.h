@@ -82,8 +82,13 @@ class MetalCommandProcessor final : public CommandProcessor {
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length);
   void RestoreEdramSnapshot(const void* snapshot);
   bool DrainForCheckpoint();
+  // Save points: before a capture GPU output must reach guest RAM (discard false); after a
+  // rewind it is dropped (true).
+  void SyncGpuOutputToGuest(bool discard);
   bool PauseForCheckpoint(bool drain = true);
   void ResumeFromCheckpoint();
+  // The register file was replaced without WriteRegister (save-point restore, trace replay).
+  void OnRegistersRestoredExternally() override;
   // [ring-reinit] FABLE2_RING_REINIT_FIX (docs/boot-hang-20261008.md "Fix"): called from the
   // guest thread around VdInitializeRingBuffer so the re-init cannot replay old ring packets.
   // ParkRingForReinit waits (bounded) until the worker has consumed everything up to the
@@ -517,7 +522,6 @@ class MetalCommandProcessor final : public CommandProcessor {
 #endif
 
   void WriteRegister(uint32_t index, uint32_t value) override;
-  void OnRegistersRestoredExternally() override { ++draw_consts_input_epoch_; }
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                              uint32_t num_registers) override;
   void WriteRegisterRangeFromRing(rex::gpu::v10::ringv10::RingBuffer* ring, uint32_t base,
@@ -1306,9 +1310,6 @@ class MetalCommandProcessor final : public CommandProcessor {
   // Copies ranges whose submission <= completed (if copy), drops them, unwatches pages no range
   // still covers. Caller holds read_watch_mutex_.
   void ReadWatchRetireLocked(uint32_t start, uint32_t end, uint64_t completed, bool copy);
-  // Save points: before a capture GPU output must reach guest RAM (discard false); after a
-  // rewind it is dropped (true).
-  void SyncGpuOutputToGuest(bool discard);
   std::mutex read_watch_mutex_;
   std::vector<ReadWatchRange> read_watch_ranges_;
   std::atomic<bool> read_watch_active_{false};

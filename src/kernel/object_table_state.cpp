@@ -12,6 +12,7 @@
 #include <optional>
 #include <queue>
 #include <shared_mutex>
+#include <unordered_set>
 #include <utility>
 
 #include <format>
@@ -54,14 +55,11 @@ bool SaveOwned(KernelObject& object, Writer& out) {
           out.Put<u8>(manual);
           out.Put<u8>(signaled);
         } else if constexpr (std::is_same_v<T, SemaphoreObject>) {
-          i32 count = 0;
-          while (Signaled(o.semaphore.get())) {
-            ++count;
+          const auto count = o.semaphore->QueryCount();
+          if (!count) {
+            return false;
           }
-          if (count) {
-            o.semaphore->Release(count, nullptr);
-          }
-          out.Put<i32>(count);
+          out.Put<i32>(*count);
           out.Put<u32>(o.maximum_count);
         } else if constexpr (std::is_same_v<T, MutantObject>) {
           std::lock_guard lock(o.state_mutex);
@@ -395,7 +393,8 @@ std::string ObjectTable::SaveState(Writer& out, const StateHooks& hooks) {
   return {};
 }
 
-std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
+std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool reuse_owned,
+                                      std::function<std::string()>* arm_timers) {
   struct Record {
     std::unique_ptr<KernelObject> fresh;
     KernelObject* kept = nullptr;
@@ -420,18 +419,21 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
            GetHandleSlot(handle) >= capacity;
   };
 
-  // This process's object for a record: at its first handle, else (every handle closed, or a
-  // guest-initialised object) through its guest block. Callers hold mutex_.
+  // A guest object block identifies the object even if its handles have been reused.
+  // Callers hold mutex_.
   const auto find_live = [&](const Record& record) -> KernelObject* {
-    if (Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front())) {
-      return slot->object;
+    if (record.guest_ptr) {
+      if (const auto it = block_objects_.find(record.guest_ptr); it != block_objects_.end()) {
+        return it->second;
+      }
     }
-    const auto it = record.guest_ptr ? block_objects_.find(record.guest_ptr) : block_objects_.end();
-    return it != block_objects_.end() ? it->second : nullptr;
+    Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front());
+    return slot ? slot->object : nullptr;
   };
   std::vector<Record> records(count);
   std::vector<PendingTimer> timers;
   std::vector<bool> used(capacity);
+  std::unordered_set<KernelObject*> kept_objects;
   for (Record& record : records) {
     const auto type = static_cast<ObjectType>(in.Get<u8>());
     record.name = in.Str();
@@ -459,10 +461,13 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     if (!in.ok) {
       return "object record is damaged";
     }
-    if (OwnedType(type)) {
+    if (reuse_owned && OwnedType(type)) {
       std::shared_lock lock(mutex_);
       KernelObject* live = find_live(record);
-      if (live && live->GetType() == type && ApplyOwned(*live, state, timers, false)) {
+      // Handles that were aliases in the live title can describe separate saved objects.
+      if (live && live->GetType() == type && !kept_objects.contains(live) &&
+          ApplyOwned(*live, state, timers, false)) {
+        kept_objects.insert(live);
         record.kept = live;
         record.apply = state;
         continue;
@@ -472,10 +477,13 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
                    : hooks.restore ? hooks.restore(type, state)
                                    : nullptr;
     if (!record.fresh && !OwnedType(type) && state.ok) {
-      // Keep this process's object: the boot made it at the same handle.
-      std::shared_lock lock(mutex_);
-      KernelObject* live = find_live(record);
-      if (live && live->GetType() == type) {
+      KernelObject* live = hooks.keep ? hooks.keep(type, state) : nullptr;
+      if (!live && state.ok) {
+        // Objects without a saved identity must already exist at the saved handle.
+        std::shared_lock lock(mutex_);
+        live = find_live(record);
+      }
+      if (live && live->GetType() == type && kept_objects.insert(live).second) {
         record.kept = live;
       } else if (hooks.drop_missing && hooks.drop_missing(type)) {
         record.dropped = true;
@@ -520,6 +528,12 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     std::unique_lock lock(mutex_);
     std::lock_guard name_lock(name_mutex_);
     std::unordered_map<KernelObject*, std::unique_ptr<KernelObject>> objects;
+    for (const Record& record : records) {
+      if (record.kept && (!objects_.contains(record.kept) ||
+                          !objects.emplace(record.kept, nullptr).second)) {
+        return "a kept object is missing or saved twice";
+      }
+    }
     std::vector<KernelObject*> by_record(count);
     for (u32 i = 0; i < count; ++i) {
       Record& record = records[i];
@@ -529,10 +543,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
       KernelObject* raw = record.kept;
       if (raw) {
         auto it = objects_.find(raw);
-        if (it == objects_.end() || objects.count(raw)) {
-          return "a kept object is saved twice";  // nothing changed yet
-        }
-        objects.emplace(raw, std::move(it->second));
+        objects.at(raw) = std::move(it->second);
         objects_.erase(it);
       } else {
         raw = record.fresh.get();
@@ -579,6 +590,8 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
     }
   }
   for (KernelObject* object : retired) {
+    // A pin can keep a retired timer alive; its expiry must not act on the restored title.
+    if (auto* timer = std::get_if<TimerObject>(&object->data)) timer->Cancel();
     Retire(object);
   }
   for (Record& record : records) {
@@ -586,15 +599,22 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks) {
       ApplyOwned(*record.kept, *record.apply, timers, true);
     }
   }
-  if (owner_) {
-    for (const PendingTimer& pending : timers) {
-      auto& timer = std::get<TimerObject>(pending.object->data);
-      if (timer.Rearm(*owner_, -pending.remaining) != X_STATUS_SUCCESS) {
-        return "a timer did not arm again";
+  auto rearm = [owner = owner_, timers = std::move(timers)]() -> std::string {
+    if (owner) {
+      for (const PendingTimer& pending : timers) {
+        auto& timer = std::get<TimerObject>(pending.object->data);
+        if (timer.Rearm(*owner, -pending.remaining) != X_STATUS_SUCCESS) {
+          return "a timer did not arm again";
+        }
       }
     }
+    return {};
+  };
+  if (arm_timers) {
+    *arm_timers = std::move(rearm);
+    return {};
   }
-  return {};
+  return rearm();
 }
 
 }  // namespace rex::kernel

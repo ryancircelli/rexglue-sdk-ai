@@ -191,6 +191,7 @@ void XMAContext::CaptureSavepoint(SavepointState& state) {
   state.loop_start_skip_pending = loop_start_skip_pending_;
   state.last_stored_read_offset = last_stored_read_offset_;
   state.carry_valid = carry_valid_;
+  state.double_buffered = double_buffered_;
   state.pending_output_limit = pending_output_limit_;
   state.pending_start_skip = pending_start_skip_;
   state.allocated = IsAllocated();
@@ -213,6 +214,7 @@ void XMAContext::RestoreSavepoint(const SavepointState& state) {
   loop_start_skip_pending_ = state.loop_start_skip_pending;
   last_stored_read_offset_ = state.last_stored_read_offset;
   carry_valid_ = state.carry_valid;
+  double_buffered_ = state.double_buffered;
   pending_output_limit_ = state.pending_output_limit;
   pending_start_skip_ = state.pending_start_skip;
   is_allocated_.store(state.allocated, std::memory_order_release);

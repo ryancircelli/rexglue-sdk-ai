@@ -102,6 +102,7 @@ class ContentManager final : public rex::xam::IContentManager {
   [[nodiscard]] Result<void> CloseContent(std::string_view root_name) override;
   [[nodiscard]] std::vector<OpenPackageRecord> SaveOpenPackages() const override;
   void RestoreOpenPackages(const std::vector<OpenPackageRecord>& packages) override;
+  void WaitUnlocked() const override;
   [[nodiscard]] Result<std::vector<u8>> GetContentThumbnail(
       u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) override;
   [[nodiscard]] Result<void> SetContentThumbnail(u64 xuid,

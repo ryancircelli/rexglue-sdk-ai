@@ -18,11 +18,14 @@
 #include <fstream>
 #include <format>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <limits>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <dlfcn.h>
@@ -50,6 +53,7 @@
 #include "kernel/dispatcher.h"
 #include "kernel/notification_broadcaster.h"
 #include "kernel/object_table.h"
+#include "kernel/savepoint/module_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
 #include "kernel/thread_registry.h"
@@ -60,10 +64,154 @@
 extern "C" uintptr_t __stack_chk_guard;  // libsystem_c, shared by every image in the process
 
 namespace rex::kernel::savepoint {
+
+bool SavedModules::Capture(ModuleRegistry& registry, ObjectTable& table) {
+  executable = registry.GetExecutable().value_or(0);
+  kernel = registry.GetKernelModules();
+  user = registry.GetUserModules();
+  for (X_HANDLE handle : user) {
+    auto module = table.Get<ModuleObject>(handle);
+    if (!module || module->path.empty()) {
+      return false;
+    }
+    user_paths.push_back(module->path);
+  }
+  return true;
+}
+
+void SavedModules::Write(Writer& out) const {
+  out.Put(executable);
+  out.Put(u32(kernel.size()));
+  for (X_HANDLE handle : kernel) {
+    out.Put(handle);
+  }
+  out.Put(u32(user.size()));
+  for (size_t i = 0; i < user.size(); ++i) {
+    out.Put(user[i]);
+    out.Str(user_paths[i]);
+  }
+}
+
+bool SavedModules::Read(Reader& in) {
+  executable = in.Get<X_HANDLE>();
+  const u32 kernel_count = in.Get<u32>();
+  if (!in.ok || kernel_count > 4096) {
+    return false;
+  }
+  kernel.resize(kernel_count);
+  for (X_HANDLE& handle : kernel) {
+    handle = in.Get<X_HANDLE>();
+  }
+  const u32 user_count = in.Get<u32>();
+  if (!in.ok || user_count > 4096) {
+    return false;
+  }
+  user.resize(user_count);
+  user_paths.resize(user_count);
+  for (size_t i = 0; i < user.size(); ++i) {
+    user[i] = in.Get<X_HANDLE>();
+    user_paths[i] = in.Str();
+    if (!in.ok || !user[i] || user_paths[i].empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string SavedModules::Prepare(
+    ModuleRegistry& registry, ObjectTable& table, rex::xam::IContentManager& content,
+    const std::vector<rex::xam::OpenPackageRecord>& packages) const {
+  content.RestoreOpenPackages(packages);
+  // The loader writes guest image and loader-entry memory. Do this before replacing
+  // guest memory, and let the snapshot supply the DLL's initialized guest state.
+  const auto current = registry.GetUserModules();
+  const auto wanted = [&](std::string_view path) {
+    return std::ranges::any_of(user_paths, [&](const std::string& saved) {
+      return rex::string::utf8_equal_case(path, saved);
+    });
+  };
+  for (auto it = current.rbegin(); it != current.rend(); ++it) {
+    if (auto live = table.Get<ModuleObject>(*it); live && !wanted(live->path)) {
+      registry.UnloadUserModule(*it, false);
+    }
+  }
+  for (const std::string& path : user_paths) {
+    if (registry.FindUserModule(path)) {
+      continue;
+    }
+    if (auto loaded = registry.LoadUserModule(path, false); !loaded) {
+      return std::format("module {} did not load: {}", path, loaded.error().message);
+    }
+  }
+  return {};
+}
+
+bool SavedModules::Rebind(ModuleRegistry& registry, ObjectTable& table) {
+  const auto has_type = [&](X_HANDLE handle, ModuleType type) {
+    auto module = table.Get<ModuleObject>(handle);
+    return module && module->type == type;
+  };
+  if ((executable && !has_type(executable, ModuleType::kUser)) ||
+      !std::ranges::all_of(kernel, [&](X_HANDLE handle) {
+        return has_type(handle, ModuleType::kKernel);
+      })) {
+    return false;
+  }
+  for (size_t i = 0; i < user.size(); ++i) {
+    auto module = table.Get<ModuleObject>(user[i]);
+    if (!module || module->type != ModuleType::kUser ||
+        !rex::string::utf8_equal_case(module->path, user_paths[i])) {
+      return false;
+    }
+  }
+  registry.RestoreHandles(executable, std::move(kernel), std::move(user));
+  return true;
+}
+
+// A host function as {image file name, offset}: images load at another address next time.
+bool FuncToFile(const void* f, std::string& image, u64& offset) {
+  Dl_info info{};
+  if (!dladdr(f, &info) || !info.dli_fname) {
+    return false;
+  }
+  image = std::filesystem::path(info.dli_fname).filename().string();
+  offset = reinterpret_cast<u64>(f) - reinterpret_cast<u64>(info.dli_fbase);
+  return true;
+}
+const void* FuncFromFile(const std::string& image, u64 offset) {
+  for (u32 i = 0; i < _dyld_image_count(); ++i) {
+    const char* name = _dyld_get_image_name(i);
+    if (!name || std::filesystem::path(name).filename() != image) {
+      continue;
+    }
+    const auto* header = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(i));
+    const u64 base = reinterpret_cast<u64>(header);
+    if (!header || header->magic != MH_MAGIC_64 || offset > std::numeric_limits<u64>::max() - base) {
+      return nullptr;
+    }
+    const u64 address = base + offset;
+    const auto* command = reinterpret_cast<const load_command*>(header + 1);
+    for (u32 n = 0; n < header->ncmds; ++n) {
+      if (command->cmd == LC_SEGMENT_64) {
+        const auto* segment = reinterpret_cast<const segment_command_64*>(command);
+        const u64 start = segment->vmaddr + _dyld_get_image_vmaddr_slide(i);
+        if ((segment->initprot & VM_PROT_EXECUTE) && address >= start &&
+            address - start < segment->vmsize) {
+          return reinterpret_cast<const void*>(address);
+        }
+      }
+      command = reinterpret_cast<const load_command*>(
+          reinterpret_cast<const u8*>(command) + command->cmdsize);
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
 namespace {
 
 constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
-constexpr u32 kVersion = 5;  // 2: XMA, 3: rooted file paths, 4: reserved bytes, 5: cache files
+constexpr u32 kVersion = 8;  // Packages before modules, plus XMA buffering state and code images.
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
 constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
@@ -85,8 +233,10 @@ bool ImageUuid(const mach_header_64* h, u8 out[16]) {
   return false;
 }
 
-// The executable and every engine library beside it, read from the files: plugins load at
-// different times (the script pad library only with a route), so loaded images would not do.
+}  // namespace
+
+// The executable and its sibling libraries, including late-loaded game modules. The set of
+// loaded images varies by launch, so read the UUIDs from disk.
 bool BuildUuid(u8 out[16]) {
   std::memset(out, 0, 16);
   u8 uuid[16];
@@ -100,7 +250,7 @@ bool BuildUuid(u8 out[16]) {
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
     const std::string file = entry.path().filename().string();
-    if (!file.starts_with("librex") || !file.ends_with(".dylib")) {
+    if (!file.ends_with(".dylib")) {
       continue;
     }
     std::vector<u8> head(64 * 1024);
@@ -122,11 +272,13 @@ bool BuildUuid(u8 out[16]) {
   return true;
 }
 
+namespace {
+
 // --- The executable ------------------------------------------------------------------------------
 
 template <typename F>
-void ForEachSegment(F&& f) {
-  auto* h = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
+void ForEachSegment(u32 index, F&& f) {
+  auto* h = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(index));
   auto* lc = reinterpret_cast<const load_command*>(h + 1);
   for (u32 i = 0; i < h->ncmds; ++i) {
     if (lc->cmd == LC_SEGMENT_64) {
@@ -136,28 +288,53 @@ void ForEachSegment(F&& f) {
   }
 }
 
-std::pair<u64, u64> ExeRange() {
-  const u64 slide = u64(_dyld_get_image_vmaddr_slide(0));
-  u64 lo = ~0ull, hi = 0;
-  ForEachSegment([&](const segment_command_64& seg) {
-    if (seg.vmaddr || seg.vmsize < (1ull << 32)) {  // not __PAGEZERO
-      lo = std::min(lo, seg.vmaddr);
-      hi = std::max(hi, seg.vmaddr + seg.vmsize);
+struct NativeImage {
+  std::string name;
+  u64 base = 0;
+  std::vector<std::pair<u64, u64>> code, data;
+  bool child_has_tls = false;
+};
+
+NativeImage GetNativeImage(u32 index) {
+  NativeImage image;
+  image.name = std::filesystem::path(_dyld_get_image_name(index)).filename().string();
+  image.base = reinterpret_cast<u64>(_dyld_get_image_header(index));
+  const u64 slide = _dyld_get_image_vmaddr_slide(index);
+  ForEachSegment(index, [&](const segment_command_64& segment) {
+    const u64 address = segment.vmaddr + slide;
+    if (segment.initprot & VM_PROT_EXECUTE) image.code.emplace_back(address, address + segment.vmsize);
+    if (segment.initprot & VM_PROT_WRITE) image.data.emplace_back(address, address + segment.vmsize);
+    if (index != 0) {
+      const auto* section = reinterpret_cast<const section_64*>(&segment + 1);
+      for (u32 i = 0; i < segment.nsects; ++i) {
+        if ((section[i].flags & SECTION_TYPE) == S_THREAD_LOCAL_VARIABLES) {
+          image.child_has_tls = true;
+        }
+      }
     }
   });
-  return {lo + slide, hi + slide};
+  return image;
 }
 
-// The executable's writable segments (globals, bss), with this process's slide.
-std::vector<std::pair<u64, u64>> ExeDataRanges() {
-  const u64 slide = u64(_dyld_get_image_vmaddr_slide(0));
-  std::vector<std::pair<u64, u64>> r;
-  ForEachSegment([&](const segment_command_64& seg) {
-    if ((seg.initprot & VM_PROT_WRITE) && seg.vmsize) {
-      r.push_back({seg.vmaddr + slide, seg.vmaddr + seg.vmsize + slide});
+std::vector<NativeImage> GetNativeImages(ModuleRegistry& modules) {
+  std::unordered_set<const void*> headers{_dyld_get_image_header(0)};
+  for (const void* anchor : modules.GetRecompiledImageAnchors()) {
+    Dl_info info{};
+    if (dladdr(anchor, &info)) headers.insert(info.dli_fbase);
+  }
+  std::vector<NativeImage> images;
+  for (u32 index = 0; index < _dyld_image_count(); ++index) {
+    if (headers.contains(_dyld_get_image_header(index))) {
+      images.push_back(GetNativeImage(index));
     }
+  }
+  return images;
+}
+
+bool InRanges(u64 address, const std::vector<std::pair<u64, u64>>& ranges) {
+  return std::ranges::any_of(ranges, [address](const auto& range) {
+    return address >= range.first && address < range.second;
   });
-  return r;
 }
 
 // The executable's thread-local block for the calling thread, {lo, hi} ({0, 0} when it has none).
@@ -170,7 +347,7 @@ std::pair<u64, u64> ExeTlsBlock() {
   const u64 slide = u64(_dyld_get_image_vmaddr_slide(0));
   Tlv* first = nullptr;
   u64 size = 0;
-  ForEachSegment([&](const segment_command_64& seg) {
+  ForEachSegment(0, [&](const segment_command_64& seg) {
     auto* sect = reinterpret_cast<const section_64*>(&seg + 1);
     for (u32 k = 0; k < seg.nsects; ++k) {
       const u32 type = sect[k].flags & SECTION_TYPE;
@@ -201,46 +378,61 @@ std::unordered_map<X_HANDLE, std::pair<u64, u64>> g_tls;  // guest thread handle
 // thread's own call chain is such a pointer and moves with the image; other values in the image
 // range stay (recompiled code's 64-bit guest sums share that range).
 struct TextWindows {
-  i64 delta;
-  std::vector<std::pair<u64, u64>> w;
+  struct Range {
+    u64 lo, hi;
+    i64 delta;
+  };
+  explicit TextWindows(const std::vector<Range>& code) : code(code) {}
+  const std::vector<Range>& code;
+  std::vector<Range> windows;
+  std::unordered_map<u64, i64> materialized;
+
   void Add(u64 old_pc) {
+    const auto segment = std::ranges::find_if(code, [old_pc](const Range& range) {
+      return old_pc >= range.lo && old_pc < range.hi;
+    });
+    if (segment == code.end()) return;
+    const i64 delta = segment->delta;
+    const u64 current_pc = old_pc + delta;
     Dl_info info{};
-    if (!old_pc || !dladdr(reinterpret_cast<void*>(old_pc + delta), &info) || !info.dli_saddr) {
-      return;
-    }
-    const u64 start = reinterpret_cast<u64>(info.dli_saddr) - delta;
-    // shortcut: the function end is unknown; 256 KB covers its inline tables.
-    w.push_back({start, start + 0x40000});
-  }
-  u64 operator()(u64 v) const {
-    for (auto [lo, hi] : w) {
-      if (v >= lo && v < hi) {
-        return v + delta;
+    if (!dladdr(reinterpret_cast<void*>(current_pc), &info) || !info.dli_saddr) return;
+    const u64 current_start = reinterpret_cast<u64>(info.dli_saddr);
+    if (current_pc < current_start || current_pc - current_start > 0x40000) return;
+    const auto* instructions = reinterpret_cast<const u32*>(current_start);
+    const size_t count = (current_pc - current_start) / sizeof(u32);
+    for (size_t i = 1; i < count; ++i) {
+      if (auto target = ResolveArm64PageAddress(current_start + (i - 1) * sizeof(u32),
+                                               instructions[i - 1], instructions[i])) {
+        Dl_info target_info{};
+        if (dladdr(reinterpret_cast<const void*>(*target), &target_info) &&
+            target_info.dli_fbase == info.dli_fbase) {
+          materialized.emplace(*target - delta, delta);
+        }
       }
     }
-    return v;
+    const u64 start = current_start - delta;
+    windows.push_back({start, std::min(start + 0x40000, segment->hi), delta});
+  }
+
+  u64 Relocate(u64 address, bool allow_entry) const {
+    if (auto it = materialized.find(address); it != materialized.end()) return address + it->second;
+    for (const Range& window : windows) {
+      if (address >= window.lo && address < window.hi) return address + window.delta;
+    }
+    if (allow_entry) {
+      for (const Range& range : code) {
+        if (address < range.lo || address >= range.hi) continue;
+        const u64 target = address + range.delta;
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void*>(target), &info) &&
+            reinterpret_cast<u64>(info.dli_saddr) == target) {
+          return target;
+        }
+      }
+    }
+    return address;
   }
 };
-
-// A host function as {image file name, offset}: images load at another address next time.
-bool FuncToFile(const void* f, std::string& image, u64& offset) {
-  Dl_info info{};
-  if (!dladdr(f, &info) || !info.dli_fname) {
-    return false;
-  }
-  image = std::filesystem::path(info.dli_fname).filename().string();
-  offset = reinterpret_cast<u64>(f) - reinterpret_cast<u64>(info.dli_fbase);
-  return true;
-}
-const void* FuncFromFile(const std::string& image, u64 offset) {
-  for (u32 i = 0; i < _dyld_image_count(); ++i) {
-    if (std::filesystem::path(_dyld_get_image_name(i)).filename() == image) {
-      return reinterpret_cast<const void*>(reinterpret_cast<u64>(_dyld_get_image_header(i)) +
-                                           offset);
-    }
-  }
-  return nullptr;
-}
 
 std::string Sym(u64 pc) {
   Dl_info info{};
@@ -303,9 +495,13 @@ u64 LandingAddress();
 
 // Runs with every thread parked. Empty string = ok.
 std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_state64_t& gp,
-                          const arm_neon_state64_t& neon, void* ctx, std::pair<u64, u64> exe,
+                          const arm_neon_state64_t& neon, void* ctx, const std::vector<NativeImage>& images,
                           ThreadRec& rec) {
-  auto in_exe = [&](u64 pc) { return pc >= exe.first && pc < exe.second; };
+  auto in_exe = [&](u64 pc) {
+    return std::ranges::any_of(images, [pc](const NativeImage& image) {
+      return InRanges(pc, image.code);
+    });
+  };
   // Recompiled game code is extern "C"; C++ in the executable (native hooks) is host code.
   auto game = [&](u64 pc) { return in_exe(pc) && Sym(pc).rfind("_Z", 0) != 0; };
   struct Frame {
@@ -462,6 +658,11 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
            Sym(f[std::min(i1 + 1, f.size() - 1)].pc - 1) + ")";
   }
   for (size_t i = size_t(i0); i <= i1; ++i) {
+    if (std::ranges::any_of(images, [&](const NativeImage& image) {
+          return image.child_has_tls && InRanges(f[i].pc, image.code);
+        })) {
+      return "cannot save a call chain in a child image with native TLS (" + Sym(f[i].pc) + ")";
+    }
     if (!game(f[i].pc)) {
       return "host code between game frames (" + Sym(f[i].pc) + ")";
     }
@@ -566,6 +767,13 @@ KernelThread::SaveRecord GetSaveRecord(Reader& in) {
 // --- Object hooks --------------------------------------------------------------------------------
 enum : u8 { kHostThread = 0, kGuestThread = 1, kExitedThread = 2 };
 
+struct PendingModule {
+  ModuleObject* module = nullptr;
+  u32 hmodule_ptr = 0;
+  u32 guest_xex_header = 0;
+  std::vector<X_HANDLE> dependencies;
+};
+
 ObjectTable::StateHooks FileSaveHooks() {
   ObjectTable::StateHooks hooks;
   hooks.save = [](KernelObject& object, Writer& out) -> bool {
@@ -591,10 +799,18 @@ ObjectTable::StateHooks FileSaveHooks() {
         out.Put<u8>(file.is_synchronous);
         return true;
       }
-      case ObjectType::kModule:
-        // shortcut: only modules the boot loads come back (same handles); a title that loaded a
-        // module later fails to load the file instead of running without it.
-        return true;
+      case ObjectType::kModule: {
+        const auto& module = std::get<ModuleObject>(object.data);
+        out.Put(static_cast<u8>(module.type));
+        out.Str(module.path);
+        out.Put(module.hmodule_ptr);
+        out.Put(module.user.guest_xex_header);
+        out.Put(u32(module.user.dependencies.size()));
+        for (X_HANDLE handle : module.user.dependencies) {
+          out.Put(handle);
+        }
+        return !module.path.empty();
+      }
       case ObjectType::kXAM: {
         const IXAMObject& body = *std::get<XAMObject>(object.data).body;
         std::vector<u8> state;
@@ -617,7 +833,9 @@ struct PendingThread {
   KernelThread::SaveRecord record;
 };
 
-ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads) {
+ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads,
+                                     const std::vector<ObjectPin>& live_objects,
+                                     std::vector<PendingModule>& modules) {
   ObjectTable::StateHooks hooks;
   hooks.restore = [&threads](ObjectType type, Reader& in) -> std::unique_ptr<KernelObject> {
     switch (type) {
@@ -672,8 +890,44 @@ ObjectTable::StateHooks FileLoadHooks(std::vector<PendingThread>& threads) {
         return MakeObject<XAMObject>(std::move(body));
       }
       default:
-        return nullptr;  // modules: the boot's own at the same handle
+        return nullptr;
     }
+  };
+  hooks.keep = [&live_objects, &modules](ObjectType type, Reader& in) -> KernelObject* {
+    if (type != ObjectType::kModule) {
+      return nullptr;
+    }
+    const auto module_type = static_cast<ModuleType>(in.Get<u8>());
+    const std::string path = in.Str();
+    PendingModule pending;
+    pending.hmodule_ptr = in.Get<u32>();
+    pending.guest_xex_header = in.Get<u32>();
+    const u32 count = in.Get<u32>();
+    if (!in.ok || path.empty() || !pending.hmodule_ptr || count > 4096) {
+      in.ok = false;
+      return nullptr;
+    }
+    pending.dependencies.resize(count);
+    for (X_HANDLE& handle : pending.dependencies) {
+      handle = in.Get<X_HANDLE>();
+    }
+    if (!in.ok || !in.AtEnd()) {
+      in.ok = false;
+      return nullptr;
+    }
+    for (const ObjectPin& pin : live_objects) {
+      KernelObject& object = pin.GetKernelObject();
+      auto* module = std::get_if<ModuleObject>(&object.data);
+      if (module && module->type == module_type &&
+          rex::string::utf8_equal_case(module->path, path)) {
+        pending.module = module;
+        modules.push_back(std::move(pending));
+        return &object;
+      }
+    }
+    REXSYS_ERROR("[savepoint] load: module {} has no live counterpart", path);
+    in.ok = false;
+    return nullptr;
   };
   hooks.drop_missing = [](ObjectType type) { return type == ObjectType::kThread; };
   return hooks;
@@ -964,7 +1218,7 @@ struct Reloc {
 };
 
 struct Head {
-  u64 membase, exe_lo, exe_hi, ticks, time_base, guard, dpc_head, gfx_interrupt;
+  u64 membase, ticks, time_base, guard, dpc_head, gfx_interrupt;
 };
 
 std::vector<BaseHeap*> AllHeaps() {
@@ -1009,13 +1263,20 @@ std::string WriteFile(const std::string& path, u32 frame) {
     VdSwapCaptureGuard() { HoldVdSwapSafePoint(); }
     ~VdSwapCaptureGuard() { ReleaseVdSwapSafePoint(); }
   } vd_swap_capture_guard;
+  auto& registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
+  if (!registry.TryBeginSavepoint()) {
+    return "error busy (a module load or unload is in progress; try again)";
+  }
+  const rex::ScopeGuard module_fence([&] { registry.EndSavepoint(); });
   u8 uuid[16];
   if (!BuildUuid(uuid)) {
     return "error the executable has no UUID";
   }
-  const auto exe = ExeRange();
+  const auto images = GetNativeImages(registry);
   std::vector<ThreadRec> recs;
   Writer kernel;
+  SavedModules modules;
+  std::vector<rex::xam::OpenPackageRecord> packages;
   std::vector<CacheFile> cache_files;
   const bool has_cache_root = !State().GetUserDataRoot().empty();
   Head head{};
@@ -1058,7 +1319,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       }
       ThreadRec rec;
       std::string error = AnalyzeThread(thread.GetHandle(), port, gp, neon,
-                                        thread.GetThreadState()->GetContext(), exe, rec);
+                                        thread.GetThreadState()->GetContext(), images, rec);
       // A thread busy in engine code the game called directly (an MMIO write that decodes audio)
       // runs alone a little at a time until it is back in game code or waiting.
       for (int nudge = 0; nudge < 100 && error.starts_with("inside engine code"); ++nudge) {
@@ -1077,7 +1338,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
         }
         rec = {};
         error = AnalyzeThread(thread.GetHandle(), port, gp, neon,
-                              thread.GetThreadState()->GetContext(), exe, rec);
+                              thread.GetThreadState()->GetContext(), images, rec);
       }
       // A thread running game code has caller-saved registers with host pointers a load cannot
       // move: retry for a moment where it waits, at most 60 tries or 15 s (tries too: a stopped
@@ -1112,13 +1373,15 @@ std::string WriteFile(const std::string& path, u32 frame) {
       return "busy (a thread that ran alone took a host lock)";
     }
     head.membase = reinterpret_cast<u64>(Memory().GetVirtualMembase());
-    head.exe_lo = exe.first;
-    head.exe_hi = exe.second;
     head.ticks = rex::Clock::QueryGuestTickCount();
     head.time_base = rex::Clock::GetGuestSystemTimeBase();
     head.guard = u64(__stack_chk_guard);
     head.dpc_head = static_cast<Dispatcher&>(State().GetDPCQueue()).GetDPCListHead();
     head.gfx_interrupt = State().GetFunctionDispatcher()->GetGraphicsInterrupt();
+    packages = State().GetContentManager().SaveOpenPackages();
+    if (!modules.Capture(static_cast<ModuleRegistry&>(State().GetModuleRegistry()), Table())) {
+      return "a loaded module has no path";
+    }
     // Procedure thunks hold host function pointers: saved as {image, offset}.
     const auto pools = State().GetFunctionDispatcher()->SaveThunks();
     kernel.Put(u32(pools.size()));
@@ -1140,17 +1403,6 @@ std::string WriteFile(const std::string& path, u32 frame) {
         kernel.Str(image);
         kernel.Put(offset);
       }
-    }
-    // Open content packages (DLC, saves): their devices must exist again before open files reopen.
-    const auto packages = State().GetContentManager().SaveOpenPackages();
-    REXSYS_INFO("[savepoint] save: {} open content packages", packages.size());
-    kernel.Put(u32(packages.size()));
-    for (const auto& package : packages) {
-      kernel.Str(package.root_name);
-      kernel.Put(package.device_index);
-      kernel.Str(package.package_path);
-      kernel.Put(package.data);
-      kernel.Put(package.license);
     }
     std::string error;
     kernel.Block([&] { error = Table().SaveState(kernel, FileSaveHooks()); });
@@ -1231,6 +1483,20 @@ std::string WriteFile(const std::string& path, u32 frame) {
   header.Put(kVersion);
   header.Put(uuid, 16);
   header.Put(head);
+  modules.Write(header);
+  header.Put(u32(packages.size()));
+  for (const auto& package : packages) {
+    header.Str(package.root_name);
+    header.Put(package.device_index);
+    PutRootedPath(header, State().GetUserDataRoot(), rex::string::to_path(package.package_path));
+    header.Put(package.data);
+    header.Put(package.license);
+  }
+  header.Put(u32(images.size()));
+  for (const NativeImage& image : images) {
+    header.Str(image.name);
+    header.Put(image.base);
+  }
   const auto& heaps = CapturedHeaps();
   header.Put(u32(heaps.size()));
   for (const auto& [heap, state] : heaps) {
@@ -1339,25 +1605,177 @@ bool LoadError(const std::string& message) {
 
 }  // namespace
 
+namespace {
+
+struct MappedSavepoint {
+  explicit MappedSavepoint(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      error = "no file";
+      return;
+    }
+    struct stat stat{};
+    if (::fstat(fd, &stat) == 0 && stat.st_size > 0) {
+      size = static_cast<size_t>(stat.st_size);
+      address = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+    ::close(fd);
+    if (address == MAP_FAILED) error = "not a save point file";
+  }
+
+  ~MappedSavepoint() {
+    if (address != MAP_FAILED) ::munmap(address, size);
+  }
+
+  Reader Read() const { return Reader{{static_cast<const u8*>(address), size}}; }
+
+  void* address = MAP_FAILED;
+  size_t size = 0;
+  std::string error;
+};
+
+struct SnapshotPrefix {
+  Head head{};
+  SavedModules modules;
+  std::vector<rex::xam::OpenPackageRecord> packages;
+  std::vector<std::pair<std::string, u64>> images;
+
+  std::string Read(Reader& in) {
+    const u8* magic = in.Take(8);
+    if (!magic || std::memcmp(magic, kMagic, 8) != 0) {
+      return "not a save point file";
+    }
+    if (const u32 version = in.Get<u32>(); version != kVersion) {
+      return std::format("saved in another format (version {}, this build reads {})", version,
+                         kVersion);
+    }
+    const u8* uuid = in.Take(16);
+    u8 mine[16];
+    if (!uuid || !BuildUuid(mine) || std::memcmp(uuid, mine, 16) != 0) {
+      return "saved by another build of the game (a save state loads only in the build that made it)";
+    }
+    head = in.Get<Head>();
+    if (!modules.Read(in)) return "the file is damaged (module registry)";
+    const u32 count = in.Get<u32>();
+    if (!in.ok || count > 256) return "the file is damaged (content packages)";
+    packages.resize(count);
+    std::unordered_set<u32> devices;
+    std::unordered_set<rex::string::StringKeyIgnoreCase> roots;
+    for (auto& package : packages) {
+      package.root_name = in.Str();
+      package.device_index = in.Get<u32>();
+      const auto source = GetRootedPath(in, State().GetUserDataRoot());
+      package.package_path = rex::string::PathToUTF8(source);
+      package.data = in.Get<rex::kernel::XCONTENT_AGGREGATE_DATA>();
+      package.license = in.Get<u32>();
+      if (!in.ok || package.root_name.empty() || package.device_index == 0 ||
+          package.device_index > std::numeric_limits<int>::max() ||
+          !devices.insert(package.device_index).second ||
+          !roots.insert(rex::string::StringKeyIgnoreCase::Create(package.root_name)).second) {
+        return "the file is damaged (content packages)";
+      }
+      std::error_code ec;
+      const auto type = std::filesystem::status(source, ec).type();
+      if (ec || (type != std::filesystem::file_type::directory &&
+                 type != std::filesystem::file_type::regular)) {
+        return std::format("saved content package is unavailable: {}", package.package_path);
+      }
+    }
+    const u32 image_count = in.Get<u32>();
+    if (!in.ok || image_count == 0 || image_count > 4096) {
+      return "the file is damaged (native images)";
+    }
+    images.resize(image_count);
+    std::unordered_set<std::string> names;
+    for (auto& [name, base] : images) {
+      name = in.Str();
+      base = in.Get<u64>();
+      if (!in.ok || name.empty() || !base || !names.insert(name).second) {
+        return "the file is damaged (native images)";
+      }
+    }
+    return {};
+  }
+};
+
+// The rest of the file, read without changing anything so that a cut or padded file is refused
+// while the title still runs.
+struct SnapshotBody {
+  struct SavedHeap {
+    u32 base = 0;
+    bool physical = false;
+    BaseHeap::PageState state;
+  };
+  struct SavedRegion {
+    u32 space, base, size, protect;
+    const u8* data;
+  };
+  std::vector<SavedHeap> heaps;
+  std::vector<SavedRegion> regions;
+  std::span<const u8> gfx_state, gfx_pages;
+  Reader kernel;
+  bool has_cache_root = false;
+  std::vector<std::pair<std::filesystem::path, std::span<const u8>>> caches;
+  std::vector<ThreadRec> recs;
+
+  std::string Read(Reader& in) {
+    const u32 heap_count = in.Get<u32>();
+    for (u32 i = 0; i < heap_count && in.ok; ++i) {
+      SavedHeap& heap = heaps.emplace_back();
+      heap.base = in.Get<u32>();
+      heap.physical = in.Get<u8>();
+      heap.state.unreserved_page_count = in.Get<u32>();
+      const u32 pages = in.Get<u32>();
+      if (const u8* p = in.Take(size_t(pages) * 8)) {
+        heap.state.pages.resize(pages);
+        std::memcpy(heap.state.pages.data(), p, size_t(pages) * 8);
+      }
+    }
+    if (!in.ok) return "the file is damaged (heaps)";
+    const u32 region_count = in.Get<u32>();
+    for (u32 i = 0; i < region_count && in.ok; ++i) {
+      SavedRegion region{};
+      region.space = in.Get<u32>();
+      region.base = in.Get<u32>();
+      region.size = in.Get<u32>();
+      region.protect = in.Get<u32>();
+      region.data = in.Take(region.size);
+      if (!region.data || region.space > 2) return "the file is damaged (regions)";
+      regions.push_back(region);
+    }
+    if (!in.ok) return "the file is damaged (regions)";
+    const u32 gfx_state_size = in.Get<u32>();
+    if (const u8* p = in.Take(gfx_state_size)) gfx_state = {p, gfx_state_size};
+    const u32 gfx_pages_size = in.Get<u32>();
+    if (const u8* p = in.Take(gfx_pages_size)) gfx_pages = {p, gfx_pages_size};
+    kernel = in.Block();
+    has_cache_root = in.Get<u8>() != 0;
+    const u32 cache_count = in.Get<u32>();
+    if (cache_count > (1u << 20)) return "the file has too many cache files";
+    for (u32 i = 0; i < cache_count && in.ok; ++i) {
+      std::filesystem::path relative_path = rex::string::to_path(in.Str());
+      const u32 size = in.Get<u32>();
+      if (const u8* p = in.Take(size)) caches.emplace_back(std::move(relative_path), std::span{p, size});
+    }
+    const u32 rec_count = in.Get<u32>();
+    for (u32 i = 0; i < rec_count && in.ok; ++i) {
+      recs.push_back(GetRec(in));
+    }
+    if (!in.ok || in.Get<u32>() != kEnd || !in.AtEnd() || !kernel.ok) {
+      return "the file is damaged (state)";
+    }
+    return {};
+  }
+};
+
+}  // namespace
+
 std::string Check(const std::string& path) {
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) return "no file";
-  u8 head[28] = {};
-  const ssize_t got = ::read(fd, head, sizeof(head));
-  ::close(fd);
-  if (got != ssize_t(sizeof(head)) || std::memcmp(head, kMagic, 8) != 0) {
-    return "not a save point file";
-  }
-  u32 version;
-  std::memcpy(&version, head + 8, sizeof(version));
-  if (version != kVersion) {
-    return std::format("saved in an older format (version {}, this build reads {})", version, kVersion);
-  }
-  u8 mine[16];
-  if (!BuildUuid(mine) || std::memcmp(head + 12, mine, sizeof(mine)) != 0) {
-    return "saved by another build of the game (a save state loads only in the build that made it)";
-  }
-  return {};
+  const MappedSavepoint map(path);
+  if (!map.error.empty()) return map.error;
+  auto in = map.Read();
+  if (std::string error = SnapshotPrefix{}.Read(in); !error.empty()) return error;
+  return SnapshotBody{}.Read(in);
 }
 
 bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state) {
@@ -1368,51 +1786,33 @@ bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& 
   return restored;
 }
 
-bool LoadFile(const std::string& path, bool launch) {
+bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fence,
+              const std::function<std::string()>& stop_title, std::string* refused) {
   const auto t0 = Clock::now();
-  const int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) {
-    return LoadError("cannot open " + path);
-  }
-  struct stat sb{};
-  ::fstat(fd, &sb);
-  const size_t file_size = size_t(sb.st_size);
-  void* map = file_size ? ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
-  ::close(fd);
-  if (map == MAP_FAILED) {
-    return LoadError("cannot map " + path);
-  }
-  struct Unmap {
-    void* p;
-    size_t n;
-    ~Unmap() { ::munmap(p, n); }
-  } unmap{map, file_size};
-  Reader in{{static_cast<const u8*>(map), file_size}};
-
-  const u8* magic = in.Take(8);
-  if (!magic || std::memcmp(magic, kMagic, 8) != 0) {
-    return LoadError(path + " is not a save point file");
-  }
-  if (const u32 version = in.Get<u32>(); version != kVersion) {
-    return LoadError(std::format("file version {} (this build reads {})", version, kVersion));
-  }
-  u8 uuid[16], mine[16];
-  if (const u8* p = in.Take(16)) {
-    std::memcpy(uuid, p, 16);
-  }
-  if (!BuildUuid(mine) || std::memcmp(uuid, mine, 16) != 0) {
-    return LoadError("the file was written by another build");
-  }
-  const Head head = in.Get<Head>();
-  if (!in.ok) {
-    return LoadError("the file is damaged (header)");
-  }
-
+  // Until stop_title has run nothing changed: report a refusal, the title keeps running.
+  const auto refuse = [&](const std::string& why) {
+    if (refused) *refused = why;
+    return LoadError(why);
+  };
+  // One open serves the check and the load, so the file cannot be swapped between them.
+  const MappedSavepoint map(path);
+  if (!map.error.empty()) return refuse(map.error);
+  auto in = map.Read();
+  SnapshotPrefix snapshot;
+  if (std::string error = snapshot.Read(in); !error.empty()) return refuse(error);
+  SnapshotBody body;
+  if (std::string error = body.Read(in); !error.empty()) return refuse(error);
+  const auto& head = snapshot.head;
+  auto& modules = snapshot.modules;
+  auto& module_registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
   GuestAddressSpace& mem = Memory();
   ThreadRegistry& registry = Registry();
   FunctionDispatcher* dispatcher = State().GetFunctionDispatcher();
   if (head.dpc_head != static_cast<Dispatcher&>(State().GetDPCQueue()).GetDPCListHead()) {
-    return LoadError("the kernel's DPC list moved (another boot order)");
+    return refuse("the kernel's DPC list moved (another boot order)");
+  }
+  if (stop_title) {
+    if (std::string why = stop_title(); !why.empty()) return refuse(why);
   }
   if (!registry.DropUnstartedGuestThreads()) {
     return LoadError("a guest thread already ran");
@@ -1431,39 +1831,54 @@ bool LoadFile(const std::string& path, bool launch) {
       if (resume) apu->SetPaused(false);
     }
   } resume_apu{apu, apu && !apu_was_paused};
+  if (!launch) REXSYS_INFO("[savepoint] rewind: draining graphics interrupts");
   dispatcher->HoldGraphicsInterrupts(true);
   struct Release {
     FunctionDispatcher* d;
     ~Release() { d->HoldGraphicsInterrupts(false); }
   } release{dispatcher};
 
-  // Guest memory: page tables, then committed regions and readable reserved bytes.
-  const u32 heap_count = in.Get<u32>();
-  for (u32 i = 0; i < heap_count && in.ok; ++i) {
-    const u32 base = in.Get<u32>();
-    const bool physical = in.Get<u8>();
-    BaseHeap::PageState state;
-    state.unreserved_page_count = in.Get<u32>();
-    state.pages.resize(in.Get<u32>());
-    if (const u8* p = in.Take(state.pages.size() * 8)) {
-      std::memcpy(state.pages.data(), p, state.pages.size() * 8);
+  for (const auto& package : snapshot.packages) {
+    REXSYS_INFO("[savepoint] load: content package {}: -> \\Device\\Content\\{} ({})",
+                package.root_name, package.device_index, package.package_path);
+  }
+  if (!launch) REXSYS_INFO("[savepoint] rewind: preparing saved modules");
+  if (std::string error =
+          modules.Prepare(module_registry, Table(), State().GetContentManager(), snapshot.packages);
+      !error.empty()) {
+    return LoadError(error);
+  }
+
+  const auto native_images = GetNativeImages(module_registry);
+  Reloc code, image_data;
+  std::vector<TextWindows::Range> code_windows;
+  for (const auto& [name, saved_base] : snapshot.images) {
+    const auto image = std::ranges::find(native_images, name, &NativeImage::name);
+    if (image == native_images.end()) return LoadError("saved native image is unavailable: " + name);
+    const i64 delta = i64(image->base - saved_base);
+    for (auto [lo, hi] : image->code) {
+      code.r.push_back({lo - delta, hi - delta, delta});
+      code_windows.push_back({lo - delta, hi - delta, delta});
     }
-    BaseHeap* heap = physical ? mem.GetPhysicalHeap() : mem.LookupHeap(base);
-    if (!in.ok || !heap || heap->GetHeapBase() != base || !heap->RestorePageState(state)) {
-      return LoadError(std::format("heap {:08X} does not match", base));
+    for (auto [lo, hi] : image->data) {
+      image_data.r.push_back({lo - delta, hi - delta, delta});
+    }
+  }
+
+  // Guest memory: page tables, then committed regions and readable reserved bytes.
+  for (const auto& saved : body.heaps) {
+    BaseHeap* heap = saved.physical ? mem.GetPhysicalHeap() : mem.LookupHeap(saved.base);
+    if (!heap || heap->GetHeapBase() != saved.base || !heap->RestorePageState(saved.state)) {
+      return LoadError(std::format("heap {:08X} does not match", saved.base));
     }
   }
   const auto tables = mem.GetFunctionTableRanges();
-  const u32 region_count = in.Get<u32>();
   u64 bytes = 0;
-  for (u32 i = 0; i < region_count && in.ok; ++i) {
-    const u32 space = in.Get<u32>(), base = in.Get<u32>(), size = in.Get<u32>(),
-              protect = in.Get<u32>();
-    const u8* data = in.Take(size);
+  for (const auto& [space, base, size, protect, data] : body.regions) {
     const bool physical = space == 1;
     const bool reserved_bytes = space == 2;
     BaseHeap* heap = physical ? mem.GetPhysicalHeap() : mem.LookupHeap(base);
-    if (!data || !heap || space > 2) {
+    if (!heap) {
       return LoadError("the file is damaged (regions)");
     }
     u8* dst = (physical ? mem.GetPhysicalMembase() : mem.GetVirtualMembase()) + base;
@@ -1505,36 +1920,14 @@ bool LoadFile(const std::string& path, bool launch) {
   for (BaseHeap* heap : AllHeaps()) {
     SyncHeapAccess(heap);
   }
-  const u32 gfx_state_size = in.Get<u32>();
-  const u8* gfx_state_p = in.Take(gfx_state_size);
-  const u32 gfx_pages_size = in.Get<u32>();
-  const u8* gfx_pages_p = in.Take(gfx_pages_size);
-  Reader kernel = in.Block();
-  const bool has_cache_root = in.Get<u8>() != 0;
-  const u32 cache_count = in.Get<u32>();
-  if (cache_count > (1u << 20)) return LoadError("the file has too many cache files");
+  Reader& kernel = body.kernel;
+  auto& recs = body.recs;
   std::vector<CacheFile> cache_files;
-  cache_files.reserve(cache_count);
-  for (u32 i = 0; i < cache_count && in.ok; ++i) {
-    CacheFile cache;
-    cache.relative_path = rex::string::to_path(in.Str());
-    const u32 size = in.Get<u32>();
-    const u8* data = in.Take(size);
-    if (!data) break;
-    cache.data.assign(data, data + size);
-    cache_files.push_back(std::move(cache));
+  cache_files.reserve(body.caches.size());
+  for (const auto& [relative_path, data] : body.caches) {
+    cache_files.push_back({relative_path, {data.begin(), data.end()}});
   }
-  std::vector<ThreadRec> recs(in.Get<u32>());
-  for (ThreadRec& rec : recs) {
-    if (!in.ok) {
-      break;
-    }
-    rec = GetRec(in);
-  }
-  if (!in.ok || in.Get<u32>() != kEnd || !kernel.ok) {
-    return LoadError("the file is damaged (state)");
-  }
-  if (!RestoreCacheFiles(State().GetUserDataRoot(), has_cache_root, cache_files)) {
+  if (!RestoreCacheFiles(State().GetUserDataRoot(), body.has_cache_root, cache_files)) {
     return LoadError("writable cache partitions did not restore");
   }
 
@@ -1559,7 +1952,7 @@ bool LoadFile(const std::string& path, bool launch) {
       const u64 offset = kernel.Get<u64>();
       func = reinterpret_cast<::PPCFunc*>(const_cast<void*>(FuncFromFile(image, offset)));
       if (!func) {
-        return LoadError("procedure thunk target " + image + " is not loaded");
+        return LoadError(std::format("procedure thunk target {}+{:X} is unavailable", image, offset));
       }
     }
   }
@@ -1567,29 +1960,31 @@ bool LoadFile(const std::string& path, bool launch) {
     return LoadError("procedure thunks did not restore");
   }
 
-  std::vector<rex::xam::OpenPackageRecord> packages(std::min<u32>(kernel.Get<u32>(), 256));
-  for (auto& package : packages) {
-    package.root_name = kernel.Str();
-    package.device_index = kernel.Get<u32>();
-    package.package_path = kernel.Str();
-    package.data = kernel.Get<rex::kernel::XCONTENT_AGGREGATE_DATA>();
-    package.license = kernel.Get<u32>();
-  }
-  if (!kernel.ok) {
-    return LoadError("the file is damaged (content packages)");
-  }
-  for (const auto& package : packages) {
-    REXSYS_INFO("[savepoint] load: content package {}: -> \\Device\\Content\\{} ({})",
-                package.root_name, package.device_index, package.package_path);
-  }
-  State().GetContentManager().RestoreOpenPackages(packages);
-
   std::vector<PendingThread> pending;
+  std::function<std::string()> arm_timers;
   {
     Reader objects = kernel.Block();
-    if (std::string error = Table().RestoreState(objects, FileLoadHooks(pending));
+    // Keep live module objects (and their native libraries) while replacing their guest handles.
+    const auto live_objects = Table().GetAll();
+    std::vector<PendingModule> pending_modules;
+    // An old frozen guest thread may still be registered on its host wait object. Give the
+    // rewound title new wait queues so old sleepers cannot receive its signals.
+    if (std::string error = Table().RestoreState(
+            objects, FileLoadHooks(pending, live_objects, pending_modules), /*reuse_owned=*/launch,
+            &arm_timers);
         !error.empty()) {
       return LoadError("objects: " + error);
+    }
+    if (!modules.Rebind(module_registry, Table())) {
+      return LoadError("module registry handles did not restore");
+    }
+    for (auto& saved : pending_modules) {
+      saved.module->hmodule_ptr = saved.hmodule_ptr;
+      saved.module->user.guest_xex_header = saved.guest_xex_header;
+      saved.module->user.dependencies = std::move(saved.dependencies);
+      // The dispatcher now owns the saved thunks. Future lookups can reuse them from its pools.
+      saved.module->kernel.thunk_cache.clear();
+      saved.module->user.thunk_cache.clear();
     }
   }
   NotificationBroadcaster::SavedState listeners;
@@ -1641,8 +2036,8 @@ bool LoadFile(const std::string& path, bool launch) {
     if (!restored) return LoadError("XMA decoder state does not fit this process");
   }
   {
-    std::vector<u8> gfx_state(gfx_state_p, gfx_state_p + gfx_state_size);
-    std::vector<u8> gfx_pages(gfx_pages_p, gfx_pages_p + gfx_pages_size);
+    std::vector<u8> gfx_state(body.gfx_state.begin(), body.gfx_state.end());
+    std::vector<u8> gfx_pages(body.gfx_pages.begin(), body.gfx_pages.end());
     if (!CallGraphicsHook(launch ? 2 : 1, gfx_state, gfx_pages)) {
       return LoadError("the GPU state did not restore");
     }
@@ -1682,15 +2077,6 @@ bool LoadFile(const std::string& path, bool launch) {
     if (registry.AdoptRestored(KernelThread::FromSaveRecord(runtime, p.record, ParkRestored)) !=
         X_STATUS_SUCCESS) {
       return LoadError(std::format("thread {:08X} was not recreated", p.record.handle));
-    }
-  }
-  const auto exe = ExeRange();
-  Reloc exe_data;
-  {
-    // The executable's globals moved by the slide difference.
-    const i64 slide = i64(exe.first) - i64(head.exe_lo);
-    for (auto [lo, hi] : ExeDataRanges()) {
-      exe_data.r.push_back({u64(i64(lo) - slide), u64(i64(hi) - slide), slide});
     }
   }
   const u64 membase = reinterpret_cast<u64>(mem.GetVirtualMembase());
@@ -1733,10 +2119,9 @@ bool LoadFile(const std::string& path, bool launch) {
               {rec.tls_lo, rec.tls_hi, i64(pk->tls.first - rec.tls_lo)},
               {head.membase, head.membase + kArenaSize, i64(membase - head.membase)},
               {rec.ctx, rec.ctx + sizeof(PPCContext), i64(reinterpret_cast<u64>(ctx) - rec.ctx)}}};
-    rl.r.insert(rl.r.end(), exe_data.r.begin(), exe_data.r.end());
+    rl.r.insert(rl.r.end(), image_data.r.begin(), image_data.r.end());
     rl.guard_old = head.guard;
     rl.guard_new = u64(__stack_chk_guard);
-    Reloc code{{{head.exe_lo, head.exe_hi, i64(exe.first - head.exe_lo)}}};
 
     // The register file: saved values, this process's host pointers.
     {
@@ -1762,7 +2147,7 @@ bool LoadFile(const std::string& path, bool launch) {
       std::memcpy(dst + o, &n, 8);
     }
     // Return addresses: walk the frame records (now in the new band) from the innermost frame.
-    TextWindows tw{i64(exe.first - head.exe_lo), {}};
+    TextWindows tw(code_windows);
     tw.Add(arm_thread_state64_get_pc(rec.gp));
     std::vector<u64> ret_slots;
     for (u64 r = rl(arm_thread_state64_get_fp(rec.gp)); r && r != rec.record + sd;) {
@@ -1783,7 +2168,7 @@ bool LoadFile(const std::string& path, bool launch) {
       }
       u64 v;
       std::memcpy(&v, reinterpret_cast<void*>(a), 8);
-      if (const u64 n = tw(v); n != v) {
+      if (const u64 n = tw.Relocate(v, true); n != v) {
         std::memcpy(reinterpret_cast<void*>(a), &n, 8);
       }
     }
@@ -1803,7 +2188,7 @@ bool LoadFile(const std::string& path, bool launch) {
     } else {
       for (int r = 19; r <= 28; ++r) {
         if (gp.__x[r] == rec.gp.__x[r]) {
-          gp.__x[r] = tw(gp.__x[r]);
+          gp.__x[r] = tw.Relocate(gp.__x[r], true);
         }
       }
     }
@@ -1820,6 +2205,10 @@ bool LoadFile(const std::string& path, bool launch) {
     }
     ++resumed;
   }
+  if (std::string error = arm_timers(); !error.empty()) return LoadError(error);
+  auto& dispatch = static_cast<Dispatcher&>(State().GetDPCQueue());
+  if (dispatch.HasQueuedDPCs()) dispatch.PostDrain();
+  if (module_fence) module_fence->Reset();
   // Every band is in place: start them together.
   for (const ThreadRec& rec : recs) {
     thread_resume(FindParked(rec.handle)->port);

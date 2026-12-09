@@ -301,3 +301,27 @@ REX_TEST_CASE("A double-buffered XMA client keeps its buffer for a frame that co
   CHECK(data.input_buffer_read_offset == XMAContext::kBitsPerPacket + 64);
   CHECK(data.error_status == 0);  // packet 1's frame waits for buffer 1
 }
+
+REX_TEST_CASE("XMA savepoint keeps a double-buffered stream through a one-buffer refill",
+              "[kernel][xma][savepoint][review]") {
+  XmaContextRig rig;
+  const rex::u32 split = PutSplitHeaderPacket(rig.Packet(0));
+  rig.Packet(1)[1] = 1;
+  PutBits(rig.Packet(1), 64, 15, 0x7000);
+  auto both = rig.Start(2, split);
+  both.input_buffer_1_valid = 1;
+  both.input_buffer_1_packet_count = 1;
+  both.output_buffer_valid = 0;
+  rig.Work(both);
+
+  auto refill = rig.Start(2, split);
+  refill.Store(rig.memory->TranslateVirtual<rex::u8*>(rig.context_ptr));
+  XMAContext::SavepointState saved{};
+  rig.context.CaptureSavepoint(saved);
+  rig.context.RestoreSavepoint(saved);
+  rig.Work(refill);
+  const auto data = rig.Data();
+  CHECK(data.input_buffer_0_valid == 1);
+  CHECK(data.input_buffer_read_offset == XMAContext::kBitsPerPacket + 64);
+  CHECK(data.error_status == 0);
+}

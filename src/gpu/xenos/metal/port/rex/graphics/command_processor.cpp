@@ -386,7 +386,8 @@ bool CommandProcessor::Save(::rex::stream::ByteStream* stream) {
 }
 
 bool CommandProcessor::Restore(::rex::stream::ByteStream* stream) {
-  assert_true(paused_);
+  // Paused, or the save point calling on the worker thread at its safe point.
+  assert_true(paused_ || OnWorkerThread());
 
   primary_buffer_ptr_ = stream->Read<uint32_t>();
   primary_buffer_size_ = stream->Read<uint32_t>();

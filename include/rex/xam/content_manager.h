@@ -244,6 +244,9 @@ class IContentManager : public NonCopyable {
 
   /** Opens the saved packages that are not open, at their saved devices. */
   virtual void RestoreOpenPackages(const std::vector<OpenPackageRecord>& packages) { (void)packages; }
+
+  /** Blocks until no thread holds the manager's lock. Last in the class to keep vtable slots. */
+  virtual void WaitUnlocked() const {}
 };
 
 }  // namespace rex::xam

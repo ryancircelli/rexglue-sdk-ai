@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <thread>
 
 #include <rex/kernel/object/event_object.h>
@@ -26,6 +27,8 @@
 #include <rex/platform/sync.h>
 
 #include "kernel/object_table.h"
+#include "kernel/kernel_fixture.h"
+#include "kernel/title_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
 #include "kernel/savepoint/state_stream.h"
 #include "temp_folder.h"
@@ -87,6 +90,48 @@ REX_TEST_CASE("Save point header check reports missing and malformed files", "[k
   CHECK(savepoint::Check(malformed.string()) == "not a save point file");
 #else
   CHECK(savepoint::Check("unavailable.sp") == "save points are not in this engine build");
+#endif
+}
+
+REX_TEST_CASE("A save point cut or padded after its header is refused before the title stops",
+              "[kernel][savepoint][review]") {
+#if defined(__APPLE__)
+  rex::test::TempFolder folder("rex_savepoint_cut_");
+  u8 uuid[16];
+  REQUIRE(savepoint::BuildUuid(uuid));
+  Writer file;
+  file.Put("REXSP3\0\0", 8);
+  file.Put<u32>(8);  // format version
+  file.Put(uuid, 16);
+  for (int i = 0; i < 6; ++i) file.Put<u64>(0);  // head
+  for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // executable, kernel and user modules, packages
+  file.Put<u32>(1);                                // one native image
+  file.Str("unit_tests");
+  file.Put<u64>(0x100000000);
+  const size_t prefix = file.bytes.size();
+  file.Put<u32>(0);  // heaps
+  file.Put<u32>(0);  // regions
+  file.Put<u32>(0);  // graphics state
+  file.Put<u32>(0);  // graphics pages
+  file.Block([] {});  // kernel objects
+  file.Put<u8>(0);    // no cache root
+  file.Put<u32>(0);   // cache files
+  file.Put<u32>(0);   // threads
+  file.Put<u32>(0x21444E45);  // END!
+  const auto check = [&](const char* name, std::span<const u8> bytes) {
+    const auto path = folder.path / name;
+    std::ofstream(path, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    return savepoint::Check(path.string());
+  };
+  const std::span<const u8> whole{file.bytes};
+  CHECK(check("whole.sp", whole) == "");
+  CHECK(check("prefix.sp", whole.first(prefix)) == "the file is damaged (heaps)");
+  CHECK(check("no-end.sp", whole.first(whole.size() - 4)) == "the file is damaged (state)");
+  CHECK(check("no-kernel.sp", whole.first(prefix + 18)) == "the file is damaged (state)");
+  std::vector<u8> padded(file.bytes);
+  padded.push_back(0);
+  CHECK(check("padded.sp", padded) == "the file is damaged (state)");
 #endif
 }
 
@@ -319,6 +364,42 @@ REX_TEST_CASE("Save point restores every table-owned object type at its handles 
   CHECK(table.OpenByName("manual").has_value());
 }
 
+REX_TEST_CASE("Save point captures a million semaphore permits in under 10 ms",
+              "[kernel][savepoint]") {
+  ObjectTable table(nullptr);
+  constexpr int kCount = 1'000'000;
+  constexpr int kLimit = kCount + 1;
+  const X_HANDLE sem = *table.Emplace<SemaphoreObject>(AddOptions{}, kCount, kLimit);
+  Writer saved;
+  const auto start = std::chrono::steady_clock::now();
+  const auto error = table.SaveState(saved);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  INFO(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() << " us");
+  REQUIRE(error.empty());
+  CHECK(elapsed < std::chrono::milliseconds(10));
+
+  // Check the live count independently of the query used by the writer.
+  int previous = -1;
+  REQUIRE(table.Get<SemaphoreObject>(sem)->Release(1, &previous));
+  CHECK(previous == kCount);
+
+  ObjectTable restored(nullptr);
+  Restore(restored, saved);
+  REQUIRE(restored.Get<SemaphoreObject>(sem)->Release(1, &previous));
+  CHECK(previous == kCount);
+
+  // A semaphore at its limit must also be captured without probing a permit.
+  const auto full = Save(table);
+  ObjectTable restored_full(nullptr);
+  Restore(restored_full, full);
+  const auto semaphore = restored_full.Get<SemaphoreObject>(sem);
+  REQUIRE(semaphore);
+  CHECK_FALSE(semaphore->Release(1, nullptr));
+  REQUIRE(Signaled(semaphore->semaphore.get()));
+  REQUIRE(semaphore->Release(1, &previous));
+  CHECK(previous == kCount);
+}
+
 REX_TEST_CASE("Save point restore over a slot holding another object, held pins stay valid",
               "[kernel][savepoint]") {
   ObjectTable table(nullptr);
@@ -335,6 +416,90 @@ REX_TEST_CASE("Save point restore over a slot holding another object, held pins 
   // The pin from before the restores still holds the retired semaphore alive.
   CHECK(held->maximum_count == 1);
   CHECK(Signaled(held->semaphore.get()));
+}
+
+REX_TEST_CASE("Save point restore keeps an object by identity when its handle changed",
+              "[kernel][savepoint]") {
+  ObjectTable donor(nullptr);
+  const auto saved_handle = donor.Emplace<XAMObject>(AddOptions{"module identity", {}}, std::unique_ptr<IXAMObject>{});
+  REQUIRE(saved_handle);
+  ObjectTable::StateHooks hooks;
+  hooks.save = [](KernelObject& object, Writer& out) {
+    out.Str(object.name);
+    return true;
+  };
+  Writer saved;
+  REQUIRE(donor.SaveState(saved, hooks).empty());
+
+  ObjectTable live(nullptr);
+  const auto occupied = live.Emplace<EventObject>(AddOptions{}, true, false);
+  REQUIRE(occupied);
+  REQUIRE(*occupied == *saved_handle);
+  const auto live_handle = live.Emplace<XAMObject>(AddOptions{}, std::unique_ptr<IXAMObject>{});
+  REQUIRE(live_handle);
+  REQUIRE(*live_handle != *saved_handle);
+  auto kept = live.Get(*live_handle);
+  hooks.keep = [&](ObjectType type, Reader& in) -> KernelObject* {
+    if (type != ObjectType::kXAM || in.Str() != "module identity") {
+      in.ok = false;
+      return nullptr;
+    }
+    return &kept.GetKernelObject();
+  };
+
+  Reader in{saved.bytes};
+  REQUIRE(live.RestoreState(in, hooks).empty());
+  auto restored = live.Get(*saved_handle);
+  REQUIRE(restored);
+  CHECK(&restored.GetKernelObject() == &kept.GetKernelObject());
+  CHECK_FALSE(live.Get(*live_handle));
+}
+
+REX_TEST_CASE("Save point restore splits live aliases into distinct saved objects",
+              "[kernel][savepoint]") {
+  ObjectTable donor(nullptr);
+  const auto first = donor.Emplace<EventObject>(AddOptions{}, true, false);
+  const auto second = donor.Emplace<EventObject>(AddOptions{}, true, true);
+  REQUIRE(first);
+  REQUIRE(second);
+  const Writer saved = Save(donor);
+
+  ObjectTable live(nullptr);
+  const auto original = live.Emplace<EventObject>(AddOptions{}, true, false);
+  REQUIRE(original);
+  const auto alias = live.Duplicate(*original);
+  REQUIRE(alias);
+  REQUIRE(*original == *first);
+  REQUIRE(*alias == *second);
+
+  Restore(live, saved);
+  auto restored_first = live.Get<EventObject>(*first);
+  auto restored_second = live.Get<EventObject>(*second);
+  REQUIRE(restored_first);
+  REQUIRE(restored_second);
+  CHECK(&*restored_first != &*restored_second);
+  CHECK_FALSE(Signaled(restored_first->event.get()));
+  CHECK(Signaled(restored_second->event.get()));
+}
+
+REX_TEST_CASE("Rewind rebuilds wait objects while retired objects remain pinned",
+              "[kernel][savepoint]") {
+  ObjectTable table(nullptr);
+  const auto handle = table.Emplace<EventObject>(AddOptions{}, false, false);
+  REQUIRE(handle);
+  auto old = table.Get<EventObject>(*handle);
+  REQUIRE(old);
+  const Writer saved = Save(table);
+
+  Reader in{saved.bytes};
+  REQUIRE(table.RestoreState(in, {}, /*reuse_owned=*/false).empty());
+  auto restored = table.Get<EventObject>(*handle);
+  REQUIRE(restored);
+  CHECK(&*old != &*restored);
+  old->event->Set();
+  CHECK_FALSE(Signaled(restored->event.get()));
+  restored->event->Set();
+  CHECK(Signaled(restored->event.get()));
 }
 
 REX_TEST_CASE("Save point restore sets a live object of the same type in place",
@@ -386,4 +551,24 @@ REX_TEST_CASE("Save point restore keeps a live object whose handles are all clos
   Reader in{saved.bytes};
   REQUIRE(table.RestoreState(in, hooks).empty());
   CHECK(&table.GetByAddress(0x1000).GetKernelObject() == live);
+}
+
+REX_TEST_CASE("A timer pinned by the old title is disarmed when rewind replaces it",
+              "[kernel][savepoint][review]") {
+  rex::test::KernelFixture fixture;
+  auto& runtime = fixture.GetRuntime();
+  auto* memory = StateOf(runtime).GetAddressSpace();
+  ObjectTable table(nullptr);
+  const auto handle = table.Emplace<TimerObject>(AddOptions{}, 0u);
+  REQUIRE(handle);
+  const Writer saved = Save(table);
+  auto old = table.Get<TimerObject>(*handle);
+  REQUIRE(old);
+  const u32 address = memory->SystemHeapAlloc(sizeof(X_KTIMER));
+  REQUIRE(address);
+  REQUIRE(old->SetDPC(runtime, address, -100'000'000, 100, 0) == X_STATUS_SUCCESS);
+  REQUIRE(old->NextExpiry());
+  Reader in{saved.bytes};
+  REQUIRE(table.RestoreState(in, {}, /*reuse_owned=*/false).empty());
+  CHECK_FALSE(old->NextExpiry());
 }

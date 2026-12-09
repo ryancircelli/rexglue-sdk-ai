@@ -40,6 +40,9 @@
 #include "kernel/kernel_fixture.h"
 #include "pe/pe_image.h"
 #include "kernel/title_state.h"
+#if defined(__APPLE__)
+#include "kernel/savepoint/module_state.h"
+#endif
 
 using rex::test::Caller;
 using rex::test::KernelFixture;
@@ -142,6 +145,97 @@ u32 CallFunction(rex::kernel::TitleRuntime& runtime) {
       rex::kernel::ThreadState::Get(), kFunctionAddress, args, 0));
 }
 }  // namespace
+
+#if defined(__APPLE__)
+REX_TEST_CASE("save points recognize an out-of-line ARM64 switch table address",
+              "[kernel][savepoint]") {
+  using rex::kernel::savepoint::ResolveArm64PageAddress;
+  CHECK(ResolveArm64PageAddress(0x102FFFC30, 0x90007E77, 0x910E22F7) ==
+        0x103FCB388ull);
+  CHECK(ResolveArm64PageAddress(0x100002280, 0xF0FFFFE0, 0x91001000) ==
+        0x100001004ull);
+  CHECK_FALSE(ResolveArm64PageAddress(0x102FFFC30, 0x90007E77, 0x910E22F8));
+}
+
+REX_TEST_CASE("save points load a saved user module before resolving its native thunks",
+              "[kernel][savepoint][module]") {
+  using namespace rex::kernel;
+  using namespace rex::kernel::savepoint;
+  Writer file;
+  std::string image;
+  u64 offset = 0;
+  {
+    KernelFixture donor(PopulateImages);
+    donor.RunOnGuestThread([&](Caller& c) {
+      auto& runtime = c.GetRuntime();
+      RegisterImages(runtime);
+      auto& registry = static_cast<ModuleRegistry&>(runtime.GetModuleRegistry());
+      auto& table = static_cast<ObjectTable&>(runtime.GetObjectTable());
+      REQUIRE(registry.LoadUserModule(kPathA));
+      auto* target = StateOf(runtime).GetFunctionDispatcher()->GetFunction(kFunctionAddress);
+      REQUIRE(target);
+      REQUIRE(FuncToFile(reinterpret_cast<const void*>(target), image, offset));
+      SavedModules modules;
+      REQUIRE(modules.Capture(registry, table));
+      modules.Write(file);
+    });
+  }
+
+  KernelFixture restored(PopulateImages);
+  restored.RunOnGuestThread([&](Caller& c) {
+    auto& runtime = c.GetRuntime();
+    RegisterImages(runtime);
+    auto& registry = static_cast<ModuleRegistry&>(runtime.GetModuleRegistry());
+    auto& table = static_cast<ObjectTable&>(runtime.GetObjectTable());
+    auto* dispatcher = StateOf(runtime).GetFunctionDispatcher();
+    CHECK_FALSE(registry.FindUserModule("a.xex"));
+    CHECK_FALSE(dispatcher->GetFunction(kFunctionAddress));
+
+    Reader in{file.bytes};
+    SavedModules modules;
+    REQUIRE(modules.Read(in));
+    CHECK(in.AtEnd());
+    REQUIRE(modules.Prepare(registry, table, runtime.GetContentManager(), {}).empty());
+
+    auto* target = dispatcher->GetFunction(kFunctionAddress);
+    REQUIRE(target);
+    CHECK(FuncFromFile(image, offset) == reinterpret_cast<const void*>(target));
+    CHECK_FALSE(FuncFromFile(image, ~u64{0}));
+    CHECK(CallFunction(runtime) == kResultA);
+  });
+}
+REX_TEST_CASE("save points restore a package mount before loading its XEX",
+              "[kernel][savepoint][module][review]") {
+  using namespace rex::kernel;
+  using namespace rex::kernel::savepoint;
+  KernelFixture fixture(PopulateImages);
+  fixture.RunOnGuestThread([&](Caller& c) {
+    auto& runtime = c.GetRuntime();
+    auto& registry = static_cast<ModuleRegistry&>(runtime.GetModuleRegistry());
+    auto& table = static_cast<ObjectTable&>(runtime.GetObjectTable());
+    constexpr const char* path = "\\Device\\Content\\7\\a.xex";
+    registry.RegisterRecompiledModule("a", path, REX_TEST_RECOMPILED_A_NAME);
+    rex::xam::OpenPackageRecord package{};
+    package.root_name = "dlc";
+    package.device_index = 7;
+    package.package_path = fixture.GetRoot().string();
+
+    auto& manager = runtime.GetContentManager();
+    SavedModules modules;
+    modules.user_paths.emplace_back(path);
+    CHECK_FALSE(registry.LoadUserModule(path, false));
+    REQUIRE(modules.Prepare(registry, table, manager, {package}).empty());
+    REQUIRE(registry.FindUserModule(path));
+    CHECK(CallFunction(runtime) == kResultA);
+    const auto anchors = registry.GetRecompiledImageAnchors();
+    REQUIRE(anchors.size() == 1);
+    std::string image;
+    u64 relative = 0;
+    REQUIRE(FuncToFile(anchors.front(), image, relative));
+    CHECK(FuncFromFile(image, relative) == anchors.front());
+  });
+}
+#endif
 
 REX_TEST_CASE("modules: a recompiled module loads again after it was unloaded",
               "[kernel][module]") {
@@ -403,6 +497,8 @@ REX_TEST_CASE("registry: a load of a case variant of a path being loaded is refu
       first_done->set_value(static_cast<bool>(modules.LoadUserModule("game:\\Mod.xex")));
     });
     const bool inside = sink.WaitInside();
+    auto& registry = static_cast<rex::kernel::ModuleRegistry&>(modules);
+    CHECK_FALSE(registry.TryBeginSavepoint());
     std::atomic<bool> second_running{false};
     const u32 second = c.Spawn([&](Caller&) {
       second_running = true;
@@ -418,6 +514,8 @@ REX_TEST_CASE("registry: a load of a case variant of a path being loaded is refu
     CHECK(first_future.wait_for(10s) == std::future_status::ready);
     CHECK(second_future.wait_for(10s) == std::future_status::ready);
     CHECK(inside);
+    REQUIRE(registry.TryBeginSavepoint());
+    registry.EndSavepoint();
     c.Kernel("NtClose", {first});
     c.Kernel("NtClose", {second});
   });

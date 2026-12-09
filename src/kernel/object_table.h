@@ -94,6 +94,8 @@ class ObjectTable final : public IObjectTable {
      * first handle (the boot made it already); clear in.ok to fail the restore.
      */
     std::function<std::unique_ptr<KernelObject>(ObjectType type, savepoint::Reader& in)> restore;
+    /** Selects a live object using the saved identity. A null result falls back to the saved handle. */
+    std::function<KernelObject*(ObjectType type, savepoint::Reader& in)> keep;
     /** A record restore leaves null and this process has no object for is left out, not an error. */
     std::function<bool(ObjectType type)> drop_missing;
   };
@@ -110,10 +112,14 @@ class ObjectTable final : public IObjectTable {
    * Replaces the table with what SaveState wrote. Objects not kept are retired (pins keep them
    * alive for their users) without freeing their guest blocks: guest memory comes from the save
    * point. Armed timers arm again when the table has an owner. Callers keep guest threads stopped.
+   * Set reuse_owned to false when the old threads will never run again. Pass arm_timers to
+   * defer arming restored timers until their target threads and queues are installed.
    *
    * @return Empty, or why the state did not restore (the table is unchanged then).
    */
-  [[nodiscard]] std::string RestoreState(savepoint::Reader& in, const StateHooks& hooks = {});
+  [[nodiscard]] std::string RestoreState(savepoint::Reader& in, const StateHooks& hooks = {},
+                                         bool reuse_owned = true,
+                                         std::function<std::string()>* arm_timers = nullptr);
 
  private:
   struct Slot {

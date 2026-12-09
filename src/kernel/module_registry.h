@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -88,6 +89,14 @@ class ModuleRegistry final : public IModuleRegistry {
    */
   bool BeginLoad(std::string_view path);
 
+  /** Excludes other threads from module changes while taking or restoring a save point. */
+  bool TryBeginSavepoint();
+  void EndSavepoint();
+
+  /** Keeps a save point out of a load or unload, including guest reference-count changes. */
+  bool BeginOperation();
+  void EndOperation();
+
   /** Clears the loading mark of a path. */
   void EndLoad(const std::string& path);
 
@@ -100,6 +109,13 @@ class ModuleRegistry final : public IModuleRegistry {
    * @return The function, or null when the module is not loaded or the export has no function.
    */
   PPCFunc* ResolveExport(std::string_view library, u16 ordinal);
+
+  /** Host addresses identifying each reachable recompiled module image. */
+  std::vector<const void*> GetRecompiledImageAnchors();
+
+  /** Adopts the registry's restored handles after the object table has been replaced. */
+  void RestoreHandles(X_HANDLE executable, std::vector<X_HANDLE> kernel,
+                      std::vector<X_HANDLE> user);
 
   /** Closes every handle the registry owns, user modules in reverse load order first. */
   void Shutdown();
@@ -162,6 +178,8 @@ class ModuleRegistry final : public IModuleRegistry {
   std::vector<X_HANDLE> user_modules_;
   std::atomic<u64> generation_{1};
   std::unordered_set<string::StringKeyIgnoreCase> loading_paths_;
+  std::thread::id savepoint_owner_;
+  size_t active_operations_ = 0;
   std::vector<RecompiledModule> recompiled_modules_;
   std::vector<std::string> import_candidates_;
   std::unordered_map<std::string, rex::platform::DynamicLibrary> module_libraries_;
