@@ -388,9 +388,9 @@ Stats CaptureInProcess(const std::function<std::string()>& while_parked) {
     if (pin->IsGuestThread() && pin->GetSuspendCount() != 0) {
       // shortcut: a guest-suspended thread waits inside its suspend machinery, which a load
       // cannot rebuild; save again once the title resumed it.
+      const X_HANDLE handle = pin->GetHandle();
       ResumeAll(parked);
-      st.error = std::format("busy (guest thread {:08X} is suspended; try again)",
-                             pin->GetHandle());
+      st.error = std::format("busy (guest thread {:08X} is suspended; try again)", handle);
       return st;
     }
   }

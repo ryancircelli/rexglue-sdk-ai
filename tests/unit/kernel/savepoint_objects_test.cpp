@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <mutex>
 #include <semaphore>
@@ -27,6 +28,7 @@
 #include <rex/kernel/object/xam_object.h>
 #include <rex/kernel/savepoint.h>
 #include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/types/thread.h>
 #include <rex/platform/thread.h>
 #include <rex/memory/virtual_memory.h>
 #include <rex/platform/sync.h>
@@ -251,6 +253,31 @@ REX_TEST_CASE("Aborting a restore releases every acquired Mach suspension",
     CHECK_FALSE(suspensions.Suspend(MACH_PORT_NULL));
   }
   CHECK(suspend_count() == original);
+}
+
+REX_TEST_CASE("Capture reports the handle of a guest-suspended thread",
+              "[kernel][savepoint]") {
+  using rex::test::Caller;
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& caller) {
+    const u32 handle_ptr = caller.Alloc(4);
+    const u32 body = Caller::RegisterBody([](Caller&) {});
+    REQUIRE(caller.Kernel("ExCreateThread",
+                          {handle_ptr, 0x10000, 0, 0, Caller::start_thunk, body, kXCreateSuspended}) ==
+            X_STATUS_SUCCESS);
+    const u32 handle = caller.Load32(handle_ptr);
+    const rex::ScopeGuard close([&] { caller.Kernel("NtClose", {handle}); });
+
+    const auto capture = savepoint::CaptureInProcess();
+    CHECK_FALSE(capture.ok);
+    CHECK(capture.error == std::format("busy (guest thread {:08X} is suspended; try again)", handle));
+
+    const u32 previous_count = caller.Alloc(4);
+    CHECK(caller.Kernel("NtResumeThread", {handle, previous_count}) == X_STATUS_SUCCESS);
+    CHECK(caller.Load32(previous_count) == 1);
+    CHECK(caller.Kernel("NtWaitForSingleObjectEx", {handle, 1, 0, caller.AllocQuad(-30000000)}) ==
+          X_STATUS_SUCCESS);
+  });
 }
 #endif
 
