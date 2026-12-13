@@ -226,4 +226,18 @@ REX_TEST_CASE("Save point walk finds patchable-all guest frames under a host con
   CHECK(ctx->r3.u64 == 1);
 }
 
+REX_TEST_CASE("Patchable-all bodies and entry points sit in the recompiled code section",
+              "[kernel][savepoint]") {
+  // Guest suspends and stop redirects act only inside registered recompiled code
+  // (rex::ppc::IsRecompiledCode); a body outside the section would defer every NtSuspendThread.
+  const auto code = REX_RECOMPILED_CODE();
+  REQUIRE(rex::ppc::AddRecompiledCode(code));
+  const auto address = [](auto* function) { return reinterpret_cast<uint64_t>(function); };
+  CHECK(rex::ppc::IsRecompiledCode(address(&rex_body_sub_7E5A0000)));
+  CHECK(rex::ppc::IsRecompiledCode(address(&__imp__sub_7E5A0000)));
+  CHECK(rex::ppc::IsRecompiledCode(address(&sub_7E5A0000)));
+  CHECK_FALSE(rex::ppc::IsRecompiledCode(address(&BlockInHostWait)));
+  rex::ppc::RemoveRecompiledCode(code);
+}
+
 #endif
