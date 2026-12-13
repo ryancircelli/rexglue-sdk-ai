@@ -267,7 +267,11 @@ u32 GetCallerSystemThreadID() {
 
 void MaybeYield() {
   SpinScope spin;
+#if REX_PLATFORM_MAC
+  thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0);
+#else
   sched_yield();
+#endif
   __sync_synchronize();
 }
 
