@@ -175,3 +175,7 @@ void rex_guest_work_posted() {
   g_kicks.fetch_add(1, std::memory_order_relaxed);
   g_park.Kick();
 }
+
+void rex_guest_acquire_fence() {
+  std::atomic_thread_fence(std::memory_order_acquire);
+}

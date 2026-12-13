@@ -105,3 +105,24 @@ REX_TEST_CASE("One post releases every waiter using the previous generation", "[
   second.join();
   CHECK(steady_clock::now() - start < milliseconds(250));
 }
+
+REX_TEST_CASE("rex_guest_acquire_fence resolves, links, and pairs with release",
+              "[kernel][thread_spin]") {
+  // Verify the built-in [[midasm_hook]] symbol resolves and links with C++ linkage.
+  void (*hook)() = &rex_guest_acquire_fence;
+  REQUIRE(hook != nullptr);
+
+  std::atomic<int> payload{0};
+  std::atomic<int> published{0};
+  std::thread producer([&] {
+    payload.store(42, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    published.store(1, std::memory_order_relaxed);
+  });
+  while (published.load(std::memory_order_relaxed) == 0) {
+    std::this_thread::yield();
+  }
+  hook();
+  CHECK(payload.load(std::memory_order_relaxed) == 42);
+  producer.join();
+}

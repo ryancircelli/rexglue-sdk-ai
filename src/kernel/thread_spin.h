@@ -63,3 +63,4 @@ void NoteGuestPoll();
 /** Manifest [[midasm_hook]] targets (see thread_spin.cpp). */
 REX_KERNEL_API void rex_guest_poll();
 REX_KERNEL_API void rex_guest_work_posted();
+REX_KERNEL_API void rex_guest_acquire_fence();
