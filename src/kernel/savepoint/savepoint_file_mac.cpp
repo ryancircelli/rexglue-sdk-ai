@@ -216,7 +216,7 @@ const void* FuncFromFile(const std::string& image, u64 offset) {
 namespace {
 
 constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
-constexpr u32 kVersion = 8;  // Packages before modules, plus XMA buffering state and code images.
+constexpr u32 kVersion = 9;  // ThreadRec/body layout updates (self-suspend, kGuestPoll=5, GVAR).
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
 constexpr u32 kGuestVariables = 0x52415647;  // "GVAR"

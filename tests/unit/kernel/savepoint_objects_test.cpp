@@ -110,7 +110,7 @@ void WritePartialRestore(const std::filesystem::path& path, u32 address, u8 valu
   REQUIRE(savepoint::BuildUuid(uuid));
   Writer file;
   file.Put("REXSP3\0\0", 8);
-  file.Put<u32>(8);
+  file.Put<u32>(9);
   file.Put(uuid, 16);
   for (int i = 0; i < 4; ++i) file.Put<u64>(0);
   auto& dispatcher = static_cast<Dispatcher&>(savepoint::State().GetDPCQueue());
@@ -406,7 +406,7 @@ REX_TEST_CASE("A save point cut or padded after its header is refused before the
   REQUIRE(savepoint::BuildUuid(uuid));
   Writer file;
   file.Put("REXSP3\0\0", 8);
-  file.Put<u32>(8);  // format version
+  file.Put<u32>(9);  // format version
   file.Put(uuid, 16);
   for (int i = 0; i < 6; ++i) file.Put<u64>(0);  // head
   for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // executable, kernel and user modules, packages
@@ -440,6 +440,26 @@ REX_TEST_CASE("A save point cut or padded after its header is refused before the
 #endif
 }
 
+REX_TEST_CASE("A v8 save point header is rejected with a version-mismatch error",
+              "[kernel][savepoint]") {
+#if defined(__APPLE__)
+  rex::test::TempFolder folder("rex_savepoint_v8_reject_");
+  u8 uuid[16];
+  REQUIRE(savepoint::BuildUuid(uuid));
+  Writer file;
+  file.Put("REXSP3\0\0", 8);
+  file.Put<u32>(8);  // obsolete v8 format version
+  file.Put(uuid, 16);
+  const auto path = folder.path / "legacy_v8.sp";
+  REQUIRE(std::ofstream(path, std::ios::binary)
+              .write(reinterpret_cast<const char*>(file.bytes.data()),
+                     std::streamsize(file.bytes.size())));
+  CHECK(savepoint::Check(path.string()) ==
+        "saved in another format (version 8, this build reads 9)");
+  CHECK_FALSE(savepoint::LoadFile(path.string(), false));
+#endif
+}
+
 REX_TEST_CASE("Save point Check refuses a missing XEX without stopping the title",
               "[kernel][savepoint][review]") {
 #if defined(__APPLE__)
@@ -451,7 +471,7 @@ REX_TEST_CASE("Save point Check refuses a missing XEX without stopping the title
   REQUIRE(savepoint::BuildUuid(uuid));
   Writer file;
   file.Put("REXSP3\0\0", 8);
-  file.Put<u32>(8);
+  file.Put<u32>(9);
   file.Put(uuid, 16);
   for (int i = 0; i < 6; ++i) file.Put<u64>(0);
   file.Put<u32>(0);  // executable
