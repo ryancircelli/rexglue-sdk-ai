@@ -677,6 +677,18 @@ target_include_directories(metal_constant_overrides_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME metal_constant_overrides_tests COMMAND metal_constant_overrides_tests)
 
+# Byte-for-byte golden output of the Metal shader translators (src/gpu/xenos/metal/tools/shader_golden).
+if (TARGET msl_xlate_tool)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(_shader_golden_dir ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/tools/shader_golden)
+  add_test(NAME metal_shader_translation_golden
+    COMMAND ${Python3_EXECUTABLE} -I ${_shader_golden_dir}/run_golden.py
+            --tool $<TARGET_FILE:msl_xlate_tool>
+            --fixtures ${_shader_golden_dir}/fixtures
+            --golden ${_shader_golden_dir}/golden.txt
+  )
+endif ()
+
 add_executable(metal_readback_merge_tests gpu/metal_readback_merge_test.cpp)
 target_include_directories(metal_readback_merge_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)

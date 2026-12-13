@@ -91,7 +91,8 @@ foreach(_src
   set_property(SOURCE ${_metal_dir}/${_src} APPEND PROPERTY OBJECT_DEPENDS ${_metal_helpers_stamp})
 endforeach()
 
-target_include_directories(rexgpu-xenos-metal BEFORE PRIVATE
+# Compile settings of the Metal driver sources, shared with the offline shader translation tool.
+set(_metal_include_dirs
   ${_metal_dir}/port
   ${_metal_dir}/port/include
   ${REXGLUE_ROOT}/thirdparty/dxbc
@@ -109,7 +110,7 @@ target_include_directories(rexgpu-xenos-metal BEFORE PRIVATE
   ${_msc}/include/metal_irconverter
   ${_msc}/include/metal_irconverter_runtime
 )
-target_compile_definitions(rexgpu-xenos-metal PRIVATE
+set(_metal_definitions
   REX_GPU_XENOS_STATIC
   REX_GPU_TRACE=1
   REX_PLATFORM_MAC=1
@@ -118,7 +119,7 @@ target_compile_definitions(rexgpu-xenos-metal PRIVATE
   REX_METAL_NO_CONVERTER=1
   FMT_HEADER_ONLY=1
 )
-target_compile_options(rexgpu-xenos-metal PRIVATE
+set(_metal_compile_options
   -include ${_metal_dir}/compat.h
   -fno-strict-aliasing
   -ffp-model=strict
@@ -128,6 +129,9 @@ target_compile_options(rexgpu-xenos-metal PRIVATE
   -Wno-unused-variable
   -Wno-error
 )
+target_include_directories(rexgpu-xenos-metal BEFORE PRIVATE ${_metal_include_dirs})
+target_compile_definitions(rexgpu-xenos-metal PRIVATE ${_metal_definitions})
+target_compile_options(rexgpu-xenos-metal PRIVATE ${_metal_compile_options})
 target_link_libraries(rexgpu-xenos-metal PRIVATE
   rexgpu-xenos-base
   rexgpu
@@ -144,3 +148,7 @@ target_link_libraries(rexgpu-xenos-metal PRIVATE
   "-framework ImageIO"
   "-framework CoreGraphics"
 )
+
+if(REXGLUE_BUILD_TESTS)
+  include(${_metal_dir}/tools/shader_golden/shader_golden.cmake)
+endif()
