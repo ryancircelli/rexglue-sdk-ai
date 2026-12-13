@@ -90,8 +90,8 @@ inline constexpr int kPortOffsetTries = 22;  // 30000..51000: offset + 14001 sta
 inline constexpr uint16_t kHarnessProbePorts[] = {1000, 1001, 7777, 14001};
 
 /// Every host port `copies` copies bind for System Link with REX_NET_SYSTEM_PORT_OFFSET = `offset`: each copy's
-/// 3074 port and its 16-port block for guest ports below 1024 (xam/system_link.h), plus kHarnessProbePorts. Sorted,
-/// unique; empty when the offset cannot hold that many copies.
+/// fixed System Link ports (3074, 14001, 7777) and its 16-port block for guest ports below 1024 (xam/system_link.h),
+/// plus kHarnessProbePorts. Sorted, unique; empty when the offset cannot hold that many copies.
 REX_API std::vector<uint16_t> PortsFor(uint32_t offset, int copies);
 using PortProbe = std::function<bool(uint16_t port)>;
 /// The first offset (first, first + step, ...) whose PortsFor are all free by `is_free`.

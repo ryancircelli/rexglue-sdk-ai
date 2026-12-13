@@ -113,15 +113,17 @@ TEST_CASE("Split screen ports match every copy's System Link ports", "[split_scr
     INFO(copies);
     const uint32_t offset = 30000;
     const std::vector<uint16_t> ports = ss::PortsFor(offset, copies);
-    CHECK(ports.size() == size_t(copies) * 17 + std::size(ss::kHarnessProbePorts));
+    CHECK(ports.size() == size_t(copies) * 19 + std::size(ss::kHarnessProbePorts));
     CHECK(std::is_sorted(ports.begin(), ports.end()));
     const auto has = [&](uint32_t port) { return std::binary_search(ports.begin(), ports.end(), uint16_t(port)); };
     for (uint32_t copy = 0; copy < uint32_t(copies); ++copy) {
-      CHECK(has(sl::HostPortAt(offset, copy, sl::kSystemLinkPort)));
+      for (uint16_t link_port : sl::kLinkPorts) CHECK(has(sl::HostPortAt(offset, copy, link_port)));
       for (uint16_t guest : {1, 1000, 1001, 1015, 1023}) CHECK(has(sl::HostPortAt(offset, copy, guest)));
       CHECK(has(sl::AnyPortHostPortAt(offset, copy, sl::kFirstAnyPort)));
     }
-    CHECK_FALSE(has(sl::HostPortAt(offset, uint32_t(copies), sl::kSystemLinkPort)));
+    for (uint16_t link_port : sl::kLinkPorts) {
+      CHECK_FALSE(has(sl::HostPortAt(offset, uint32_t(copies), link_port)));
+    }
     for (uint16_t probe : ss::kHarnessProbePorts) CHECK(has(offset + probe));
   }
   CHECK(ss::PortsFor(30000, 0).empty());
@@ -132,8 +134,10 @@ TEST_CASE("Split screen ports match every copy's System Link ports", "[split_scr
 
 TEST_CASE("Split screen picks the first offset whose ports are all free", "[split_screen]") {
   CHECK(ss::PickPortOffset(2, [](uint16_t) { return true; }) == 30000u);
-  // Copy 1's 3074 port at 30000 is taken: the next block.
+  // Copy 1's 3074, 14001, or 7777 port at 30000 is taken: the next block.
   CHECK(ss::PickPortOffset(2, [](uint16_t port) { return port != 30016; }) == 31000u);
+  CHECK(ss::PickPortOffset(2, [](uint16_t port) { return port != 30017; }) == 31000u);
+  CHECK(ss::PickPortOffset(2, [](uint16_t port) { return port != 30018; }) == 31000u);
   // A port only the fourth copy needs: two copies still fit at 30000.
   const auto fourth_busy = [](uint16_t port) { return port != 30048; };
   CHECK(ss::PickPortOffset(2, fourth_busy) == 30000u);

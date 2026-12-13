@@ -5,6 +5,7 @@
 // REX_INSTANCE none of this applies.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 
@@ -16,6 +17,10 @@ constexpr uint32_t kMaxInstances = 16;
 constexpr uint32_t kLoopbackAddress = 0x7F000001;       // 127.0.0.1
 constexpr uint32_t kFirstInstanceAddress = 0x7F000101;  // 127.0.1.1, the address of copy 0
 constexpr uint16_t kSystemLinkPort = 3074;
+constexpr uint16_t kUE3DiscoveryPort = 14001;
+constexpr uint16_t kUE3GamePort = 7777;
+// Fixed guest ports mapped into slots 0..N-1 of each copy's System Link block.
+constexpr std::array<uint16_t, 3> kLinkPorts{kSystemLinkPort, kUE3DiscoveryPort, kUE3GamePort};
 constexpr uint16_t kPortsPerInstance = 16;
 // Guest ports below 1024 live in a 16-port block per copy starting here (host ports 33074-33329).
 constexpr uint16_t kPrivilegedPortBase = 33074;
@@ -45,7 +50,7 @@ REX_XAM_API uint32_t PeerAddress(uint32_t address);
 constexpr uint16_t kFirstAnyPort = 1023;
 constexpr uint16_t kLastAnyPort = 1018;
 
-// True for the guest ports that get a host port per copy: 3074 and 1 to 1023.
+// True for fixed guest ports mapped per copy: 1 to 1023 and Xbox/UE3 System Link ports.
 REX_XAM_API bool IsMappedPort(uint16_t guest_port);
 // Host port that copy `instance` uses for `guest_port`. Ports that are not mapped stay the same.
 REX_XAM_API uint16_t HostPort(uint32_t instance, uint16_t guest_port);
