@@ -646,6 +646,18 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
     }
     for (const GuideSetting& row : declared.settings) {
       Item item = row.type == "preset" ? CvarPreset(row.labels, row.presets, row.label, row.description)
+                  : row.type == "action"
+                      ? Action(
+                            row.label,
+                            [cmd = row.command, label = row.label] {
+                              auto result = REX_SETTINGS().Run(cmd, "");
+                              if (!result) {
+                                REXUI_WARN("[guide] {}: {}", label, result.error().GetDescription());
+                              } else {
+                                LogChange(label, "queued");
+                              }
+                            },
+                            row.description)
                   : row.type == "toggle"
                       ? CvarToggle(row.cvar, row.label, row.description)
                       : CvarChoice(row.cvar, row.choices, row.labels.empty() ? row.choices : row.labels, row.label, row.description);

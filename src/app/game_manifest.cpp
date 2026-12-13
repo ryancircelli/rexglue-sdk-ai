@@ -201,13 +201,20 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
             const toml::table* setting = setting_node.as_table();
             const auto* label = setting ? setting->get_as<std::string>("label") : nullptr;
             const auto* cvar = setting ? setting->get_as<std::string>("cvar") : nullptr;
+            const auto* command = setting ? setting->get_as<std::string>("command") : nullptr;
             const auto* type = setting ? setting->get_as<std::string>("type") : nullptr;
             const auto* row_description = setting ? setting->get_as<std::string>("description") : nullptr;
             const bool preset = type && type->get() == "preset";
-            if (!label || label->get().empty() || (!preset && (!cvar || cvar->get().empty())) || !type)
+            const bool action = type && type->get() == "action";
+            if (!label || label->get().empty() || !type)
+              return Fail(error, "each guide setting needs label and type strings");
+            if (action && (!command || command->get().empty()))
+              return Fail(error, "action guide settings need a non-empty command string");
+            if (!preset && !action && (!cvar || cvar->get().empty()))
               return Fail(error, "each guide setting needs label, cvar and type strings");
             GuideSetting row{label->get(), cvar ? cvar->get() : std::string(), type->get(), {}, {},
-                             row_description ? row_description->get() : std::string(), {}};
+                             row_description ? row_description->get() : std::string(), {},
+                             command ? command->get() : std::string()};
             if (preset) {
               const toml::array* labels = setting->get_as<toml::array>("labels");
               const toml::array* bundles = setting->get_as<toml::array>("presets");
@@ -255,8 +262,8 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
                 if (row.labels.size() != row.choices.size())
                   return Fail(error, "guide labels need one entry per choice");
               }
-            } else if (row.type != "toggle") {
-              return Fail(error, "guide setting type must be toggle, choice or preset");
+            } else if (row.type != "toggle" && row.type != "action") {
+              return Fail(error, "guide setting type must be toggle, choice, preset or action");
             }
             page_info.settings.push_back(std::move(row));
           }

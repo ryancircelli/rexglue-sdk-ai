@@ -7,6 +7,11 @@
 #include <chrono>
 #include <cstdio>
 
+#include <rex/game_info.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/kernel/title_exit.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/launch_request.h>
 #include <rex/logging/log_category.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/platform.h>
@@ -178,4 +183,12 @@ void rex_guest_work_posted() {
 
 void rex_guest_acquire_fence() {
   std::atomic_thread_fence(std::memory_order_acquire);
+}
+
+void rex_guest_check_relaunch() {
+  if (!rex::ConsumeRelaunch()) return;
+  rex::LaunchRequest fallback{};
+  fallback.path = rex::Game().executable.empty() ? "game:\\default.xex" : rex::Game().executable;
+  rex::RequestLaunch(rex::IncomingLaunch().value_or(std::move(fallback)));
+  rex::kernel::GetCurrent().GetTitleExit().TerminateTitle();
 }

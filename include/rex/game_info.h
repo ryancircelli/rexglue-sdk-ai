@@ -47,6 +47,8 @@ struct GuideSetting {
   // type "preset": one bundle per choice, each naming the same settings (setting name, value). The row shows the
   // bundle every listed setting currently matches, or "Custom"; picking a bundle sets them all.
   std::vector<std::vector<std::pair<std::string, std::string>>> presets;
+  // type "action": console command invoked via REX_SETTINGS().Run(command, "") when selected.
+  std::string command;
 };
 
 struct GuidePageInfo {

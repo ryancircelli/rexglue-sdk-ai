@@ -29,4 +29,25 @@ REX_KERNEL_API uint32_t LoadFile(std::string_view relative, uint8_t* base, uint3
 // Checks the guest allocation's marker. No host-side cache survives a rewind or asset reload.
 REX_KERNEL_API bool IsLoadedFile(uint32_t address, uint32_t size, uint32_t asset);
 
+// Byte offsets inside a big-endian guest asset header struct { name_ptr, size, data_ptr }.
+struct GuestAssetLayout {
+  uint32_t name_offset = 0;
+  uint32_t size_offset = 4;
+  uint32_t data_offset = 8;
+};
+
+struct GuestAssetInfo {
+  const char* relative = nullptr;
+  uint32_t data_addr = 0;
+  uint32_t size = 0;
+  bool replaced = false;
+};
+
+// Generic asset-lookup mod replacement helper. Reads the guest asset header at `header`,
+// optionally dumps stock assets when REX_MOD_ASSET_DUMP (or `legacy_dump_env`) is set, and
+// replaces size/data in place when the active mod provides the asset file.
+REX_KERNEL_API GuestAssetInfo TryReplaceGuestAsset(uint8_t* base, uint32_t header,
+                                                   const GuestAssetLayout& layout = {},
+                                                   const char* legacy_dump_env = nullptr);
+
 }  // namespace rex::mods

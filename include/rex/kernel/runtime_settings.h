@@ -12,6 +12,8 @@
 
 #include <string>
 
+#include <rex/console_command.h>
+#include <rex/launch_request.h>
 #include <rex/platform.h>
 #include <rex/setting.h>
 #include <rex/types.h>
@@ -56,6 +58,12 @@ class REX_KERNEL_API RuntimeSettings final : public SettingOwner {
   REX_SETTING(bool, ffmpeg_verbose, false, "Log FFmpeg messages for XMA decoding");
   REX_SETTING(u32, terminate_timeout_ms, 2000, "Time Unload waits for guest threads to exit",
               Range{0, 60000});
+  REX_COMMAND(relaunch,
+              "Restart the current executable (with incoming launch data) at the next guest safe point",
+              [](std::string_view) -> Result<void> {
+                QueueRelaunch();
+                return {};
+              });
 
   RuntimeSettings();
 };

@@ -153,6 +153,29 @@ TEST_CASE("game manifest declares a Guide preset row", "[app][manifest][guide]")
       invalid, &error));
 }
 
+TEST_CASE("game manifest declares a Guide action row", "[app][manifest][guide]") {
+  rex::GameInfo info;
+  std::string error;
+  REQUIRE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"Example\"\n[[guide.pages.settings]]\n"
+      "label = \"Restart\"\ntype = \"action\"\ncommand = \"runtime.relaunch\"\n"
+      "description = \"Restart the current executable.\"\n",
+      info, &error));
+  REQUIRE(info.guide_pages.size() == 1);
+  REQUIRE(info.guide_pages[0].settings.size() == 1);
+  const auto& row = info.guide_pages[0].settings[0];
+  CHECK(row.label == "Restart");
+  CHECK(row.type == "action");
+  CHECK(row.command == "runtime.relaunch");
+  CHECK(row.cvar.empty());
+
+  rex::GameInfo invalid;
+  CHECK_FALSE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"Example\"\n[[guide.pages.settings]]\n"
+      "label = \"Restart\"\ntype = \"action\"\n",
+      invalid, &error));
+}
+
 namespace {
 class PluginOwner final : public rex::SettingOwner {
  public:

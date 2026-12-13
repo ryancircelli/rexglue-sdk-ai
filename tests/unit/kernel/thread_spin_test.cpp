@@ -2,11 +2,22 @@
 // Spin-wait detector state machine (no clocks, no sleeps).
 #include "rex_test.h"
 
+#include "base/app_harness.h"
 #include "kernel/thread_spin.h"
 
+#include <rex/kernel/mods.h>
+#include <rex/kernel/runtime_settings.h>
+#include <rex/launch_request.h>
+#include <rex/settings_registry.h>
+
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <latch>
 #include <thread>
+#include <vector>
 
 using rex::kernel::SpinTracker;
 
@@ -125,4 +136,71 @@ REX_TEST_CASE("rex_guest_acquire_fence resolves, links, and pairs with release",
   hook();
   CHECK(payload.load(std::memory_order_relaxed) == 42);
   producer.join();
+}
+
+REX_TEST_CASE("Deferred relaunch queue and runtime.relaunch command work",
+              "[kernel][thread_spin][mods]") {
+  // Drain any stale flag, verify rex_guest_check_relaunch is a safe no-op when unqueued.
+  (void)rex::ConsumeRelaunch();
+  void (*check_hook)() = &rex_guest_check_relaunch;
+  REQUIRE(check_hook != nullptr);
+  check_hook();
+  CHECK_FALSE(rex::ConsumeRelaunch());
+
+  rex::QueueRelaunch();
+  CHECK(rex::ConsumeRelaunch());
+  CHECK_FALSE(rex::ConsumeRelaunch());
+
+  rex::test::RunInInit([] {
+    rex::kernel::RuntimeSettings rs;
+    const bool registered = static_cast<bool>(REX_SETTINGS().Register(rs));
+    REQUIRE(REX_SETTINGS().Run("runtime.relaunch", ""));
+    CHECK(rex::ConsumeRelaunch());
+    if (registered) REX_SETTINGS().Unregister(rs);
+  });
+}
+
+REX_TEST_CASE("TryReplaceGuestAsset inspects big-endian guest headers and dumps stock assets",
+              "[kernel][thread_spin][mods]") {
+  // Null/zero guards
+  auto empty = rex::mods::TryReplaceGuestAsset(nullptr, 0);
+  CHECK(empty.relative == nullptr);
+  CHECK_FALSE(empty.replaced);
+
+  // Synthetic guest memory buffer: header at 0x10, name at 0x40, payload at 0x80.
+  std::vector<uint8_t> mem(256, 0);
+  const char* rel = "scripts/test.gsc";
+  std::memcpy(mem.data() + 0x40, rel, std::strlen(rel) + 1);
+  const char payload[] = "GSC_DATA";
+  std::memcpy(mem.data() + 0x80, payload, sizeof(payload) - 1);
+
+  auto write_be32 = [&](uint32_t off, uint32_t v) {
+    v = __builtin_bswap32(v);
+    std::memcpy(mem.data() + off, &v, 4);
+  };
+  write_be32(0x10, 0x40);                         // name_ptr
+  write_be32(0x14, sizeof(payload) - 1);          // size
+  write_be32(0x18, 0x80);                         // data_ptr
+
+  const auto dump_dir =
+      std::filesystem::temp_directory_path() / "rex_mod_asset_dump_unit_test";
+  std::error_code ec;
+  std::filesystem::remove_all(dump_dir, ec);
+  setenv("REX_MOD_ASSET_DUMP", dump_dir.c_str(), 1);
+
+  const auto info = rex::mods::TryReplaceGuestAsset(mem.data(), 0x10);
+  unsetenv("REX_MOD_ASSET_DUMP");
+
+  REQUIRE(info.relative != nullptr);
+  CHECK(std::string_view(info.relative) == rel);
+  CHECK(info.data_addr == 0x80);
+  CHECK(info.size == sizeof(payload) - 1);
+  CHECK_FALSE(info.replaced);
+
+  const auto dumped = dump_dir / rel;
+  REQUIRE(std::filesystem::exists(dumped));
+  std::ifstream in(dumped, std::ios::binary);
+  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  CHECK(content == "GSC_DATA");
+  std::filesystem::remove_all(dump_dir, ec);
 }

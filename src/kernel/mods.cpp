@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -118,6 +119,55 @@ bool IsLoadedFile(uint32_t address, uint32_t size, uint32_t asset) {
   std::memcpy(&replacement, start, sizeof(replacement));
   return replacement.tag == kReplacementTag && replacement.asset == asset &&
          replacement.size == size;
+}
+
+namespace {
+uint32_t LoadBe32(const uint8_t* base, uint32_t addr) {
+  uint32_t v = 0;
+  std::memcpy(&v, base + addr, 4);
+  return __builtin_bswap32(v);
+}
+
+void StoreBe32(uint8_t* base, uint32_t addr, uint32_t value) {
+  const uint32_t be = __builtin_bswap32(value);
+  std::memcpy(base + addr, &be, sizeof(be));
+}
+}  // namespace
+
+GuestAssetInfo TryReplaceGuestAsset(uint8_t* base, uint32_t header,
+                                    const GuestAssetLayout& layout,
+                                    const char* legacy_dump_env) {
+  if (!base || !header) return {};
+  const uint32_t name = LoadBe32(base, header + layout.name_offset);
+  const uint32_t size = LoadBe32(base, header + layout.size_offset);
+  const uint32_t data = LoadBe32(base, header + layout.data_offset);
+  if (!name) return {};
+  const auto* relative = reinterpret_cast<const char*>(base + name);
+  if (IsLoadedFile(data, size, header)) {
+    return {relative, data, size, true};
+  }
+
+  const char* dump = std::getenv("REX_MOD_ASSET_DUMP");
+  if ((!dump || !*dump) && legacy_dump_env) {
+    dump = std::getenv(legacy_dump_env);
+  }
+  if (dump && *dump && data && size && size <= (16u << 20)) {
+    const auto out = fs::path(dump) / relative;
+    std::error_code ec;
+    if (!fs::exists(out, ec)) {
+      fs::create_directories(out.parent_path(), ec);
+      std::ofstream(out, std::ios::binary)
+          .write(reinterpret_cast<const char*>(base + data), static_cast<std::streamsize>(size));
+    }
+  }
+
+  uint32_t mod_size = 0;
+  if (const uint32_t replacement = LoadFile(relative, base, header, &mod_size)) {
+    StoreBe32(base, header + layout.size_offset, mod_size);
+    StoreBe32(base, header + layout.data_offset, replacement);
+    return {relative, replacement, mod_size, true};
+  }
+  return {relative, data, size, false};
 }
 
 }  // namespace rex::mods

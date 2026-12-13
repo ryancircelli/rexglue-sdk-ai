@@ -12,6 +12,7 @@
 #include <rex/logging/log_category.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
@@ -27,6 +28,7 @@ namespace {
 std::mutex g_mutex;
 std::optional<LaunchRequest> g_request;
 std::optional<LaunchRequest> g_incoming;  // what TakeIncomingLaunch read
+std::atomic<bool> g_relaunch_queued{false};
 constexpr char kEnvName[] = "REX_HANDOVER_FILE";
 constexpr char kMagic[8] = {'R', 'X', 'H', 'O', 'V', 'R', '0', '2'};
 }  // namespace
@@ -35,6 +37,10 @@ void RequestLaunch(LaunchRequest request) {
   std::lock_guard lock(g_mutex);
   g_request = std::move(request);
 }
+
+void QueueRelaunch() { g_relaunch_queued.store(true, std::memory_order_release); }
+
+bool ConsumeRelaunch() { return g_relaunch_queued.exchange(false, std::memory_order_acq_rel); }
 
 std::optional<LaunchRequest> TakeLaunchRequest() {
   std::lock_guard lock(g_mutex);

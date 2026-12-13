@@ -33,6 +33,12 @@ struct LaunchRequest {
 /// Records the request (the last one wins).
 REX_API void RequestLaunch(LaunchRequest request);
 
+/// Queues a deferred relaunch of the current executable (consumed by rex_guest_check_relaunch).
+REX_API void QueueRelaunch();
+
+/// Returns true and clears the flag if a deferred relaunch was queued.
+REX_API bool ConsumeRelaunch();
+
 /// The recorded request, cleared; empty when the title did not ask for one.
 REX_API std::optional<LaunchRequest> TakeLaunchRequest();
 
