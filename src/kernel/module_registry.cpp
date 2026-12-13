@@ -12,10 +12,13 @@
 #include "kernel/module_registry.h"
 
 #include <filesystem>
+#include <format>
 #include <mutex>
 #include <ranges>
+#include <system_error>
 #include <utility>
 
+#include "base/library_name.h"
 #include <rex/ppc/image.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
@@ -683,8 +686,36 @@ void ModuleRegistry::AddImportCandidate(std::string_view path) {
   import_candidates_.emplace_back(path);
 }
 
+std::string ModuleRegistry::CheckUserModuleRecompiledLibrary(
+    std::string_view guest_path, filesystem::IFileSystem* file_system,
+    std::string* expected_image_name) {
+  auto recomp = FindRecompiledModule(guest_path, file_system);
+  if (!recomp || recomp->shared_lib_name.empty()) {
+    return {};
+  }
+  const std::filesystem::path file_name = rex::detail::LibraryFileName(recomp->shared_lib_name);
+  if (expected_image_name) {
+    *expected_image_name = file_name.filename().string();
+  }
+  {
+    std::lock_guard lock(recompiled_mutex_);
+    if (auto it = module_libraries_.find(recomp->guest_path);
+        it != module_libraries_.end() && static_cast<bool>(it->second)) {
+      return {};
+    }
+  }
+  std::vector<std::filesystem::path> folders;
+  const std::filesystem::path found = rex::detail::FindLibraryFile(file_name, folders);
+  std::error_code ec;
+  if (found.empty() || !std::filesystem::is_regular_file(found, ec)) {
+    return std::format("saved module {} requires unavailable recompiled library {}", guest_path,
+                       file_name.string());
+  }
+  return {};
+}
+
 std::optional<ModuleRegistry::RecompiledModule> ModuleRegistry::FindRecompiledModule(
-    std::string_view guest_path) {
+    std::string_view guest_path, filesystem::IFileSystem* file_system) {
   std::vector<RecompiledModule> modules;
   {
     std::lock_guard lock(recompiled_mutex_);
@@ -699,7 +730,12 @@ std::optional<ModuleRegistry::RecompiledModule> ModuleRegistry::FindRecompiledMo
 
   // Manifest keys are title relative, but loaded modules carry the resolved device path. Match
   // the same VFS file instead (the file system is queried outside the registry locks).
-  auto* file_system = StateOf(runtime_).GetFileSystem();
+  if (!file_system) {
+    file_system = StateOf(runtime_).GetFileSystem();
+  }
+  if (!file_system) {
+    return std::nullopt;
+  }
   auto requested = file_system->Stat(guest_path);
   if (!requested) {
     return std::nullopt;

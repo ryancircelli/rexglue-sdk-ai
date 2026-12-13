@@ -1788,43 +1788,77 @@ struct SnapshotPrefix {
     return {};
   }
 
-  std::string CheckModules() const {
-    if (modules.user_paths.empty() && packages.empty()) return {};
-    if (!TitleState::GetActive()) return "there is no active title to check the saved dependencies";
-
-    auto& live_fs = *State().GetFileSystem();
-    auto package_fs = packages.empty() ? nullptr : GetKernelServices()->file_system->Create();
-    std::vector<std::string> package_devices;
-    for (const auto& package : packages) {
-      auto device = std::format("\\Device\\Content\\{}\\", package.device_index);
-      auto source = rex::string::to_path(package.package_path);
-      std::error_code ec;
-      const auto type = std::filesystem::is_directory(source, ec)
-                            ? filesystem::ProviderType::kHostDirectory
-                            : filesystem::ProviderType::kSTFS;
-      const filesystem::MountEntry mount{
-          .path = device,
-          .type = type,
-          .source = source,
-          .null_paths = {},
-      };
-      if (!package_fs->Mount(mount) || !package_fs->Link(package.root_name + ":", device)) {
-        return "saved content package cannot be mounted: " + package.package_path;
+  std::string CheckModules(const std::function<std::string(std::unordered_set<std::string>&)>&
+                               check_body = {}) const {
+    std::unordered_set<std::string> available_images;
+    if (const char* main_image = _dyld_get_image_name(0)) {
+      available_images.insert(std::filesystem::path(main_image).filename().string());
+    }
+    const bool has_title = TitleState::GetActive() != nullptr;
+    if (!has_title) {
+      if (!modules.user_paths.empty() || !packages.empty()) {
+        return "there is no active title to check the saved dependencies";
       }
-      package_devices.push_back(std::move(device));
+    } else {
+      auto& module_registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
+      for (const NativeImage& image : GetNativeImages(module_registry)) {
+        available_images.insert(image.name);
+      }
+
+      auto& live_fs = *State().GetFileSystem();
+      auto package_fs = packages.empty() ? nullptr : GetKernelServices()->file_system->Create();
+      std::vector<std::string> package_devices;
+      for (const auto& package : packages) {
+        auto device = std::format("\\Device\\Content\\{}\\", package.device_index);
+        auto source = rex::string::to_path(package.package_path);
+        std::error_code ec;
+        const auto type = std::filesystem::is_directory(source, ec)
+                              ? filesystem::ProviderType::kHostDirectory
+                              : filesystem::ProviderType::kSTFS;
+        const filesystem::MountEntry mount{
+            .path = device,
+            .type = type,
+            .source = source,
+            .null_paths = {},
+        };
+        if (!package_fs->Mount(mount) || !package_fs->Link(package.root_name + ":", device)) {
+          return "saved content package cannot be mounted: " + package.package_path;
+        }
+        package_devices.push_back(std::move(device));
+      }
+
+      for (const auto& path : modules.user_paths) {
+        // Recorded paths are canonical device paths. Resolve packaged XEX files against the
+        // saved mounts: the live title can be using another package under the same device id.
+        const auto belongs_to_package = [&](const std::string& device) {
+          return rex::string::utf8_starts_with_case(path, device);
+        };
+        const bool saved_package = package_fs &&
+            (package_fs->FindLink(path) || std::ranges::any_of(package_devices, belongs_to_package));
+        auto& fs = saved_package ? *package_fs : live_fs;
+        if (!fs.Open(path, {.require_file = true})) {
+          return "saved module is unavailable: " + path;
+        }
+        std::string expected_image;
+        if (std::string error =
+                module_registry.CheckUserModuleRecompiledLibrary(path, &fs, &expected_image);
+            !error.empty()) {
+          return error;
+        }
+        if (!expected_image.empty()) {
+          available_images.insert(std::move(expected_image));
+        }
+      }
     }
 
-    for (const auto& path : modules.user_paths) {
-      // Recorded paths are canonical device paths. Resolve packaged XEX files against the
-      // saved mounts: the live title can be using another package under the same device id.
-      const auto belongs_to_package = [&](const std::string& device) {
-        return rex::string::utf8_starts_with_case(path, device);
-      };
-      const bool saved_package = package_fs &&
-          (package_fs->FindLink(path) || std::ranges::any_of(package_devices, belongs_to_package));
-      auto& fs = saved_package ? *package_fs : live_fs;
-      if (!fs.Open(path, {.require_file = true})) {
-        return "saved module is unavailable: " + path;
+    for (const auto& [name, saved_base] : images) {
+      if (!available_images.contains(name)) {
+        return "saved native image is unavailable: " + name;
+      }
+    }
+    if (check_body) {
+      if (std::string error = check_body(available_images); !error.empty()) {
+        return error;
       }
     }
     return {};
@@ -1847,10 +1881,104 @@ struct SnapshotBody {
   std::vector<SavedRegion> regions;
   std::span<const u8> gfx_state, gfx_pages;
   Reader kernel;
+  bool has_audio_clients = false;
+  bool has_xma = false;
   bool has_cache_root = false;
   std::vector<std::pair<std::filesystem::path, std::span<const u8>>> caches;
   std::vector<ThreadRec> recs;
   std::vector<patches::GuestVariableBackup> guest_variables;
+
+  std::string ValidateKernelBlock() {
+    Reader check = kernel;
+    if (check.AtEnd()) {
+      return {};
+    }
+    const u32 pool_count = check.Get<u32>();
+    if (!check.ok || pool_count > 64) {
+      return "the file is damaged (thunks)";
+    }
+    for (u32 p = 0; p < pool_count; ++p) {
+      (void)check.Get<u32>();  // code_base
+      (void)check.Get<u32>();  // next_thunk_address
+      const u32 free_count = check.Get<u32>();
+      if (!check.ok || free_count > (1u << 20) ||
+          !check.Take(size_t(free_count) * sizeof(u32))) {
+        return "the file is damaged (thunks)";
+      }
+      const u32 thunk_count = check.Get<u32>();
+      if (!check.ok || thunk_count > (1u << 20)) {
+        return "the file is damaged (thunks)";
+      }
+      for (u32 t = 0; t < thunk_count; ++t) {
+        (void)check.Get<u32>();  // addr
+        const std::string image = check.Str();
+        (void)check.Get<u64>();  // offset
+        if (!check.ok || image.empty()) {
+          return "the file is damaged (thunks)";
+        }
+      }
+    }
+    const Reader objects = check.Block();
+    if (!check.ok || !objects.ok) {
+      return "the file is damaged (objects)";
+    }
+    const u32 listener_count = check.Get<u32>();
+    if (!check.ok || listener_count > 4096 ||
+        !check.Take(size_t(listener_count) * sizeof(u32))) {
+      return "the file is damaged (listeners)";
+    }
+    (void)check.Get<u8>();   // has_notified_startup
+    (void)check.Get<u32>();  // signed_in_user_mask
+    const u32 client_count = check.Get<u32>();
+    if (!check.ok || client_count > APU::kMaxClients) {
+      return "the file is damaged (audio clients)";
+    }
+    has_audio_clients = client_count > 0;
+    std::array<bool, APU::kMaxClients> seen_clients{};
+    for (u32 c = 0; c < client_count; ++c) {
+      const auto record = check.Get<APU::ClientRecord>();
+      if (!check.ok || record.index >= APU::kMaxClients || seen_clients[record.index]) {
+        return "the file is damaged (audio clients)";
+      }
+      seen_clients[record.index] = true;
+    }
+    has_xma = check.Get<u8>() != 0;
+    if (!check.ok) {
+      return "the file is damaged (kernel)";
+    }
+    if (has_xma) {
+      const u32 register_count = check.Get<u32>();
+      const u8* registers = register_count == XMARegisterFile::kRegisterCount
+                                ? check.Take(register_count * sizeof(u32))
+                                : nullptr;
+      const u32 bitmap_count = check.Get<u32>();
+      const u8* bitmap = bitmap_count == (XMADecoder::kContextCount / 64)
+                             ? check.Take(bitmap_count * sizeof(u64))
+                             : nullptr;
+      const u32 context_count = check.Get<u32>();
+      const u8* contexts = context_count == XMADecoder::kContextCount
+                               ? check.Take(context_count * sizeof(XMAContext::SavepointState))
+                               : nullptr;
+      if (!registers || !bitmap || !contexts) {
+        return "the file has invalid XMA state sizes";
+      }
+    }
+    if (!check.ok || !check.AtEnd()) {
+      return "the file is damaged (kernel)";
+    }
+    return {};
+  }
+
+  std::string CheckTitlePrerequisites() const {
+    if (!TitleState::GetActive()) return {};
+    if (has_audio_clients && !State().GetAPU()) {
+      return "the file has audio clients but this title has no APU";
+    }
+    if (has_xma && !State().GetAPU()) {
+      return "the file has XMA state but this title has no APU";
+    }
+    return {};
+  }
 
   std::string Read(Reader& in) {
     const u32 heap_count = in.Get<u32>();
@@ -1916,6 +2044,17 @@ struct SnapshotBody {
     if (!in.ok || tag != kEnd || !in.AtEnd() || !kernel.ok) {
       return "the file is damaged (state)";
     }
+    if (!has_cache_root && !caches.empty()) {
+      return "the file has cache files without a cache root";
+    }
+    for (const auto& [relative_path, data] : caches) {
+      if (!ValidCacheRelativePath(relative_path)) {
+        return "the file has an invalid writable cache path";
+      }
+    }
+    if (std::string error = ValidateKernelBlock(); !error.empty()) {
+      return error;
+    }
     return {};
   }
 };
@@ -1928,8 +2067,10 @@ std::string Check(const std::string& path) {
   auto in = map.Read();
   SnapshotPrefix snapshot;
   if (std::string error = snapshot.Read(in); !error.empty()) return error;
-  if (std::string error = SnapshotBody{}.Read(in); !error.empty()) return error;
-  return snapshot.CheckModules();
+  SnapshotBody body;
+  if (std::string error = body.Read(in); !error.empty()) return error;
+  if (std::string error = snapshot.CheckModules(); !error.empty()) return error;
+  return body.CheckTitlePrerequisites();
 }
 
 bool RestoreXmaSavepoint(XMADecoder& decoder, const XMADecoder::SavepointState& state) {
@@ -1957,6 +2098,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   SnapshotBody body;
   if (std::string error = body.Read(in); !error.empty()) return refuse(error);
   if (std::string error = snapshot.CheckModules(); !error.empty()) return refuse(error);
+  if (std::string error = body.CheckTitlePrerequisites(); !error.empty()) return refuse(error);
   const auto& head = snapshot.head;
   auto& modules = snapshot.modules;
   auto& module_registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());

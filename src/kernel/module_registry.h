@@ -113,6 +113,14 @@ class ModuleRegistry final : public IModuleRegistry {
   /** Host addresses identifying each reachable recompiled module image. */
   std::vector<const void*> GetRecompiledImageAnchors();
 
+  /**
+   * Checks that any recompiled shared library registered for `guest_path` is already loaded or
+   * present on disk, without loading it or mutating module state.
+   */
+  std::string CheckUserModuleRecompiledLibrary(std::string_view guest_path,
+                                               filesystem::IFileSystem* file_system = nullptr,
+                                               std::string* expected_image_name = nullptr);
+
   /** Adopts the registry's restored handles after the object table has been replaced. */
   void RestoreHandles(X_HANDLE executable, std::vector<X_HANDLE> kernel,
                       std::vector<X_HANDLE> user);
@@ -133,7 +141,8 @@ class ModuleRegistry final : public IModuleRegistry {
     std::string shared_lib_name;
   };
 
-  std::optional<RecompiledModule> FindRecompiledModule(std::string_view guest_path);
+  std::optional<RecompiledModule> FindRecompiledModule(
+      std::string_view guest_path, filesystem::IFileSystem* file_system = nullptr);
 
   /**
    * Finds or loads the module that serves an import library of another module.

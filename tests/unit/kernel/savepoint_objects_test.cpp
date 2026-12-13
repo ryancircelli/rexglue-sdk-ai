@@ -501,6 +501,138 @@ REX_TEST_CASE("Save point Check refuses a missing XEX without stopping the title
 #endif
 }
 
+REX_TEST_CASE("Save point preflight refuses missing dylib, native image, and invalid XMA sizes before mutating title",
+              "[kernel][savepoint][review]") {
+#if defined(__APPLE__)
+  rex::test::KernelFixture title([](const auto& root) {
+    std::ofstream(root / "child.xex") << "child module";
+  });
+  rex::test::TempFolder folder("rex_savepoint_preflight_");
+  u8 uuid[16];
+  REQUIRE(savepoint::BuildUuid(uuid));
+
+  auto& memory = savepoint::Memory();
+  const u32 guard_addr = memory.SystemHeapAlloc(0x4000, 0x4000);
+  REQUIRE(guard_addr);
+  auto& guard_byte = *memory.TranslateVirtual<u8*>(guard_addr);
+  guard_byte = 0x5A;
+
+  const auto main_image = std::filesystem::path(_dyld_get_image_name(0)).filename().string();
+  auto& dispatcher = static_cast<Dispatcher&>(savepoint::State().GetDPCQueue());
+
+  auto write_sp = [&](const std::filesystem::path& path, const std::string& user_module,
+                      const std::string& native_image, const std::function<void(Writer&)>& write_kernel) {
+    Writer file;
+    file.Put("REXSP3\0\0", 8);
+    file.Put<u32>(9);
+    file.Put(uuid, 16);
+    for (int i = 0; i < 4; ++i) file.Put<u64>(0);
+    file.Put<u64>(dispatcher.GetDPCListHead());
+    file.Put<u64>(0);
+    file.Put<u32>(0);  // executable
+    file.Put<u32>(0);  // kernel modules
+    if (user_module.empty()) {
+      file.Put<u32>(0);
+    } else {
+      file.Put<u32>(1);
+      file.Put<u32>(0x100);
+      file.Str(user_module);
+    }
+    file.Put<u32>(0);  // content packages
+    file.Put<u32>(1);  // native images
+    file.Str(native_image);
+    file.Put<u64>(0x100000000);
+    file.Put<u32>(0);  // heaps
+    file.Put<u32>(1);  // one region that would mutate guard_byte if preflight failed to stop load
+    file.Put<u32>(0);
+    file.Put(guard_addr);
+    file.Put<u32>(1);
+    file.Put<u32>(kMemoryProtectRead | kMemoryProtectWrite);
+    file.Put<u8>(0xEE);
+    file.Put<u32>(0);  // gfx_state
+    file.Put<u32>(0);  // gfx_pages
+    file.Block([&] {
+      if (write_kernel) write_kernel(file);
+    });
+    file.Put<u8>(0);   // no cache root
+    file.Put<u32>(0);  // cache files
+    file.Put<u32>(0);  // threads
+    file.Put<u32>(0x21444E45);
+    REQUIRE(std::ofstream(path, std::ios::binary)
+                .write(reinterpret_cast<const char*>(file.bytes.data()),
+                       std::streamsize(file.bytes.size())));
+  };
+
+  // 1. Existing XEX whose registered recompiled dylib is missing.
+  savepoint::State().GetModuleRegistry().RegisterRecompiledModule(
+      "child.xex", "child.xex", "rex_missing_preflight_test_module");
+  const auto missing_dylib = folder.path / "missing_dylib.sp";
+  write_sp(missing_dylib, "game:\\child.xex", main_image, nullptr);
+  const std::string dylib_check = savepoint::Check(missing_dylib.string());
+  CHECK(dylib_check.find("requires unavailable recompiled library") != std::string::npos);
+  bool stop_called = false;
+  std::string refused;
+  CHECK_FALSE(savepoint::LoadFile(
+      missing_dylib.string(), false, nullptr,
+      [&] {
+        stop_called = true;
+        return std::string{};
+      },
+      &refused));
+  CHECK_FALSE(stop_called);
+  CHECK(refused == dylib_check);
+  CHECK(guard_byte == 0x5A);
+
+  // 2. Unavailable native image name.
+  const auto missing_image = folder.path / "missing_image.sp";
+  write_sp(missing_image, "", "libnonexistent_native_image.dylib", nullptr);
+  CHECK(savepoint::Check(missing_image.string()) ==
+        "saved native image is unavailable: libnonexistent_native_image.dylib");
+  refused.clear();
+  CHECK_FALSE(savepoint::LoadFile(
+      missing_image.string(), false, nullptr,
+      [&] {
+        stop_called = true;
+        return std::string{};
+      },
+      &refused));
+  CHECK_FALSE(stop_called);
+  CHECK(refused == "saved native image is unavailable: libnonexistent_native_image.dylib");
+  CHECK(guard_byte == 0x5A);
+
+  // 3. Intact outer file with invalid nested XMA state sizes inside the kernel block.
+  const auto bad_xma = folder.path / "bad_xma.sp";
+  write_sp(bad_xma, "", main_image, [](Writer& k) {
+    k.Put<u32>(0);      // thunk pools
+    k.Block([] {});     // objects
+    k.Put<u32>(0);      // listeners
+    k.Put<u8>(0);       // has_notified_startup
+    k.Put<u32>(0);      // signed_in_user_mask
+    k.Put<u32>(0);      // audio clients
+    k.Put<u8>(1);       // has_xma = true
+    k.Put<u32>(99999);  // invalid XMA register count
+    k.Put<u32>(0);      // invalid bitmap count
+    k.Put<u32>(0);      // invalid context count
+  });
+  CHECK(savepoint::Check(bad_xma.string()) == "the file has invalid XMA state sizes");
+  refused.clear();
+  CHECK_FALSE(savepoint::LoadFile(
+      bad_xma.string(), false, nullptr,
+      [&] {
+        stop_called = true;
+        return std::string{};
+      },
+      &refused));
+  CHECK_FALSE(stop_called);
+  CHECK(refused == "the file has invalid XMA state sizes");
+  CHECK(guard_byte == 0x5A);
+
+  bool guest_ran = false;
+  title.RunOnGuestThread([&](auto&) { guest_ran = true; });
+  CHECK(guest_ran);
+#endif
+}
+
 REX_TEST_CASE("A blocked save point analysis resumes parked threads before returning",
               "[kernel][savepoint]") {
 #if defined(__APPLE__)
