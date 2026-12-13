@@ -146,6 +146,15 @@ bool BuildUuid(u8 out[16]) {
     if (!file.ends_with(".dylib")) {
       continue;
     }
+    // Host-only driver/support dylibs never hold recompiled guest code or appear on quiesced
+    // guest stacks; excluding them lets dylib-swap A/B GPU/UI/APU/HID changes against golden
+    // savepoints without weakening guest-code build matching.
+    if (file.starts_with("librexgpu") || file.starts_with("librexui") ||
+        file.starts_with("librexapu") || file.starts_with("librexhid") ||
+        file.starts_with("libSDL") || file.starts_with("libTracy") ||
+        file.starts_with("libusb")) {
+      continue;
+    }
     std::vector<u8> head(64 * 1024);
     FILE* f = std::fopen(entry.path().c_str(), "rb");
     if (!f) {
