@@ -46,6 +46,7 @@ add_executable(
   gpu/shader_interpreter_test.cpp
   gpu/shader_translation_test.cpp
   gpu/tessellation_glsl_test.cpp
+  gpu/render_target_cache_test.cpp
   kernel/be_ptr_test.cpp
   kernel/exit_title_test.cpp
   kernel/live_peek_test.cpp

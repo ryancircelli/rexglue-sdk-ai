@@ -464,6 +464,11 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   uint32_t GetMaxRenderTargetHeight() const override;
 
   RenderTarget* CreateRenderTarget(RenderTargetKey key) override;
+  uint64_t GetRenderTargetUseFrame() const override;
+  bool CanReuseRenderTarget(const RenderTarget& candidate,
+                            RenderTargetKey new_key) const override;
+  void RenderTargetReused(RenderTarget& render_target,
+                          RenderTargetKey old_key) override;
   // [rt-shrink] SDK hook (sdk-metal-rt-shrink.patch).
   void OnOwnershipClaimed(RenderTargetKey dest,
                           uint32_t end_tiles_base_relative) override;
@@ -909,6 +914,8 @@ class MetalRenderTargetCache final : public RenderTargetCache {
 
   // Track all created render targets so we can find them
   std::unordered_map<uint32_t, MetalRenderTarget*> render_target_map_;
+  // Monotonic frame counter for idle render target reuse (starts at 1).
+  uint64_t current_frame_ = 1;
 
   // Render pass descriptor cache
   MTL::RenderPassDescriptor* cached_render_pass_descriptor_ = nullptr;

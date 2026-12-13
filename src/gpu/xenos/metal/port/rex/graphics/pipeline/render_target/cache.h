@@ -338,12 +338,21 @@ class RenderTargetCache {
     RenderTarget(RenderTarget&& render_target) = delete;
     RenderTarget& operator=(RenderTarget&& render_target) = delete;
     RenderTargetKey key() const { return key_; }
+    void SetKey(RenderTargetKey key) { key_ = key; }
+    uint64_t host_memory_usage() const { return host_memory_usage_; }
+    void SetHostMemoryUsage(uint64_t host_memory_usage) {
+      host_memory_usage_ = host_memory_usage;
+    }
+    uint64_t last_use_frame() const { return last_use_frame_; }
+    void SetLastUseFrame(uint64_t frame) { last_use_frame_ = frame; }
 
    protected:
     RenderTarget(RenderTargetKey key) : key_(key) {}
 
    private:
     RenderTargetKey key_;
+    uint64_t host_memory_usage_ = 0;
+    uint64_t last_use_frame_ = 0;
   };
 
   struct Transfer {
@@ -520,6 +529,28 @@ class RenderTargetCache {
                                  xenos::MSAASamples msaa_samples) const;
 
   virtual RenderTarget* CreateRenderTarget(RenderTargetKey key) = 0;
+
+  // The current frame; 0 means not tracked, which turns reuse off.
+  virtual uint64_t GetRenderTargetUseFrame() const { return 0; }
+  // Backend-specific eligibility check for reusing an idle render target.
+  virtual bool CanReuseRenderTarget(
+      [[maybe_unused]] const RenderTarget& candidate,
+      [[maybe_unused]] RenderTargetKey new_key) const {
+    return true;
+  }
+  // Called after an idle render target took a new key (another EDRAM base).
+  virtual void RenderTargetReused([[maybe_unused]] RenderTarget& render_target,
+                                  [[maybe_unused]] RenderTargetKey old_key) {}
+  uint64_t render_targets_host_memory_usage() const {
+    return render_targets_host_memory_usage_;
+  }
+  void UpdateRenderTargetHostMemoryUsage(RenderTarget& render_target,
+                                         uint64_t new_host_memory_usage) {
+    render_targets_host_memory_usage_ =
+        render_targets_host_memory_usage_ - render_target.host_memory_usage() +
+        new_host_memory_usage;
+    render_target.SetHostMemoryUsage(new_host_memory_usage);
+  }
 
   // Whether depth buffer is encoded differently on the host, thus after
   // aliasing naively, precision may be lost - host depth must only be
@@ -725,6 +756,8 @@ class RenderTargetCache {
   }
 
   RenderTarget* GetOrCreateRenderTarget(RenderTargetKey key);
+  RenderTarget* ReuseRenderTarget(RenderTargetKey key);
+  static constexpr uint64_t kRenderTargetReuseUnusedFrames = 4;
 
   // Checks if changing ownership of the range to the specified render target
   // would require transferring data - primarily for barrier placement on the
@@ -742,10 +775,28 @@ class RenderTargetCache {
       uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
       const Transfer::Rectangle* resolve_clear_cutout = nullptr);
 
+  template <class Fn>
+  void ForEachEdramOwner(Fn&& function) const {
+    for (const auto& ownership_range_pair : ownership_ranges_) {
+      const OwnershipRange& ownership_range = ownership_range_pair.second;
+      if (!ownership_range.render_target.IsEmpty()) {
+        function(ownership_range.render_target);
+      }
+      if (!ownership_range.host_depth_render_target_unorm24.IsEmpty()) {
+        function(ownership_range.host_depth_render_target_unorm24);
+      }
+      if (!ownership_range.host_depth_render_target_float24.IsEmpty()) {
+        function(ownership_range.host_depth_render_target_float24);
+      }
+    }
+  }
+
   // If failed to create, may contain nullptr to prevent attempting to create a
   // render target twice.
   std::unordered_map<RenderTargetKey, RenderTarget*, RenderTargetKey::Hasher>
       render_targets_;
+  uint64_t render_targets_host_memory_usage_ = 0;
+  std::vector<RenderTargetKey> reuse_owners_;
 
   // Map of host render targets currently containing the most up-to-date version
   // of the tile. Has no gaps, unused parts are represented by empty render
@@ -759,7 +810,7 @@ class RenderTargetCache {
   // update. 0 is depth, color starting from 1, nullptr if not bound.
   // Only valid for non-pixel-shader-interlock paths.
   RenderTarget*
-      last_update_used_render_targets_[1 + xenos::kMaxColorRenderTargets];
+      last_update_used_render_targets_[1 + xenos::kMaxColorRenderTargets] = {};
   // Render targets used by the draw call with the last successful update or
   // previous updates, unless a different or a totally new one was bound (or
   // surface info was changed), to avoid unneeded render target switching (which
@@ -771,7 +822,8 @@ class RenderTargetCache {
   // Only valid for non-pixel-shader-interlock paths.
   RenderTarget*
       last_update_accumulated_render_targets_[1 +
-                                              xenos::kMaxColorRenderTargets];
+                                              xenos::kMaxColorRenderTargets] =
+          {};
   // If false, the next update must copy last_update_used_render_targets_ to
   // last_update_accumulated_render_targets_ - it's not beneficial or even
   // incorrect to keep the previously bound render targets.

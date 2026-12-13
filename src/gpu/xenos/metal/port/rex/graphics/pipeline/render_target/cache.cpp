@@ -523,6 +523,7 @@ void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
     }
   }
   render_targets_.clear();
+  render_targets_host_memory_usage_ = 0;
 }
 
 void RenderTargetCache::ShutdownCommon() { DestroyAllRenderTargets(true); }
@@ -532,20 +533,8 @@ void RenderTargetCache::ClearCache() {
   if (!render_targets_.empty()) {
     std::unordered_set<RenderTargetKey, RenderTargetKey::Hasher>
         used_render_targets;
-    for (const auto& ownership_range_pair : ownership_ranges_) {
-      const OwnershipRange& ownership_range = ownership_range_pair.second;
-      if (!ownership_range.render_target.IsEmpty()) {
-        used_render_targets.emplace(ownership_range.render_target);
-      }
-      if (!ownership_range.host_depth_render_target_unorm24.IsEmpty()) {
-        used_render_targets.emplace(
-            ownership_range.host_depth_render_target_unorm24);
-      }
-      if (!ownership_range.host_depth_render_target_float24.IsEmpty()) {
-        used_render_targets.emplace(
-            ownership_range.host_depth_render_target_float24);
-      }
-    }
+    ForEachEdramOwner(
+        [&](RenderTargetKey owner) { used_render_targets.emplace(owner); });
     if (render_targets_.size() != used_render_targets.size()) {
       typename decltype(render_targets_)::iterator it_next;
       for (auto it = render_targets_.begin(); it != render_targets_.end();
@@ -557,6 +546,7 @@ void RenderTargetCache::ClearCache() {
         }
         if (used_render_targets.find(it->second->key()) ==
             used_render_targets.end()) {
+          render_targets_host_memory_usage_ -= it->second->host_memory_usage();
           delete it->second;
           render_targets_.erase(it);
         }
@@ -1481,6 +1471,8 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
   RenderTarget* render_target;
   if (it_rt != render_targets_.end()) {
     render_target = it_rt->second;
+  } else if (RenderTarget* reused = ReuseRenderTarget(key)) {
+    render_target = reused;
   } else {
     render_target = CreateRenderTarget(key);
     uint32_t width = key.GetWidth();
@@ -1493,6 +1485,7 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
           width, height, uint32_t(1) << uint32_t(key.msaa_samples),
           key.is_depth ? "depth" : "color", uint32_t(key.resource_format),
           uint32_t(key.base_tiles));
+      render_targets_host_memory_usage_ += render_target->host_memory_usage();
     } else {
       REXLOG_ERROR(
           "Failed to create a {}x{} {}xMSAA {} render target with guest format "
@@ -1504,6 +1497,72 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
     // Insert even if failed to create, not to try to create again.
     render_targets_.emplace(key, render_target);
   }
+  if (render_target) {
+    render_target->SetLastUseFrame(GetRenderTargetUseFrame());
+  }
+  return render_target;
+}
+
+RenderTargetCache::RenderTarget* RenderTargetCache::ReuseRenderTarget(
+    RenderTargetKey key) {
+  const uint64_t frame = GetRenderTargetUseFrame();
+  if (!frame) {
+    return nullptr;
+  }
+  RenderTargetKey shape = key;
+  shape.base_tiles = 0;
+  auto is_bound = [this](const RenderTarget* render_target) {
+    return std::ranges::find(last_update_used_render_targets_, render_target) !=
+               std::end(last_update_used_render_targets_) ||
+           std::ranges::find(last_update_accumulated_render_targets_,
+                             render_target) !=
+               std::end(last_update_accumulated_render_targets_);
+  };
+  bool owners_gathered = false;
+  auto it_reused = render_targets_.end();
+  uint64_t reused_last_use_frame = 0;
+  for (auto it = render_targets_.begin(); it != render_targets_.end(); ++it) {
+    const RenderTarget* render_target = it->second;
+    if (!render_target) {
+      continue;
+    }
+    RenderTargetKey candidate_shape = it->first;
+    candidate_shape.base_tiles = 0;
+    if (candidate_shape != shape) {
+      continue;
+    }
+    const uint64_t last_use_frame = render_target->last_use_frame();
+    if (frame < last_use_frame + kRenderTargetReuseUnusedFrames ||
+        (it_reused != render_targets_.end() &&
+         last_use_frame >= reused_last_use_frame) ||
+        is_bound(render_target) ||
+        !CanReuseRenderTarget(*render_target, key)) {
+      continue;
+    }
+    if (!owners_gathered) {
+      reuse_owners_.clear();
+      ForEachEdramOwner(
+          [this](RenderTargetKey owner) { reuse_owners_.push_back(owner); });
+      owners_gathered = true;
+    }
+    if (std::ranges::find(reuse_owners_, it->first) != reuse_owners_.end()) {
+      continue;
+    }
+    it_reused = it;
+    reused_last_use_frame = last_use_frame;
+  }
+  if (it_reused == render_targets_.end()) {
+    return nullptr;
+  }
+  RenderTargetKey old_key = it_reused->first;
+  auto node = render_targets_.extract(it_reused);
+  node.key() = key;
+  RenderTarget* render_target = node.mapped();
+  render_target->SetKey(key);
+  render_targets_.insert(std::move(node));
+  XELOGGPU("Reusing render target {} as {}", old_key.GetDebugName(),
+           key.GetDebugName());
+  RenderTargetReused(*render_target, old_key);
   return render_target;
 }
 

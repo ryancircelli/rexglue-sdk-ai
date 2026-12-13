@@ -1792,6 +1792,7 @@ void MetalRenderTargetCache::ClearCache() {
 }
 
 void MetalRenderTargetCache::BeginFrame() {
+  ++current_frame_;
   (void)FlushPendingDrawPassTransfers(/*requeue_clears=*/true);
   (void)FlushQueuedStencilAlias();
   if (DeferredClearsSwapFlush()) {
@@ -3127,6 +3128,7 @@ RenderTargetCache::RenderTarget* MetalRenderTargetCache::CreateRenderTarget(
   }
 
   render_target->SetTexture(texture);
+  render_target->SetHostMemoryUsage(uint64_t(texture->allocatedSize()));
   SetUpRenderTargetViews(render_target);
 
   // NOTE: Unlike the previous implementation, we do NOT load EDRAM data here.
@@ -3144,6 +3146,79 @@ RenderTargetCache::RenderTarget* MetalRenderTargetCache::CreateRenderTarget(
   render_target_map_[key.key] = render_target;
 
   return render_target;
+}
+
+uint64_t MetalRenderTargetCache::GetRenderTargetUseFrame() const {
+  return current_frame_;
+}
+
+bool MetalRenderTargetCache::CanReuseRenderTarget(
+    const RenderTarget& candidate, RenderTargetKey) const {
+  const auto& metal_rt = static_cast<const MetalRenderTarget&>(candidate);
+  if (!metal_rt.texture() || metal_rt.rts_pending()) {
+    return false;
+  }
+  if (current_depth_target_ == &metal_rt) {
+    return false;
+  }
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (current_color_targets_[i] == &metal_rt) {
+      return false;
+    }
+  }
+  for (const RenderTarget* rt : pending_draw_pass_render_targets_) {
+    if (rt == &metal_rt) {
+      return false;
+    }
+  }
+  for (const RenderTarget* rt : pending_draw_pass_clear_targets_) {
+    if (rt == &metal_rt) {
+      return false;
+    }
+  }
+  if (pending_draw_pass_post_clear_ &&
+      pending_draw_pass_post_clear_value_.render_target == &metal_rt) {
+    return false;
+  }
+  if (queued_stencil_alias_.render_target == &metal_rt) {
+    return false;
+  }
+  for (const DeferredClear& dc : deferred_clears_) {
+    if (dc.render_target == &metal_rt) {
+      return false;
+    }
+  }
+  if (stencil_const_sources_.find(&metal_rt) != stencil_const_sources_.end() ||
+      clear_const_sources_.find(&metal_rt) != clear_const_sources_.end()) {
+    return false;
+  }
+  return true;
+}
+
+void MetalRenderTargetCache::RenderTargetReused(RenderTarget& render_target,
+                                                RenderTargetKey old_key) {
+  auto& metal_rt = static_cast<MetalRenderTarget&>(render_target);
+  const RenderTargetKey new_key = metal_rt.key();
+  auto it = render_target_map_.find(old_key.key);
+  if (it != render_target_map_.end() && it->second == &metal_rt) {
+    render_target_map_.erase(it);
+  }
+  render_target_map_[new_key.key] = &metal_rt;
+  if (last_real_depth_target_ == &metal_rt) {
+    last_real_depth_target_ = nullptr;
+  }
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (last_real_color_targets_[i] == &metal_rt) {
+      last_real_color_targets_[i] = nullptr;
+    }
+  }
+  // Treat reused texture like a freshly created target: clear on first bind or
+  // first partial transfer and reset rt-shrink row demand for the new key.
+  metal_rt.SetNeedsInitialClear(true);
+  metal_rt.set_initial_clear_done(false);
+  metal_rt.set_rows_needed(0);
+  metal_rt.set_rts_pending(false);
+  MarkRenderPassDescriptorDirty();
 }
 
 void MetalRenderTargetCache::SetUpRenderTargetViews(
@@ -3523,6 +3598,7 @@ bool MetalRenderTargetCache::RtShrinkGrow(MetalRenderTarget* rt,
   // The command buffer keeps the old texture alive until the copy has run.
   rt->ReleaseTexturesForReplace();
   rt->SetTexture(texture);
+  UpdateRenderTargetHostMemoryUsage(*rt, uint64_t(texture->allocatedSize()));
   SetUpRenderTargetViews(rt);
   if (dummy_color_target_owner_ && current_depth_target_ == rt) {
     // The dummy colour target follows the depth texture's size.
@@ -7774,7 +7850,8 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
     }
 
     auto* dest_metal_rt = static_cast<MetalRenderTarget*>(dest_rt);
-    if (dest_metal_rt->needs_initial_clear()) {
+    const bool dest_needed_initial_clear = dest_metal_rt->needs_initial_clear();
+    if (dest_needed_initial_clear) {
       dest_metal_rt->SetNeedsInitialClear(false);
       MarkRenderPassDescriptorDirty();
     }
@@ -8103,6 +8180,13 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
       transfer_load_action = MTL::LoadActionClear;
     } else if (transfer_pass_load_dontcare) {
       transfer_load_action = MTL::LoadActionDontCare;
+    } else if (dest_needed_initial_clear) {
+      // Ensure a freshly created or reused render target is zeroed outside the
+      // transferred rectangles when a partial transfer is its first touch.
+      transfer_load_action = MTL::LoadActionClear;
+      resolve_clear_color = MTL::ClearColor(0.0, 0.0, 0.0, 0.0);
+      resolve_clear_depth = GetDepthTargetClearDepth();
+      resolve_clear_stencil = 0;
     }
 
     // [tile-edram] separate-pass kind and touched-bytes estimate (tr_n_xfp_*).
