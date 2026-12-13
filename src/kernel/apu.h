@@ -171,6 +171,7 @@ class APU : public NonCopyable {
   std::array<std::atomic<u32>, kMaxClients> queued_frames_by_client_{};
   std::array<std::atomic<u32>, kMaxClients> available_credits_{};
   std::array<std::atomic<u32>, kMaxClients> callbacks_in_flight_{};
+  std::array<std::atomic<u64>, kMaxClients> dispatch_epoch_{};
   std::array<std::unique_ptr<platform::Semaphore>, kMaxClients> semaphores_;
   std::unique_ptr<platform::Event> shutdown_event_;
   std::array<platform::WaitHandle*, kMaxClients + 1> wait_handles_{};
@@ -180,6 +181,7 @@ class APU : public NonCopyable {
   std::mutex park_mutex_;
   std::condition_variable park_cv_;
   bool park_requested_ = false;  // park_mutex_
+  std::atomic<bool> park_requested_atomic_{false};
   bool worker_parked_ = false;   // park_mutex_
   std::thread credit_pacer_;
   std::mutex pacer_mutex_;

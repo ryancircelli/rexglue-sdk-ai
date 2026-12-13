@@ -48,6 +48,7 @@ target_sources(
           status.cpp
           string_buffer.cpp
           host_thread_registry.cpp
+          thread_audio.cpp
           threading.cpp
           timer_queue.cpp
           utf8.cpp

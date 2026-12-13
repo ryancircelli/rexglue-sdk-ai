@@ -14,6 +14,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/kernel/object/event_object.h>
 #include <rex/platform/sync.h>
+#include <rex/thread_audio.h>
 
 namespace rex::kernel {
 
@@ -58,11 +59,17 @@ void EventObject::Query(u32* out_type, u32* out_state) {
 }
 
 i32 EventObject::Set() {
+  if (rex::thread::OnAudioDispatchThread()) {
+    signalled_from_audio.store(true, std::memory_order_relaxed);
+  }
   event->Set();
   return 1;
 }
 
 i32 EventObject::Pulse() {
+  if (rex::thread::OnAudioDispatchThread()) {
+    signalled_from_audio.store(true, std::memory_order_relaxed);
+  }
   event->Pulse();
   return 1;
 }

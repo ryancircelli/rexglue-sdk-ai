@@ -154,13 +154,48 @@ Result<void> APU::Setup() {
 }
 
 void APU::WorkerMain() {
+  rex::thread::SetAudioDispatchThread(true);
+  const rex::ScopeGuard clear_audio_dispatch([] { rex::thread::SetAudioDispatchThread(false); });
   auto next_telemetry = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   using Clock = std::chrono::steady_clock;
   std::array<Clock::time_point, kMaxClients> last_callback{};
+  std::array<detail::CallbackDispatchPacer, kMaxClients> callback_pacers{};
+  std::array<u64, kMaxClients> seen_epochs{};
   std::vector<u64> callback_intervals_us;
   callback_intervals_us.reserve(16'000);
   u64 callback_interval_max_us = 0;
+  u64 hold_count = 0;
+  u64 hold_total_us = 0;
+  u64 hold_max_us = 0;
+  u64 hold_expired = 0;
   auto callback_log_at = Clock::now() + std::chrono::seconds(10);
+
+  auto return_credit_and_park = [&](size_t index, u64 epoch) {
+    {
+      std::lock_guard lock(mutex_);
+      if (clients_[index].in_use &&
+          dispatch_epoch_[index].load(std::memory_order_acquire) == epoch) {
+        semaphores_[index]->Release(1, nullptr);
+        if (pacer_enabled_) {
+          available_credits_[index].fetch_add(1);
+        }
+      }
+    }
+    if (pacer_enabled_) {
+      callbacks_in_flight_[index].fetch_sub(1);
+    }
+    std::unique_lock lock(park_mutex_);
+    if (park_requested_ && worker_running_) {
+      worker_parked_ = true;
+      park_cv_.notify_all();
+      park_cv_.wait(lock, [this] { return !park_requested_; });
+      worker_parked_ = false;
+      for (auto& pacer : callback_pacers) {
+        pacer.Reset();
+      }
+    }
+  };
+
   while (worker_running_) {
     auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
                                     std::chrono::milliseconds(500));
@@ -177,6 +212,9 @@ void APU::WorkerMain() {
         park_cv_.notify_all();
         park_cv_.wait(lock, [this] { return !park_requested_; });
         worker_parked_ = false;
+        for (auto& pacer : callback_pacers) {
+          pacer.Reset();
+        }
       }
       continue;
     }
@@ -192,18 +230,73 @@ void APU::WorkerMain() {
         DecrementIfAvailable(available_credits_[index]);
         callbacks_in_flight_[index].fetch_add(1);
       }
-      u32 client_callback;
-      u32 client_callback_arg;
+      const u64 epoch = dispatch_epoch_[index].load(std::memory_order_acquire);
+      if (epoch != seen_epochs[index]) {
+        callback_pacers[index].Reset();
+        seen_epochs[index] = epoch;
+      }
+      u32 client_callback = 0;
+      u32 client_callback_arg = 0;
       {
         std::lock_guard lock(mutex_);
-        client_callback = clients_[index].callback;
-        client_callback_arg = clients_[index].wrapped_callback_arg;
+        if (clients_[index].in_use) {
+          client_callback = clients_[index].callback;
+          client_callback_arg = clients_[index].wrapped_callback_arg;
+        }
       }
       if (client_callback) {
+        const auto wait_now = Clock::now();
+        const auto deadline = callback_pacers[index].NextDeadline(
+            wait_now, queued_frames_by_client_[index].load(std::memory_order_relaxed));
+        if (deadline > wait_now) {
+          bool interrupted = false;
+          {
+            std::unique_lock lock(park_mutex_);
+            interrupted = park_cv_.wait_until(
+                lock, deadline, [this] { return !worker_running_.load() || park_requested_; });
+          }
+          if (interrupted) {
+            return_credit_and_park(index, epoch);
+            continue;
+          }
+          // Re-check client state after waiting in case it was unregistered or restored.
+          std::lock_guard lock(mutex_);
+          if (!clients_[index].in_use ||
+              dispatch_epoch_[index].load(std::memory_order_acquire) != epoch) {
+            client_callback = 0;
+          } else {
+            client_callback = clients_[index].callback;
+            client_callback_arg = clients_[index].wrapped_callback_arg;
+          }
+        }
+      }
+      if (client_callback) {
+        const u32 hold_cap_us = audio_ ? audio_->GetSettings().dispatch_hold_us.Get() : 0;
+        if (hold_cap_us > 0) {
+          auto stop_check = [](void* ctx) -> bool {
+            const auto* self = static_cast<const APU*>(ctx);
+            return !self->worker_running_.load(std::memory_order_relaxed) ||
+                   self->park_requested_atomic_.load(std::memory_order_relaxed);
+          };
+          const auto hold = rex::thread::HoldForAudioFeeders(hold_cap_us, stop_check, this);
+          if (hold.held_us) {
+            ++hold_count;
+            hold_total_us += hold.held_us;
+            hold_max_us = std::max(hold_max_us, u64{hold.held_us});
+            hold_expired += hold.expired ? 1u : 0u;
+          }
+          if (!worker_running_.load(std::memory_order_relaxed) ||
+              park_requested_atomic_.load(std::memory_order_relaxed)) {
+            return_credit_and_park(index, epoch);
+            continue;
+          }
+        }
         const auto callback_now = Clock::now();
         if (last_callback[index] != Clock::time_point{}) {
-          const u64 interval_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
-              callback_now - last_callback[index]).count());
+          const u64 interval_us = static_cast<u64>(
+              std::chrono::duration_cast<std::chrono::microseconds>(callback_now -
+                                                                    last_callback[index])
+                  .count());
           callback_intervals_us.push_back(interval_us);
           callback_interval_max_us = std::max(callback_interval_max_us, interval_us);
         }
@@ -213,6 +306,10 @@ void APU::WorkerMain() {
         StateOf(runtime_).GetFunctionDispatcher()->Execute(
             KernelThread::GetCallingThread()->GetThreadState(), client_callback, args,
             std::size(args));
+        const auto callback_end = Clock::now();
+        callback_pacers[index].RecordCallback(
+            callback_now, callback_end,
+            queued_frames_by_client_[index].load(std::memory_order_relaxed));
         rex::apu::telemetry::GetCounters().Callback();
       }
       if (pacer_enabled_) callbacks_in_flight_[index].fetch_sub(1);
@@ -230,6 +327,12 @@ void APU::WorkerMain() {
       } else {
         REXAPU_INFO("[audio] 10 s: no guest audio callbacks");
       }
+      if (hold_count) {
+        REXAPU_INFO("[audio] 10 s: {} feeder(s); render pass held {} times ({} us total, max {} us, {} cap)",
+                    rex::thread::AudioFeederCount(), hold_count, hold_total_us, hold_max_us,
+                    hold_expired);
+      }
+      hold_count = hold_total_us = hold_max_us = hold_expired = 0;
       callback_intervals_us.clear();
       callback_interval_max_us = 0;
       callback_log_at = now + std::chrono::seconds(10);
@@ -282,6 +385,7 @@ void APU::StopWorker() {
     {
       std::lock_guard lock(park_mutex_);
       park_requested_ = false;
+      park_requested_atomic_.store(false, std::memory_order_release);
     }
     park_cv_.notify_all();
   }
@@ -329,7 +433,7 @@ Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg) {
   platform::Semaphore* semaphore = semaphores_[index].get();
   auto stream = audio_->OpenStream([this, semaphore, index] {
     rex::apu::telemetry::GetCounters().PumpRequested();
-      if (pacer_enabled_) queued_frames_by_client_[index].fetch_sub(1);
+    DecrementIfAvailable(queued_frames_by_client_[index]);
     if (!pacer_enabled_) {
       semaphore->Release(1, nullptr);
     }
@@ -341,6 +445,7 @@ Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg) {
   queued_frames_by_client_[index] = 0;
   available_credits_[index] = 0;
   callbacks_in_flight_[index] = 0;
+  dispatch_epoch_[index].fetch_add(1, std::memory_order_release);
   const u32 ptr = StateOf(runtime_).GetAddressSpace()->SystemHeapAlloc(0x4);
   *StateOf(runtime_).GetAddressSpace()->TranslateVirtual<be_u32*>(ptr) = callback_arg;
   *free = {*stream, callback, callback_arg, ptr, true};
@@ -362,6 +467,7 @@ void APU::UnregisterClient(u32 index) {
   clients_[index] = {};
   queued_frames_by_client_[index] = 0;
   available_credits_[index] = 0;
+  dispatch_epoch_[index].fetch_add(1, std::memory_order_release);
   platform::Semaphore* semaphore = semaphores_[index].get();
   while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
          platform::WaitResult::kSuccess) {}
@@ -387,9 +493,9 @@ void APU::SubmitFrame(u32 index, u32 samples_ptr) {
       client.faded = true;
     }
   }
-  if (pacer_enabled_) queued_frames_by_client_[index].fetch_add(1);
+  queued_frames_by_client_[index].fetch_add(1);
   if (auto submitted = audio_->Submit(client.stream, frame); !submitted) {
-    if (pacer_enabled_) queued_frames_by_client_[index].fetch_sub(1);
+    DecrementIfAvailable(queued_frames_by_client_[index]);
     if (!client.refused_logged) {
       client.refused_logged = true;
       REXAPU_WARN("the audio system refused a frame for client {}, {}", index,
@@ -424,10 +530,13 @@ bool APU::SetPaused(bool paused) {
     if (worker_running_) {
       std::unique_lock lock(park_mutex_);
       park_requested_ = true;
+      park_requested_atomic_.store(true, std::memory_order_release);
       shutdown_event_->Set();
+      park_cv_.notify_all();
       if (!park_cv_.wait_for(lock, kParkTimeout, [this] { return worker_parked_; })) {
         // The worker is inside a title callback that waits on the title: undo the pause.
         park_requested_ = false;
+        park_requested_atomic_.store(false, std::memory_order_release);
         lock.unlock();
         {
           std::lock_guard pacer_lock(pacer_mutex_);
@@ -444,6 +553,7 @@ bool APU::SetPaused(bool paused) {
     {
       std::lock_guard lock(park_mutex_);
       park_requested_ = false;
+      park_requested_atomic_.store(false, std::memory_order_release);
     }
     park_cv_.notify_all();
     xma_decoder_->Resume();
@@ -499,6 +609,7 @@ void APU::RetireClientHostStateLocked(u32 index) {
   queued_frames_by_client_[index] = 0;
   available_credits_[index] = 0;
   callbacks_in_flight_[index] = 0;
+  dispatch_epoch_[index].fetch_add(1, std::memory_order_release);
   platform::Semaphore* semaphore = semaphores_[index].get();
   while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
          platform::WaitResult::kSuccess) {}
@@ -539,13 +650,14 @@ bool APU::RestoreClients(const std::vector<ClientRecord>& clients) {
       client.callback_arg = record.callback_arg;
       client.wrapped_callback_arg = record.wrapped_callback_arg;
       client.refused_logged = false;
+      dispatch_epoch_[record.index].fetch_add(1, std::memory_order_release);
       continue;
     }
     platform::Semaphore* semaphore = semaphores_[record.index].get();
     const u32 index = record.index;
     auto stream = audio_->OpenStream([this, semaphore, index] {
       rex::apu::telemetry::GetCounters().PumpRequested();
-      if (pacer_enabled_) queued_frames_by_client_[index].fetch_sub(1);
+      DecrementIfAvailable(queued_frames_by_client_[index]);
       if (!pacer_enabled_) {
         semaphore->Release(1, nullptr);
       }
@@ -556,6 +668,7 @@ bool APU::RestoreClients(const std::vector<ClientRecord>& clients) {
     queued_frames_by_client_[index] = 0;
     available_credits_[index] = 0;
     callbacks_in_flight_[index] = 0;
+    dispatch_epoch_[index].fetch_add(1, std::memory_order_release);
     clients_[record.index] = {*stream, record.callback, record.callback_arg,
                               record.wrapped_callback_arg, true};
     if (!pacer_enabled_) {
