@@ -1247,7 +1247,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
       }
     }
     ThreadStartData* const start = start_data.release();
+    detail::AddThread();
     if (pthread_create(&thread_, &attr, ThreadStartRoutine, start) != 0) {
+      detail::RemoveThread();
       start_data.reset(start);
       pthread_attr_destroy(&attr);
       return false;
@@ -2294,7 +2296,6 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   }
 #endif
   SetCurrentThreadName("");
-  detail::RegisterCurrentThread();
   PrepareThreadForCrash();
 #if defined(__APPLE__)
   // Every thread (game, render, audio) at the user-interactive QoS class, as the main thread
@@ -2349,6 +2350,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     thread->handle_.state_ = State::kFinished;
   }
 
+  detail::RemoveThread();
   thread->handle_.SignalExit(exit_code);
 
   BlockThreadSignalsForExit();
