@@ -104,7 +104,7 @@ REXCVAR_DEFINE_BOOL(shader_precompile_background, true, "GPU",
 
 // Defined by the Metal plugin (metal_command_processor.cc): ring-wait progress after the
 // read-pointer writeback store.
-extern "C" void fable2_ring_writeback_stored();
+extern "C" void rex_metal_ring_writeback_stored();
 
 namespace rex::gpu::v10 {
 
@@ -339,7 +339,7 @@ void CommandProcessor::WorkerThreadMain() {
     }
     // [ring-wait] The writeback is visible now: wake the guest's read-pointer poll
     // (Metal plugin, metal_command_processor.cc; REX_METAL_RING_WAIT_NOSPIN).
-    fable2_ring_writeback_stored();
+    rex_metal_ring_writeback_stored();
     // Publish the read index last: InitializeRingBuffer (another thread) takes
     // read == write to mean this batch, writeback included, is complete.
     std::atomic_ref<uint32_t>(read_ptr_index_).store(read_ptr_index);
@@ -778,7 +778,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
     if (read_ptr_writeback_ptr_ && unpublished_bytes >= publish_bytes && reader.read_count()) {
       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
                                        reader.read_offset() / sizeof(uint32_t));
-      fable2_ring_writeback_stored();
+      rex_metal_ring_writeback_stored();
       unpublished_bytes = 0;
     }
   } while (reader.read_count());

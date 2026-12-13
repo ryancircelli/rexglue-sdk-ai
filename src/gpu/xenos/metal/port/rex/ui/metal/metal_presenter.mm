@@ -1442,7 +1442,7 @@ bool MetalPresenter::DriverRefreshGuestOutput(
     const uint64_t submission = guest_output_submissions_[mailbox_index];
     if (shared_event_ && submission) {
       static MTLSharedEventListener* listener = [] {
-        dispatch_queue_t queue = dispatch_queue_create("fable2.vsync-lock", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t queue = dispatch_queue_create("rex.metal.vsync-lock", DISPATCH_QUEUE_SERIAL);
         return [[MTLSharedEventListener alloc] initWithDispatchQueue:queue];
       }();
       [(id<MTLSharedEvent>)shared_event_ notifyListener:listener
@@ -1467,14 +1467,13 @@ bool MetalPresenter::DriverRefreshGuestOutput(
   return true;
 }
 
-// Flash kit window (src/core/fable2_benchmark.h, via dlsym): 1 = open, 2 = close and write the results.
-extern "C" __attribute__((visibility("default"), used)) int fable2_flash_control(int op) {
+extern "C" __attribute__((visibility("default"), used)) int rex_metal_flash_control(int op) {
   return rex::gpu::v10::metal::flash::Detector::Get().Control(op);
 }
 
-// Upscaling filter of the last presented frame (src/core/fable2_fps_counter.h, via dlsym):
+// Upscaling filter of the last presented frame:
 // 0 = nothing presented yet, 1 = bilinear, 2 = MetalFX spatial.
-extern "C" __attribute__((visibility("default"), used)) int fable2_present_filter() {
+extern "C" __attribute__((visibility("default"), used)) int rex_metal_present_filter() {
   return g_present_filter.load(std::memory_order_relaxed);
 }
 

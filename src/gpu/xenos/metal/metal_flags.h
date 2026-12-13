@@ -74,7 +74,11 @@ DECLARE_bool(metal_shader_seed_background);
 DECLARE_int32(metal_shader_seed_live_draws);
 DECLARE_bool(metal_ssm_merge);
 DECLARE_bool(metal_tile_resolve);
-DECLARE_string(metal_title_quirks);
+DECLARE_bool(metal_shadows_native);
+DECLARE_bool(metal_texspace_native);
+DECLARE_bool(metal_xfer_prewarm_defaults);
+DECLARE_bool(metal_uniform_tessellation);
+DECLARE_bool(metal_memexport_export_only);
 DECLARE_bool(metal_vsync_phase_lock);
 DECLARE_int32(metal_warmup_threads);
 
@@ -82,16 +86,6 @@ DECLARE_int32(metal_warmup_threads);
 // REX_METAL_<name>; nullptr when unset.
 // Not cached: call it once (static or setup), never per draw.
 const char* MetalDebugEnv(const char* name);
-
-// True when metal_title_quirks lists `quirk` (comma or space separated, e.g.
-// "fable2"). Parsed once on first use.
-bool MetalTitleQuirk(const char* quirk);
-
-// Fable II-only workarounds (metal_title_quirks=fable2). Off for other titles.
-inline bool MetalFable2Quirks() {
-  static const bool on = MetalTitleQuirk("fable2");
-  return on;
-}
 
 // Applies REX_* environment variables onto the Metal cvars at plugin creation.
 void ApplyMetalEnv();

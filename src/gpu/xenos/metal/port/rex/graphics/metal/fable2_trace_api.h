@@ -56,7 +56,7 @@ typedef struct Fable2FrApi {
 } Fable2FrApi;
 
 // Exported by the executable. NULL never; the table's functions are no-ops with REX_METAL_TRACE=off.
-const Fable2FrApi* fable2_fr_api(void);
+const Fable2FrApi* rex_metal_fr_api(void);
 
 #ifdef __cplusplus
 }

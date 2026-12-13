@@ -685,7 +685,7 @@ void StopPresentThread() {
 // Returns 1 = on (or supported, for 2), 0 = off, -1 = needs macOS 26, -2 = this GPU does not support MetalFX frame
 // interpolation. The interpolator is created on the first new frame after turning on; turning off goes back to the
 // UI thread's own presents after the queued ones (metal_presenter.mm).
-extern "C" __attribute__((visibility("default"), used)) int fable2_frame_interp_enable(int op) {
+extern "C" __attribute__((visibility("default"), used)) int rex_metal_frame_interp_enable(int op) {
   using namespace rex::gpu::v10::metal::frame_interp;
   if (op == 0) {
     g_on.store(false, std::memory_order_relaxed);

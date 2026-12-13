@@ -7353,7 +7353,7 @@ MetalPipelineCache::GetOrCreateTessellationPipelineState(
 // Window close (src/core/fable_2_app.h OnWindowCloseRequested, via dlsym):
 // save the binary archives before the SDK hard-exits (REX_METAL_NS2_ARCHIVE).
 extern "C" __attribute__((visibility("default"))) void
-fable2_pipeline_archive_flush() {
+rex_metal_pipeline_archive_flush() {
   using rex::gpu::v10::metal::MetalPipelineCache;
   if (!rex::gpu::v10::metal::Ns2ArchiveEnabled()) {
     return;

@@ -262,7 +262,7 @@ void StartMetalTestControl(Presenter* presenter) {
         if (!(nap && nap[0] == '1') && !activity) {
           activity = [[NSProcessInfo processInfo]
               beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
-                                reason:@"Fable II background test session"];
+                                reason:@"ReX Metal background test session"];
 #if !__has_feature(objc_arc)
           [activity retain];  // held for the life of the process
 #endif

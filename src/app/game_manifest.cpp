@@ -148,7 +148,7 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
       for (const toml::node& quirk : *quirks) {
         const auto* name = quirk.as_string();
         if (!name || name->get().empty() || name->get().find(',') != std::string::npos) {
-          return Fail(error, "renderer.quirks entries must be names such as \"fable2\"");
+          return Fail(error, "renderer.quirks entries must be non-empty names");
         }
         next.renderer.quirks.push_back(name->get());
       }
@@ -339,19 +339,11 @@ std::vector<std::string> UnknownGameDefaults(const GameInfo& info, SettingsRegis
 
 bool ApplyRendererProfile(const RendererProfile& profile, SettingsRegistry& settings) {
   bool ok = true;
-  if (!profile.quirks.empty()) {
-    std::string quirks;
-    for (const auto& quirk : profile.quirks) {
-      quirks += (quirks.empty() ? "" : ",") + quirk;
-    }
-    ok = static_cast<bool>(settings.SetText(SettingLayer::kTitle, "metal_title_quirks", quirks)) && ok;
-  }
   for (const auto& [name, value] : profile.settings) {
     // A flat metal_x option is the plugin's gpu.metal.x setting; name it so it waits under the
     // right name until the plugin registers.
     const std::string full =
-        name.starts_with("metal_") && name != "metal_title_quirks" ? "gpu.metal." + name.substr(6)
-                                                                    : name;
+        name.starts_with("metal_") ? "gpu.metal." + name.substr(6) : name;
     ok = static_cast<bool>(settings.SetText(SettingLayer::kTitle, full, value)) && ok;
   }
   return ok;

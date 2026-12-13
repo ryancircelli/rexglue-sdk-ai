@@ -29,7 +29,7 @@ MetalStartupWaitResult WaitForMetalStartup(const std::function<bool()>& complete
       overlay.wantsLayer = YES;
       overlay.layer.backgroundColor =
           [NSColor colorWithCalibratedRed:0.075 green:0.085 blue:0.095 alpha:1].CGColor;
-      NSString* loading_text = MetalFable2Quirks() ? @"Loading Fable II" : @"Loading";
+      NSString* loading_text = @"Loading...";
       [overlay setAccessibilityLabel:loading_text];
 
       NSTextField* title = [NSTextField labelWithString:loading_text];

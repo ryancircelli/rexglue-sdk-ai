@@ -90,17 +90,17 @@ void SignalResults() {
 
 // Exported for the app (found with dlsym; the Vulkan build has neither).
 extern "C" __attribute__((visibility("default"), used)) bool
-fable2_zpd_real_enabled() {
+rex_metal_zpd_real_enabled() {
   return g_real_enabled.load(std::memory_order_acquire);
 }
 extern "C" __attribute__((visibility("default"), used)) uint64_t
-fable2_zpd_result_generation() {
+rex_metal_zpd_result_generation() {
   return g_result_generation.load(std::memory_order_acquire);
 }
 // Waits until a result is written after `seen` was read, or the guard expires.
 // Returns false only when the guard fired.
 extern "C" __attribute__((visibility("default"), used)) bool
-fable2_zpd_wait_result(uint64_t seen, uint32_t guard_us) {
+rex_metal_zpd_wait_result(uint64_t seen, uint32_t guard_us) {
   std::unique_lock<std::mutex> lock(g_result_mutex);
   return g_result_cv.wait_for(lock, std::chrono::microseconds(guard_us), [&] {
     return g_result_generation.load(std::memory_order_acquire) != seen;

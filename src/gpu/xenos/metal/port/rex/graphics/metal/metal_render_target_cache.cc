@@ -5229,7 +5229,7 @@ bool MetalRenderTargetCache::ShadowsNativeEnabled() {
     // The detection heuristic was tuned on Fable II, so unset it follows the
     // fable2 title quirk; =1 opts any title in.
     const char* v = MetalDebugEnv("SHADOWS_NATIVE");
-    const bool on = v && v[0] ? v[0] != '0' : MetalFable2Quirks();
+    const bool on = v && v[0] ? v[0] != '0' : REXCVAR_GET(metal_shadows_native);
     REXLOG_INFO(
         "[native-scale] shadow maps at native 1x resolution when the draw "
         "resolution is scaled: {} (REX_METAL_SHADOWS_NATIVE={})",
@@ -5250,7 +5250,7 @@ bool MetalRenderTargetCache::TexSpaceNativeEnabled() {
     // Fable II only: the passes are matched by Fable shader hashes, so unset
     // it follows the fable2 title quirk.
     const char* v = MetalDebugEnv("TEXSPACE_NATIVE");
-    const bool on = v && v[0] ? v[0] != '0' : MetalFable2Quirks();
+    const bool on = v && v[0] ? v[0] != '0' : REXCVAR_GET(metal_texspace_native);
     REXLOG_INFO(
         "[native-scale] texture-space passes (morph, dog lighting) at native "
         "1x resolution when the draw resolution is scaled: {} "
@@ -11351,7 +11351,7 @@ void MetalRenderTargetCache::StartTransferPrewarm(
   // only with the fable2 title quirk (=1 / =0 overrides).
   const char* use_defaults = MetalDebugEnv("XFER_PREWARM_DEFAULTS");
   if (use_defaults && use_defaults[0] ? use_defaults[0] != '0'
-                                      : MetalFable2Quirks()) {
+                                      : REXCVAR_GET(metal_xfer_prewarm_defaults)) {
     std::istringstream in(kXferKeysDefault);
     parse(in, true);
   }

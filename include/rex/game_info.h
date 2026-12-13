@@ -28,7 +28,7 @@ class SettingsRegistry;
 /// Defaults are the values the SDK used before titles registered themselves.
 // How the title sets up the GPU backends ([renderer] in its manifest).
 struct RendererProfile {
-  // Backend workarounds the title needs, by name (metal_title_quirks).
+  // Backend workarounds the title needs, by name (reserved for future capability profiles).
   std::vector<std::string> quirks;
   // Backend settings (metal_*, vulkan_*, d3d12_*, gpu_*, ...) whose default the title
   // replaces; config files, the environment and the command line still win.
@@ -137,7 +137,7 @@ REX_APP_API int ApplyGameDefaults(const GameInfo& info);
 REX_APP_API std::vector<std::string> UnknownGameDefaults(const GameInfo& info,
                                                          SettingsRegistry& settings);
 
-/// Makes the renderer profile's quirks (metal_title_quirks) and settings title defaults of the
+/// Makes the renderer profile's settings title defaults of the
 /// backend settings, including those of a GPU plugin registered later. Returns false when a value
 /// does not parse.
 REX_APP_API bool ApplyRendererProfile(const RendererProfile& profile, SettingsRegistry& settings);

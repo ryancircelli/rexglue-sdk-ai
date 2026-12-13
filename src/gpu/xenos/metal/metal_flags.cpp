@@ -213,39 +213,29 @@ DEFINE_int32(metal_present_drawables, 2,
 DEFINE_bool(metal_retina, true,
             "Render at the display's backing scale (Retina); off uses scale 1.",
             "Metal");
-DEFINE_string(metal_title_quirks, "",
-              "Per-title workarounds to enable, comma separated. 'fable2' = "
-              "Fable II: texture-space and shadow passes at native scale, "
-              "built-in shader lists, morph readback, terrain tessellation, "
-              "transfer prewarm keys. Empty = none.",
-              "Metal");
+DEFINE_bool(metal_shadows_native, false,
+            "Keep detected shadow-map passes at native 1x resolution when draw "
+            "resolution is scaled.",
+            "Metal");
+DEFINE_bool(metal_texspace_native, false,
+            "Keep texture-space passes at native 1x resolution when draw "
+            "resolution is scaled.",
+            "Metal");
+DEFINE_bool(metal_xfer_prewarm_defaults, false,
+            "Prewarm built-in transfer pipeline keys on startup.",
+            "Metal");
+DEFINE_bool(metal_uniform_tessellation, false,
+            "Clamp tessellation factor range to the guest maximum on flagged "
+            "terrain shaders.",
+            "Metal");
+DEFINE_bool(metal_memexport_export_only, false,
+            "Use export-only memexport geometry path for flagged vertex shaders.",
+            "Metal");
 
 const char* MetalDebugEnv(const char* name) {
   std::string key = "REX_METAL_";
   key += name;
   return std::getenv(key.c_str());  // getenv-ok: callers read once
-}
-
-bool MetalTitleQuirk(const char* quirk) {
-  static const std::vector<std::string> quirks = [] {
-    std::vector<std::string> list;
-    std::string token;
-    for (char c : REXCVAR_GET(metal_title_quirks) + ",") {
-      if (c == ',' || c == ' ' || c == ';') {
-        if (!token.empty()) list.push_back(std::move(token));
-        token.clear();
-      } else {
-        token += char(std::tolower(static_cast<unsigned char>(c)));
-      }
-    }
-    if (!list.empty()) {
-      std::string joined;
-      for (const auto& q : list) joined += (joined.empty() ? "" : ",") + q;
-      REXLOG_INFO("[title-quirks] metal_title_quirks = {}", joined);
-    }
-    return list;
-  }();
-  return std::find(quirks.begin(), quirks.end(), quirk) != quirks.end();
 }
 
 void ApplyMetalEnv() {

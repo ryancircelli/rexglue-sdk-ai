@@ -144,4 +144,4 @@ int main(int argc, char** argv) {
   return 0;
 }
 
-extern "C" void fable2_ring_writeback_stored() {}
+extern "C" void rex_metal_ring_writeback_stored() {}

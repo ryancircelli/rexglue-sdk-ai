@@ -71,10 +71,10 @@ inline void Resolve() {
   State& s = S();
   if (s.resolved) return;
   s.resolved = true;
-  s.lookup = reinterpret_cast<State::LookupFn>(dlsym(RTLD_DEFAULT, "fable2_hle_census_lookup"));
-  s.site = reinterpret_cast<State::SiteFn>(dlsym(RTLD_DEFAULT, "fable2_hle_census_site"));
+  s.lookup = reinterpret_cast<State::LookupFn>(dlsym(RTLD_DEFAULT, "rex_metal_hle_census_lookup"));
+  s.site = reinterpret_cast<State::SiteFn>(dlsym(RTLD_DEFAULT, "rex_metal_hle_census_site"));
   s.unscanned =
-      reinterpret_cast<State::UnscannedFn>(dlsym(RTLD_DEFAULT, "fable2_hle_census_unscanned"));
+      reinterpret_cast<State::UnscannedFn>(dlsym(RTLD_DEFAULT, "rex_metal_hle_census_unscanned"));
   REXLOG_INFO("[hle-census] on: lookup {} (executable wrappers {})", s.lookup ? "found" : "MISSING",
               s.site ? "found" : "MISSING");
 }

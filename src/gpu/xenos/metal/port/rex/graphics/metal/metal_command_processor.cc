@@ -25,22 +25,18 @@
 #include "rex/graphics/shaders/bytecode/metal/resolve_downscale_cs.h"
 #include <fstream>
 
-// Fable II diagnostic: opt-in, native-resolution morph texture readback.
-DEFINE_bool(metal_fable_morph_readback, false,
-            "Copy Fable II morph resolves back to guest RAM (native resolution). "
-            "Needs metal_title_quirks=fable2.",
+// Optional native-resolution morph texture readback.
+DEFINE_bool(metal_morph_readback, false,
+            "Copy morph resolves back to guest RAM (native resolution).",
             "Metal");
 
 namespace {
-// Fable II (metal_title_quirks=fable2): the morph texture's resolve
-// destination (RB_COPY_DEST_BASE) and the pixel shader that draws it.
-constexpr uint32_t kFable2MorphCopyDest = 0x12704000;
-constexpr uint64_t kFable2MorphPixelShader = UINT64_C(0xE2120FEAFA4CF565);
-// Fable II terrain vertex shader (uniform tessellation workaround).
-constexpr uint64_t kFable2TerrainVertexShader = UINT64_C(0x5003700B7C9B1C16);
+constexpr uint32_t kMorphCopyDest = 0x12704000;
+constexpr uint64_t kMorphPixelShader = UINT64_C(0xE2120FEAFA4CF565);
+constexpr uint64_t kTerrainVertexShader = UINT64_C(0x5003700B7C9B1C16);
 
-bool Fable2MorphReadback() {
-  return MetalFable2Quirks() && REXCVAR_GET(metal_fable_morph_readback);
+bool MorphReadbackEnabled() {
+  return REXCVAR_GET(metal_morph_readback);
 }
 }  // namespace
 
@@ -113,12 +109,6 @@ DEFINE_bool(metal_capture_labels, false,
             "Metal");
 REXCVAR_DEFINE_UINT32(metal_draw_trace_texture_base, 0, "Metal",
                      "Diagnostic: log up to32 unique draw bindings using this guest texture base.");
-
-DEFINE_bool(metal_fable_terrain_uniform_tessellation, true,
-            "Use the guest maximum tessellation factor for Fable II terrain "
-            "to reduce cracks at detail transitions. Needs "
-            "metal_title_quirks=fable2.",
-            "Metal");
 
 DEFINE_bool(
     metal_async_idle_submission, true,
@@ -246,17 +236,17 @@ bool RingNotifyAfterStore() {
   return on;
 }
 }  // namespace
-extern "C" void fable2_ring_writeback_stored() {
+extern "C" void rex_metal_ring_writeback_stored() {
   if (RingNotifyAfterStore()) {
     NotifyRingProgress();
   }
 }
-extern "C" __attribute__((visibility("default"))) uint64_t fable2_ring_progress_seq() {
+extern "C" __attribute__((visibility("default"))) uint64_t rex_metal_ring_progress_seq() {
   return g_ring_progress_seq.load(std::memory_order_acquire);
 }
 // Blocks until the sequence differs from `seen` or `timeout_us` passes. Returns true when
 // the command processor reported progress.
-extern "C" __attribute__((visibility("default"))) bool fable2_ring_progress_wait(
+extern "C" __attribute__((visibility("default"))) bool rex_metal_ring_progress_wait(
     uint64_t seen, uint32_t timeout_us) {
   g_ring_progress_waiters.fetch_add(1, std::memory_order_acq_rel);
   bool progressed;
@@ -4827,7 +4817,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   // (without it, mode 1 treats that hash like any other, as mode 3 does).
   const bool memexport_export_only =
       memexport_geometry_mode == 1 && memexport_no_ps_point_like &&
-      MetalFable2Quirks() &&
+      REXCVAR_GET(metal_memexport_export_only) &&
       vertex_shader->ucode_data_hash() == UINT64_C(0x695413A9831D88DA);
   if (memexport_export_only ||
       (memexport_geometry_fallback && memexport_no_ps_point_like &&
@@ -5700,8 +5690,8 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       // Do not impose this wait on ordinary scene shaders: that causes stutters
       // whenever gameplay encounters an uncached pipeline.
       const bool preserve_morph_draw =
-          Fable2MorphReadback() && pixel_shader &&
-          pixel_shader->ucode_data_hash() == kFable2MorphPixelShader;
+          MorphReadbackEnabled() && pixel_shader &&
+          pixel_shader->ucode_data_hash() == kMorphPixelShader;
       // A memexport draw writes guest memory the CPU may poll or keep:
       // skipping it while its pipeline compiles loses those writes for good
       // (XeniOS 58281bd91/859e554b2: Battlefield 4 hung on a cold cache).
@@ -9753,11 +9743,10 @@ void MetalCommandProcessor::GetTessellationFactorRange(const RegisterFile& regs,
                                                        float& max_out) {
   min_out = regs.Get<float>(XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL) + 1.0f;
   max_out = regs.Get<float>(XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL) + 1.0f;
-  if (MetalFable2Quirks() &&
-      REXCVAR_GET(metal_fable_terrain_uniform_tessellation) &&
+  if (REXCVAR_GET(metal_uniform_tessellation) &&
       !TerrainAdaptiveMode() && active_vertex_shader() &&
       active_vertex_shader()->ucode_data_hash() ==
-          kFable2TerrainVertexShader) {
+          kTerrainVertexShader) {
     // Work around terrain depth gaps seen with adaptive edge factors on Metal.
     // Clamp this terrain shader to the guest maximum so neighboring patches
     // use uniform subdivision; leave other tessellated geometry unchanged.
@@ -10631,9 +10620,9 @@ bool MetalCommandProcessor::IssueCopy() {
     // Resolve then ends it at the same point (TileResolveEnd).
     const bool keep_open =
         current_render_encoder_ &&
-        !(MetalFable2Quirks() &&
+        !(MorphReadbackEnabled() &&
           (*register_file_)[XE_GPU_REG_RB_COPY_DEST_BASE] ==
-              kFable2MorphCopyDest) &&
+              kMorphCopyDest) &&
         render_target_cache_->TileResolveOffer(resolve_plan);
     if (!keep_open) {
       EndRenderEncoder(RenderEncoderEndReason::kResolveNeedsBoundary);
@@ -10668,8 +10657,8 @@ bool MetalCommandProcessor::IssueCopy() {
   // storage is CPU-visible, but is a separate allocation from guest RAM.
   const auto copy_control = register_file_->Get<reg::RB_COPY_CONTROL>();
   const auto copy_info = register_file_->Get<reg::RB_COPY_DEST_INFO>();
-  if (Fable2MorphReadback() && written_length &&
-      (*register_file_)[XE_GPU_REG_RB_COPY_DEST_BASE] == kFable2MorphCopyDest &&
+  if (MorphReadbackEnabled() && written_length &&
+      (*register_file_)[XE_GPU_REG_RB_COPY_DEST_BASE] == kMorphCopyDest &&
       copy_control.copy_src_select < xenos::kMaxColorRenderTargets &&
       copy_info.copy_dest_format == xenos::ColorFormat::k_8_8_8_8 &&
       texture_cache_->IsDrawResolutionScaled() && !resolve_plan.native) {
@@ -10678,8 +10667,8 @@ bool MetalCommandProcessor::IssueCopy() {
     if (!MorphReadbackScaled(written_address, written_length, 32)) {
       return false;
     }
-  } else if (Fable2MorphReadback() && written_length &&
-      (*register_file_)[XE_GPU_REG_RB_COPY_DEST_BASE] == kFable2MorphCopyDest &&
+  } else if (MorphReadbackEnabled() && written_length &&
+      (*register_file_)[XE_GPU_REG_RB_COPY_DEST_BASE] == kMorphCopyDest &&
       copy_control.copy_src_select < xenos::kMaxColorRenderTargets &&
       copy_info.copy_dest_format == xenos::ColorFormat::k_8_8_8_8 &&
       (!texture_cache_->IsDrawResolutionScaled() || resolve_plan.native)) {

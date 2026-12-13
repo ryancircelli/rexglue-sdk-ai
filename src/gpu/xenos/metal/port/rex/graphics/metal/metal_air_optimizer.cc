@@ -58,7 +58,7 @@ std::filesystem::path TempDir() {
     if (ec) {
       base = "/tmp";
     }
-    return base / "fable2-native-shaders";
+    return base / "rex-native-shaders";
   }();
   return dir;
 }
@@ -85,7 +85,7 @@ void CleanStaleTemp() {
   }
   std::error_code remove_ec;
   std::filesystem::remove(dir, remove_ec);  // only when empty
-  const std::string old_prefix = "fable2-native-shaders-";
+  const std::string old_prefix = "rex-native-shaders-";
   for (const auto& entry :
        std::filesystem::directory_iterator(dir.parent_path(), ec)) {
     const std::string name = entry.path().filename().string();
@@ -584,7 +584,6 @@ bool NativeShaderKeepPlain(uint64_t ucode_hash) {
     // with -O2 (1.24 -> 1.39 ms), +34% shader cost in the replay profile.
     // Fable II shaders: built in only with the fable2 title quirk.
     std::vector<uint64_t> l;
-    if (MetalFable2Quirks()) l = {UINT64_C(0x0F99810F072BF0FC)};
     const char* v = MetalDebugEnv("NS_KEEP_PLAIN");
     if (v) {
       l.clear();
