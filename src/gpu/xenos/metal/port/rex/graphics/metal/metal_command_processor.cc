@@ -12475,47 +12475,56 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
     return false;
   }
 
-  std::vector<SharedMemory::Range> coalesced_ranges;
   const SharedMemory::Range* request_ranges = ranges;
   uint32_t request_range_count = range_count;
   if (ranges && range_count) {
-    coalesced_ranges.reserve(range_count);
-    for (uint32_t i = 0; i < range_count; ++i) {
-      const SharedMemory::Range& range = ranges[i];
-      if (!range.length) {
-        continue;
+    if (range_count == 1) {
+      if (!ranges[0].length) {
+        request_range_count = 0;
       }
-      coalesced_ranges.push_back(range);
-    }
-    if (!coalesced_ranges.empty()) {
-      std::sort(coalesced_ranges.begin(), coalesced_ranges.end(),
-                [](const SharedMemory::Range& a, const SharedMemory::Range& b) {
-                  return a.start < b.start;
-                });
-      size_t coalesced_count = 0;
-      for (SharedMemory::Range range : coalesced_ranges) {
-        uint64_t range_end = uint64_t(range.start) + range.length;
-        if (range_end > SharedMemory::kBufferSize) {
-          coalesced_ranges[coalesced_count++] = range;
+    } else {
+      shared_memory_coalesced_ranges_.clear();
+      shared_memory_coalesced_ranges_.reserve(range_count);
+      for (uint32_t i = 0; i < range_count; ++i) {
+        const SharedMemory::Range& range = ranges[i];
+        if (!range.length) {
           continue;
         }
-        if (!coalesced_count) {
-          coalesced_ranges[coalesced_count++] = range;
-          continue;
-        }
-        SharedMemory::Range& previous = coalesced_ranges[coalesced_count - 1];
-        uint64_t previous_end = uint64_t(previous.start) + previous.length;
-        if (range.start <= previous_end) {
-          uint64_t merged_end = std::max(previous_end, range_end);
-          previous.length = static_cast<uint32_t>(merged_end - previous.start);
-        } else {
-          coalesced_ranges[coalesced_count++] = range;
-        }
+        shared_memory_coalesced_ranges_.push_back(range);
       }
-      coalesced_ranges.resize(coalesced_count);
+      if (!shared_memory_coalesced_ranges_.empty()) {
+        std::sort(shared_memory_coalesced_ranges_.begin(),
+                  shared_memory_coalesced_ranges_.end(),
+                  [](const SharedMemory::Range& a, const SharedMemory::Range& b) {
+                    return a.start < b.start;
+                  });
+        size_t coalesced_count = 0;
+        for (SharedMemory::Range range : shared_memory_coalesced_ranges_) {
+          uint64_t range_end = uint64_t(range.start) + range.length;
+          if (range_end > SharedMemory::kBufferSize) {
+            shared_memory_coalesced_ranges_[coalesced_count++] = range;
+            continue;
+          }
+          if (!coalesced_count) {
+            shared_memory_coalesced_ranges_[coalesced_count++] = range;
+            continue;
+          }
+          SharedMemory::Range& previous =
+              shared_memory_coalesced_ranges_[coalesced_count - 1];
+          uint64_t previous_end = uint64_t(previous.start) + previous.length;
+          if (range.start <= previous_end) {
+            uint64_t merged_end = std::max(previous_end, range_end);
+            previous.length = static_cast<uint32_t>(merged_end - previous.start);
+          } else {
+            shared_memory_coalesced_ranges_[coalesced_count++] = range;
+          }
+        }
+        shared_memory_coalesced_ranges_.resize(coalesced_count);
+      }
+      request_ranges = shared_memory_coalesced_ranges_.data();
+      request_range_count =
+          static_cast<uint32_t>(shared_memory_coalesced_ranges_.size());
     }
-    request_ranges = coalesced_ranges.data();
-    request_range_count = static_cast<uint32_t>(coalesced_ranges.size());
     if (request_range_count) {
       ++backend_telemetry_.shared_memory_upload_batches;
       backend_telemetry_.shared_memory_upload_batch_input_ranges += range_count;

@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -62,7 +63,18 @@ class FakeTitleContext final : public IPhysicalMemory,
     return ScopeGuard();
   }
   void WatchPhysicalWrites(PhysicalRange) override {}
-  ScopeGuard LockWriteWatches() override { return ScopeGuard(); }
+  void SetLockingWriteWatches(bool locking) { locking_write_watches_ = locking; }
+  u64 GetWriteWatchLockCount() const {
+    return write_watch_locks_.load(std::memory_order_relaxed);
+  }
+  ScopeGuard LockWriteWatches() override {
+    write_watch_locks_.fetch_add(1, std::memory_order_relaxed);
+    if (!locking_write_watches_) {
+      return ScopeGuard();
+    }
+    write_watch_mutex_.lock();
+    return ScopeGuard([this] { write_watch_mutex_.unlock(); });
+  }
   Result<void> RaiseGraphicsInterrupt(u32, u32) override { return {}; }
   Result<ScopeGuard> StartHostThread(std::string_view,
                                      MoveOnlyFunction<void(std::stop_token)> fn) override {
@@ -92,6 +104,9 @@ class FakeTitleContext final : public IPhysicalMemory,
   kernel::GuestAddressSpace& memory_;
   std::mutex stores_mutex_;
   std::vector<Store> stores_;
+  bool locking_write_watches_ = false;
+  std::recursive_mutex write_watch_mutex_;
+  std::atomic<u64> write_watch_locks_{0};
 };
 
 }  // namespace rex::test

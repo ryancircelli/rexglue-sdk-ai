@@ -1935,6 +1935,8 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   // Memexport tracking for shared memory invalidation.
   std::vector<draw_util::MemExportRange> memexport_ranges_;
+  // Reusable scratch buffer for RequestSharedMemoryRanges range coalescing.
+  std::vector<SharedMemory::Range> shared_memory_coalesced_ranges_;
 
   bool gamma_ramp_256_entry_table_up_to_date_ = false;
   bool gamma_ramp_pwl_up_to_date_ = false;

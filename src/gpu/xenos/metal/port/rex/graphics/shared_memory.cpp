@@ -12,6 +12,7 @@
 #include "rex/graphics/shared_memory.h"
 
 #include <algorithm>
+#include <atomic>
 
 #include "rex/assert.h"
 #include "rex/bit_range.h"
@@ -20,6 +21,23 @@
 
 namespace rex {
 namespace gpu::v10 {
+
+namespace {
+
+static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+static_assert(std::atomic_ref<uint64_t>::required_alignment == alignof(uint64_t));
+
+// Valid page bits are written through atomic_ref under the global lock so the
+// GPU thread can read them without the lock (upstream rexglue #757 / 695e88783b).
+inline void StoreValidBits(uint64_t& bits, uint64_t value) {
+  std::atomic_ref<uint64_t>(bits).store(value, std::memory_order_relaxed);
+}
+
+inline uint64_t LoadValidBits(uint64_t& bits) {
+  return std::atomic_ref<uint64_t>(bits).load(std::memory_order_relaxed);
+}
+
+}  // namespace
 
 SharedMemory::SharedMemory(rex::memory::Memory& memory) : memory_(memory) {
   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
@@ -136,7 +154,9 @@ void SharedMemory::InvalidateAllPages() {
   uint64_t* active = active_valid_flags_.load(std::memory_order_relaxed);
   uint64_t* staging = staging_valid_flags_.load(std::memory_order_relaxed);
 
-  std::memset(active, 0, num_system_page_flags_ * sizeof(uint64_t));
+  for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
+    StoreValidBits(active[i], 0);
+  }
   std::memset(staging, 0, num_system_page_flags_ * sizeof(uint64_t));
   std::memset(system_page_flags_valid_and_gpu_written_, 0,
               num_system_page_flags_ * sizeof(uint64_t));
@@ -431,7 +451,7 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
       // SystemPageFlagsBlock& block = system_page_flags_[i];
       uint64_t* valid_flags =
           active_valid_flags_.load(std::memory_order_relaxed);
-      valid_flags[i] |= valid_bits;
+      StoreValidBits(valid_flags[i], LoadValidBits(valid_flags[i]) | valid_bits);
       if (written_by_gpu) {
         system_page_flags_valid_and_gpu_written_[i] |= valid_bits;
         // Mark as dirty to trigger copy in
@@ -484,17 +504,10 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 
-bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
-  if (!length) {
-    return true;
-  }
-  if (start > kBufferSize || (kBufferSize - start) < length) {
-    return false;
-  }
-
+bool SharedMemory::AreAllPagesValidUnlocked(uint32_t start,
+                                            uint32_t length) const {
   uint32_t page_first = start >> page_size_log2_;
   uint32_t page_last = (start + length - 1) >> page_size_log2_;
-
   uint32_t block_first = page_first >> 6;
   uint32_t block_last = page_last >> 6;
 
@@ -503,20 +516,28 @@ bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
     return false;
   }
   for (uint32_t i = block_first; i <= block_last; ++i) {
-    uint64_t block_valid = valid_flags[i];
+    uint64_t range_bits = UINT64_MAX;
     if (i == block_first) {
-      uint64_t block_before = (uint64_t(1) << (page_first & 63)) - 1;
-      block_valid |= block_before;
+      range_bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
     }
     if (i == block_last && (page_last & 63) != 63) {
-      uint64_t block_after = ~((uint64_t(1) << ((page_last & 63) + 1)) - 1);
-      block_valid |= block_after;
+      range_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    if (block_valid != ~uint64_t(0)) {
+    if ((LoadValidBits(valid_flags[i]) & range_bits) != range_bits) {
       return false;
     }
   }
   return true;
+}
+
+bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
+  if (!length) {
+    return true;
+  }
+  if (start > kBufferSize || (kBufferSize - start) < length) {
+    return false;
+  }
+  return AreAllPagesValidUnlocked(start, length);
 }
 
 bool SharedMemory::IsRangeInvalid(uint32_t start, uint32_t length) const {
@@ -545,7 +566,7 @@ bool SharedMemory::IsRangeInvalid(uint32_t start, uint32_t length) const {
     if (i == block_last && (page_last & 63) != 63) {
       range_mask &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    if (valid_flags[i] & range_mask) {
+    if (LoadValidBits(valid_flags[i]) & range_mask) {
       return false;
     }
   }
@@ -578,6 +599,12 @@ bool SharedMemory::RequestRanges(const Range* ranges, uint32_t range_count,
 
   SCOPE_profile_cpu_f("gpu");
 
+  // Allocate every range, valid or not: a resolve can make pages valid without
+  // allocating them. Check lock-free page validity in the same pass, but only
+  // take the fast path when no deferred CPU write-watch invalidation is waiting
+  // to be drained by global_critical_region_.Acquire().
+  bool all_valid =
+      !rex::memory::MetalDeferredPending().load(std::memory_order_acquire);
   for (uint32_t i = 0; i < range_count; ++i) {
     const Range& range = ranges[i];
     if (!range.length) {
@@ -590,6 +617,12 @@ bool SharedMemory::RequestRanges(const Range* ranges, uint32_t range_count,
     if (!EnsureHostGpuMemoryAllocated(range.start, range.length)) {
       return false;
     }
+    if (all_valid) {
+      all_valid = AreAllPagesValidUnlocked(range.start, range.length);
+    }
+  }
+  if (all_valid) {
+    return true;
   }
 
   upload_ranges_.clear();
@@ -700,7 +733,7 @@ void SharedMemory::TryFindUploadRange(const uint32_t& block_first,
   uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
 
   for (uint32_t i = block_first; i <= block_last; ++i) {
-    uint64_t block_valid = valid_flags[i];
+    uint64_t block_valid = LoadValidBits(valid_flags[i]);
     if (i == block_first) {
       uint64_t block_before = mod_shift_left(uint64_t(1), page_first) - 1;
       block_valid |= block_before;
@@ -828,7 +861,7 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
     uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
-    valid_flags[i] &= ~invalidate_bits;
+    StoreValidBits(valid_flags[i], LoadValidBits(valid_flags[i]) & ~invalidate_bits);
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
     // Track which 64-entry blocks are dirty for partial copying.
     dirty_blocks_mask |= (1u << (i >> 6));
@@ -860,9 +893,9 @@ void SharedMemory::PrepareForTraceDownload() {
   uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
     // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
-    uint64_t previously_valid_block = valid_flags[i];
+    uint64_t previously_valid_block = LoadValidBits(valid_flags[i]);
     uint64_t gpu_written_block = system_page_flags_valid_and_gpu_written_[i];
-    valid_flags[i] = gpu_written_block;
+    StoreValidBits(valid_flags[i], gpu_written_block);
 
     // Fire watches on the invalidated pages.
     uint64_t fire_watches_block = previously_valid_block & ~gpu_written_block;
