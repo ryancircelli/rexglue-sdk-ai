@@ -367,6 +367,35 @@ TEST_CASE("Switch bounds follow an index reloaded from its stack slot", "[codege
   CHECK(SwitchEntries({kLoad104, kCmplwiR11Two, kBgt, kLoad108, kStore104}) == 8);
 }
 
+namespace {
+
+constexpr u32 kSlwiR10R3By2 = 0x546A103A;
+constexpr u32 kSlwiR10R10By2 = 0x554A103A;
+constexpr u32 kAddR9R10R12 = 0x7D2A6214;
+constexpr u32 kMtctrR9 = 0x7D2903A6;
+
+constexpr u32 At(u32 index) {
+  return kBase + index * 4;
+}
+
+constexpr u32 LisR11(u32 address) {
+  return 0x3D600000 | ((address + 0x8000) >> 16);
+}
+
+constexpr u32 AddiR11(u32 address) {
+  return 0x396B0000 | (address & 0xFFFF);
+}
+
+constexpr u32 LisR12(u32 address) {
+  return 0x3D800000 | ((address + 0x8000) >> 16);
+}
+
+constexpr u32 AddiR12(u32 address) {
+  return 0x398C0000 | (address & 0xFFFF);
+}
+
+}  // namespace
+
 REX_TEST_CASE("A shifted halfword jump table is read two bytes per entry", "[codegen]") {
   constexpr u32 kSlwiR0R3By1 = 0x5460083C;
   constexpr u32 kLhzxR10R11R0 = 0x7D4B022E;
@@ -376,4 +405,14 @@ REX_TEST_CASE("A shifted halfword jump table is read two bytes per entry", "[cod
   const BlockDiscoveryResult result = fixture.Discover({kBase});
   REQUIRE(result.jump_tables.size() == 1);
   CHECK(result.jump_tables[0].targets == std::vector<u32>{At(11), At(13)});
+}
+
+REX_TEST_CASE("A move to another special register before the bctr does not hide a jump table",
+              "[codegen]") {
+  constexpr u32 kMtxerR9 = 0x7D2103A6;
+  ScannerFixture fixture({LisR11(At(7)), AddiR11(At(7)), kSlwiR10R3By2, kLwzxR10R11R10, kMtctrR10,
+                          kMtxerR9, kBctr, At(9), At(11), kLiR3One, kBlr, kLiR3Two, kBlr});
+  const BlockDiscoveryResult result = fixture.Discover({kBase});
+  REQUIRE(result.jump_tables.size() == 1);
+  CHECK(result.jump_tables[0].targets.size() == 2);
 }
