@@ -188,10 +188,11 @@ DEFINE_bool(metal_ssm_merge, false,
             "Merge stencil-only alias clear transfers into the next draw pass. "
             "Exact; can help bandwidth-bound Macs, slightly slower on others.",
             "Metal");
-DEFINE_int32(metal_resolve_readback_max_bytes, 0,
-             "Copy colour resolves of at most this many bytes back to guest "
-             "RAM after their command buffer completes, for titles whose CPU "
-             "reads resolve results (NFSMW auto-exposure). 0 = off.",
+DEFINE_int32(metal_resolve_readback_max_bytes, 65536,
+             "Fallback: copy colour resolves of at most this many bytes back "
+             "to guest RAM after their command buffer completes when "
+             "metal_resolve_read_watch is off, for titles whose CPU reads "
+             "small resolve results (auto-exposure, thumbnails). 0 = off.",
              "Metal");
 DEFINE_bool(metal_resolve_read_watch, true,
             "Keep resolve destinations no-access to the guest until the GPU "
