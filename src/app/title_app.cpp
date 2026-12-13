@@ -16,6 +16,7 @@
 #include <rex/kernel/title_exit.h>
 #include <rex/game_info.h>
 #include <rex/launch_request.h>
+#include <rex/split_screen.h>
 #include <rex/platform/file.h>
 
 #include <algorithm>
@@ -202,7 +203,10 @@ void FinishHandover(char** argv) {
     std::lock_guard lock(g_handover_mutex);
     next.swap(g_handover);
   }
+  // A title restarting its executable keeps this pid, so a split-screen group survives the hand-over.
   if (next) rex::HandOver(next->first, next->second, argv);
+  // Copy 0 of a split-screen group stops its copies; a Split Screen request becomes N copies or solo.
+  rex::split_screen::Finish(argv);
 }
 }  // namespace detail
 

@@ -52,6 +52,7 @@
 
 #include "ui/overlay/image_decode.h"
 #include "ui/overlay/overlay_context.h"
+#include "ui/overlay/split_screen_page.h"
 
 namespace rex::ui {
 
@@ -475,6 +476,14 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
       CvarToggle("apu.mute", "Mute"),
   };
   RegisterPage(std::move(audio));
+
+  // Several copies of this game side by side for System Link (rex/split_screen.h).
+  if (split_screen::Supported()) {
+    RegisterPage(SplitScreenPage(SplitScreenPageHooks::FromProcess([&ui, quit = context.quit] {
+      ui.ShowOverlay("guide", false);
+      if (quit) quit();
+    })));
+  }
 
   Page pads;
   pads.id = "rex.controller_settings";
