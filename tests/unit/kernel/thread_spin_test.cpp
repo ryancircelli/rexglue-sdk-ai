@@ -4,6 +4,10 @@
 
 #include "kernel/thread_spin.h"
 
+#include <chrono>
+#include <latch>
+#include <thread>
+
 using rex::kernel::SpinTracker;
 
 namespace {
@@ -69,4 +73,35 @@ REX_TEST_CASE("The first poll and a clock that steps back are not spins", "[kern
   t.OnReturn(5000);
   CHECK(t.OnPoll(4000, c) == 0);
   CHECK(t.run == 1);
+}
+
+REX_TEST_CASE("A post between a guest retry and its park prevents sleeping", "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  rex::kernel::PollPark park;
+  const auto seen = park.generation();
+  park.Kick();  // the producer posts before any waiter enters the OS
+  REQUIRE(park.generation() != seen);
+  const auto start = steady_clock::now();
+  park.Park(500000, seen);
+  CHECK(steady_clock::now() - start < milliseconds(100));
+}
+
+REX_TEST_CASE("One post releases every waiter using the previous generation", "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  rex::kernel::PollPark park;
+  const auto seen = park.generation();
+  std::latch ready(2);
+  auto wait = [&] {
+    ready.count_down();
+    park.Park(500000, seen);
+  };
+  std::thread first(wait);
+  std::thread second(wait);
+  ready.wait();
+  std::this_thread::sleep_for(milliseconds(10));
+  const auto start = steady_clock::now();
+  park.Kick();
+  first.join();
+  second.join();
+  CHECK(steady_clock::now() - start < milliseconds(250));
 }

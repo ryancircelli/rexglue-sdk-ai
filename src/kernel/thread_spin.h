@@ -11,7 +11,10 @@
  */
 #pragma once
 
+#include <rex/platform.h>
 #include <rex/types.h>
+
+#include <atomic>
 
 namespace rex::kernel {
 
@@ -33,9 +36,30 @@ struct SpinTracker {
 };
 
 /**
+ * A generation shared by work publishers and workers. A worker samples it before retrying guest
+ * work, and can only park if the generation is still current at its next poll.
+ */
+class PollPark {
+ public:
+  u64 generation() const;
+  void Park(u32 us, u64 seen);
+  void Kick();
+
+ private:
+  alignas(std::atomic_ref<u64>::required_alignment) u64 generation_ = 0;
+};
+
+/** Wake guest poll hooks after publishing a thread stop request. */
+void WakeGuestPolls();
+
+/**
  * Called by the guest's poll paths. Cheap when spin_wait.backoff is off; sleeps the calling thread
  * when the detector says it is spinning.
  */
 void NoteGuestPoll();
 
 }  // namespace rex::kernel
+
+/** Manifest [[midasm_hook]] targets (see thread_spin.cpp). */
+REX_KERNEL_API void rex_guest_poll();
+REX_KERNEL_API void rex_guest_work_posted();

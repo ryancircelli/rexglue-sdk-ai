@@ -77,6 +77,60 @@ struct FrameLock {
 };
 FrameLock g_frame_lock;
 
+// Lock-free guest tick reads. Every guest mftb is a QueryGuestTickCount, and job-system threads
+// read it in tight loops, so a mutex here made them queue on each other (BO2 4p: ~13% of each
+// job worker). Outside frame lock, guest ticks are a pure function of host time:
+// guest = guest_base + (host - host_base) * num / den. Writers (under g_tick_mutex) republish the
+// bases with a sequence count; readers retry on the locked path if a write is in flight.
+// seq 0 = not published yet (the locked path publishes on its first call).
+struct FastClock {
+  std::atomic<u32> seq{0};
+  std::atomic<u64> host_base{0}, guest_base{0}, num{1}, den{1};
+};
+FastClock g_fast;
+
+void InitFrameLockLocked(u64 host_tick_count);
+
+u64 GuestTicksAtLocked(u64 host_tick_count) {
+  const u64 host_base = g_fast.host_base.load(std::memory_order_relaxed);
+  const u64 since = host_tick_count > host_base ? host_tick_count - host_base : 0;
+  return g_fast.guest_base.load(std::memory_order_relaxed) +
+         mul_div(since, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
+}
+
+// Bases move to (host, guest) with the current ratio. Not in frame lock mode (reads stay locked).
+void PublishLocked(u64 host_tick_count, u64 guest_tick_count) {
+  InitFrameLockLocked(host_tick_count);
+  if (g_frame_lock.step) {
+    return;
+  }
+  const u32 seq = g_fast.seq.load(std::memory_order_relaxed);
+  g_fast.seq.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  g_fast.host_base.store(host_tick_count, std::memory_order_relaxed);
+  g_fast.guest_base.store(guest_tick_count, std::memory_order_relaxed);
+  g_fast.num.store(g_guest_tick_ratio.first, std::memory_order_relaxed);
+  g_fast.den.store(g_guest_tick_ratio.second, std::memory_order_relaxed);
+  g_fast.seq.store(seq + 2, std::memory_order_release);
+}
+
+bool FastGuestTicks(u64 host_tick_count, u64* out) {
+  const u32 seq = g_fast.seq.load(std::memory_order_acquire);
+  if (seq == 0 || (seq & 1)) {
+    return false;
+  }
+  const u64 host_base = g_fast.host_base.load(std::memory_order_relaxed);
+  const u64 guest_base = g_fast.guest_base.load(std::memory_order_relaxed);
+  const u64 num = g_fast.num.load(std::memory_order_relaxed);
+  const u64 den = g_fast.den.load(std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (g_fast.seq.load(std::memory_order_relaxed) != seq) {
+    return false;
+  }
+  *out = guest_base + (host_tick_count > host_base ? mul_div(host_tick_count - host_base, num, den) : 0);
+  return true;
+}
+
 u64 GuestTickFrequencyLocked();
 
 void InitFrameLockLocked(u64 host_tick_count) {
@@ -120,17 +174,8 @@ void RecomputeGuestTickRatioLocked() {
 }
 
 std::unique_lock<std::mutex> LockAndUpdateGuestClock() {
+  std::unique_lock lock(g_tick_mutex);
   const u64 host_tick_count = Clock::GetHostTickCount();
-  std::unique_lock<std::mutex> lock(g_tick_mutex, std::try_to_lock);
-  if (!lock.owns_lock()) {
-    lock.lock();
-    return lock;
-  }
-  if (g_last_host_tick_count == 0) {
-    g_last_host_tick_count = host_tick_count;
-  }
-  const u64 host_tick_delta =
-      host_tick_count > g_last_host_tick_count ? host_tick_count - g_last_host_tick_count : 0;
   g_last_host_tick_count = host_tick_count;
   InitFrameLockLocked(host_tick_count);
   if (g_frame_lock.step) [[unlikely]] {
@@ -142,9 +187,36 @@ std::unique_lock<std::mutex> LockAndUpdateGuestClock() {
     g_last_guest_tick_count = std::max(g_last_guest_tick_count, g_frame_lock.base + locked);
     return lock;
   }
-  g_last_guest_tick_count +=
-      mul_div(host_tick_delta, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
+  if (g_fast.seq.load(std::memory_order_relaxed) == 0) {
+    PublishLocked(host_tick_count, g_last_guest_tick_count);
+  }
+  g_last_guest_tick_count = std::max(g_last_guest_tick_count, GuestTicksAtLocked(host_tick_count));
   return lock;
+}
+
+// Ratio change: the clock so far ran at the old ratio, so the bases move to now. The host sample is
+// taken after seq goes odd: a reader that still got the old bases read its host time before this
+// sample, so its value is not ahead of the new base (reads never go back across the change).
+template <typename F>
+void ChangeRatioLocked(F&& change) {
+  if (g_fast.seq.load(std::memory_order_relaxed) == 0 || g_frame_lock.step) {
+    change();
+    RecomputeGuestTickRatioLocked();
+    return;
+  }
+  const u32 seq = g_fast.seq.load(std::memory_order_relaxed);
+  g_fast.seq.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  const u64 host_tick_count = Clock::GetHostTickCount();
+  g_last_guest_tick_count = std::max(g_last_guest_tick_count, GuestTicksAtLocked(host_tick_count));
+  g_last_host_tick_count = host_tick_count;
+  change();
+  RecomputeGuestTickRatioLocked();
+  g_fast.host_base.store(host_tick_count, std::memory_order_relaxed);
+  g_fast.guest_base.store(g_last_guest_tick_count, std::memory_order_relaxed);
+  g_fast.num.store(g_guest_tick_ratio.first, std::memory_order_relaxed);
+  g_fast.den.store(g_guest_tick_ratio.second, std::memory_order_relaxed);
+  g_fast.seq.store(seq + 2, std::memory_order_release);
 }
 
 u64 GuestSystemTimeOffsetLocked() {
@@ -177,8 +249,7 @@ void Clock::SetGuestTimeScalar(f64 scalar) {
   }
 
   std::lock_guard<std::mutex> lock(g_tick_mutex);
-  g_guest_time_scalar = scalar;
-  RecomputeGuestTickRatioLocked();
+  ChangeRatioLocked([&] { g_guest_time_scalar = scalar; });
 }
 
 std::pair<u64, u64> Clock::GetGuestTickRatio() {
@@ -193,8 +264,7 @@ u64 Clock::GetGuestTickFrequency() {
 
 void Clock::SetGuestTickFrequency(u64 frequency) {
   std::lock_guard<std::mutex> lock(g_tick_mutex);
-  g_guest_tick_frequency = frequency;
-  RecomputeGuestTickRatioLocked();
+  ChangeRatioLocked([&] { g_guest_tick_frequency = frequency; });
 }
 
 u64 Clock::GetGuestSystemTimeBase() {
@@ -215,6 +285,9 @@ void Clock::RestoreGuestClock(u64 guest_tick_count, u64 time_base) {
   g_last_host_tick_count = host_tick_count;
   g_frame_lock.host = host_tick_count;
   g_frame_lock.base = guest_tick_count;
+  if (g_fast.seq.load(std::memory_order_relaxed) != 0) {
+    PublishLocked(host_tick_count, guest_tick_count);
+  }
 }
 
 u64 Clock::QueryGuestTickCount() {
@@ -224,6 +297,10 @@ u64 Clock::QueryGuestTickCount() {
     return mul_div(host_tick_count, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
   }
 
+  u64 ticks;
+  if (FastGuestTicks(GetHostTickCount(), &ticks)) {
+    return ticks;
+  }
   const auto lock = LockAndUpdateGuestClock();
   return g_last_guest_tick_count;
 }

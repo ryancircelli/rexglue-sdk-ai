@@ -462,6 +462,7 @@ bool InSystemLib(u64 pc) {
 struct ThreadRec {
   static constexpr u32 kUnstarted = 3;  // created suspended, with no guest call stack yet
   static constexpr u32 kImportEntry = 4;  // import re-entered with its caller's frame
+  static constexpr u32 kGuestPoll = 5;  // parked in rex_guest_poll, resumed right after the call
   X_HANDLE handle = 0;
   u32 thread_id = 0;  // the key: a closed handle's value can be reused by a later thread
   u32 blocked = 0;  // 0 running, 1 import restarted at its bl, 2 native wait resumed as woken
@@ -616,7 +617,10 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
     const bool cxx_wait = native && callee.rfind("_Z", 0) == 0;
     const bool import = callee.find("GuestToHostThunk") != std::string::npos ||
                         callee.rfind("__imp__", 0) == 0;
-    if (!import && !native) {
+    // The poll hook has no arguments or return value, and only reads/waits on host state.
+    // Resume at the return PC, dropping the old host wait and preserving the guest ABI.
+    const bool guest_poll = callee == "_Z14rex_guest_pollv";
+    if (!import && !native && !guest_poll) {
       return "inside engine code " + callee + " (called from " + Sym(f[i0].pc) + ")";
     }
     const u64 bl = f[i0].pc - 4;
@@ -635,7 +639,7 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
                            instruction);
       }
     }
-    if (!cxx_wait && !StillWaiting(port, gp)) {
+    if (!cxx_wait && !guest_poll && !StillWaiting(port, gp)) {
       return "wait in transit at " + Sym(arm_thread_state64_get_pc(gp));
     }
     rec.blocked = rec.import.empty() ? 1 : ThreadRec::kImportEntry;
@@ -647,7 +651,10 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
     rec.neon = neon_i0;
     arm_thread_state64_set_fp(rec.gp, f[i0].fp);
     arm_thread_state64_set_sp(rec.gp, f[i0].sp);
-    if (cxx_wait) {
+    if (guest_poll) {
+      rec.blocked = ThreadRec::kGuestPoll;
+      arm_thread_state64_set_pc_fptr(rec.gp, reinterpret_cast<void*>(f[i0].pc));
+    } else if (cxx_wait) {
       // Its arguments are gone (caller-saved), so resume just after the call as if the wait
       // returned true: a spurious wake, which a condition wait's callers re-check.
       // shortcut: assumes native waits return bool/int "woken" and tolerate spurious wakes.
@@ -756,7 +763,7 @@ ThreadRec GetRec(Reader& in) {
     rec.import = in.Str();
     if (!rec.import.starts_with("__imp__")) in.ok = false;
   }
-  if (rec.blocked > ThreadRec::kImportEntry) in.ok = false;
+  if (rec.blocked > ThreadRec::kGuestPoll) in.ok = false;
   if (const u8* p = in.Take(sizeof(rec.gp))) {
     std::memcpy(&rec.gp, p, sizeof(rec.gp));
   }
@@ -1411,6 +1418,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       // process must not end the retries). A native wait still blocked in the kernel is accepted
       // at once; waiting longer would resume it the same way.
       const bool settled = rec.blocked == 1 || rec.blocked == ThreadRec::kImportEntry ||
+                           rec.blocked == ThreadRec::kGuestPoll ||
                            (rec.blocked == 2 && StillWaiting(port, gp));
       if (error.empty() && !settled && tries < 75 &&
           Clock::now() - retry_start < std::chrono::seconds(15)) {
