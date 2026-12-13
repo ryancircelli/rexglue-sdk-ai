@@ -2,7 +2,6 @@
 # Sources of the native Metal Xenos driver. All paths are relative to this directory.
 set(REXGPU_METAL_SOURCES
   graphics_swap_hook.cpp
-  port/rex/graphics/xenos.cpp
   port/rex/graphics/pipeline/texture/conversion.cpp
   port/rex/graphics/pipeline/texture/extent.cpp
   port/rex/graphics/pipeline/texture/info.cpp
@@ -17,9 +16,7 @@ set(REXGPU_METAL_SOURCES
   memory_runtime_compat.cpp
   port/rex/graphics/flags.cpp
   port/rex/graphics/register_file.cpp
-  port/rex/graphics/registers.cpp
   port/rex/graphics/pipeline/shader/shader.cpp
-  port/rex/graphics/format/ucode.cpp
   port/rex/graphics/sampler_info.cpp
   port/rex/graphics/command_processor.cpp
   port/rex/perf/counter_compat.cc

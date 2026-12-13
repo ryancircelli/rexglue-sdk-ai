@@ -243,7 +243,7 @@ void ShaderInterpreter::Execute() {
         }
       } break;
 
-      case ucode::ControlFlowOpcode::kMarkVsFetchDone: {
+      case ucode::ControlFlowOpcode::kMarkVSFetchDone: {
       } break;
 
       default:

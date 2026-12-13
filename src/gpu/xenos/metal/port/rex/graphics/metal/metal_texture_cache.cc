@@ -5043,7 +5043,7 @@ static MetalTextureCache::SamplerParameters BuildSamplerParametersFromFetch(
       mip_filter_bilinear_or_trilinear) {
     aniso_filter = xenos::AnisoFilter(REXCVAR_GET(anisotropic_override));
   }
-  aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax_16_1);
+  aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax161);
   parameters.aniso_filter = aniso_filter;
   parameters.mip_linear = mip_filter == xenos::TextureFilter::kLinear;
 

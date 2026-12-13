@@ -541,7 +541,7 @@ uint32_t DxbcShaderTranslator::FindOrAddSamplerBinding(
     mag_filter = xenos::TextureFilter::kLinear;
     min_filter = xenos::TextureFilter::kLinear;
     mip_filter = xenos::TextureFilter::kLinear;
-    aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax_16_1);
+    aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax161);
   }
   uint32_t sampler_index = UINT32_MAX;
   for (uint32_t i = 0; i < uint32_t(sampler_bindings_.size()); ++i) {
@@ -600,7 +600,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
 
   // Handle instructions for setting register LOD.
   switch (instr.opcode) {
-    case FetchOpcode::kSetTextureLod: {
+    case FetchOpcode::kSetTextureLOD: {
       bool lod_operand_temp_pushed = false;
       a_.OpMov(dxbc::Dest::R(system_temp_grad_h_lod_, 0b1000),
                LoadOperand(instr.operands[0], 0b0001, lod_operand_temp_pushed)
@@ -686,7 +686,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
 
   // Handle instructions that need the coordinates, the fetch constant, the LOD
   // and possibly the SRV - kTextureFetch, kGetTextureBorderColorFrac,
-  // kGetTextureComputedLod, kGetTextureWeights.
+  // kGetTextureComputedLOD, kGetTextureWeights.
 
   if (instr.opcode == FetchOpcode::kGetTextureBorderColorFrac) {
     // TODO(Triang3l): Bind a black texture with a white border to calculate the
@@ -699,7 +699,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
 
   if (instr.opcode != FetchOpcode::kTextureFetch &&
       instr.opcode != FetchOpcode::kGetTextureBorderColorFrac &&
-      instr.opcode != FetchOpcode::kGetTextureComputedLod &&
+      instr.opcode != FetchOpcode::kGetTextureComputedLOD &&
       instr.opcode != FetchOpcode::kGetTextureWeights) {
     assert_unhandled_case(instr.opcode);
     EmitTranslationError("Unknown texture fetch operation");
@@ -713,7 +713,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
   bool use_computed_lod =
       instr.attributes.use_computed_lod &&
       (is_pixel_shader() || instr.attributes.use_register_gradients);
-  if (instr.opcode == FetchOpcode::kGetTextureComputedLod &&
+  if (instr.opcode == FetchOpcode::kGetTextureComputedLOD &&
       (!use_computed_lod || instr.attributes.use_register_gradients)) {
     assert_always();
     EmitTranslationError(
@@ -733,7 +733,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
   // things like shadow maps and blur, where there are no mips.
   float offsets[3] = {};
   // MSDN doesn't list offsets as getCompTexLOD parameters.
-  if (instr.opcode != FetchOpcode::kGetTextureComputedLod) {
+  if (instr.opcode != FetchOpcode::kGetTextureComputedLOD) {
     // Add a small epsilon to the offset (1.5/4 the fixed-point texture
     // coordinate ULP - shouldn't significantly effect the fixed-point
     // conversion; 1/4 is also not enough with 3x resolution scaling very
@@ -1358,7 +1358,7 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
       PopSystemTemp();
     }
 
-    if (instr.opcode == FetchOpcode::kGetTextureComputedLod) {
+    if (instr.opcode == FetchOpcode::kGetTextureComputedLOD) {
       // Because the `lod` instruction is not defined for point sampling, and
       // since the return value can be used with bias later, forcing linear mip
       // filtering (the XNA assembler also doesn't accept MipFilter overrides

@@ -720,14 +720,15 @@ if (APPLE AND REXGLUE_USE_METAL)
                                     ${_mp}/pipeline/texture/extent.cpp)
   add_executable(shader_parse_tests gpu/shader_parse_test.cpp ${_mp}/pipeline/shader/translator.cpp
                                     ${_mp}/pipeline/shader/translator_disasm.cpp ${_mp}/pipeline/shader/shader.cpp
-                                    ${_mp}/format/ucode.cpp ${_mp}/flags.cpp
+                                    ${_mp}/flags.cpp
                                     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/renderdoc_api.cpp
                                     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/support/filesystem_posix.cpp)
   foreach(_t texture_util_tests shader_parse_tests)
     target_include_directories(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
     target_compile_definitions(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
     target_compile_options(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
-    target_link_libraries(${_t} PRIVATE rex::base xxHash::xxhash Catch2::Catch2WithMain)
+    # The port's Xenos enums, microcode opcode tables and register layouts are the shared rex::xenos ones.
+    target_link_libraries(${_t} PRIVATE rex::base rex::xenos xxHash::xxhash Catch2::Catch2WithMain)
     rexglue_link_host_allocator(${_t})
     add_test(NAME ${_t} COMMAND ${_t})
   endforeach()

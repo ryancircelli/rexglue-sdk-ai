@@ -775,7 +775,7 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
     uint32_t guest_index_mask_guest_endian =
         guest_index_format == xenos::IndexFormat::kInt16
             ? UINT16_MAX
-            : GpuSwap(xenos::kVertexIndexMask, guest_index_endian);
+            : xenos::GpuSwap(xenos::kVertexIndexMask, guest_index_endian);
     if (host_primitive_type != guest_primitive_type) {
       // Already converting to a different index type - primitive reset is
       // performed during conversion here. Also doing the endian swap here for

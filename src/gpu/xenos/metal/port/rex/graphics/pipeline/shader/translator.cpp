@@ -192,7 +192,7 @@ void Shader::AnalyzeUcode(rex::string::StringBuffer& ucode_disasm_buffer,
             instr.Disassemble(disasm);
           }
         } break;
-        case ControlFlowOpcode::kMarkVsFetchDone:
+        case ControlFlowOpcode::kMarkVSFetchDone:
           break;
         default:
           assert_unhandled_case(cf.opcode);
@@ -487,7 +487,7 @@ void Shader::GatherTextureFetchInformation(const TextureFetchInstruction& op,
   }
 
   switch (op.opcode()) {
-    case FetchOpcode::kSetTextureLod:
+    case FetchOpcode::kSetTextureLOD:
     case FetchOpcode::kSetTextureGradientsHorz:
     case FetchOpcode::kSetTextureGradientsVert:
       // Doesn't use bindings.
@@ -810,7 +810,7 @@ void ShaderTranslator::TranslateControlFlowInstruction(
                                         .eM_potentially_written_before
                                   : 0);
     } break;
-    case ControlFlowOpcode::kMarkVsFetchDone:
+    case ControlFlowOpcode::kMarkVSFetchDone:
       break;
     default:
       assert_unhandled_case(cf.opcode);
@@ -1114,7 +1114,7 @@ void ParseTextureFetchInstruction(const TextureFetchInstruction& op,
       opcode_info = {kNames[static_cast<int>(op.dimension())], true, true, true,
                      0};
     } break;
-    case FetchOpcode::kGetTextureComputedLod: {
+    case FetchOpcode::kGetTextureComputedLOD: {
       static const char* kNames[] = {"getCompTexLOD1D", "getCompTexLOD2D",
                                      "getCompTexLOD3D", "getCompTexLODCube"};
       opcode_info = {kNames[static_cast<int>(op.dimension())], true, true, true,
@@ -1129,7 +1129,7 @@ void ParseTextureFetchInstruction(const TextureFetchInstruction& op,
       opcode_info = {kNames[static_cast<int>(op.dimension())], true, true, true,
                      0};
     } break;
-    case FetchOpcode::kSetTextureLod:
+    case FetchOpcode::kSetTextureLOD:
       opcode_info = {"setTexLOD", false, false, false, 1};
       break;
     case FetchOpcode::kSetTextureGradientsHorz:
@@ -1208,7 +1208,7 @@ uint32_t ParsedTextureFetchInstruction::GetNonZeroResultComponents() const {
     case FetchOpcode::kGetTextureBorderColorFrac:
       components = 0b0001;
       break;
-    case FetchOpcode::kGetTextureComputedLod:
+    case FetchOpcode::kGetTextureComputedLOD:
       // Not checking if the MipFilter is basemap because XNA doesn't accept
       // MipFilter for getCompTexLOD.
       components = 0b0001;
@@ -1235,7 +1235,7 @@ uint32_t ParsedTextureFetchInstruction::GetNonZeroResultComponents() const {
         components &= ~uint32_t(0b1000);
       }
       break;
-    case FetchOpcode::kSetTextureLod:
+    case FetchOpcode::kSetTextureLOD:
     case FetchOpcode::kSetTextureGradientsHorz:
     case FetchOpcode::kSetTextureGradientsVert:
       components = 0b0000;

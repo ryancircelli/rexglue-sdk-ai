@@ -1265,7 +1265,7 @@ PipelineRenderingKey ResolvePipelineRenderingKey(
   key.alpha_to_mask_enable = 0;
   for (uint32_t i = 0; i < 4; ++i) {
     key.blendcontrol[i] = regs.Get<reg::RB_BLENDCONTROL>(
-                                  reg::RB_BLENDCONTROL::rt_register_indices[i])
+                                  reg::RB_BLENDCONTROL::kRTRegisterIndices[i])
                               .value;
   }
   return key;
@@ -3496,7 +3496,7 @@ MetalPipelineCache::GetCurrentPixelShaderModification(
 
   if (shader.writes_color_target(0)) {
     auto blend_control = regs.Get<reg::RB_BLENDCONTROL>(
-        reg::RB_BLENDCONTROL::rt_register_indices[0]);
+        reg::RB_BLENDCONTROL::kRTRegisterIndices[0]);
 
     // Pre-multiply by kSrcAlpha for MIN/MAX blend ops when dstFactor is ONE.
     if ((blend_control.color_comb_fcn == xenos::BlendOp::kMin ||
