@@ -1110,6 +1110,7 @@ std::optional<u32> FindReturnCut(const BlockDiscoveryResult& result, u32 entry_p
   };
   std::vector<Edge> guards;
   std::vector<Edge> branches;
+  std::unordered_set<u32> jump_table_sites;
   for (const Instruction* insn : result.instructions) {
     if (!insn->branch_target || insn->IsCall())
       continue;
@@ -1118,6 +1119,7 @@ std::optional<u32> FindReturnCut(const BlockDiscoveryResult& result, u32 entry_p
       guards.push_back({insn->address, *insn->branch_target});
   }
   for (const JumpTable& table : result.jump_tables) {
+    jump_table_sites.insert(table.bctr_address);
     for (u32 target : table.targets) {
       if (target == 0)
         continue;
@@ -1127,9 +1129,23 @@ std::optional<u32> FindReturnCut(const BlockDiscoveryResult& result, u32 entry_p
     }
   }
 
+  auto is_function_exit = [&](const Instruction* insn) -> bool {
+    if (insn->IsReturn())
+      return true;
+    if ((insn->opcode == Opcode::b || insn->opcode == Opcode::ba) && !insn->IsConditional() &&
+        insn->branch_target && !result.labels.contains(*insn->branch_target)) {
+      return true;
+    }
+    if (insn->opcode == Opcode::bcctr && !insn->IsConditional() &&
+        !jump_table_sites.contains(insn->address)) {
+      return true;
+    }
+    return false;
+  };
+
   for (const Instruction* insn : result.instructions) {
     const u32 at = insn->address;
-    if (!insn->IsReturn() || at == result.instructions.back()->address)
+    if (!is_function_exit(insn) || at == result.instructions.back()->address)
       continue;
     const bool guarded = std::ranges::any_of(
         guards, [&](const Edge& edge) { return edge.site <= at && edge.target > at; });
@@ -1140,6 +1156,96 @@ std::optional<u32> FindReturnCut(const BlockDiscoveryResult& result, u32 entry_p
       return at + 4;
   }
   return std::nullopt;
+}
+
+std::optional<u32> FindForwardThunkCut(const BlockDiscoveryResult& result,
+                                       const DecodedBinary& decoded, u32 entry_point) {
+  constexpr u32 kMaxThunkBytes = 32;  // Up to 8 instructions (4..28 byte thunks + b).
+
+  if (result.blocks.size() < 2 || result.instructions.empty()) {
+    return std::nullopt;
+  }
+
+  const Block& first_block = result.blocks.front();
+  if (first_block.base != entry_point || first_block.size == 0 ||
+      first_block.size > kMaxThunkBytes) {
+    return std::nullopt;
+  }
+
+  const u32 last_addr = first_block.GetEnd() - 4;
+  const Instruction* branch = nullptr;
+  for (const Instruction* insn : result.instructions) {
+    if (insn->address < entry_point) {
+      continue;
+    }
+    if (insn->address > last_addr) {
+      break;
+    }
+    if (insn->address == last_addr) {
+      branch = insn;
+      break;
+    }
+    if (insn->IsBranch() || insn->IsCall() || insn->IsTrapAlways() ||
+        detail::IsFrameAllocation(*insn) || WritesMemory(*insn)) {
+      return std::nullopt;
+    }
+  }
+
+  if (!branch || branch->opcode != Opcode::b || branch->IsConditional() || branch->IsCall() ||
+      !branch->branch_target) {
+    return std::nullopt;
+  }
+
+  const u32 cut_addr = last_addr + 4;
+  const u32 target = *branch->branch_target;
+  if (target <= cut_addr) {
+    return std::nullopt;
+  }
+
+  // Require the entire skipped interval [cut_addr, target) to be unvisited so loop-inverted
+  // entries whose back-edge enters [cut_addr, target) stay a single function.
+  if (result.blocks[1].base < target) {
+    return std::nullopt;
+  }
+
+  for (const Instruction* insn : result.instructions) {
+    if (insn->address < target || !insn->branch_target || insn->IsCall()) {
+      continue;
+    }
+    if (*insn->branch_target >= entry_point && *insn->branch_target < target) {
+      return std::nullopt;
+    }
+  }
+  for (const JumpTable& table : result.jump_tables) {
+    for (u32 jt_target : table.targets) {
+      if (jt_target >= entry_point && jt_target < target) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  // Require at least one decodable non-nop, non-padding instruction in [cut_addr, target) so a
+  // branch skipping alignment nops before a loop header is not split.
+  bool has_real_code_in_gap = false;
+  for (u32 addr = cut_addr; addr < target; addr += 4) {
+    const Instruction* gap_insn = decoded.FindInsn(addr);
+    if (!gap_insn) {
+      continue;
+    }
+    const u32 raw = static_cast<u32>(gap_insn->code);
+    if (raw == 0x00000000 || raw == 0xFFFFFFFF || gap_insn->opcode == Opcode::nop) {
+      continue;
+    }
+    if (gap_insn->opcode != Opcode::kUnknown) {
+      has_real_code_in_gap = true;
+      break;
+    }
+  }
+  if (!has_real_code_in_gap) {
+    return std::nullopt;
+  }
+
+  return cut_addr;
 }
 
 }  // namespace rex::codegen

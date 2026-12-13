@@ -259,6 +259,50 @@ REX_TEST_CASE("A return with nothing after it is not a cut", "[codegen][scanner]
   CHECK_FALSE(FindReturnCut(result, kBase).has_value());
 }
 
+REX_TEST_CASE("An external tail branch that only an unconditional branch skips is a cut",
+              "[codegen][scanner]") {
+  // 0: cmplwi cr6, r3, 0; 1: bne cr6, +8 (3); 2: b +12 (5); 3: li r3, 1; 4: b -20 (external);
+  // 5: li r3, 2; 6: blr
+  constexpr u32 kBranchBeforeBase = 0x4BFFFFEC;
+  ScannerFixture fixture(
+      {kCmplwiCR6R3Zero, kBnePlus8, kBranchForward3, kLiR3One, kBranchBeforeBase, kLiR3Two, kBlr});
+  const BlockDiscoveryResult result = fixture.Discover({kBase});
+  const std::optional<u32> cut = FindReturnCut(result, kBase);
+  REQUIRE(cut.has_value());
+  CHECK(cut == kBase + 20);
+}
+
+REX_TEST_CASE("FindForwardThunkCut detects an adjustor thunk jumping over a sibling thunk",
+              "[codegen][scanner]") {
+  constexpr u32 kAddiR3Minus8 = 0x3863FFF8;
+  constexpr u32 kBranchPlus12 = 0x4800000C;
+  constexpr u32 kBranchPlus4 = 0x48000004;
+  // 0..1: addi r3,r3,-8; b 4;  2..3: addi r3,r3,-8; b 4;  4..5: li r3,1; blr
+  ScannerFixture fixture(
+      {kAddiR3Minus8, kBranchPlus12, kAddiR3Minus8, kBranchPlus4, kLiR3One, kBlr});
+  const BlockDiscoveryResult result = fixture.Discover({kBase});
+  const std::optional<u32> cut = FindForwardThunkCut(result, fixture.ctx->GetDecoded(), kBase);
+  REQUIRE(cut.has_value());
+  CHECK(cut == kBase + 8);
+}
+
+REX_TEST_CASE("FindForwardThunkCut rejects a loop-inverted entry and alignment-nop skip",
+              "[codegen][scanner]") {
+  constexpr u32 kBranchPlus12 = 0x4800000C;
+  // Branch over alignment nops (only nops in gap): must not cut.
+  ScannerFixture nop_fixture({kLiR3One, kBranchPlus12, kNop, kNop, kLiR3Two, kBlr});
+  const BlockDiscoveryResult nop_result = nop_fixture.Discover({kBase});
+  CHECK_FALSE(FindForwardThunkCut(nop_result, nop_fixture.ctx->GetDecoded(), kBase).has_value());
+
+  // Loop-inverted entry (back-edge visits gap): must not cut.
+  constexpr u32 kBranchPlus16 = 0x48000010;
+  constexpr u32 kBltBack12 = 0x4180FFF4;
+  ScannerFixture loop_fixture(
+      {kBranchPlus16, kLiR3One, kLiR3One, kLiR3One, kCmplwiCR6R3Zero, kBltBack12, kBlr});
+  const BlockDiscoveryResult loop_result = loop_fixture.Discover({kBase});
+  CHECK_FALSE(FindForwardThunkCut(loop_result, loop_fixture.ctx->GetDecoded(), kBase).has_value());
+}
+
 REX_TEST_CASE("Converging conditional paths do not emit overlapping instruction ranges",
               "[codegen][scanner]") {
   // +0 bne +16; +4 bne +12; +8 b +32; +12..+20 nop; +24 blr; +32 blr.

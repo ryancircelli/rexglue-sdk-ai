@@ -347,3 +347,61 @@ REX_TEST_CASE("A loop inverted entry stays 1 function", "[codegen][gapfill]") {
   for (u32 index = 3; index < 9; ++index)
     CHECK_FALSE(HasFunction(tree, index));
 }
+
+REX_TEST_CASE("An external tail branch discovers a target that starts with a nonvolatile store",
+              "[codegen][gapfill]") {
+  // Mirrors SwitchToFiber reached only via a lone `b target` whose entry touches r14..r31
+  // through a non-r1 base register (which GapFill's IsDataWord rejects on its own).
+  constexpr u32 kStdR14ToR3 = 0xF9C30038;  // std r14, 0x38(r3)
+  constexpr u32 kLdR14FromR3 = 0xE9C30038; // ld r14, 0x38(r3)
+  const auto tree = Generate({kLiR3One, Branch(1, 3), 0, kStdR14ToR3, kLdR14FromR3, kBlr}, 2);
+  CHECK(HasFunction(tree, 3));
+  CHECK(Calls(tree, 3));
+}
+
+REX_TEST_CASE("A forward run of adjustor thunks before a non-pdata method splits each thunk",
+              "[codegen][gapfill]") {
+  // Three consecutive 8-byte `addi r3, r3, -off; b method` thunks followed by a frameless method.
+  constexpr u32 kAddiR3Minus24 = 0x3863FFE8;
+  constexpr u32 kAddiR3Minus16 = 0x3863FFF0;
+  constexpr u32 kAddiR3Minus8 = 0x3863FFF8;
+  const auto tree = Generate({kLiR3One, kBlr, kAddiR3Minus24, Branch(3, 8), kAddiR3Minus16,
+                              Branch(5, 8), kAddiR3Minus8, Branch(7, 8), kLiR3Two, kBlr});
+  CHECK(HasFunction(tree, 2));
+  CHECK(HasFunction(tree, 4));
+  CHECK(HasFunction(tree, 6));
+  CHECK(HasFunction(tree, 8));
+  CHECK(Calls(tree, 8));
+}
+
+REX_TEST_CASE("A forward virtual-base adjustor thunk splits cleanly from its target method",
+              "[codegen][gapfill]") {
+  constexpr u32 kLwzR11Offset16 = 0x816B0010;
+  constexpr u32 kAddR3R3R11 = 0x7C635A14;
+  const auto tree = Generate({kLiR3One, kBlr, kLwzR11FromR3, kLwzR11Offset16, kAddR3R3R11,
+                              Branch(5, 10), kLwzR11FromR3, kLwzR11Offset16, kAddR3R3R11,
+                              Branch(9, 10), kLiR3Two, kBlr});
+  CHECK(HasFunction(tree, 2));
+  CHECK(HasFunction(tree, 6));
+  CHECK(HasFunction(tree, 10));
+  CHECK(Calls(tree, 10));
+}
+
+REX_TEST_CASE("A lone branch thunk after a function's last tail branch is discovered",
+              "[codegen][gapfill]") {
+  // Frameless function at index 2 has a forward tail branch to index 7 and ends with an external
+  // backward tail branch to index 0, leaving a lone `b` thunk at index 6.
+  const auto tree = Generate({kLiR3One, kBlr, kCmplwiCR6R3Zero, kBneCR6 | 8, Branch(4, 7),
+                              Branch(5, 0), Branch(6, 0), kLiR3Two, kBlr});
+  CHECK(HasFunction(tree, 2));
+  CHECK(HasFunction(tree, 6));
+  CHECK(HasFunction(tree, 7));
+}
+
+REX_TEST_CASE("A forward branch over alignment nops stays 1 function", "[codegen][gapfill]") {
+  constexpr u32 kNop = 0x60000000;
+  const auto tree = Generate({kLiR3One, kBlr, kLiR3Zero, Branch(3, 6), kNop, kNop, kAddiR3One,
+                              kCmpwiR3Nine, kBltBack4, kBlr});
+  CHECK(HasFunction(tree, 2));
+  CHECK_FALSE(HasFunction(tree, 6));
+}
