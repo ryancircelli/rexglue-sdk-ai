@@ -15,6 +15,17 @@
 
 namespace rex::codegen {
 
+namespace {
+
+void ResetToolTitlePaths(rex::kernel::TitleRuntime& runtime) {
+  rex::kernel::TitlePaths& title = runtime.GetTitlePaths();
+  (void)title.game_root.Reset();
+  (void)title.entry.Reset();
+  (void)title.imports.Reset();
+}
+
+}  // namespace
+
 ToolRuntime::ToolRuntime(std::unique_ptr<rex::kernel::TitleRuntime> runtime)
     : runtime_(std::move(runtime)) {}
 
@@ -24,6 +35,7 @@ ToolRuntime& ToolRuntime::operator=(ToolRuntime&& other) noexcept {
   if (this != &other) {
     if (runtime_) {
       runtime_->Unload();
+      ResetToolTitlePaths(*runtime_);
     }
     runtime_ = std::move(other.runtime_);
   }
@@ -33,6 +45,7 @@ ToolRuntime& ToolRuntime::operator=(ToolRuntime&& other) noexcept {
 ToolRuntime::~ToolRuntime() {
   if (runtime_) {
     runtime_->Unload();
+    ResetToolTitlePaths(*runtime_);
   }
 }
 
@@ -75,7 +88,11 @@ Result<ToolRuntime> ToolApp::Open(const std::filesystem::path& game_root, std::s
   }
   REX_TRY_VOID(title.entry.Set(std::string(entry)));
   REX_TRY_VOID(title.imports.Set(joined));
-  REX_TRY_VOID(runtime->Load());
+  auto loaded = runtime->Load();
+  if (!loaded) {
+    ResetToolTitlePaths(*runtime);
+    return Err<ToolRuntime>(std::move(loaded.error()));
+  }
   return ToolRuntime(std::move(runtime));
 }
 

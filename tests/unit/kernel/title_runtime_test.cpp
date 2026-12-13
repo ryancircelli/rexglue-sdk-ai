@@ -128,6 +128,16 @@ REX_TEST_CASE_METHOD(Title, "a loaded title refuses a second load", "[kernel][ti
   CHECK(title.IsLoaded());
 }
 
+REX_TEST_CASE("tool mode without an executable returns zero title id and invalid XDBF",
+              "[kernel][title]") {
+  rex::test::LoadedTitle loaded;
+  CHECK(loaded.runtime.IsLoaded());
+  CHECK(loaded.runtime.GetTitleID() == 0);
+  auto xdbf = loaded.runtime.GetTitleXDBF();
+  REQUIRE(xdbf != nullptr);
+  CHECK_FALSE(xdbf->IsValid());
+}
+
 REX_TEST_CASE_METHOD(Title, "a second runtime cannot load while the first is loaded",
                      "[kernel][title][guard]") {
   WriteImage();
