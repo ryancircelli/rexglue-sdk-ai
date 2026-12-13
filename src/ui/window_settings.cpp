@@ -11,6 +11,7 @@
 #include <rex/ui/window.h>
 #include <rex/ui/ui_system.h>
 
+#include "ui/overlay/overlay_registry.h"
 #include "ui/ui_state.h"
 #include "ui/video_mode.h"
 
@@ -47,6 +48,11 @@ void UISystem::State::WatchWindowSettings() {
                       static_cast<u32>(owner.GetSettings().min_height.Get()),
                       ui::detail::ParseAspectRatio(owner.GetSettings().aspect_ratio.Get()));
   };
+  auto apply_show_fps = [this] {
+    if (overlays) overlays->Show("fps", owner.GetSettings().show_fps.Get());
+  };
+  apply_show_fps();
+  watches.push_back(owner.GetSettings().show_fps.OnChange(on_ui_thread(apply_show_fps)));
   watches.push_back(owner.GetSettings().fullscreen.OnChange(on_ui_thread(apply_fullscreen)));
   watches.push_back(
       owner.GetSettings().fullscreen_exclusive.OnChange(on_ui_thread(apply_fullscreen)));

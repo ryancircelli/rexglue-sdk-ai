@@ -125,6 +125,7 @@ class REX_UI_API UISettings final : public SettingOwner {
   REX_SETTING(i32, window_width, 0, "Window width, 0 for the video mode width", Range{0, 16384});
   REX_SETTING(i32, window_height, 0, "Window height, 0 for the video mode height", Range{0, 16384});
   REX_SETTING(bool, fullscreen, true, "Fullscreen");
+  REX_SETTING(bool, show_fps, false, "FPS counter in the top-left corner");
   REX_SETTING(bool, fullscreen_exclusive, false, "Exclusive fullscreen");
   REX_SETTING(i32, monitor, 0, "Display to open on", Range{0, 16});
   REX_SETTING(i32, min_width, 0, "Smallest window width", Range{0, 16384});

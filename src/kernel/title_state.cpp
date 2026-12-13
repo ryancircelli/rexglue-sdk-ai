@@ -21,6 +21,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/title_paths.h>
 #include <rex/instance_env.h>
+#include <rex/game_info.h>
 #include <rex/kernel/game_patches.h>
 #include <rex/platform/file.h>
 #include <rex/kernel/runtime_settings.h>
@@ -484,6 +485,7 @@ void TitleState::Shutdown() {
   }
   StopThreads();
   DetachSystems();
+  patches::OnTitleUnloaded();
   DestroySubsystems();
   EndServing();
   function_dispatcher_.reset();

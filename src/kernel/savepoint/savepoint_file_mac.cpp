@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <rex/kernel/game_patches.h>
 #include <rex/chrono.h>
 #include <rex/filesystem/file_system_factory.h>
 #include <rex/kernel/function_dispatcher.h>
@@ -218,6 +219,7 @@ constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
 constexpr u32 kVersion = 8;  // Packages before modules, plus XMA buffering state and code images.
 constexpr u64 kArenaSize = 0x120000000ull;  // the virtual view, then the physical one at +4 GB
 constexpr u32 kEnd = 0x21444E45;            // "END!"
+constexpr u32 kGuestVariables = 0x52415647;  // "GVAR"
 constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
 
 using Clock = std::chrono::steady_clock;
@@ -1324,6 +1326,8 @@ std::string WriteFile(const std::string& path, u32 frame) {
   }
   const auto images = GetNativeImages(registry);
   std::vector<ThreadRec> recs;
+  std::vector<patches::GuestVariableBackup> guest_variables;
+  std::vector<patches::GuestVariableBackup> guest_variables;
   Writer kernel;
   SavedModules modules;
   std::vector<rex::xam::OpenPackageRecord> packages;
@@ -1505,6 +1509,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       kernel.Put(u32(state.contexts.size()));
       kernel.Put(state.contexts.data(), state.contexts.size() * sizeof(state.contexts[0]));
     }
+    guest_variables = patches::CaptureGuestVariableBackups();
     error = CaptureCacheFiles(State().GetUserDataRoot(), cache_files);
     if (!error.empty()) {
       return error;
@@ -1609,6 +1614,16 @@ std::string WriteFile(const std::string& path, u32 frame) {
   threads.Put(u32(recs.size()));
   for (const ThreadRec& rec : recs) {
     PutRec(threads, rec);
+  }
+  if (!guest_variables.empty()) {
+    threads.Put(kGuestVariables);
+    threads.Put(u32(guest_variables.size()));
+    for (const auto& value : guest_variables) {
+      threads.Str(value.name);
+      threads.Put(value.address);
+      threads.Str({reinterpret_cast<const char*>(value.game_value.data()), value.game_value.size()});
+      threads.Str({reinterpret_cast<const char*>(value.applied.data()), value.applied.size()});
+    }
   }
   threads.Put(kEnd);
   put(threads.bytes.data(), threads.bytes.size());
@@ -1828,6 +1843,7 @@ struct SnapshotBody {
   bool has_cache_root = false;
   std::vector<std::pair<std::filesystem::path, std::span<const u8>>> caches;
   std::vector<ThreadRec> recs;
+  std::vector<patches::GuestVariableBackup> guest_variables;
 
   std::string Read(Reader& in) {
     const u32 heap_count = in.Get<u32>();
@@ -1872,7 +1888,25 @@ struct SnapshotBody {
     for (u32 i = 0; i < rec_count && in.ok; ++i) {
       recs.push_back(GetRec(in));
     }
-    if (!in.ok || in.Get<u32>() != kEnd || !in.AtEnd() || !kernel.ok) {
+    u32 tag = in.Get<u32>();
+    if (tag == kGuestVariables) {
+      const u32 count = in.Get<u32>();
+      if (count > 4096) return "the file has too many guest variable backups";
+      for (u32 i = 0; i < count && in.ok; ++i) {
+        auto name = in.Str();
+        const u32 address = in.Get<u32>();
+        const auto game_value = in.Str();
+        const auto applied = in.Str();
+        if ((game_value.size() != 1 && game_value.size() != 4) ||
+            game_value.size() != applied.size()) {
+          return "the file has an invalid guest variable backup";
+        }
+        guest_variables.push_back({std::move(name), address, {game_value.begin(), game_value.end()},
+                                   {applied.begin(), applied.end()}});
+      }
+      tag = in.Get<u32>();
+    }
+    if (!in.ok || tag != kEnd || !in.AtEnd() || !kernel.ok) {
       return "the file is damaged (state)";
     }
     return {};
@@ -2362,6 +2396,7 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   if (dispatch.HasQueuedDPCs()) dispatch.PostDrain();
   if (module_fence) module_fence->Reset();
   if (!launch) State().SetRetiringGuestThreads(false);
+  patches::RestoreGuestVariableBackups(body.guest_variables);
   // Every band is in place: start them together.
   start_restored_threads = true;
   suspensions.Start();

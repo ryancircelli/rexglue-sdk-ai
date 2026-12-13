@@ -41,8 +41,10 @@
 #include <imgui_internal.h>  // RegisterUserTexture (Save States thumbnails)
 
 #include <rex/hid/input_system.h>
+#include <rex/instance_env.h>
 #include <rex/hid/pad.h>
 #include <rex/kernel/game_patches.h>
+#include <rex/platform/file.h>
 #include <rex/logging/log_category.h>
 #include <rex/path_settings.h>
 #include <rex/setting.h>
@@ -293,7 +295,7 @@ std::string ValueText(const guide::Item& item) {
     case guide::ItemType::kChoice: {
       const int i = item.get_index ? item.get_index() : -1;
       if (i >= 0 && static_cast<size_t>(i) < item.choices.size()) return item.choices[i];
-      return "-";
+      return item.unmatched_choice.empty() ? "-" : item.unmatched_choice;
     }
     case guide::ItemType::kSlider:
       return FormatValue(item, item.get_value ? item.get_value() : 0.0);
@@ -560,6 +562,41 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
   };
   RegisterPage(std::move(patches));
 
+  // A package opts in by registering the Mods list provider during game registration.
+  if (HasListProvider("mods")) {
+    Page mods;
+    mods.id = "rex.game.mods";
+    mods.title = "Mods";
+    mods.blade = std::string(kBladeGame);
+    mods.order = 910;
+    mods.description = "Choose a folder of files to replace the game's own.";
+    auto items = std::make_shared<std::vector<Item>>();
+    mods.on_enter = [items] {
+      const auto root = rex::SharedFolder(std::filesystem::absolute(REX_PATHS().user_root.Get())) / "mods";
+      std::vector<std::string> values{""};
+      for (const auto& dir : {root, rex::platform::GetExecutableFolder() / ".." / "Resources" / "mods"}) {
+        std::error_code ec;
+        for (auto it = std::filesystem::directory_iterator(dir, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+          const std::string name = it->path().filename().string();
+          std::error_code type_error;
+          if (!name.starts_with(".") && it->is_directory(type_error)) values.push_back(name);
+        }
+      }
+      std::sort(values.begin() + 1, values.end());
+      values.erase(std::unique(values.begin() + 1, values.end()), values.end());
+      std::vector<std::string> labels = values;
+      labels[0] = "None";
+      *items = {CvarChoice("runtime.mod", std::move(values), std::move(labels), "Mod",
+                           "The game reads the mod's files when it next loads them. Put each mod in "
+                           "its own folder in " + root.string() + ".")};
+      EnterList("mods");
+      for (auto& item : BuildList("mods")) items->push_back(std::move(item));
+    };
+    mods.build = [items] { return *items; };
+    RegisterPage(std::move(mods));
+  }
+
   Page leave;
   leave.id = "rex.leave";
   leave.title = "Leave Game";
@@ -599,7 +636,8 @@ void GuideDialog::RegisterCorePages(const ModuleOverlayContext& context) {
       continue;
     }
     for (const GuideSetting& row : declared.settings) {
-      Item item = row.type == "toggle"
+      Item item = row.type == "preset" ? CvarPreset(row.labels, row.presets, row.label, row.description)
+                  : row.type == "toggle"
                       ? CvarToggle(row.cvar, row.label, row.description)
                       : CvarChoice(row.cvar, row.choices, row.labels.empty() ? row.choices : row.labels, row.label, row.description);
       page.items.push_back(std::move(item));
@@ -1135,10 +1173,12 @@ void GuideDialog::Activate(guide::Item& item, int direction) {
       if (!item.get_index || !item.set_index || item.choices.empty()) return;
       const int n = static_cast<int>(item.choices.size());
       int i = item.get_index();
-      if (i < 0) i = 0;
-      const int next = ((i + (direction < 0 ? -1 : 1)) % n + n) % n;
+      const int step = direction < 0 ? -1 : 1;
+      const int next = i < 0 && !item.unmatched_choice.empty()
+                           ? (step < 0 ? n - 1 : 0)
+                           : (std::max(i, 0) + step + n) % n;
       item.set_index(next);
-      if (item.cvar.empty()) guide::LogChange(item.label, item.choices[next]);
+      if (item.log_choice && item.cvar.empty()) guide::LogChange(item.label, item.choices[next]);
       break;
     }
     case guide::ItemType::kSlider: {

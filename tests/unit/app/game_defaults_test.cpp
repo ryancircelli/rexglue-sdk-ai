@@ -126,6 +126,33 @@ TEST_CASE("game manifest declares editable Guide settings", "[app][manifest][gui
       invalid, &error));
 }
 
+TEST_CASE("game manifest declares a Guide preset row", "[app][manifest][guide]") {
+  rex::GameInfo info;
+  std::string error;
+  REQUIRE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"Example\"\n[[guide.pages.settings]]\nlabel = \"Preset\"\ntype = \"preset\"\n"
+      "labels = [\"Low\", \"High\"]\n"
+      "presets = [{ \"demo.b\" = \"off\", \"demo.a\" = \"1\" }, { \"demo.a\" = \"4\", \"demo.b\" = \"default\" }]\n",
+      info, &error));
+  const auto& row = info.guide_pages[0].settings[0];
+  CHECK(row.labels == std::vector<std::string>{"Low", "High"});
+  REQUIRE(row.presets.size() == 2);
+  using Bundle = std::vector<std::pair<std::string, std::string>>;
+  CHECK(row.presets[0] == Bundle{{"demo.a", "1"}, {"demo.b", "off"}});
+  CHECK(row.presets[1] == Bundle{{"demo.a", "4"}, {"demo.b", "default"}});
+
+  rex::GameInfo invalid;
+  // bundles naming different settings, and a label without its bundle
+  CHECK_FALSE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"E\"\n[[guide.pages.settings]]\nlabel = \"P\"\ntype = \"preset\"\n"
+      "labels = [\"A\", \"B\"]\npresets = [{ \"demo.a\" = \"1\" }, { \"demo.b\" = \"1\" }]\n",
+      invalid, &error));
+  CHECK_FALSE(rex::LoadGameManifest(
+      "[[guide.pages]]\ntitle = \"E\"\n[[guide.pages.settings]]\nlabel = \"P\"\ntype = \"preset\"\n"
+      "labels = [\"A\", \"B\"]\npresets = [{ \"demo.a\" = \"1\" }]\n",
+      invalid, &error));
+}
+
 namespace {
 class PluginOwner final : public rex::SettingOwner {
  public:

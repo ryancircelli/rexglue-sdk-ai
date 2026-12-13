@@ -118,6 +118,7 @@ set(REXKERNEL_SOURCES
     live_control.cpp
     patch_loader.cpp
     game_patches.cpp
+    mods.cpp
     # __imp__Xbdm* symbols
     xbdm/forward.cpp
     xbdm/xbdm_forwards.cpp

@@ -1,6 +1,7 @@
 #include <rex/app/app.h>
 #include <rex/path_settings.h>
 #include <rex/instance_env.h>
+#include <rex/kernel/game_patches.h>
 
 #include <atomic>
 #include <chrono>
@@ -437,6 +438,9 @@ Result<void> App::Init(const CLIArgList& args) {
     }
     LogOpenFileLimit();
 
+    if (auto guests = patches::ConfigureGuestVariables(Game().guest_variables); !guests) {
+      return failed("guest variables", guests.error());
+    }
     if (auto configured = OnConfigure(settings); !configured) {
       return failed("OnConfigure", configured.error());
     }

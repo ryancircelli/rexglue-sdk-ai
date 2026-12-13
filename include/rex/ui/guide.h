@@ -61,6 +61,8 @@ struct Item {
   std::vector<std::string> choices;
   std::function<int()> get_index;
   std::function<void(int)> set_index;
+  std::string unmatched_choice;  // displayed when get_index returns -1
+  bool log_choice = true;         // false when the setter reports successful changes
   // kSlider
   double min = 0.0;
   double max = 1.0;
@@ -122,6 +124,11 @@ REX_UI_API Item CvarToggle(std::string name, std::string label = {}, std::string
 REX_UI_API Item CvarChoice(std::string name, std::vector<std::string> values,
                 std::vector<std::string> labels = {}, std::string label = {},
                 std::string description = {});
+// One row for several settings: labels[i] names bundles[i] (setting, value) pairs. Shows the bundle all its settings
+// currently match, else "Custom" (custom values are never rewritten); picking a bundle sets each of its settings.
+REX_UI_API Item CvarPreset(std::vector<std::string> labels,
+                           std::vector<std::vector<std::pair<std::string, std::string>>> bundles,
+                           std::string label, std::string description = {});
 REX_UI_API Item CvarSlider(std::string name, double min, double max, double step, std::string label = {},
                 std::string description = {}, std::string format = "%.0f");
 
@@ -158,6 +165,7 @@ using ListProvider = std::function<std::vector<Item>()>;
 using ListEnterCallback = std::function<void()>;
 REX_UI_API void RegisterListProvider(std::string source, ListProvider provider,
                                      ListEnterCallback on_enter = {});
+REX_UI_API bool HasListProvider(std::string_view source);
 REX_UI_API void UnregisterListProvider(std::string_view source);
 REX_UI_API void EnterList(std::string_view source);
 REX_UI_API std::vector<Item> BuildList(std::string_view source);

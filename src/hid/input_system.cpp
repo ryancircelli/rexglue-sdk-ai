@@ -124,6 +124,7 @@ struct InputSystem::State {
   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
   std::array<u64, detail::kMaxUsers> last_signature{};
   std::atomic<i32> ui_blocks{0};
+  std::atomic<bool> title_read_logged{false};
   std::array<bool, detail::kMaxUsers> guide_was_down{};
   std::vector<u32> guide_presses;
   std::shared_ptr<ListenerList> guide_listeners = std::make_shared<ListenerList>();
@@ -460,6 +461,10 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
       state.RefreshDevicesLocked(events);
       result = state.ReadUserLocked(user);
     }
+  }
+  if (result && !state.title_read_logged.exchange(true)) {
+    // The Guide button is only seen while the title reads pads; gate.py guide waits for this line.
+    REXHID_INFO("[hid] title reads pad input; the Guide button opens the Guide from now on");
   }
   if (result && user < 4) {
     const rex::hid::PadState& pad = result->state;

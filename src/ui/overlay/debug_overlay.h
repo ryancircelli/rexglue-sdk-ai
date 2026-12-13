@@ -35,4 +35,14 @@ class DebugOverlayDialog : public DialogBase {
 #endif
 };
 
+// The ui.show_fps counter: one line in the top-left corner, takes no input.
+class FpsCounterDialog : public DialogBase {
+ public:
+  explicit FpsCounterDialog(const ModuleOverlayContext& context) : context_(context) {}
+  bool Draw(ImGuiIO& io) override;
+
+ private:
+  const ModuleOverlayContext& context_;
+};
+
 }  // namespace rex::ui

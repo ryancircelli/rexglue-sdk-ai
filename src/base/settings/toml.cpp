@@ -469,49 +469,103 @@ Result<void> CollectLeaves(const toml::table& table, const std::string& prefix,
 
 Result<void> SettingsRegistry::SetPreference(const std::filesystem::path& file,
                                              std::string_view name, std::string_view text) {
-  return EditPreference(file, name, text);
+  const PreferenceEdit edit{name, text};
+  return EditPreferences(file, {&edit, 1});
+}
+
+Result<void> SettingsRegistry::SetPreferences(
+    const std::filesystem::path& file,
+    std::span<const std::pair<std::string, std::string>> edits) {
+  std::vector<PreferenceEdit> batch;
+  batch.reserve(edits.size());
+  for (const auto& [name, text] : edits) batch.emplace_back(name, text);
+  return EditPreferences(file, batch);
 }
 
 Result<void> SettingsRegistry::ResetPreference(const std::filesystem::path& file,
                                                std::string_view name) {
-  return EditPreference(file, name, std::nullopt);
+  const PreferenceEdit edit{name, std::nullopt};
+  return EditPreferences(file, {&edit, 1});
 }
 
-Result<void> SettingsRegistry::EditPreference(const std::filesystem::path& file,
-                                              std::string_view name,
-                                              std::optional<std::string_view> text) {
+Result<void> SettingsRegistry::EditPreferences(const std::filesystem::path& file,
+                                               std::span<const PreferenceEdit> edits) {
+  struct ValidatedEdit {
+    SettingBase* setting;
+    SettingLayer layer;
+    std::string value;
+    bool persist;
+    std::string canonical;
+    std::set<std::string, std::less<>> names;
+    std::optional<std::string> literal;
+  };
+
   std::lock_guard lock(state_->mutex);
-  REX_TRY(auto setting, Find(ResolveAlias(name)));
-  const auto& title_default = setting->state_->title_default;
-  const auto baseline_layer = title_default ? SettingLayer::kTitle : SettingLayer::kDefault;
-  const bool session_only = setting->state_->launch_override.has_value();
-  const std::string baseline = title_default ? *title_default : setting->GetDefaultText();
-  const std::string_view value = text.value_or(baseline);
-  REX_TRY_VOID(setting->CheckWrite(SettingLayer::kRuntime, value));
-  const auto layer = text || session_only ? SettingLayer::kRuntime : baseline_layer;
-
-  if (file.empty() || session_only || (text && setting->GetConstraints().no_save))
-    return setting->StoreText(layer, value);
-
-  const std::string& canonical = setting->GetName();
-  std::set<std::string, std::less<>> names{canonical};
-  for (const auto& [alias, target] : state_->aliases) {
-    if (target == canonical)
-      names.insert(alias);
+  std::vector<ValidatedEdit> validated;
+  validated.reserve(edits.size());
+  bool any_persist = false;
+  for (const auto& [name, text] : edits) {
+    REX_TRY(auto setting, Find(ResolveAlias(name)));
+    const auto& title_default = setting->state_->title_default;
+    const auto baseline_layer = title_default ? SettingLayer::kTitle : SettingLayer::kDefault;
+    const bool session_only = setting->state_->launch_override.has_value();
+    auto value = text ? std::string(*text)
+                      : (title_default ? *title_default : setting->GetDefaultText());
+    REX_TRY_VOID(setting->CheckWrite(SettingLayer::kRuntime, value));
+    const auto layer = text || session_only ? SettingLayer::kRuntime : baseline_layer;
+    const bool persist =
+        !file.empty() && !session_only && (!text || !setting->GetConstraints().no_save);
+    std::string canonical;
+    std::set<std::string, std::less<>> names;
+    std::optional<std::string> literal;
+    if (persist) {
+      any_persist = true;
+      canonical = setting->GetName();
+      names.insert(canonical);
+      for (const auto& [alias, target] : state_->aliases) {
+        if (target == canonical)
+          names.insert(alias);
+      }
+      if (text) {
+        toml::table rendered;
+        WriteSetting(rendered, "value", setting->GetType(), value);
+        std::ostringstream printed;
+        printed << toml::toml_formatter{*rendered.get("value"), kInlineFlags};
+        literal = std::move(printed).str();
+      }
+    }
+    validated.push_back({setting, layer, std::move(value), persist, std::move(canonical),
+                         std::move(names), std::move(literal)});
   }
-  std::optional<std::string> literal;
-  if (text) {
-    toml::table rendered;
-    WriteSetting(rendered, "value", setting->GetType(), value);
-    std::ostringstream printed;
-    printed << toml::toml_formatter{*rendered.get("value"), kInlineFlags};
-    literal = std::move(printed).str();
+
+  std::optional<std::filesystem::path> updated_target;
+  if (any_persist) {
+    REX_TRY(auto target,
+            UpdateConfig(file, [&](const auto&, std::string_view initial) -> Result<ConfigSource> {
+              std::string current(initial);
+              bool changed = false;
+              for (const auto& edit : validated) {
+                if (!edit.persist)
+                  continue;
+                REX_TRY(auto edited, EditPreferenceSource(current, file, edit.canonical, edit.names,
+                                                          edit.literal));
+                if (edited) {
+                  current = std::move(*edited);
+                  changed = true;
+                }
+              }
+              return changed ? ConfigSource(std::move(current)) : ConfigSource{};
+            }));
+    updated_target = std::move(target);
   }
-  REX_TRY(auto target, UpdateConfig(file, [&](const auto&, std::string_view source) {
-    return EditPreferenceSource(source, file, canonical, names, literal);
-  }));
-  REX_TRY_VOID(setting->StoreText(layer, value));
-  state_->config_baselines[target].insert_or_assign(canonical, setting->GetText());
+
+  for (const auto& edit : validated) {
+    REX_TRY_VOID(edit.setting->StoreText(edit.layer, edit.value));
+    if (edit.persist && updated_target) {
+      state_->config_baselines[*updated_target].insert_or_assign(edit.canonical,
+                                                                 edit.setting->GetText());
+    }
+  }
   return Ok();
 }
 

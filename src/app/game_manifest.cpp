@@ -11,7 +11,9 @@
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 
+#include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <limits>
 
 #include <toml++/toml.hpp>
@@ -201,11 +203,39 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
             const auto* cvar = setting ? setting->get_as<std::string>("cvar") : nullptr;
             const auto* type = setting ? setting->get_as<std::string>("type") : nullptr;
             const auto* row_description = setting ? setting->get_as<std::string>("description") : nullptr;
-            if (!label || label->get().empty() || !cvar || cvar->get().empty() || !type)
+            const bool preset = type && type->get() == "preset";
+            if (!label || label->get().empty() || (!preset && (!cvar || cvar->get().empty())) || !type)
               return Fail(error, "each guide setting needs label, cvar and type strings");
-            GuideSetting row{label->get(), cvar->get(), type->get(), {}, {},
-                             row_description ? row_description->get() : std::string()};
-            if (row.type == "choice") {
+            GuideSetting row{label->get(), cvar ? cvar->get() : std::string(), type->get(), {}, {},
+                             row_description ? row_description->get() : std::string(), {}};
+            if (preset) {
+              const toml::array* labels = setting->get_as<toml::array>("labels");
+              const toml::array* bundles = setting->get_as<toml::array>("presets");
+              if (!labels || !bundles || labels->empty() || labels->size() != bundles->size())
+                return Fail(error, "preset guide settings need labels and one presets table per label");
+              for (size_t bi = 0; bi < bundles->size(); ++bi) {
+                const auto* shown = (*labels)[bi].as_string();
+                const toml::table* bundle = (*bundles)[bi].as_table();
+                if (!shown || shown->get().empty() || !bundle || bundle->empty())
+                  return Fail(error, "preset labels must be strings and each preset a non-empty table");
+                row.labels.push_back(shown->get());
+                std::vector<std::pair<std::string, std::string>> values;
+                for (const auto& [key, value] : *bundle) {
+                  const auto* text = value.as_string();
+                  if (!text) return Fail(error, "preset values must be strings");
+                  values.emplace_back(std::string(key.str()), text->get());
+                }
+                std::sort(values.begin(), values.end());
+                if (!row.presets.empty()) {
+                  const auto& first = row.presets.front();
+                  if (values.size() != first.size() ||
+                      !std::equal(values.begin(), values.end(), first.begin(),
+                                  [](const auto& a, const auto& b) { return a.first == b.first; }))
+                    return Fail(error, "every preset must name the same settings");
+                }
+                row.presets.push_back(std::move(values));
+              }
+            } else if (row.type == "choice") {
               const toml::array* choices = setting->get_as<toml::array>("choices");
               if (!choices || choices->empty())
                 return Fail(error, "choice guide settings need a non-empty choices array");
@@ -226,13 +256,43 @@ bool LoadGameManifest(std::string_view toml_text, GameInfo& info, std::string* e
                   return Fail(error, "guide labels need one entry per choice");
               }
             } else if (row.type != "toggle") {
-              return Fail(error, "guide setting type must be toggle or choice");
+              return Fail(error, "guide setting type must be toggle, choice or preset");
             }
             page_info.settings.push_back(std::move(row));
           }
         }
         next.guide_pages.push_back(std::move(page_info));
       }
+    }
+  }
+
+  if (const toml::node* guest_node = root.get("guest")) {
+    const toml::table* guest = guest_node->as_table();
+    const toml::array* vars = guest ? guest->get_as<toml::array>("variables") : nullptr;
+    if (!guest || (guest->get("variables") && !vars))
+      return Fail(error, "guest.variables must be an array of tables");
+    next.guest_variables.clear();
+    for (size_t vi = 0; vars && vi < vars->size(); ++vi) {
+      const toml::node& var_node = (*vars)[vi];
+      const toml::table* var = var_node.as_table();
+      const auto* name = var ? var->get_as<std::string>("name") : nullptr;
+      const auto* type = var ? var->get_as<std::string>("type") : nullptr;
+      const auto* address = var ? var->get_as<int64_t>("address") : nullptr;
+      if (!name || name->get().empty() || !type || !address)
+        return Fail(error, "each guest variable needs name, type and address");
+      GuestVariableInfo info_var;
+      info_var.name = name->get();
+      info_var.type = type->get();
+      info_var.address = static_cast<uint32_t>(address->get());
+      if (info_var.type != "f32" && info_var.type != "i32" && info_var.type != "u32" && info_var.type != "u8")
+        return Fail(error, "guest variable type must be f32, i32, u32 or u8");
+      if (const auto* pointer = var->get_as<int64_t>("pointer")) info_var.pointer = static_cast<uint32_t>(pointer->get());
+      if (const auto* hash = var->get_as<std::string>("module_hash")) {
+        info_var.module_hash = std::strtoull(hash->get().c_str(), nullptr, 16);
+        if (!info_var.module_hash) return Fail(error, "guest variable module_hash must be hex digits");
+      }
+      if (const auto* description = var->get_as<std::string>("description")) info_var.description = description->get();
+      next.guest_variables.push_back(std::move(info_var));
     }
   }
 
