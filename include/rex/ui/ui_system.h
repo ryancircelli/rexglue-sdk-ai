@@ -142,6 +142,9 @@ class REX_UI_API UISettings final : public SettingOwner {
               kRestart);
   REX_SETTING(f64, cursor_timeout, 0.0, "Seconds before an idle cursor hides, 0 never hides",
               Range{0.0, 3600.0});
+  REX_SETTING(std::string, split_screen_audio, "first",
+              "Split screen sound: first plays only copy 1, all plays every copy (rex/split_screen.h)",
+              Allowed("first", "all"));
 };
 
 /**

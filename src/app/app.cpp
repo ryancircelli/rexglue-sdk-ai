@@ -1,6 +1,7 @@
 #include <rex/app/app.h>
 #include <rex/path_settings.h>
 #include <rex/instance_env.h>
+#include <rex/split_screen.h>
 #include <rex/kernel/game_patches.h>
 
 #include <atomic>
@@ -486,6 +487,19 @@ Result<void> App::Init(const CLIArgList& args) {
       REXLOG_WARN("{}", opened.error().GetDescription());
     }
     State::DrainNotices(settings_control);
+
+    // Split screen (rex/split_screen.h): the launcher's request for N copies ends this start-up at once, and
+    // split_screen::Finish starts the copies once the app has shut down. A copy of a running group watches the others.
+    if (const std::optional<int> copies = split_screen::StartupRequest(nullptr)) {
+      const auto audio = settings.Find(split_screen::kAudioSetting);
+      const split_screen::Audio choice = split_screen::ParseAudio(audio ? (*audio)->GetText() : std::string());
+      REXLOG_INFO("split screen: the launcher asked for {} copies (audio {})", *copies,
+                  split_screen::AudioValue(choice));
+      split_screen::SetRequest({*copies, choice});
+      ::rex::app::RequestShutdown(0);
+    } else {
+      split_screen::StartSupervisor({.request_quit = [] { ::rex::app::RequestShutdown(0); }});
+    }
 
     if (IsShutdownRequested()) {
       // The error only unwinds rex::Init. Init reports success to the caller.

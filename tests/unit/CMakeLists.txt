@@ -145,6 +145,7 @@ add_executable(
   base/cli_arg_list_test.cpp
   base/settings_test.cpp
   base/launch_request_test.cpp
+  base/split_screen_test.cpp
   base/current_log_file_test.cpp
   base/aliases_test.cpp
   base/settings_feed_test.cpp
@@ -226,6 +227,7 @@ add_executable(
   ui/bind_test.cpp
   ui/settings_hidden_test.cpp
   ui/guide_pages_test.cpp
+  ui/split_screen_page_test.cpp
   ui/console_model_test.cpp
   ui/imgui_dialog_test.cpp
   ui/prompt_dialog_test.cpp

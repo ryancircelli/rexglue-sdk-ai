@@ -18,6 +18,7 @@ add_library(
   overlay/image_decode.cpp
   overlay/overlay_registry.cpp
   overlay/save_states_page.cpp
+  overlay/split_screen_page.cpp
   overlay/settings_overlay.cpp
   prompt.cpp
   style.cpp
