@@ -2140,6 +2140,9 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
   // File loads rebuild every XAM object. Join old receives while their guest buffers are
   // still mapped and their completions can release references in the original table.
   Table().RetireXAMObjects();
+  // Retire host-only audio client state while parked, before guest heap replacement, so
+  // abandoned-timeline clients cannot remain active or free addresses in the restored heap.
+  if (apu) apu->RetireClientsForRestore();
   for (const auto& package : snapshot.packages) {
     REXSYS_INFO("[savepoint] load: content package {}: -> \\Device\\Content\\{} ({})",
                 package.root_name, package.device_index, package.package_path);
@@ -2326,7 +2329,10 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     return LoadError("the file is damaged (kernel)");
   }
   static_cast<NotificationBroadcaster&>(State().GetNotificationBroadcaster()).Restore(listeners);
-  if (!clients.empty() && (!State().GetAPU() || !State().GetAPU()->RestoreClients(clients))) {
+  if (!clients.empty() && !apu) {
+    return LoadError("audio clients did not register again");
+  }
+  if (apu && !apu->RestoreClients(clients)) {
     return LoadError("audio clients did not register again");
   }
   if (has_xma) {

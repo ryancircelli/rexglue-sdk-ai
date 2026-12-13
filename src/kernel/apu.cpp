@@ -469,21 +469,54 @@ std::vector<APU::ClientRecord> APU::SaveClients() {
   return out;
 }
 
+void APU::RetireClientHostStateLocked(u32 index) {
+  if (audio_) {
+    audio_->CloseStream(clients_[index].stream);
+  }
+  clients_[index] = {};
+  queued_frames_by_client_[index] = 0;
+  available_credits_[index] = 0;
+  callbacks_in_flight_[index] = 0;
+  platform::Semaphore* semaphore = semaphores_[index].get();
+  while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
+         platform::WaitResult::kSuccess) {}
+}
+
+void APU::RetireClientsForRestore() {
+  std::lock_guard lock(mutex_);
+  for (u32 i = 0; i < kMaxClients; ++i) {
+    if (clients_[i].in_use) {
+      RetireClientHostStateLocked(i);
+    }
+  }
+}
+
 bool APU::RestoreClients(const std::vector<ClientRecord>& clients) {
   if (!audio_ && !clients.empty()) {
     return false;
   }
   std::lock_guard lock(mutex_);
+  std::array<bool, kMaxClients> keep{};
   for (const ClientRecord& record : clients) {
-    if (record.index >= kMaxClients) {
+    if (record.index >= kMaxClients || keep[record.index]) {
       return false;
     }
+    keep[record.index] = true;
+  }
+  for (u32 i = 0; i < kMaxClients; ++i) {
+    if (clients_[i].in_use && !keep[i]) {
+      // Never free abandoned wrapped_callback_arg in the restored guest heap.
+      RetireClientHostStateLocked(i);
+    }
+  }
+  for (const ClientRecord& record : clients) {
     if (clients_[record.index].in_use) {
       // A load in the same process: the stream is already open; only the callback is the title's.
       Client& client = clients_[record.index];
       client.callback = record.callback;
       client.callback_arg = record.callback_arg;
       client.wrapped_callback_arg = record.wrapped_callback_arg;
+      client.refused_logged = false;
       continue;
     }
     platform::Semaphore* semaphore = semaphores_[record.index].get();

@@ -317,3 +317,65 @@ REX_TEST_CASE("APU shutdown stops a worker blocked in its title callback", "[ker
   apu.Shutdown();
   CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
 }
+
+REX_TEST_CASE("APU RestoreClients reconciles omitted and zero-client snapshots without freeing guest heap",
+              "[kernel][apu][savepoint][review]") {
+  rex::test::KernelFixture fixture;
+  rex::apu::IAudioSystem* audio = &fixture.GetAudio();
+  auto* mem = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  rex::kernel::APU apu(fixture.GetRuntime(), audio);
+
+  const auto c0 = apu.RegisterClient(0x8200'1000u, 0x1111'1111u);
+  const auto c1 = apu.RegisterClient(0x8200'2000u, 0x2222'2222u);
+  REQUIRE(c0);
+  REQUIRE(c1);
+  REQUIRE(*c0 == 0);
+  REQUIRE(*c1 == 1);
+  CHECK(audio->GetStats().open_streams == 2);
+
+  const auto initial = apu.SaveClients();
+  REQUIRE(initial.size() == 2);
+  const rex::u32 abandoned_wrapped_ptr = initial[0].wrapped_callback_arg;
+  REQUIRE(abandoned_wrapped_ptr != 0);
+  auto* abandoned_guest_slot = mem->TranslateVirtual<rex::be_u32*>(abandoned_wrapped_ptr);
+  *abandoned_guest_slot = 0xCAFE'BABEu;
+
+  // 1. Partial snapshot omitting slot 0: slot 0 must be retired and its stream closed without
+  // freeing the abandoned guest heap address.
+  rex::kernel::APU::ClientRecord keep_slot1{1, 0x8200'3000u, 0x3333'3333u,
+                                            initial[1].wrapped_callback_arg};
+  REQUIRE(apu.RestoreClients({keep_slot1}));
+  CHECK(audio->GetStats().open_streams == 1);
+  CHECK(apu.CountCredits(0) == 0);
+  const auto after_partial = apu.SaveClients();
+  REQUIRE(after_partial.size() == 1);
+  CHECK(after_partial[0].index == 1);
+  CHECK(after_partial[0].callback == 0x8200'3000u);
+  CHECK(after_partial[0].callback_arg == 0x3333'3333u);
+  CHECK(*abandoned_guest_slot == 0xCAFE'BABEu);
+
+  // Slot 0 is free again for new registrations.
+  const auto reused = apu.RegisterClient(0x8200'4000u, 0x4444'4444u);
+  REQUIRE(reused);
+  CHECK(*reused == 0);
+  CHECK(audio->GetStats().open_streams == 2);
+
+  // 2. Zero-client snapshot: every active client must be retired and all streams closed.
+  REQUIRE(apu.RestoreClients({}));
+  CHECK(apu.SaveClients().empty());
+  CHECK(audio->GetStats().open_streams == 0);
+  CHECK(apu.CountCredits(0) == 0);
+  CHECK(apu.CountCredits(1) == 0);
+
+  // 3. Direct host-only retirement before guest heap replacement clears all clients cleanly.
+  REQUIRE(apu.RegisterClient(0x8200'5000u, 0x5555'5555u));
+  REQUIRE(audio->GetStats().open_streams == 1);
+  apu.RetireClientsForRestore();
+  CHECK(apu.SaveClients().empty());
+  CHECK(audio->GetStats().open_streams == 0);
+  CHECK(apu.CountCredits(0) == 0);
+
+  // Clean up guest allocation from slot 0 before shutdown.
+  mem->SystemHeapFree(abandoned_wrapped_ptr);
+  apu.Shutdown();
+}

@@ -91,8 +91,13 @@ class APU : public NonCopyable {
   };
   std::vector<ClientRecord> SaveClients();
   /**
-   * Registers the saved clients again in their slots (a fresh process has none); their wrapped
-   * argument blocks come back with guest memory. False when a stream is refused.
+   * Retires host-only state (streams, credits, callbacks) for every active client while parked,
+   * without freeing abandoned guest heap allocations.
+   */
+  void RetireClientsForRestore();
+  /**
+   * Reconciles the complete client table to match `clients`, retiring omitted slots without
+   * freeing abandoned guest heap allocations. False when a stream is refused or a record is invalid.
    */
   bool RestoreClients(const std::vector<ClientRecord>& clients);
 
@@ -144,6 +149,7 @@ class APU : public NonCopyable {
   };
 
   void WorkerMain();
+  void RetireClientHostStateLocked(u32 index);
 
   TitleRuntime& runtime_;
   rex::apu::IAudioSystem* audio_;
