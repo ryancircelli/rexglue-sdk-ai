@@ -268,6 +268,8 @@ void UISystem::State::OpenWindow() {
   config.fullscreen_exclusive = owner.GetSettings().fullscreen_exclusive.Get();
   config.monitor = owner.GetSettings().monitor.Get();
   config.vulkan_surface = graphics && graphics->GetDriverName() == "vulkan";
+  config.window_mode =
+      ParseWindowMode(owner.GetSettings().window_mode.Get()).value_or(WindowMode::kNormal);
   ui::detail::ResolveModeSize(owner.GetSettings(), config.mode_width, config.mode_height);
   if (auto opened = driver->OpenWindow(config); !opened) {
     REXUI_WARN("the window did not open, running headless, {}", opened.error().message);

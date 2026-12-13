@@ -10,7 +10,9 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include <rex/types.h>
 
@@ -64,6 +66,38 @@ struct HostLocale {
   std::string country;
 };
 
+/** Window presentation mode for ui.window_mode. */
+enum class WindowMode : u8 {
+  kNormal,    /**< Normal visible desktop window. */
+  kHidden,    /**< Hidden SDL window (never shown/raised, background activation policy on macOS). */
+  kOffscreen, /**< Off-screen presentation surface with no visible window (background policy on macOS). */
+};
+
+constexpr std::optional<WindowMode> ParseWindowMode(std::string_view text) noexcept {
+  if (text == "normal") {
+    return WindowMode::kNormal;
+  }
+  if (text == "hidden") {
+    return WindowMode::kHidden;
+  }
+  if (text == "offscreen") {
+    return WindowMode::kOffscreen;
+  }
+  return std::nullopt;
+}
+
+constexpr std::string_view WindowModeToString(WindowMode mode) noexcept {
+  switch (mode) {
+    case WindowMode::kNormal:
+      return "normal";
+    case WindowMode::kHidden:
+      return "hidden";
+    case WindowMode::kOffscreen:
+      return "offscreen";
+  }
+  return "normal";
+}
+
 struct WindowConfig {
   std::string title;
   u32 width = 1280;
@@ -77,6 +111,7 @@ struct WindowConfig {
   bool vulkan_surface = false; /**< The graphics driver presents through Vulkan. */
   u32 mode_width = 0;          /**< Exclusive fullscreen mode width, 0 for the desktop. */
   u32 mode_height = 0;         /**< Exclusive fullscreen mode height, 0 for the desktop. */
+  WindowMode window_mode = WindowMode::kNormal;
 };
 
 enum class CursorShape : u8 {

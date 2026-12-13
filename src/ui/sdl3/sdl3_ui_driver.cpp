@@ -185,6 +185,7 @@ struct SDL3UIDriver::State {
   bool video_started = false;
   SDL_Window* window = nullptr;
   bool stay_minimized = false;
+  WindowMode window_mode = WindowMode::kNormal;
   SDL_WindowID window_id = 0;
   u32 wakeup_event = 0;
   bool event_watch = false;
@@ -314,8 +315,10 @@ struct SDL3UIDriver::State {
       case SDL_EVENT_WINDOW_RESTORED: {
         UIEvent e(UIEvent::Type::kRestored);
         Deliver(e);
-        // A minimized (test) start stays minimized whatever restores it later (the game, the OS).
-        if (stay_minimized && window) {
+        // A hidden or minimized (test) start stays off-screen whatever restores it later.
+        if (window_mode != WindowMode::kNormal && window) {
+          SDL_HideWindow(window);
+        } else if (stay_minimized && window) {
           SDL_MinimizeWindow(window);
         }
         break;
@@ -498,13 +501,35 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
   if (!driver.empty()) {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, driver.c_str());
   }
+  WindowMode mode = WindowMode::kNormal;
+  if (auto found = context.GetSettingsRegistry().Find("ui.window_mode"); found.has_value()) {
+    if (auto parsed = ParseWindowMode((*found)->GetText())) {
+      mode = *parsed;
+    }
+  } else if (auto env_mode = platform::GetEnvironmentValue("REX_UI_WINDOW_MODE")) {
+    if (auto parsed = ParseWindowMode(*env_mode)) {
+      mode = *parsed;
+    }
+  }
 #if REX_PLATFORM_MAC
-  const bool off_screen = headless.Get() || EnvHeadless();
-  if (off_screen) {
-    // SDL must not make the app a regular (Dock + menu bar) app; audio goes to SDL's dummy driver, which consumes
-    // samples at the real-time rate without opening a CoreAudio device.
+  if (headless.Get() || EnvHeadless()) {
+    mode = WindowMode::kOffscreen;
+  }
+#endif
+  if (mode == WindowMode::kNormal && start_minimized.Get()) {
+    mode = WindowMode::kHidden;
+  }
+  s.window_mode = mode;
+#if REX_PLATFORM_MAC
+  if (mode == WindowMode::kHidden || mode == WindowMode::kOffscreen) {
+    // SDL must not make the app a regular (Dock + menu bar) app or activate windows.
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
-    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED, "0");
+    if (mode == WindowMode::kOffscreen) {
+      // Off-screen mode routes audio to SDL's dummy driver without opening a CoreAudio device.
+      SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    }
     // Prohibited before SDL's finishLaunching: no Dock icon (not even a flash), no menu bar, never activated.
     id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
         reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
@@ -564,15 +589,30 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   if (s.window || s.window_id) {
     return Err(ErrorCategory::kRuntime, "a window is already open");
   }
+  WindowMode mode = config.window_mode != WindowMode::kNormal ? config.window_mode : s.window_mode;
 #if REX_PLATFORM_MAC
   if (headless.Get() || EnvHeadless()) {
+    mode = WindowMode::kOffscreen;
+  }
+#endif
+  if (mode == WindowMode::kNormal && start_minimized.Get()) {
+    mode = WindowMode::kHidden;
+  }
+  s.window_mode = mode;
+#if REX_PLATFORM_MAC
+  if (mode == WindowMode::kOffscreen) {
+    // Ensure background activation policy before touching any Cocoa/QuartzCore objects.
+    SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+    id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
+        reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
+    reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2);
     // No SDL/Cocoa window. A layer outside any window still vends drawables paced at the main display's refresh
     // (measured 119.6 fps on a 120 Hz panel), so presentation cost and vsync pacing stay close to an on-screen run.
     using MsgFn = id (*)(id, SEL);
     id layer = reinterpret_cast<MsgFn>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")),
                                                      sel_registerName("layer"));
     if (!layer) {
-      return Err(ErrorCategory::kPlatform, "headless: CAMetalLayer unavailable");
+      return Err(ErrorCategory::kPlatform, "offscreen: CAMetalLayer unavailable");
     }
     reinterpret_cast<MsgFn>(objc_msgSend)(layer, sel_registerName("retain"));
     s.headless_layer = layer;
@@ -580,22 +620,31 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
     s.headless_height = config.height;
     s.window_id = kHeadlessWindowId;
     s.has_focus = false;
-    REXUI_INFO("[headless] active {}x{} (headless_active): no window, off-screen Metal layer", config.width,
+    REXUI_INFO("[headless] active {}x{} (window_mode=offscreen): no window, off-screen Metal layer", config.width,
                config.height);
     return Ok();
   }
 #endif
   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
   const bool minimized = start_minimized.Get();
-  REXUI_INFO("window start minimized: {}", minimized);
-  s.stay_minimized = minimized;
-  if (minimized) {
-    // Created hidden and never shown (below), so the minimized test window stays off screen.
+  const bool keep_hidden = (mode != WindowMode::kNormal) || minimized;
+  REXUI_INFO("window mode: {}, start_minimized: {}", WindowModeToString(mode), minimized);
+  s.stay_minimized = keep_hidden;
+  if (keep_hidden) {
+    // Created hidden and never shown (below), so hidden/test windows stay off screen.
     // Without the activation hints, showing (and raising) the window would still make it key and
     // bring the app to the front.
-    flags |= SDL_WINDOW_MINIMIZED;
+    if (minimized) {
+      flags |= SDL_WINDOW_MINIMIZED;
+    }
     SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED, "0");
+#if REX_PLATFORM_MAC
+    SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
+    id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
+        reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
+    reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2);
+#endif
   }
 #if REX_PLATFORM_LINUX
   if (config.vulkan_surface) {
@@ -617,8 +666,8 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
 #if REX_PLATFORM_MAC
   // SDL's non-Space mode disables the native controls at creation. Opt this
   // resizable window back in; SDL_SetWindowFullscreen still takes the instant path.
-  // Not for a minimized (test) start: the flag can make SDL pick the Space path and take the screen.
-  if (!minimized) {
+  // Not for a hidden/minimized (test) start: the flag can make SDL pick the Space path and take the screen.
+  if (!keep_hidden) {
     EnableCocoaFullscreenControls(s.window);
   }
 #endif
@@ -632,7 +681,7 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   s.CenterOnMonitor();
   const bool tiled = TileInstanceWindow(s.window);
   // A fullscreen window takes over the screen whether or not it is activated.
-  if (s.fullscreen && !minimized && !tiled) {
+  if (s.fullscreen && !keep_hidden && !tiled) {
     s.ApplyFullscreenMode();
     SDL_SetWindowFullscreen(s.window, true);
   }
@@ -641,12 +690,11 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
                            kCFPreferencesCurrentApplication);
   CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
 #endif
-  // A test run never shows the window: minimize-at-show still left it on screen for seconds
-  // (bo2-360-nx 8c364cb3). A hidden window still gets its layer and presents.
-  if (!minimized) {
+  // A hidden/test run never shows the window. A hidden window still gets its Metal layer and presents.
+  if (!keep_hidden) {
     SDL_ShowWindow(s.window);
   }
-  s.has_focus = (SDL_GetWindowFlags(s.window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+  s.has_focus = keep_hidden ? false : ((SDL_GetWindowFlags(s.window) & SDL_WINDOW_INPUT_FOCUS) != 0);
   return Ok();
 }
 
@@ -711,8 +759,8 @@ void SDL3UIDriver::SetFullscreen(bool fullscreen, bool exclusive, i32 monitor, u
   s.mode_width = static_cast<i32>(mode_width);
   s.mode_height = static_cast<i32>(mode_height);
   s.monitor = monitor;
-  // A minimized (test) start never goes fullscreen, whatever the setting says.
-  if (start_minimized.Get()) {
+  // A hidden/minimized (test) start never goes fullscreen, whatever the setting says.
+  if (s.window_mode != WindowMode::kNormal || start_minimized.Get()) {
     return;
   }
   if (monitor_changed) {
@@ -729,8 +777,8 @@ void SDL3UIDriver::SetFullscreen(bool fullscreen, bool exclusive, i32 monitor, u
 
 void SDL3UIDriver::RaiseWindow() {
   State& s = *state_;
-  // Raising restores a minimized window; a start-minimized test run must stay hidden.
-  if (s.window && !start_minimized.Get()) {
+  // Raising restores a hidden/minimized window; hidden/offscreen/test runs must stay off-screen.
+  if (s.window && s.window_mode == WindowMode::kNormal && !start_minimized.Get()) {
     SDL_RaiseWindow(s.window);
   }
 }

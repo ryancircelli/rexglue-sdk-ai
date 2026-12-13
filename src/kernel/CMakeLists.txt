@@ -160,7 +160,14 @@ set(REXKERNEL_SOURCES
 
 # Save points park threads and rewrite host stacks with Mach calls: macOS arm64 only.
 if (APPLE)
-  list(APPEND REXKERNEL_SOURCES savepoint/savepoint_mac.cpp savepoint/savepoint_file_mac.cpp)
+  list(
+    APPEND
+    REXKERNEL_SOURCES
+    savepoint/savepoint_mac.cpp
+    savepoint/savepoint_quiesce_mac.cpp
+    savepoint/savepoint_serialize_mac.cpp
+    savepoint/savepoint_restore_mac.cpp
+  )
 else ()
   list(APPEND REXKERNEL_SOURCES savepoint/savepoint_stub.cpp)
 endif ()

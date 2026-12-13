@@ -26,6 +26,8 @@ namespace rex {
 
 namespace {
 
+constexpr std::string_view kCvarEnvPrefix = "REX_CVAR_";
+
 std::string ToUpperEnv(std::string_view name) {
   std::string out = "REX_";
   for (char c : name) {
@@ -34,18 +36,82 @@ std::string ToUpperEnv(std::string_view name) {
   return out;
 }
 
-// The canonical env name wins; otherwise an old (aliased) name still works, as it does in toml and CLI.
-std::optional<std::string> EnvText(const std::map<std::string, std::string, std::less<>>& aliases,
-                                   const std::string& name) {
-  if (auto env = platform::GetEnvironmentValue(ToUpperEnv(name)))
-    return env;
+std::string ToCvarSingleUnderscoreEnv(std::string_view name) {
+  std::string out(kCvarEnvPrefix);
+  for (char c : name) {
+    out += (c == '.') ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+std::string ToCvarDoubleUnderscoreEnv(std::string_view name) {
+  std::string out(kCvarEnvPrefix);
+  for (char c : name) {
+    if (c == '.') {
+      out += "__";
+    } else {
+      out += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+  }
+  return out;
+}
+
+struct EnvMatch {
+  std::string value;
+  std::string key;
+  bool is_cvar = false;
+};
+
+std::optional<EnvMatch> EnvLookupForName(std::string_view name) {
+  const std::string cvar_double = ToCvarDoubleUnderscoreEnv(name);
+  if (auto env = platform::GetEnvironmentValue(cvar_double)) {
+    return EnvMatch{std::move(*env), cvar_double, true};
+  }
+  const std::string cvar_single = ToCvarSingleUnderscoreEnv(name);
+  if (auto env = platform::GetEnvironmentValue(cvar_single)) {
+    return EnvMatch{std::move(*env), cvar_single, true};
+  }
+  const std::string legacy = ToUpperEnv(name);
+  if (auto env = platform::GetEnvironmentValue(legacy)) {
+    return EnvMatch{std::move(*env), legacy, false};
+  }
+  return std::nullopt;
+}
+
+// REX_CVAR_* (double-underscore then single-underscore) wins over REX_*; canonical name wins over aliases.
+std::optional<EnvMatch> EnvText(const std::map<std::string, std::string, std::less<>>& aliases,
+                                const std::string& name) {
+  if (auto match = EnvLookupForName(name)) {
+    return match;
+  }
   for (const auto& [old_name, new_name] : aliases) {
     if (new_name == name) {
-      if (auto env = platform::GetEnvironmentValue(ToUpperEnv(old_name)))
-        return env;
+      if (auto match = EnvLookupForName(old_name)) {
+        return match;
+      }
     }
   }
   return std::nullopt;
+}
+
+constexpr std::string_view LayerLabel(SettingLayer layer) noexcept {
+  switch (layer) {
+    case SettingLayer::kDefault:
+      return "default";
+    case SettingLayer::kTitle:
+      return "title";
+    case SettingLayer::kFile:
+      return "file";
+    case SettingLayer::kEnvironment:
+      return "env";
+    case SettingLayer::kCommandLine:
+      return "cli";
+    case SettingLayer::kRuntime:
+      return "runtime";
+    case SettingLayer::kLock:
+      return "lock";
+  }
+  return "unknown";
 }
 
 }  // namespace
@@ -122,8 +188,10 @@ Result<void> SettingsRegistry::Register(SettingOwner& owner) {
     if (!state_->env_active)
       continue;
     if (auto env = EnvText(state_->aliases, name)) {
-      if (auto r = SetRegisteredText(*setting, SettingLayer::kEnvironment, *env); !r) {
+      if (auto r = SetRegisteredText(*setting, SettingLayer::kEnvironment, env->value); !r) {
         state_->notices.push_back(r.error().GetDescription());
+      } else if (env->is_cvar) {
+        state_->cvar_env_sources[name] = env->key;
       }
     }
   }
@@ -145,8 +213,10 @@ void SettingsRegistry::ApplyEnvironment() {
   state_->env_active = true;
   for (auto& [name, setting] : state_->settings) {
     if (auto env = EnvText(state_->aliases, name)) {
-      if (auto r = SetRegisteredText(*setting, SettingLayer::kEnvironment, *env); !r) {
+      if (auto r = SetRegisteredText(*setting, SettingLayer::kEnvironment, env->value); !r) {
         state_->notices.push_back(r.error().GetDescription());
+      } else if (env->is_cvar) {
+        state_->cvar_env_sources[name] = env->key;
       }
     }
   }
@@ -348,6 +418,7 @@ void SettingsRegistry::EndSession() {
   state_->awaiting.clear();
   state_->notices.clear();
   state_->config_baselines.clear();
+  state_->cvar_env_sources.clear();
   state_->env_active = false;
   g_startup_frozen = false;
   g_launch_frozen = false;
@@ -379,17 +450,24 @@ std::vector<UnknownSetting> SettingsRegistry::TakeUnknown() {
   std::vector<std::string> scopes;
   for (const auto& [name, setting] : state_->settings) {
     known.insert(ToUpperEnv(name));
+    known.insert(ToCvarSingleUnderscoreEnv(name));
+    known.insert(ToCvarDoubleUnderscoreEnv(name));
     if (const size_t dot = name.rfind('.'); dot != std::string::npos)
       scopes.push_back(ToUpperEnv(name.substr(0, dot)) + "_");
   }
-  for (const auto& [old_name, new_name] : state_->aliases)
+  for (const auto& [old_name, new_name] : state_->aliases) {
     known.insert(ToUpperEnv(old_name));
+    known.insert(ToCvarSingleUnderscoreEnv(old_name));
+    known.insert(ToCvarDoubleUnderscoreEnv(old_name));
+  }
   for (const auto& [key, value] : platform::EnumerateEnvironment()) {
     // REX_GPU_TRACE_*: read directly by the GPU trace trigger, not settings.
     if (known.contains(key) || key.starts_with("REX_GPU_TRACE_"))
       continue;
-    if (std::ranges::any_of(scopes, [&](const std::string& s) { return key.starts_with(s); }))
+    if (key.starts_with(kCvarEnvPrefix) ||
+        std::ranges::any_of(scopes, [&](const std::string& s) { return key.starts_with(s); })) {
       out.push_back({key, SettingLayer::kEnvironment});
+    }
   }
   return out;
 }
@@ -423,6 +501,86 @@ std::vector<std::string> SettingsRegistry::GetRestartPending() const {
       out.push_back(name);
   }
   return out;
+}
+
+std::optional<std::string> SettingsRegistry::ParseCvarEnvName(std::string_view env_key) {
+  if (!env_key.starts_with(kCvarEnvPrefix)) {
+    return std::nullopt;
+  }
+  const std::string_view suffix = env_key.substr(kCvarEnvPrefix.size());
+  if (suffix.empty()) {
+    return std::nullopt;
+  }
+  std::string out;
+  out.reserve(suffix.size());
+  if (suffix.find("__") != std::string_view::npos) {
+    size_t pos = 0;
+    while (pos <= suffix.size()) {
+      const size_t next = suffix.find("__", pos);
+      const std::string_view seg =
+          next == std::string_view::npos ? suffix.substr(pos) : suffix.substr(pos, next - pos);
+      if (seg.empty() || seg.front() == '_' || seg.back() == '_') {
+        return std::nullopt;
+      }
+      if (!out.empty()) {
+        out += '.';
+      }
+      for (char c : seg) {
+        out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      if (next == std::string_view::npos) {
+        break;
+      }
+      pos = next + 2;
+    }
+    return out;
+  }
+  if (suffix.front() == '_' || suffix.back() == '_') {
+    return std::nullopt;
+  }
+  bool replaced_first_underscore = false;
+  for (char c : suffix) {
+    if (c == '_' && !replaced_first_underscore) {
+      out += '.';
+      replaced_first_underscore = true;
+    } else {
+      out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+  }
+  return out;
+}
+
+std::string SettingsRegistry::EffectiveConfigSummary() const {
+  std::lock_guard lock(state_->mutex);
+  std::vector<std::string> lines;
+  size_t cvar_count = 0;
+  for (const auto& [name, setting] : state_->settings) {
+    const SettingLayer layer = setting->GetLayer();
+    const std::string value = setting->GetText();
+    const std::string def = setting->GetDefaultText();
+    if (layer == SettingLayer::kDefault && value == def) {
+      continue;
+    }
+    std::string cvar_note;
+    if (layer == SettingLayer::kEnvironment) {
+      if (auto it = state_->cvar_env_sources.find(name); it != state_->cvar_env_sources.end()) {
+        cvar_note = std::format(" via {}", it->second);
+        ++cvar_count;
+      }
+    }
+    lines.push_back(std::format("  {} = {} (default: {}, source: {}{})", name, value, def,
+                                LayerLabel(layer), cvar_note));
+  }
+  if (lines.empty()) {
+    return "Effective config: all settings at defaults (0 overrides)";
+  }
+  std::string summary = std::format("Effective config: {} non-default setting(s), {} REX_CVAR_* override(s)",
+                                    lines.size(), cvar_count);
+  for (const std::string& line : lines) {
+    summary += '\n';
+    summary += line;
+  }
+  return summary;
 }
 
 }  // namespace rex

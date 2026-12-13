@@ -763,3 +763,84 @@ REX_TEST_CASE("settings: a command runs through the registry", "[base][settings]
     REQUIRE_FALSE(REX_SETTINGS().Run("cmdowner.nothing", ""));
   });
 }
+
+REX_TEST_CASE("settings: ParseCvarEnvName maps double and single underscore names",
+              "[base][settings]") {
+  CHECK(rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_UI__WINDOW_MODE") == "ui.window_mode");
+  CHECK(rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_UI__SDL__VIDEO_DRIVER") ==
+        "ui.sdl.video_driver");
+  CHECK(rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_AUDIO_GAIN") == "audio.gain");
+  CHECK(rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_UI_WINDOW_MODE") == "ui.window_mode");
+  CHECK(!rex::SettingsRegistry::ParseCvarEnvName("REX_AUDIO_GAIN").has_value());
+  CHECK(!rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_").has_value());
+  CHECK(!rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR___AUDIO").has_value());
+  CHECK(!rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_AUDIO__").has_value());
+  CHECK(!rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_AUDIO___GAIN").has_value());
+  CHECK(!rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR__AUDIO").has_value());
+  CHECK(!rex::SettingsRegistry::ParseCvarEnvName("REX_CVAR_AUDIO_").has_value());
+}
+
+REX_TEST_CASE("settings: REX_CVAR_* overrides settings and rejects invalid values cleanly",
+              "[base][settings]") {
+  class NestedOwner final : public rex::SettingOwner {
+   public:
+    NestedOwner() : SettingOwner("ui.test") {}
+    REX_SETTING(std::string, window_mode, "normal", "Mode",
+                rex::Allowed("normal", "hidden", "offscreen"));
+  };
+
+  rex::platform::SetEnvironmentValue("REX_AUDIO_GAIN", "1.5");
+  rex::platform::SetEnvironmentValue("REX_CVAR_AUDIO__GAIN", "2.75");
+  rex::platform::SetEnvironmentValue("REX_CVAR_AUDIO_COUNT", "11");
+  rex::platform::SetEnvironmentValue("REX_CVAR_AUDIO_MODE", "bogus_invalid_mode");
+  rex::platform::SetEnvironmentValue("REX_CVAR_UI__TEST__WINDOW_MODE", "hidden");
+  auto cleanup = rex::ScopeGuard([] {
+    rex::platform::UnsetEnvironmentValue("REX_AUDIO_GAIN");
+    rex::platform::UnsetEnvironmentValue("REX_CVAR_AUDIO__GAIN");
+    rex::platform::UnsetEnvironmentValue("REX_CVAR_AUDIO_COUNT");
+    rex::platform::UnsetEnvironmentValue("REX_CVAR_AUDIO_MODE");
+    rex::platform::UnsetEnvironmentValue("REX_CVAR_UI__TEST__WINDOW_MODE");
+  });
+
+  RunInInit([] {
+    AudioOwner audio;
+    NestedOwner nested;
+    REQUIRE(REX_SETTINGS().Register(audio));
+    REQUIRE(REX_SETTINGS().Register(nested));
+    // REX_CVAR_AUDIO__GAIN takes precedence over REX_AUDIO_GAIN.
+    CHECK(audio.gain.Get() == 2.75);
+    CHECK(audio.gain.GetLayer() == SettingLayer::kEnvironment);
+    // Single-underscore form works too.
+    CHECK(audio.count.Get() == 11);
+    CHECK(audio.count.GetLayer() == SettingLayer::kEnvironment);
+    // Multi-segment scope with __ maps cleanly.
+    CHECK(nested.window_mode.Get() == "hidden");
+    CHECK(nested.window_mode.GetLayer() == SettingLayer::kEnvironment);
+    // Invalid value is rejected cleanly and default is preserved.
+    CHECK(audio.mode.Get() == "fast");
+    CHECK(audio.mode.GetLayer() == SettingLayer::kDefault);
+  });
+}
+
+REX_TEST_CASE("settings: EffectiveConfigSummary reports non-default settings and REX_CVAR overrides",
+              "[base][settings]") {
+  rex::platform::SetEnvironmentValue("REX_CVAR_AUDIO__GAIN", "3.25");
+  auto cleanup = rex::ScopeGuard([] {
+    rex::platform::UnsetEnvironmentValue("REX_CVAR_AUDIO__GAIN");
+  });
+
+  RunInInit([] {
+    AudioOwner audio;
+    REQUIRE(REX_SETTINGS().Register(audio));
+    REQUIRE(audio.count.Set(9));
+
+    const std::string summary = REX_SETTINGS().EffectiveConfigSummary();
+    CHECK(summary.find("Effective config:") != std::string::npos);
+    CHECK(summary.find("REX_CVAR_* override(s)") != std::string::npos);
+    CHECK(summary.find("audio.gain = 3.25") != std::string::npos);
+    CHECK(summary.find("via REX_CVAR_AUDIO__GAIN") != std::string::npos);
+    CHECK(summary.find("audio.count = 9") != std::string::npos);
+    // Untouched default settings are omitted from the non-default dump.
+    CHECK(summary.find("audio.wide =") == std::string::npos);
+  });
+}

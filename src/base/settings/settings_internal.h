@@ -72,6 +72,7 @@ struct SettingsRegistry::State {
   std::map<std::filesystem::path, ConfigValues> config_baselines;
   std::vector<std::string> notices;
   std::set<std::string, std::less<>> awaiting;
+  std::map<std::string, std::string, std::less<>> cvar_env_sources;
   bool env_active = false;
 };
 
