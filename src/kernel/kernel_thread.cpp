@@ -166,7 +166,7 @@ void KernelThread::ThrowStop() {
 }
 
 #if defined(__APPLE__)
-extern "C" u64 rex_sp_park(void* parked);  // savepoint_file_mac.cpp
+extern "C" u64 rex_sp_park(void* parked);  // savepoint_quiesce_mac.cpp
 #endif
 
 bool KernelThread::ForceStop() {

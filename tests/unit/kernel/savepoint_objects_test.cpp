@@ -41,6 +41,9 @@
 #include "kernel/kernel_fixture.h"
 #include "kernel/title_state.h"
 #include "kernel/savepoint/savepoint_internal.h"
+#if defined(__APPLE__)
+#include "kernel/savepoint/savepoint_internal_mac.h"
+#endif
 #include "kernel/savepoint/state_stream.h"
 #include "temp_folder.h"
 #include "test_memory.h"
@@ -1226,3 +1229,118 @@ REX_TEST_CASE("A timer pinned by the old title is disarmed when rewind replaces 
   REQUIRE(table.RestoreState(in, {}, /*reuse_owned=*/false).empty());
   CHECK_FALSE(old->NextExpiry());
 }
+
+#if defined(__APPLE__)
+REX_TEST_CASE("ThreadBlockedKind enum wire values and GetRec validation", "[kernel][savepoint]") {
+  using savepoint::ThreadBlockedKind;
+  CHECK(static_cast<u32>(ThreadBlockedKind::kRunning) == 0);
+  CHECK(static_cast<u32>(ThreadBlockedKind::kImportBl) == 1);
+  CHECK(static_cast<u32>(ThreadBlockedKind::kNativeWait) == 2);
+  CHECK(static_cast<u32>(ThreadBlockedKind::kUnstarted) == 3);
+  CHECK(static_cast<u32>(ThreadBlockedKind::kImportEntry) == 4);
+  CHECK(static_cast<u32>(ThreadBlockedKind::kGuestPoll) == 5);
+  CHECK(savepoint::IsValidThreadBlockedKind(0));
+  CHECK(savepoint::IsValidThreadBlockedKind(5));
+  CHECK_FALSE(savepoint::IsValidThreadBlockedKind(6));
+  CHECK_FALSE(savepoint::IsValidThreadBlockedKind(0xFFFFFFFFu));
+
+  // Unstarted thread round-trip through PutRec / GetRec.
+  savepoint::ThreadRec unstarted;
+  unstarted.handle = 0x80000100u;
+  unstarted.thread_id = 42;
+  unstarted.blocked = ThreadBlockedKind::kUnstarted;
+  Writer out;
+  savepoint::PutRec(out, unstarted);
+  Reader in{out.bytes};
+  const savepoint::ThreadRec decoded = savepoint::GetRec(in);
+  CHECK(in.ok);
+  CHECK(in.AtEnd());
+  CHECK(decoded.handle == unstarted.handle);
+  CHECK(decoded.thread_id == unstarted.thread_id);
+  CHECK(decoded.blocked == ThreadBlockedKind::kUnstarted);
+
+  // Invalid blocked enum value is rejected cleanly.
+  Writer bad;
+  bad.Put<u32>(0x80000101u);
+  bad.Put<u32>(43u);
+  bad.Put<u32>(99u);  // out-of-range ThreadBlockedKind
+  Reader bad_in{bad.bytes};
+  (void)savepoint::GetRec(bad_in);
+  CHECK_FALSE(bad_in.ok);
+}
+
+REX_TEST_CASE("Tagged savepoint sections parse GVAR, skip unknown optional tags, and reject truncation",
+              "[kernel][savepoint]") {
+  rex::test::TempFolder folder("rex_savepoint_tagged_");
+  u8 uuid[16];
+  REQUIRE(savepoint::BuildUuid(uuid));
+
+  auto build_base = [&] {
+    Writer file;
+    file.Put("REXSP3\0\0", 8);
+    file.Put<u32>(savepoint::kVersion);
+    file.Put(uuid, 16);
+    for (int i = 0; i < 6; ++i) file.Put<u64>(0);  // head
+    for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // modules/packages
+    file.Put<u32>(1);                              // one native image
+    file.Str("unit_tests");
+    file.Put<u64>(0x100000000);
+    file.Put<u32>(0);    // heaps
+    file.Put<u32>(0);    // regions
+    file.Put<u32>(0);    // graphics state
+    file.Put<u32>(0);    // graphics pages
+    file.Block([] {});   // kernel objects
+    file.Put<u8>(0);     // no cache root
+    file.Put<u32>(0);    // cache files
+    file.Put<u32>(0);    // threads
+    return file;
+  };
+
+  auto check_file = [&](const char* name, const Writer& file) {
+    const auto path = folder.path / name;
+    std::ofstream(path, std::ios::binary)
+        .write(reinterpret_cast<const char*>(file.bytes.data()),
+               std::streamsize(file.bytes.size()));
+    return savepoint::Check(path.string());
+  };
+
+  // 1. Valid framed GVAR section + unknown optional future section ("FUTR") -> PASS.
+  {
+    Writer file = build_base();
+    savepoint::WriteTaggedSection(file, savepoint::kGuestVariables, [](Writer& sec) {
+      sec.Put<u32>(1);
+      sec.Str("fov");
+      sec.Put<u32>(0x82001000u);
+      sec.Str(std::string_view("\x42\x82\x00\x00", 4));
+      sec.Str(std::string_view("\x42\xb4\x00\x00", 4));
+    });
+    constexpr u32 kUnknownFutureTag = 0x52545546u;  // "FUTR"
+    savepoint::WriteTaggedSection(file, kUnknownFutureTag, [](Writer& sec) {
+      sec.Put<u32>(0x12345678u);
+      sec.Str("future-metadata");
+    });
+    file.Put<u32>(savepoint::kEnd);
+    CHECK(check_file("gvar_and_future.sp", file).empty());
+  }
+
+  // 2. Truncated tagged section (claimed length > remaining bytes) -> rejected cleanly.
+  {
+    Writer file = build_base();
+    file.Put<u32>(0x52545546u);  // "FUTR"
+    file.Put<u32>(256u);         // claims 256 bytes, only 4 follow
+    file.Put<u32>(0u);
+    CHECK(check_file("truncated_section.sp", file) == "the file is damaged (state)");
+  }
+
+  // 3. Malformed GVAR section (trailing junk inside framed payload) -> rejected cleanly.
+  {
+    Writer file = build_base();
+    savepoint::WriteTaggedSection(file, savepoint::kGuestVariables, [](Writer& sec) {
+      sec.Put<u32>(0);
+      sec.Put<u8>(0xFF);  // unexpected trailing byte inside GVAR
+    });
+    file.Put<u32>(savepoint::kEnd);
+    CHECK(check_file("bad_gvar.sp", file) == "the file is damaged (state)");
+  }
+}
+#endif
