@@ -14643,6 +14643,7 @@ void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally(
     texture_cache_->TextureFetchConstantsWritten(0, 31);
   }
   bindless_cache_key_.valid = false;
+  attachment_formats_gen_ = 0;
   InvalidateFrameTransientBindings();
 }
 

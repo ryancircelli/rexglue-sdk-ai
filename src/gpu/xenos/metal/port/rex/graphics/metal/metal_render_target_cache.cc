@@ -4028,6 +4028,11 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
     cached_render_pass_descriptor_ = nullptr;
   }
 
+  AttachmentPlan attachment_plan;
+  if (!BuildCurrentAttachmentPlan(expected_sample_count, attachment_plan)) {
+    return nullptr;
+  }
+
   // Create new descriptor
   cached_render_pass_descriptor_ =
       MTL::RenderPassDescriptor::renderPassDescriptor();
@@ -4041,11 +4046,6 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
   cached_render_pass_descriptor_fallback_depth_required_ =
       fallback_depth_attachment_required;
   render_pass_descriptor_dirty_ = false;
-
-  AttachmentPlan attachment_plan;
-  if (!BuildCurrentAttachmentPlan(expected_sample_count, attachment_plan)) {
-    return nullptr;
-  }
   bool has_any_color_target = attachment_plan.has_any_color_target;
   uint32_t coverage_width = attachment_plan.coverage_width;
   uint32_t coverage_height = attachment_plan.coverage_height;
