@@ -49,6 +49,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/memory/virtual_memory.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/recompiled_code.h>
 #include <rex/string/text.h>
 
 #include "kernel/apu.h"
@@ -56,6 +57,7 @@
 #include "kernel/notification_broadcaster.h"
 #include "kernel/object_table.h"
 #include "kernel/rexkernel_module.h"
+#include "kernel/savepoint/frame_symbols.h"
 #include "kernel/savepoint/module_state.h"
 #include "kernel/savepoint/restored_thread_suspensions_mac.h"
 #include "kernel/savepoint/savepoint_internal.h"
@@ -514,8 +516,12 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
       return InRanges(pc, image.code);
     });
   };
-  // Recompiled game code is extern "C"; C++ in the executable (native hooks) is host code.
-  auto game = [&](u64 pc) { return in_exe(pc) && Sym(pc).rfind("_Z", 0) != 0; };
+  // Recompiled game code is the registered recompiled code section, or a C-linkage function or a
+  // patchable-all body (C++ linkage, see IsRecompiledFrameSymbol) in a recompiled image. Other C++
+  // in the executable (native hooks) is host code.
+  auto game = [&](u64 pc) {
+    return in_exe(pc) && (rex::ppc::IsRecompiledCode(pc) || IsRecompiledFrameSymbol(Sym(pc)));
+  };
   struct Frame {
     u64 pc, sp, fp;
   };
@@ -577,7 +583,8 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
     i0 = 0;
   }
   if (i0 < 0) {
-    return "no game frames (pc in " + Sym(f[0].pc) + ")";
+    return std::format("no game frames (pc in {}, {} frames, oldest {})", Sym(f[0].pc), f.size(),
+                       Sym(f.back().pc));
   }
   // Restarting at the guest's bl is exact only when the guest called the VdSwap import directly
   // (VdSwapSafePoint is its first statement); anything between goes through the checks below.
