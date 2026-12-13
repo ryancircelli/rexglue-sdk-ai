@@ -1334,7 +1334,6 @@ std::string WriteFile(const std::string& path, u32 frame) {
   const auto images = GetNativeImages(registry);
   std::vector<ThreadRec> recs;
   std::vector<patches::GuestVariableBackup> guest_variables;
-  std::vector<patches::GuestVariableBackup> guest_variables;
   Writer kernel;
   SavedModules modules;
   std::vector<rex::xam::OpenPackageRecord> packages;
