@@ -9,11 +9,15 @@
 namespace rex::kernel::detail {
 
 using CreditPacerClock = std::chrono::steady_clock;
-inline constexpr auto kCreditPacerPeriod = std::chrono::nanoseconds(5'333'333);
+inline constexpr u64 kCreditPacerPeriodNumNs = 16'000'000ULL;
+inline constexpr u64 kCreditPacerPeriodDen = 3ULL;
+inline constexpr auto kCreditPacerPeriod =
+    std::chrono::nanoseconds(kCreditPacerPeriodNumNs / kCreditPacerPeriodDen);
 
 class CreditPacerCadence {
  public:
-  explicit CreditPacerCadence(CreditPacerClock::time_point now) : next_(now + kCreditPacerPeriod) {}
+  explicit CreditPacerCadence(CreditPacerClock::time_point now)
+      : origin_(now), tick_(1), next_(DeadlineFor(origin_, tick_)) {}
 
   CreditPacerClock::time_point Next() const { return next_; }
   bool Due(CreditPacerClock::time_point now) const { return now >= next_; }
@@ -21,12 +25,27 @@ class CreditPacerCadence {
     return now > next_ ? now - next_ : CreditPacerClock::duration::zero();
   }
   void Advance(CreditPacerClock::time_point now) {
-    next_ += kCreditPacerPeriod;
-    if (next_ <= now) next_ = now + kCreditPacerPeriod;
+    ++tick_;
+    next_ = DeadlineFor(origin_, tick_);
+    if (next_ <= now) {
+      origin_ = now;
+      tick_ = 1;
+      next_ = DeadlineFor(origin_, tick_);
+    }
   }
-  void Resume(CreditPacerClock::time_point now) { next_ = now + kCreditPacerPeriod; }
+  void Resume(CreditPacerClock::time_point now) {
+    origin_ = now;
+    tick_ = 1;
+    next_ = DeadlineFor(origin_, tick_);
+  }
 
  private:
+  static CreditPacerClock::time_point DeadlineFor(CreditPacerClock::time_point origin, u64 tick) {
+    return origin + std::chrono::nanoseconds((tick * kCreditPacerPeriodNumNs) / kCreditPacerPeriodDen);
+  }
+
+  CreditPacerClock::time_point origin_;
+  u64 tick_;
   CreditPacerClock::time_point next_;
 };
 

@@ -58,6 +58,13 @@ REX_TEST_CASE("audio credit pacer cadence and bounded queue credits", "[kernel][
   CHECK(cadence.Lateness(zero + 5'333'343ns) == 10ns);
   cadence.Advance(zero + 5'333'343ns);
   CHECK(cadence.Next() == zero + 10'666'666ns);
+  cadence.Advance(zero + 10'666'666ns);
+  // Exact 16000/3 us interval: 3 frames (768 samples @ 48 kHz) land on exact 16 ms without drift.
+  CHECK(cadence.Next() == zero + 16'000'000ns);
+  for (int i = 3; i < 3000; ++i) {
+    cadence.Advance(cadence.Next());
+  }
+  CHECK(cadence.Next() == zero + 16'000'000'000ns);
 
   CHECK(CreditsForPacerTick(4, 4, 8, 6) == 1);
   CHECK(CreditsForPacerTick(7, 7, 8, 6) == 0);
