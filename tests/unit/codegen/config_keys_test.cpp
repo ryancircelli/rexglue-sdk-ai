@@ -101,7 +101,7 @@ REX_TEST_CASE("A table that uses only known keys has no warnings", "[codegen][co
       "setjmp_address = 0x82000004\nskip_lr = true\nskip_msr = true\nctr_as_local = true\n"
       "xer_as_local = true\nreserved_as_local = true\ncr_as_local = true\n"
       "non_argument_as_local = true\nnon_volatile_as_local = true\nforward_stack_stores = true\n"
-      "generate_exception_handlers = true\nis_dll = false\n"
+      "generate_exception_handlers = true\nauto_detect_fiber_shims = false\nis_dll = false\n"
       "[analysis]\n"
       "exception_handler_funcs = [0x82000020]\n"
       "[functions]\n0x82000030 = { size = 8, name = \"f\", share_registers = true }\n"

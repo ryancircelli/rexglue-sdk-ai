@@ -12,6 +12,7 @@ set(CODEGEN_CORE_SOURCES
     config_keys.cpp
     function_graph.cpp
     function_scanner.cpp
+    fiber_detector.cpp
     vtable_scanner.cpp
     binary_view.cpp
     instruction_dispatch.cpp

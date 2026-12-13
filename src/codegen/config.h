@@ -227,6 +227,13 @@ struct RecompilerConfig {
    */
   bool store_order_counter_fences = true;
   bool generate_exception_handlers = false;
+  /**
+   * TOML key `auto_detect_fiber_shims`, default true. When true, analysis scans discovered
+   * functions for unambiguous Xbox 360 XAPI fiber routines (SwitchToFiber, ConvertThreadToFiber,
+   * ConvertFiberToThread, DeleteFiber, CreateFiber) and binds any not listed in `[shim]` to the
+   * host fiber shims.
+   */
+  bool auto_detect_fiber_shims = true;
 
   VectorMathConfig vector_math; /**< TOML table `[vector_math]`. */
 

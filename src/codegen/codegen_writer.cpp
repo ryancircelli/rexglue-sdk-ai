@@ -286,6 +286,16 @@ bool CodegenWriter::Write(bool force) {
             [](const auto* a, const auto* b) { return a->GetBase() < b->GetBase(); });
 
   std::unordered_map<u32, std::string> shim_by_addr;
+  for (const auto& [name, addr] : GetAnalysisState().detected_shims) {
+    if (GetConfig().shim_functions.contains(name)) {
+      continue;
+    }
+    auto shim_name = std::format("rexshim_{}", name);
+    if (auto* node = GetGraph().GetFunction(addr)) {
+      shim_by_addr[addr] = shim_name;
+      node->SetName(std::move(shim_name));
+    }
+  }
   for (const auto& [name, addr] : GetConfig().shim_functions) {
     auto shim_name = std::format("rexshim_{}", name);
     shim_by_addr[addr] = shim_name;

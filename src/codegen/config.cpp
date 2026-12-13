@@ -154,6 +154,8 @@ bool ApplyTOML(const toml::table& root, RecompilerConfig& cfg, const std::string
             has_bool("store_order_counter_fences"), "store_order_counter_fences");
   MergeBool(cfg.generate_exception_handlers, root["generate_exception_handlers"].value_or(false),
             has_bool("generate_exception_handlers"), "generate_exception_handlers");
+  MergeBool(cfg.auto_detect_fiber_shims, root["auto_detect_fiber_shims"].value_or(true),
+            has_bool("auto_detect_fiber_shims"), "auto_detect_fiber_shims");
   if (has_bool("is_dll")) {
     cfg.is_dll = root["is_dll"].value_or(false);
   }

@@ -15,6 +15,7 @@
 #include <map>
 
 #include "analysis_error_log.h"
+#include "fiber_detector.h"
 #include "pipeline.h"
 #include <rex/logging/log_category.h>
 #include "codegen_categories.h"
@@ -62,6 +63,8 @@ namespace rex::codegen {
   if (!merge_result) {
     return merge_result;
   }
+
+  DetectAndRecordFiberShims(ctx);
 
   if (reporter)
     reporter->ModulePhaseStarted("Validate");
