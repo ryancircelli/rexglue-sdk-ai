@@ -1,7 +1,7 @@
-// FABLE2_EMU_DRAW_STATS=1 (diagnostic, default off; docs/native-translator.md,
+// REX_METAL_EMU_DRAW_STATS=1 (diagnostic, default off; docs/native-translator.md,
 // "Geometry and tessellation emulation"): per-frame census of the draws that
 // go through geometry or tessellation emulation, logged as averages every
-// FABLE2_EMU_DRAW_STATS_FRAMES frames (default 300) as `[emu-stats]` lines.
+// REX_METAL_EMU_DRAW_STATS_FRAMES frames (default 300) as `[emu-stats]` lines.
 //
 // Counts per kind (points / rectangles / quads; tessellation by mode) the
 // draws, guest vertices or patches, and, for tessellation, the effective

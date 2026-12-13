@@ -56,7 +56,7 @@ class MetalTextureCache : public TextureCache {
   void CompletedSubmissionUpdated(uint64_t completed_submission_index) override;
   bool TrimViewBindlessPressure(uint32_t needed_slot_count = 1);
 
-  // [rt-shrink] memory report (FABLE2_MEM_REPORT): texture and scaled-resolve
+  // [rt-shrink] memory report (REX_METAL_MEM_REPORT): texture and scaled-resolve
   // buffer allocations (MTLResource allocatedSize).
   struct MemReportInfo {
     uint64_t tex_bytes = 0, tex_count = 0;
@@ -261,7 +261,7 @@ class MetalTextureCache : public TextureCache {
     // [tex-rename] renamed loads, kept after execution for the settle step.
     std::vector<TextureLoad> renamed_loads_;
   };
-  // [tex-rename] FABLE2_TEX_RENAME (docs/tex-rename-20261013.md): a full
+  // [tex-rename] REX_METAL_TEX_RENAME (docs/tex-rename-20261013.md): a full
   // reload of a texture that the open command buffer already sampled goes
   // into a fresh backing texture (new bindless slots) instead of ending the
   // render pass; draws encoded before keep sampling the old backing.
@@ -270,7 +270,7 @@ class MetalTextureCache : public TextureCache {
   static bool TexRenameNoopEnabled();
   // After a flush's loads: textures renamed for these plans whose load did
   // not write the new backing (failed / kept / skipped) get the old backing's
-  // content copied (and, with FABLE2_TEX_RENAME_VERIFY, the split path's load
+  // content copied (and, with REX_METAL_TEX_RENAME_VERIFY, the split path's load
   // is re-run into the old backing and compared). True when there is such
   // work; the caller ends the render pass first, then calls ...Encode.
   bool TexRenameNeedsSettle(
@@ -343,8 +343,8 @@ class MetalTextureCache : public TextureCache {
                               uint32_t length_unscaled);
   bool ScaledResolveRangeWrittenInOpenCommandBuffer(
       uint32_t start_unscaled, uint32_t length_unscaled) const;
-  // FABLE2_SCALED_TEXTURE_PRECOMMIT=0 keeps scaled-resolve loads out of the
-  // texture pre-commit route (default on; needs FABLE2_TEXTURE_PRECOMMIT).
+  // REX_METAL_SCALED_TEXTURE_PRECOMMIT=0 keeps scaled-resolve loads out of the
+  // texture pre-commit route (default on; needs REX_METAL_TEXTURE_PRECOMMIT).
   static bool ScaledTexturePrecommitEnabled();
   uint32_t GetHostFormatSwizzle(TextureKey key) const override;
   uint32_t GetMaxHostTextureWidthHeight(
@@ -363,7 +363,7 @@ class MetalTextureCache : public TextureCache {
   // processor's pre-commit command buffer) while set; nullptr closes the
   // deferred encoders there and returns to the current command buffer.
   void SetPrecommitTarget(MTL::CommandBuffer* cmd);
-  // FABLE2_TEXTURE_PRECOMMIT_VERIFY=1 (trace-only): for pre-commit loads
+  // REX_METAL_TEXTURE_PRECOMMIT_VERIFY=1 (trace-only): for pre-commit loads
   // with a shared-memory source, the source bytes the pre-commit compute
   // read are compared with the same range copied in the current command
   // buffer at the load's original position ([texture-precommit-verify]).
@@ -382,10 +382,10 @@ class MetalTextureCache : public TextureCache {
                                          !deferred_upload_copies_.empty())) ||
            upload_batch_command_buffer_ != nullptr;
   }
-  // [tex-upload-merge] FABLE2_TEX_UPLOAD_MERGE (default on, =0 closes every batch's
+  // [tex-upload-merge] REX_METAL_TEX_UPLOAD_MERGE (default on, =0 closes every batch's
   // encoders at the end of the batch): pre-commit texture flushes share one untile compute
   // encoder and one copy blit encoder per pre-commit command buffer when nothing else is
-  // encoded into it in between. Off while FABLE2_TEXTURE_PRECOMMIT_VERIFY is on.
+  // encoded into it in between. Off while REX_METAL_TEXTURE_PRECOMMIT_VERIFY is on.
   static bool UploadMergeEnabled();
   // Close parked encoders (before another pre-commit encoder opens or the pre-commit
   // command buffer is committed).
@@ -447,7 +447,7 @@ class MetalTextureCache : public TextureCache {
   // (backends/metal/shaders/texture_load_dest_texture.metal).
   MTL::ComputePipelineState* load_pipelines_scaled_tex_[kLoadShaderCount] = {};
  public:
-  // FABLE2_TEX_LOAD_DIRECT (default on): resolution-scaled texture loads write
+  // REX_METAL_TEX_LOAD_DIRECT (default on): resolution-scaled texture loads write
   // the texture from the untile compute instead of a staging buffer + blit.
   static bool TexLoadDirectEnabled();
 
@@ -461,20 +461,20 @@ class MetalTextureCache : public TextureCache {
     MarkRangeAsResolvedRttFused(resolve_info, written_address, written_length,
                                 nullptr);
   }
-  // FABLE2_RTT_DIAG: 0 off, 1 census (trace only), 2 skip (UNSAFE: matching
+  // REX_METAL_RTT_DIAG: 0 off, 1 census (trace only), 2 skip (UNSAFE: matching
   // textures are marked up to date without being written; image wrong).
   static uint32_t RttDiagMode();
-  // FABLE2_RESOLVE_TO_TEXTURE (master), FABLE2_RTT_KEEP (memexport keep),
-  // FABLE2_RTT_FUSED (resolve writes the texture), FABLE2_RTT_VERIFY.
+  // REX_METAL_RESOLVE_TO_TEXTURE (master), REX_METAL_RTT_KEEP (memexport keep),
+  // REX_METAL_RTT_FUSED (resolve writes the texture), REX_METAL_RTT_VERIFY.
   static bool RttEnabled();
   static bool RttKeepEnabled();
   static bool RttFusedEnabled();
   static bool RttVerify();
-  // [rtt-1x] FABLE2_RTT_1X: keep / fused / verify for unscaled (1x)
+  // [rtt-1x] REX_METAL_RTT_1X: keep / fused / verify for unscaled (1x)
   // textures, whose loads read shared memory (docs/resolution-scale.md §20).
   static bool Rtt1xEnabled();
-  static bool Rtt1xFusedEnabled();   // FABLE2_RTT_1X_FUSED
-  static bool Rtt1xNarrowEnabled();  // FABLE2_RTT_1X_KEEP
+  static bool Rtt1xFusedEnabled();   // REX_METAL_RTT_1X_FUSED
+  static bool Rtt1xNarrowEnabled();  // REX_METAL_RTT_1X_KEEP
   // [rtt-1x] an unscaled texture tracked at 1x (uncompressed tiled 2D).
   bool Rtt1xCandidateKey(const TextureKey& key) const;
   // Keep (and mips keep) in effect for the current scale.
@@ -504,14 +504,14 @@ class MetalTextureCache : public TextureCache {
     // resolve writes and its load is invertible (plain or 16 bpb swizzle).
     bool lazy_ok = false;
   };
-  // [tex-resolve] FABLE2_LAZY_CENSUS=1 (diagnostic): which scaled-buffer
+  // [tex-resolve] REX_METAL_LAZY_CENSUS=1 (diagnostic): which scaled-buffer
   // bytes written by fused resolves are read again (texture load, morph
   // readback) before another resolve overwrites them.
   static bool LazyCensusEnabled();
   void LazyCensusWrite(uint32_t start, uint32_t length, bool candidate);
   void LazyCensusRead(uint32_t start, uint32_t length, bool morph);
   // Picks up to two cached scaled textures this resolve can write directly.
-  // Census (FABLE2_RTT_DIAG=census): a planned fused write was dropped
+  // Census (REX_METAL_RTT_DIAG=census): a planned fused write was dropped
   // because a source shader has no fused variant.
   void RttNoteFusedPipelineMissing() {
     if (RttDiagMode() == 1) {
@@ -536,7 +536,7 @@ class MetalTextureCache : public TextureCache {
         static_cast<const Texture*>(texture));
     return !t || t->tres_bind_serial_ <= tres_encoder_end_serial_;
   }
-  // [mip-lod] FABLE2_MIPLOD_TRACE=1 (diagnostic): remembers, per mipped
+  // [mip-lod] REX_METAL_MIPLOD_TRACE=1 (diagnostic): remembers, per mipped
   // texture, the last pixel-shader fetch of it (fetch constant dwords and the
   // fetch instruction's LOD attributes) and logs it when a tile resolve into
   // one of its levels falls back on the in-pass hazard.
@@ -549,7 +549,7 @@ class MetalTextureCache : public TextureCache {
   MTL::ComputePipelineState* RttFusedPipeline(
       MTL::ComputePipelineState* pipeline);
   // [rtt-prewarm] Builds the fused resolve pipelines on two background
-  // threads at startup (FABLE2_RTT_PREWARM=0: off); RttFusedPipeline takes
+  // threads at startup (REX_METAL_RTT_PREWARM=0: off); RttFusedPipeline takes
   // a prebuilt one by name instead of compiling on the draw path.
   void StartRttPrewarm();
   // [shader-prep] fused resolve pipelines the prewarm has not built yet.
@@ -588,19 +588,19 @@ class MetalTextureCache : public TextureCache {
   uint64_t load_hint_race_loads_ = 0;  // [draw-prep-lite2]
   uint64_t load_hint_used_ = 0, load_hint_rechecks_ = 0;
   uint64_t load_hint_race_loads_reused_ = 0, load_hint_verify_mismatches_ = 0;
-  // [load-check-exact] FABLE2_LOAD_CHECK_TRACE=1: set while a request runs after a
+  // [load-check-exact] REX_METAL_LOAD_CHECK_TRACE=1: set while a request runs after a
   // "no load" check; a texture load in that window is logged with its call path.
   bool load_check_expect_none_ = false;
   uint32_t load_check_trace_logged_ = 0;
   void NoteLoadWhileExpectNone(const Texture& texture, const char* path);
   static bool LoadCheckTraceEnabled();
-  // [load-check-exact] FABLE2_LOAD_CHECK_EXACT (default on): a request after a
+  // [load-check-exact] REX_METAL_LOAD_CHECK_EXACT (default on): a request after a
   // "no load" check loads nothing the check could not see (TextureCache::
   // request_defer_after_epoch_).
   static bool LoadCheckExactEnabled();
   static uint64_t LoadCheckDeferEpoch(uint64_t check_epoch);
   void LogLoadCheckSummary(const char* when);
-  // [load-check-exact] FABLE2_LOAD_CHECK_EXACT_VERIFY=1: every deferred texture
+  // [load-check-exact] REX_METAL_LOAD_CHECK_EXACT_VERIFY=1: every deferred texture
   // is tracked until a later request finds it loaded; a later draw that uses it
   // while it is still outdated, with no newer CPU write and no planned load, is
   // a violation (counted and logged).
@@ -749,12 +749,12 @@ class MetalTextureCache : public TextureCache {
     // A fused write not consumed yet (no keep since): counts written-but-
     // unsampled bytes (tr_n_rtt_waste_kb).
     bool rtt_fused_pending_ = false;
-    // [tex-resolve] the same for all stored mip levels (FABLE2_RTT_MIPS):
+    // [tex-resolve] the same for all stored mip levels (REX_METAL_RTT_MIPS):
     // set by a mips load; cleared by a write over the mips range other than
     // the fused resolve that rewrites one whole level.
     bool rtt_mips_valid_ = false;
     // [rtt-1x] registered for resolve-to-texture tracking: a scaled-resolve
-    // texture at scale > 1, or (FABLE2_RTT_1X) an uncompressed tiled 2D
+    // texture at scale > 1, or (REX_METAL_RTT_1X) an uncompressed tiled 2D
     // texture at 1x, whose loads read shared memory.
     bool rtt_tracked_ = false;
     // [tile-resolve] TileResolveBindSerial() when a draw last bound this
@@ -871,7 +871,7 @@ class MetalTextureCache : public TextureCache {
   };
   // [tex-blit] counts one buffer->texture upload copy (tr_n_tex_blit_*) and
   // returns how many times to encode it: 1 normally; 0 or 1+N under the
-  // FABLE2_TEX_BLIT_DIAG=skip|dup<N> diagnostic (scaled destinations only).
+  // REX_METAL_TEX_BLIT_DIAG=skip|dup<N> diagnostic (scaled destinations only).
   static uint32_t TexBlitEncodeCount(size_t bytes, bool scaled);
 
   mutable std::mutex upload_buffer_pool_mutex_;
@@ -884,7 +884,7 @@ class MetalTextureCache : public TextureCache {
   MTL::CommandBuffer* deferred_upload_command_buffer_ = nullptr;
   MTL::ComputeCommandEncoder* deferred_upload_compute_encoder_ = nullptr;
   std::vector<DeferredUploadCopy> deferred_upload_copies_;
-  // [tex-load-direct] FABLE2_TEX_LOAD_DIRECT_VERIFY=1 (diagnostic): each
+  // [tex-load-direct] REX_METAL_TEX_LOAD_DIRECT_VERIFY=1 (diagnostic): each
   // direct load also runs the staging-buffer shader into `ref`; the deferred
   // blit encoder copies the written texture level into `readback`, and the
   // command buffer's completion compares the two byte for byte.
@@ -1049,11 +1049,11 @@ class MetalTextureCache : public TextureCache {
   std::vector<MetalTexture*> rename_pending_list_;
   uint64_t rename_retired_bytes_ = 0, rename_pool_bytes_ = 0;
   uint32_t tex_rename_last_reasons_ = 0;  // trace
-  // [tex-rename] FABLE2_TEX_NX_DIAG=1: how many loads of unscaled textures at
+  // [tex-rename] REX_METAL_TEX_NX_DIAG=1: how many loads of unscaled textures at
   // scale > 1 reload bytes no write has touched since their last load.
   static bool NxDiagAllEnabled();
   // Starts exact-range tracking for an unscaled texture at scale > 1. With
-  // FABLE2_TEX_UNCHANGED only textures whose reload was a rename candidate
+  // REX_METAL_TEX_UNCHANGED only textures whose reload was a rename candidate
   // (reloaded while sampled by the open command buffer) are tracked, so the
   // per-invalidation scan stays short.
   void NxTrack(MetalTexture& texture);

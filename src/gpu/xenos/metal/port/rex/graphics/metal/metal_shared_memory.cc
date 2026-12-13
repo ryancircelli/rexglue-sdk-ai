@@ -69,7 +69,7 @@ bool MetalSharedMemory::UploadPrecommitEnabled() {
     const char* v = MetalDebugEnv("UPLOAD_PRECOMMIT");
     const bool on = !(v && v[0] == '0');
     REXLOG_INFO(
-        "[upload-precommit] {} (FABLE2_UPLOAD_PRECOMMIT={})",
+        "[upload-precommit] {} (REX_METAL_UPLOAD_PRECOMMIT={})",
         on ? "on: staged uploads of pages last read only by committed command "
              "buffers go to a command buffer committed ahead of the current "
              "one instead of ending the render pass"
@@ -105,11 +105,11 @@ MetalSharedMemory::PageAccess MetalSharedMemory::ClassifyPageAccessLocked(
 
 bool MetalSharedMemory::MemexportPreserveEnabled() {
   static const bool enabled = [] {
-    // Default on (2026-10-09); FABLE2_MEMEXPORT_PRESERVE=0 disables.
+    // Default on (2026-10-09); REX_METAL_MEMEXPORT_PRESERVE=0 disables.
     const char* v = MetalDebugEnv("MEMEXPORT_PRESERVE");
     const bool on = !(v && v[0] == '0');
     REXLOG_INFO(
-        "[memexport-preserve] {} (FABLE2_MEMEXPORT_PRESERVE={})",
+        "[memexport-preserve] {} (REX_METAL_MEMEXPORT_PRESERVE={})",
         on ? "on: re-uploads keep GPU-written memexport data unless the "
              "guest bytes changed"
            : "off",
@@ -175,12 +175,12 @@ void MetalSharedMemory::NoteMemexportWrite(uint32_t start, uint32_t length) {
 }
 
 bool MetalSharedMemory::ShmemValidFirstEnabled() {
-  // CR-02 (docs/cr-fixes-20261007.md). On unless FABLE2_SHMEM_VALID_FIRST=0;
+  // CR-02 (docs/cr-fixes-20261007.md). On unless REX_METAL_SHMEM_VALID_FIRST=0;
   // the Dev Launcher always passes an explicit value.
   static const bool enabled = [] {
     const char* v = MetalDebugEnv("SHMEM_VALID_FIRST");
     const bool on = !(v && v[0] == '0');
-    REXLOG_INFO("[shmem-valid-first] {} (FABLE2_SHMEM_VALID_FIRST={})",
+    REXLOG_INFO("[shmem-valid-first] {} (REX_METAL_SHMEM_VALID_FIRST={})",
                 on ? "on: direct writes mark pages valid before copying"
                    : "off: direct writes copy, then mark valid",
                 v ? v : "unset");
@@ -191,11 +191,11 @@ bool MetalSharedMemory::ShmemValidFirstEnabled() {
 
 bool MetalSharedMemory::MemexportReadbackEnabled() {
   static const bool enabled = [] {
-    // Default on (2026-10-09); FABLE2_MEMEXPORT_READBACK=0 disables.
+    // Default on (2026-10-09); REX_METAL_MEMEXPORT_READBACK=0 disables.
     const char* v = MetalDebugEnv("MEMEXPORT_READBACK");
     const bool on = !(v && v[0] == '0');
     REXLOG_INFO(
-        "[memexport-readback] {} (FABLE2_MEMEXPORT_READBACK={})",
+        "[memexport-readback] {} (REX_METAL_MEMEXPORT_READBACK={})",
         on ? "on: memexport ranges are copied back from the GPU buffer to "
              "guest RAM after their command buffer completes"
            : "off",
@@ -1060,7 +1060,7 @@ bool MetalSharedMemory::UploadRanges(
   auto direct_write_run = [&](uint32_t start, uint32_t end) {
     uint32_t size = end - start;
     if (ShmemValidFirstEnabled()) {
-      // CR-02 (FABLE2_SHMEM_VALID_FIRST, default on): validate, then copy,
+      // CR-02 (REX_METAL_SHMEM_VALID_FIRST, default on): validate, then copy,
       // like the staged path below and the SDK's D3D12/Vulkan uploaders.
       // MakeRangeValid re-arms the page write watch first, so a guest write
       // that lands during the copy faults, invalidates the page and is
@@ -1074,7 +1074,7 @@ bool MetalSharedMemory::UploadRanges(
       MakeRangeValid(start, size, false);
     }
     if (PreserveTraceEnabled()) {
-      // Trace-only race counter (FABLE2_DRAW_SKIP_TRACE=1): a run whose
+      // Trace-only race counter (REX_METAL_DRAW_SKIP_TRACE=1): a run whose
       // bytes differ from guest RAM while its pages are still marked valid
       // is a CPU write the page watch missed.
       static std::atomic<uint64_t> runs{0}, stale_valid{0};
@@ -1130,7 +1130,7 @@ bool MetalSharedMemory::UploadRanges(
         return false;
       }
       // RequestPartial rounds the size up to the page alignment. Runs are
-      // page-aligned unless FABLE2_MEMEXPORT_PRESERVE carved them, so this
+      // page-aligned unless REX_METAL_MEMEXPORT_PRESERVE carved them, so this
       // clamp is a no-op on the default path.
       upload_size = std::min<size_t>(upload_size, remaining);
 
@@ -1236,7 +1236,7 @@ bool MetalSharedMemory::UploadRanges(
     return true;
   };
 
-  // FABLE2_MEMEXPORT_PRESERVE: carve still-valid memexport output out of the
+  // REX_METAL_MEMEXPORT_PRESERVE: carve still-valid memexport output out of the
   // upload. Unset, this is a direct call of the unchanged upload path.
   const bool preserve = MemexportPreserveEnabled() && !preserved_exports_.empty();
   uint64_t preserved_bytes = 0;

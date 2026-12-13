@@ -1,6 +1,6 @@
 // metal_flash_detect.h - transient-white-pixel detector for the flash kit (docs/flash-kit.md).
 //
-// FABLE2_FLASH_DETECT=<folder> (diagnostic, default off; set by the flash kit's FableIIBenchmark per arm).
+// REX_METAL_FLASH_DETECT=<folder> (diagnostic, default off; set by the flash kit's FableIIBenchmark per arm).
 // Every guest output refresh, a small compute kernel on the presenter queue (ordered after the guest output
 // copy, like `capture at <frame>`) reduces the guest output to a grid kGridW cells wide (height by aspect): per cell
 // the mean RGB and the whitest pixel (max over the cell of min(R, G, B)), 8 bit each. The CPU keeps the last three
@@ -25,7 +25,7 @@
 // (summary + worst frames) and <folder>/flash-<rank>-f<frame>.png for the worst moments (previous | frame | next |
 // transient cells: red = flash, orange = crack only, over the darkened frame; each panel at grid size, 2x).
 //
-// FABLE2_FLASH_INDUCE=1 (detector check only): while the window is open, every 40th frame gets a white shape
+// REX_METAL_FLASH_INDUCE=1 (detector check only): while the window is open, every 40th frame gets a white shape
 // written into the guest output before the reduction (so it is also on screen), cycling through a 0.4 % and a
 // 1.6 % of the width square, a 1-pixel and a 2-pixel line 6 % of the width long, and a 3 % square, at a
 // pseudo-random spot in the lower two thirds. flash.json lists the induced frames and what was detected.
@@ -251,7 +251,7 @@ kernel void flash_induce(texture2d<float, access::write> dst [[texture(0)]], con
     if (Induce() && library) {
       id<MTLFunction> induce = [library newFunctionWithName:@"flash_induce"];
       induce_pipeline_ = induce ? [device newComputePipelineStateWithFunction:induce error:nil] : nil;
-      REXLOG_INFO("[flash] FABLE2_FLASH_INDUCE=1: a white shape every 40th frame ({})",
+      REXLOG_INFO("[flash] REX_METAL_FLASH_INDUCE=1: a white shape every 40th frame ({})",
                   induce_pipeline_ ? "on" : "kernel failed");
     }
     if (!pipeline_) {

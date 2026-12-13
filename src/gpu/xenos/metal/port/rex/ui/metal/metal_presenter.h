@@ -238,7 +238,7 @@ class MetalPresenter : public Presenter {
   uint64_t fi_last_frame_id_ = 0;  // [frame-interp] last guest frame handed to frame_interp::Process (UI thread)
   bool fi_layer_on_ = false;       // [frame-interp] the last paint went through the present thread (UI thread)
   float surface_scale_ = 1.0f;
-  // CAMetalLayer contentsScale: the window's backing scale (FABLE2_RETINA, default on) or 1.
+  // CAMetalLayer contentsScale: the window's backing scale (REX_METAL_RETINA, default on) or 1.
   float layer_contents_scale_ = 1.0f;
   // Despite the name these are the surface size from the SDK, which on macOS is already in
   // pixels (SDL_GetWindowSizeInPixels); surface_scale_ stays 1 there.

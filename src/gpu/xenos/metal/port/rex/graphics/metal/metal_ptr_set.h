@@ -3,7 +3,7 @@
 // texture sets are refilled thousands of times per frame; std::unordered_set
 // allocated and freed a node per insert). Open addressing, linear probing,
 // power-of-two capacity, load factor <= 1/2. No erase, no iteration.
-// With FABLE2_DRAW_PREP_LITE=0 it forwards to std::unordered_set as before.
+// With REX_METAL_DRAW_PREP_LITE=0 it forwards to std::unordered_set as before.
 #ifndef REX_GRAPHICS_METAL_METAL_PTR_SET_H_
 #define REX_GRAPHICS_METAL_METAL_PTR_SET_H_
 
@@ -15,8 +15,8 @@
 
 namespace rex::gpu::v10::metal {
 
-bool FlatPtrSetEnabled();  // FABLE2_DRAW_PREP_LITE, read once
-bool FlatPtrSetLite2Enabled();  // FABLE2_DRAW_PREP_LITE2, read once
+bool FlatPtrSetEnabled();  // REX_METAL_DRAW_PREP_LITE, read once
+bool FlatPtrSetLite2Enabled();  // REX_METAL_DRAW_PREP_LITE2, read once
 
 template <typename T>
 class FlatPtrSet {

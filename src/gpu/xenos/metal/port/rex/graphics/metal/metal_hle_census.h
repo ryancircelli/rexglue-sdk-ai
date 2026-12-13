@@ -1,4 +1,4 @@
-// HLE census, command-processor side (trace only; FABLE2_HLE_CENSUS=1, docs/hle-census-20261013.md).
+// HLE census, command-processor side (trace only; REX_METAL_HLE_CENSUS=1, docs/hle-census-20261013.md).
 //
 // The executable wraps every guest function that builds a PM4 draw header
 // (src/core/hotfunc/gpu/HleCensus.cpp) and records each header's guest physical address with a
@@ -123,7 +123,7 @@ inline void OnIssueDraw(int kind) {
 
 inline int CurrentSite() { return S().current_site; }
 
-// FABLE2_TILING_COLLAPSE (docs/hle-census-20261013.md section 10). "skip2" is an UNSAFE
+// REX_METAL_TILING_COLLAPSE (docs/hle-census-20261013.md section 10). "skip2" is an UNSAFE
 // diagnostic: indirect buffers executed while the bin select names only the second tile's bins are
 // skipped, so the bottom rows of the main pass are left stale; it bounds the possible saving.
 enum class CollapseMode { kOff, kSkipSecondTile };
@@ -136,8 +136,8 @@ inline CollapseMode Collapse() {
   return m;
 }
 
-// FABLE2_TILING_TRACE=<frame> (with FABLE2_HLE_CENSUS=1): the packet stream of frames
-// [frame, frame + FABLE2_TILING_TRACE_FRAMES) as "[tiling-trace]" lines: indirect buffers,
+// REX_METAL_TILING_TRACE=<frame> (with REX_METAL_HLE_CENSUS=1): the packet stream of frames
+// [frame, frame + REX_METAL_TILING_TRACE_FRAMES) as "[tiling-trace]" lines: indirect buffers,
 // type-3 packets (opcode, predicate, first data dwords) and, from the command processor, each
 // draw / resolve with the tiling-relevant registers. Diagnostic for the tiling collapse.
 inline uint64_t TilingTraceFirst() {

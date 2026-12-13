@@ -20,7 +20,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 namespace {
-// Trace-only (FABLE2_DRAW_SKIP_TRACE=1): texture first-use events in frame CSV.
+// Trace-only (REX_METAL_DRAW_SKIP_TRACE=1): texture first-use events in frame CSV.
 bool TexTraceEnabled() {
   static const bool enabled = [] {
     const char* v = MetalDebugEnv("DRAW_SKIP_TRACE");
@@ -175,7 +175,7 @@ namespace gpu::v10 {
 namespace metal {
 
 namespace {
-// [draw-prep-lite2] FABLE2_DRAW_PREP_LITE2 (default on), same switch as
+// [draw-prep-lite2] REX_METAL_DRAW_PREP_LITE2 (default on), same switch as
 // MetalCommandProcessor::DrawPrepLite2Enabled.
 bool DrawPrepLite2On() {
   static const bool on = [] {
@@ -760,7 +760,7 @@ bool MetalTextureCache::UploadMergeEnabled() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("TEX_UPLOAD_MERGE");
     const bool e = !(v && v[0] == '0') && !PrecommitVerifyEnabled();
-    REXLOG_INFO("[tex-upload-merge] {} (FABLE2_TEX_UPLOAD_MERGE)", e ? "on" : "off");
+    REXLOG_INFO("[tex-upload-merge] {} (REX_METAL_TEX_UPLOAD_MERGE)", e ? "on" : "off");
     return e;
   }();
   return on;
@@ -1012,7 +1012,7 @@ bool MetalTextureCache::PrepareTextureDataLoadRanges(
   // committed, so the pre-commit loads that follow read the new bytes.
   // Pages read only by committed command buffers still in flight take a
   // staged copy in the same pre-commit command buffer, before these loads
-  // (FABLE2_PASS_MERGE_TEX_DIRECT; the pre-commit command buffer first waits
+  // (REX_METAL_PASS_MERGE_TEX_DIRECT; the pre-commit command buffer first waits
   // for the newest committed main command buffer, as for any pre-commit copy).
   bool precommit_direct = false;
   if (precommit_target_cb_ && command_processor_) {
@@ -1160,7 +1160,7 @@ uint32_t MetalTextureCache::TexBlitEncodeCount(size_t bytes, bool scaled) {
     int m = 0;
     if (v && !std::strcmp(v, "skip")) m = -1;
     if (v && !std::strncmp(v, "dup", 3)) m = std::max(1, std::atoi(v + 3));
-    if (m) REXLOG_WARN("[tex-blit] FABLE2_TEX_BLIT_DIAG={}", v);
+    if (m) REXLOG_WARN("[tex-blit] REX_METAL_TEX_BLIT_DIAG={}", v);
     return m;
   }();
   auto& u = UploadTrace();
@@ -1616,7 +1616,7 @@ void MetalTextureCache::ClassifyMaterializationPlan(
     const bool is_eligible = (!scaled || !scl_reasons) && !sampled_current &&
                              !metal_texture->presented() && !resident_touched;
     if (sampled_current && render_pass_open && TexRenameTraceEnabled()) {
-      // [tex-rename] FABLE2_TEX_RENAME_TRACE=1 (diagnostic): what the loads
+      // [tex-rename] REX_METAL_TEX_RENAME_TRACE=1 (diagnostic): what the loads
       // blocked by "sampled by the open command buffer" look like.
       uint32_t pw = 0, ph = 0, ps = 0;
       if (command_processor_) {
@@ -2984,7 +2984,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     return false;
   }
   encoder->setComputePipelineState(direct_tex ? direct_pipeline : pipeline);
-  // [rtt-1x] FABLE2_RTT_VERIFY at 1x: the reference load of a kept texture
+  // [rtt-1x] REX_METAL_RTT_VERIFY at 1x: the reference load of a kept texture
   // untiles into its own buffer instead of the staging one, and no blit
   // writes the texture; the deferred flush reads the texture back and the
   // command buffer's completion compares the two (DirectLoadVerify, rtt).
@@ -3012,7 +3012,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   uint32_t guest_y_blocks_per_group_log2 = kLoadGuestYBlocksPerGroupLog2;
   {
     // [tex-resolve] threadgroup shape of the texture_load_* dispatches
-    // (FABLE2_TEX_LOAD_TG=WxH, powers of two; the load shaders use only
+    // (REX_METAL_TEX_LOAD_TG=WxH, powers of two; the load shaders use only
     // global thread IDs, so any shape writes the same bytes).
     static const std::pair<uint32_t, uint32_t> tg_log2 = [] {
       uint32_t wl = kLoadGuestXThreadsPerGroupLog2,
@@ -3217,7 +3217,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
   }
 
   {
-    // [tex-resolve] diagnostic: FABLE2_TEXRES_DIAG=<frame> logs every load
+    // [tex-resolve] diagnostic: REX_METAL_TEXRES_DIAG=<frame> logs every load
     // of that frame and the next (format, size, levels, dispatches).
     static const uint64_t diag_frame = [] {
       const char* v = MetalDebugEnv("TEXRES_DIAG");
@@ -4547,7 +4547,7 @@ bool MetalTextureCache::LoadCheckExactEnabled() {
 }
 
 uint64_t MetalTextureCache::LoadCheckDeferEpoch(uint64_t check_epoch) {
-  // FABLE2_LOAD_CHECK_EXACT=2 (diagnostic): run the filter but defer nothing
+  // REX_METAL_LOAD_CHECK_EXACT=2 (diagnostic): run the filter but defer nothing
   // (every load is kept as a "gap"), to separate code cost from behaviour.
   static const bool code_only = [] {
     const char* v = MetalDebugEnv("LOAD_CHECK_EXACT");  // getenv-ok: once
@@ -5402,7 +5402,7 @@ bool MetalTextureCache::ScaledTexturePrecommitEnabled() {
     const bool on = !(v && v[0] == '0');
     REXLOG_INFO(
         "[res-scale] scaled-resolve texture pre-commit {} "
-        "(FABLE2_SCALED_TEXTURE_PRECOMMIT={})",
+        "(REX_METAL_SCALED_TEXTURE_PRECOMMIT={})",
         on ? "on" : "off", v ? v : "unset");
     return on;
   }();
@@ -5578,7 +5578,7 @@ bool MetalTextureCache::EnsureScaledResolveBufferRange(uint64_t start_scaled,
     // missing from the new one (stale scaled textures after a big grow, e.g.
     // on area loads). With a submission open, keep the copy in order on the
     // current command buffer and retire the old buffers past the budget.
-    // FABLE2_SCALED_GROW_ORDER_FIX=0 restores the old behaviour.
+    // REX_METAL_SCALED_GROW_ORDER_FIX=0 restores the old behaviour.
     static const bool order_fix = [] {
       const char* v = MetalDebugEnv("SCALED_GROW_ORDER_FIX");
       return !(v && v[0] == '0');
@@ -5865,7 +5865,7 @@ bool MetalTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       metal_texture->rtt_tracked_ &&
       texture.key().scaled_resolve == IsDrawResolutionScaled();
   const bool rtt_track = load_base && rtt_tracked;
-  // [tex-resolve] the same for the stored mip levels (FABLE2_RTT_MIPS).
+  // [tex-resolve] the same for the stored mip levels (REX_METAL_RTT_MIPS).
   const bool rtt_track_mips = load_mips && rtt_tracked && RttMipsKeepActive();
   if (rtt_track || rtt_track_mips) {
     auto global_lock = AcquireGlobalLock();
@@ -6281,7 +6281,7 @@ bool MetalTextureCache::TexLoadDirectVerify() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("TEX_LOAD_DIRECT_VERIFY");
     const bool e = v && v[0] == '1';
-    if (e) REXLOG_WARN("[tex-load-direct] FABLE2_TEX_LOAD_DIRECT_VERIFY=1 (diagnostic)");
+    if (e) REXLOG_WARN("[tex-load-direct] REX_METAL_TEX_LOAD_DIRECT_VERIFY=1 (diagnostic)");
     return e;
   }();
   return on;
@@ -6291,7 +6291,7 @@ bool MetalTextureCache::TexLoadDirectEnabled() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("TEX_LOAD_DIRECT");
     const bool e = !(v && v[0] == '0');
-    REXLOG_INFO("[tex-load-direct] {} (FABLE2_TEX_LOAD_DIRECT)", e ? "on" : "off");
+    REXLOG_INFO("[tex-load-direct] {} (REX_METAL_TEX_LOAD_DIRECT)", e ? "on" : "off");
     return e;
   }();
   return on;

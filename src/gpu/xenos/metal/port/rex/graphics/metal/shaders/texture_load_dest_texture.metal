@@ -1,6 +1,6 @@
 // [tex-load-direct] Resolution-scaled texture_load_* variant that writes the
 // host texture directly instead of a staging buffer that a blit then copies
-// into the texture (FABLE2_TEX_LOAD_DIRECT, docs/resolution-scale.md §15).
+// into the texture (REX_METAL_TEX_LOAD_DIRECT, docs/resolution-scale.md §15).
 //
 // Compiled by tools/compile_metal_helpers.py once per scaled load shader with
 // XE_TEX_LOAD_SOURCE naming the unmodified XeniOS source, e.g.

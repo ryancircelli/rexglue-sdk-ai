@@ -1,7 +1,7 @@
 #pragma once
 // [bank-prep] Reader for the game's shader bank (data/Shaders/ShadersRelease.sbk on the player's own disc;
 // docs/shader-precompile-20261015.md). Nothing game-derived ships with the port: at install the headless shader
-// prep (FABLE2_SHADER_PREP) reads the bank from the extracted game files and translates / compiles its shaders.
+// prep (REX_METAL_SHADER_PREP) reads the bank from the extracted game files and translates / compiles its shaders.
 //
 // Format (also tools/fable2_shader_bank.py): "ShaderBankFile" header, a constant-name table, then a count N, N
 // decompressed sizes, N stream offsets, and per entry (u32, u32 compressed size, zlib stream without a final

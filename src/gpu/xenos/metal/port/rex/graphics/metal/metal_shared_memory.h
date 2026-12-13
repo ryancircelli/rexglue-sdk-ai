@@ -32,7 +32,7 @@ namespace metal {
 class MetalCommandProcessor;
 
 // [upload-precommit] per-frame trace counters, written as tr_n_* frame-CSV
-// rows by FABLE2_GPU_TIME_TRACE=1 at each guest swap (GPU Commands thread).
+// rows by REX_METAL_GPU_TIME_TRACE=1 at each guest swap (GPU Commands thread).
 struct UploadTraceCounters {
   // Invalid pages uploaded, by last reader (UploadRouteInfo categories).
   uint32_t pg_current = 0, pg_inflight = 0, pg_completed = 0,
@@ -101,7 +101,7 @@ struct UploadTraceCounters {
   // [rt-store-audit] draws with stencil test / stencil write enabled, draws
   // with a depth-stencil target bound.
   uint32_t draw_stencil = 0, draw_ds = 0;
-  // [effects-native] lever-5 classification (FABLE2_EFFECTS_NATIVE_TRACE=1,
+  // [effects-native] lever-5 classification (REX_METAL_EFFECTS_NATIVE_TRACE=1,
   // diagnostic only, no behaviour change). An eligible target is a colour,
   // 1xMSAA target at most half as wide as the widest depth-tested scene pass.
   // draw: draws whose bound targets are all eligible and use no depth/stencil;
@@ -157,18 +157,18 @@ struct UploadTraceCounters {
   // [ssmask] (tr_n_ssm_clear_la, docs/ssmask-20261014.md): in-pass
   // whole-target deferred clears turned into the pass's clear load action.
   uint32_t ssm_clear_la = 0;
-  // [ssm-merge] FABLE2_SSM_MERGE (docs/ssm-merge-20261015.md): stencil-only
+  // [ssm-merge] REX_METAL_SSM_MERGE (docs/ssm-merge-20261015.md): stencil-only
   // alias clears whose transfers and clears went into the next draw pass
   // (merged), went the standalone way at the next cache call (flushed), and
   // passes whose depth load became DontCare because the in-pass clear and
   // transfers cover the whole target (dontcare).
   uint32_t ssm_merged = 0, ssm_flushed = 0, ssm_dontcare = 0;
-  // ssm_folded: dead stencil-only clears dropped (FABLE2_SSM_STENCIL_FOLD).
+  // ssm_folded: dead stencil-only clears dropped (REX_METAL_SSM_STENCIL_FOLD).
   uint32_t ssm_folded = 0;
   // clr_const: transfer sources read from a constant clear texture
-  // (FABLE2_CLEAR_CONST_SOURCE) instead of flushing their pending clear.
+  // (REX_METAL_CLEAR_CONST_SOURCE) instead of flushing their pending clear.
   uint32_t clr_const = 0;
-  // [ssmask] FABLE2_EFFECTS_FOOTPRINT_VARIANT: draws given the pixel-shader
+  // [ssmask] REX_METAL_EFFECTS_FOOTPRINT_VARIANT: draws given the pixel-shader
   // variant with the footprint code, and draws whose variant without it met
   // a scaled texture behind a non-depth offset fetch (must stay 0).
   uint32_t fp_variant = 0, fp_variant_miss = 0;
@@ -188,7 +188,7 @@ struct UploadTraceCounters {
   // cached scaled texture on the destination base page; textures classified
   // at resolve time (RttClass 1..5); scaled base-level loads and their scaled
   // KB by the class of the last resolve that wrote them (0 = none seen);
-  // textures written straight by a resolve (or, FABLE2_RTT_DIAG=2, skipped).
+  // textures written straight by a resolve (or, REX_METAL_RTT_DIAG=2, skipped).
   uint32_t rtt_rsv = 0, rtt_rsv_hit = 0;
   uint32_t rtt_t[6] = {};
   uint32_t rtt_ld[6] = {}, rtt_ld_kb[6] = {};
@@ -207,7 +207,7 @@ struct UploadTraceCounters {
   uint32_t rtt_inv = 0, rtt_scan = 0, rtt_trk = 0;
   // [rt-shrink] render-target growths and the KB copied by them.
   uint32_t rts_grow = 0, rts_grow_kb = 0;
-  // [tex-resolve] lazy-buffer census (FABLE2_LAZY_CENSUS=1), scaled KB:
+  // [tex-resolve] lazy-buffer census (REX_METAL_LAZY_CENSUS=1), scaled KB:
   // candidate writes, overwritten unread, read by loads / morph readback,
   // all resolve writes.
   uint32_t lz_cand_kb = 0, lz_dead_kb = 0, lz_read_kb = 0, lz_morph_kb = 0,
@@ -316,7 +316,7 @@ class MetalSharedMemory : public SharedMemory {
     kCurrent,
     kStandalone,
   };
-  // FABLE2_UPLOAD_PRECOMMIT (default on; =0 kill switch): staged uploads whose
+  // REX_METAL_UPLOAD_PRECOMMIT (default on; =0 kill switch): staged uploads whose
   // pages were last read only by committed command buffers go to a small
   // command buffer committed ahead of the current one instead of ending the
   // active render pass. docs/weak-mac-perf-20261008.md.
@@ -336,14 +336,14 @@ class MetalSharedMemory : public SharedMemory {
   void UploadStatsAccumulate(const std::pair<uint32_t, uint32_t>* ranges,
                              uint32_t count);
 
-  // FABLE2_MEMEXPORT_PRESERVE (default on; =0 disables): remember memexport-written
+  // REX_METAL_MEMEXPORT_PRESERVE (default on; =0 disables): remember memexport-written
   // ranges with a hash of their guest bytes at export time, so a later
   // re-upload of an invalidated page does not overwrite GPU-written data with
   // stale guest RAM unless the CPU really changed those bytes.
   static bool MemexportPreserveEnabled();
   void NoteMemexportWrite(uint32_t start, uint32_t length);
 
-  // FABLE2_MEMEXPORT_READBACK (default on; =0 disables): Metal counterpart of the SDK's
+  // REX_METAL_MEMEXPORT_READBACK (default on; =0 disables): Metal counterpart of the SDK's
   // readback_memexport. Each memexport range is queued with the submission
   // that writes it and a hash of its guest bytes at export time. Once that
   // submission has completed, the GPU-written bytes are copied from the
@@ -352,13 +352,13 @@ class MetalSharedMemory : public SharedMemory {
   // No GPU waits: applied from ProcessCompletedSubmissions and before any
   // re-upload in UploadRanges.
   static bool MemexportReadbackEnabled();
-  // FABLE2_SHMEM_VALID_FIRST (default on; CR-02): the direct-write upload
+  // REX_METAL_SHMEM_VALID_FIRST (default on; CR-02): the direct-write upload
   // route marks a range valid before copying it, as the staged route does.
   static bool ShmemValidFirstEnabled();
   void NoteMemexportReadback(uint32_t start, uint32_t length,
                              uint64_t submission, bool merge = true);
   void ApplyCompletedMemexportReadbacks(uint64_t completed_submission);
-  // [upload-precommit] trace-only check (FABLE2_UPLOAD_VERIFY=1): once the
+  // [upload-precommit] trace-only check (REX_METAL_UPLOAD_VERIFY=1): once the
   // submission of a staged copy (in-pass or pre-commit) has completed, the
   // GPU buffer must hold the copied bytes wherever guest RAM still holds
   // them. Counts per route, logged as [upload-verify].

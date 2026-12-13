@@ -1,6 +1,6 @@
 /**
  * Fable II recomp: native Xenos -> Metal Shading Language translator
- * (FABLE2_NATIVE_XLATE, docs/native-translator.md).
+ * (REX_METAL_NATIVE_XLATE, docs/native-translator.md).
  *
  * Emits structured MSL directly from the Xenos ucode (no DXBC/DXIL/Metal
  * Shader Converter): typed locals for the guest registers, structured if
@@ -46,7 +46,7 @@ struct MslTranslatorConfig {
   // Values of the DXBC translator's cvars at translation time.
   bool draw_resolution_scaled_texture_offsets = true;
   bool use_fuzzy_alpha_epsilon = false;
-  // FABLE2_EFFECTS_FOOTPRINT (default on; docs/bloom-banding-20261014.md):
+  // REX_METAL_EFFECTS_FOOTPRINT (default on; docs/bloom-banding-20261014.md):
   // with offsets in guest texels (draw_resolution_scaled_texture_offsets
   // false, the original effect size) and a resolution-scaled colour texture,
   // a pixel-shader 2D fetch with a nonzero texel offset covers the whole
@@ -60,30 +60,30 @@ struct MslTranslatorConfig {
   // depth-like formats (k_24_8, k_24_8_FLOAT, k_16, k_16_FLOAT, k_32_FLOAT;
   // shadow-map PCF) keep one host texel.
   bool effects_footprint = false;
-  // FABLE2_NATIVE_POINTS (docs/native-translator.md, "Geometry and
+  // REX_METAL_NATIVE_POINTS (docs/native-translator.md, "Geometry and
   // tessellation emulation"): the vertex shader of a point-list draw expands
   // each guest point to a 4-vertex triangle-strip instance itself, with the
   // geometry shader's math (dxbc_geometry_shader.cc, kPointList). Entry
   // xe_native_vs_points; the point index is the instance, the corner the
   // vertex; XePointDraw at buffer(3) names the guest index buffer, if any.
   bool expand_points = false;
-  // FABLE2_NATIVE_RECTS: the same for rectangle lists (entry
+  // REX_METAL_NATIVE_RECTS: the same for rectangle lists (entry
   // xe_native_vs_rects): each instance runs the guest vertex shader for the
   // rectangle's three vertices and builds the strip with the 4th vertex
   // mirrored across the longest edge (dxbc_geometry_shader.cc,
   // kRectangleList).
   bool expand_rects = false;
-  // FABLE2_NATIVE_POINTS=2: point sprites with the guest vertex shader run
+  // REX_METAL_NATIVE_POINTS=2: point sprites with the guest vertex shader run
   // once per point: a mesh function alone, 64 points per threadgroup, each
   // thread emitting its sprite's 4 vertices and 2 triangles (entry
   // xe_native_ms_points).
   bool points_mesh = false;
-  // Exact tessellation (FABLE2_NATIVE_TESS=3 path, docs/native-translator.md):
+  // Exact tessellation (REX_METAL_NATIVE_TESS=3 path, docs/native-translator.md):
   // the quad domain shader as a plain vertex function fed with the D3D11
   // reference tessellator's points (entry xe_native_ds_cpu): vertex id =
   // (patch << 20) | point in the uv arena at buffer(4); patch += instance.
   bool domain_cpu_pattern = false;
-  // FABLE2_NATIVE_TESS_SNAP_UV: the tessellator entry (xe_native_ds) snaps the
+  // REX_METAL_NATIVE_TESS_SNAP_UV: the tessellator entry (xe_native_ds) snaps the
   // domain location to the 1/65536 grid. Every D3D11 domain point is on it
   // (the reference tessellator works in 16.16 fixed point), so this is a
   // no-op where Metal's tessellator is exact, and it makes the positions of

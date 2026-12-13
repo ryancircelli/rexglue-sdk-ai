@@ -211,7 +211,7 @@ class CommandProcessor {
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);
   virtual void OnPrimaryBufferEnd() {}
-  // Fable II recomp, trace only (FABLE2_HLE_CENSUS, docs/hle-census-20261013.md): called for
+  // Fable II recomp, trace only (REX_METAL_HLE_CENSUS, docs/hle-census-20261013.md): called for
   // every PM4_DRAW_INDX / PM4_DRAW_INDX_2 packet before it runs (skipped = dropped by the bin
   // predicate), with the host address of its header, and for every indirect buffer. The
   // implementation checks its own switch; the base does nothing.

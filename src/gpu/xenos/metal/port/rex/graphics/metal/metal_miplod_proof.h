@@ -84,9 +84,9 @@ struct PsInfo {
 const VsInfo* AnalyzeVertexShader(Shader& shader);
 const PsInfo* AnalyzePixelShader(Shader& shader);
 
-// FABLE2_MIPLOD_PROOF (default on, =0 kill switch).
+// REX_METAL_MIPLOD_PROOF (default on, =0 kill switch).
 bool Enabled();
-// FABLE2_MIPLOD_TRACE=1: log proofs and hazard decisions.
+// REX_METAL_MIPLOD_TRACE=1: log proofs and hazard decisions.
 bool TraceEnabled();
 
 }  // namespace miplod

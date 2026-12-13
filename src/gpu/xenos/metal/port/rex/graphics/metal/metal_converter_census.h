@@ -13,7 +13,7 @@
 //           eventually runs, cached or not).
 // A converter-free run has all three at 0 and no converter draws.
 //
-// FABLE2_NO_CONVERTER builds (no dxilconv / MSC linked): every converter
+// REX_METAL_NO_CONVERTER builds (no dxilconv / MSC linked): every converter
 // request fails, counted as `refused`, and the first one per purpose is
 // logged at error level with the shader hash.
 #ifndef REX_GRAPHICS_METAL_METAL_CONVERTER_CENSUS_H_

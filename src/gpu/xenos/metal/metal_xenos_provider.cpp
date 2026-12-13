@@ -93,7 +93,7 @@ class MetalXenosProvider final : public IModule, public IDriverModule, public IF
       bridge_.Build(*registry);
       if (auto r = registry->Register(bridge_); r) bridge_.ApplyCurrent();
     }
-    ApplyLegacyMetalEnv();
+    ApplyMetalEnv();
     ArmTraceTrigger();
     return {};
   }

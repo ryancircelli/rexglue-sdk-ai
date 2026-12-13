@@ -23,14 +23,14 @@
 // into it at the load's position (ending the pass), which is the state the
 // split path would have.
 //
-// Switches: FABLE2_TEX_RENAME (default on; =0 is the old split path),
-// FABLE2_TEX_RENAME_NOOP (default on: planned loads that write nothing take
-// the pre-commit route), FABLE2_TEX_UNCHANGED (default off: skip reloads of
+// Switches: REX_METAL_TEX_RENAME (default on; =0 is the old split path),
+// REX_METAL_TEX_RENAME_NOOP (default on: planned loads that write nothing take
+// the pre-commit route), REX_METAL_TEX_UNCHANGED (default off: skip reloads of
 // unscaled textures nothing wrote, metal_resolve_to_texture.cc),
-// FABLE2_TEX_RENAME_MB (memory cap for pooled + in-flight old backings,
-// default 128), FABLE2_TEX_RENAME_VERIFY=1 (re-run the split path's load into
+// REX_METAL_TEX_RENAME_MB (memory cap for pooled + in-flight old backings,
+// default 128), REX_METAL_TEX_RENAME_VERIFY=1 (re-run the split path's load into
 // the old backing at the original position and compare bytes),
-// FABLE2_TEX_RENAME_VERIFY_BREAK=1 (negative control: the new backing's level
+// REX_METAL_TEX_RENAME_VERIFY_BREAK=1 (negative control: the new backing's level
 // 0 is overwritten with the reference shifted by one 4-texel block).
 
 #include "rex/graphics/metal/metal_texture_cache.h"
@@ -175,7 +175,7 @@ bool MetalTextureCache::TexRenameEnabled() {
   static const bool on = [] {
     const bool e = EnvFlag("TEX_RENAME", true);
     REXLOG_INFO(
-        "[tex-rename] {} (FABLE2_TEX_RENAME): full reloads of a texture the "
+        "[tex-rename] {} (REX_METAL_TEX_RENAME): full reloads of a texture the "
         "open command buffer sampled go into a fresh backing instead of "
         "ending the render pass",
         e ? "on" : "off");
@@ -189,7 +189,7 @@ bool MetalTextureCache::TexRenameVerify() {
     const bool e = TexRenameEnabled() && EnvFlag("TEX_RENAME_VERIFY", false);
     if (e) {
       REXLOG_WARN(
-          "[tex-rename] FABLE2_TEX_RENAME_VERIFY=1 (diagnostic: re-runs each "
+          "[tex-rename] REX_METAL_TEX_RENAME_VERIFY=1 (diagnostic: re-runs each "
           "renamed load at its split-path position, ends the pass)");
     }
     return e;
@@ -202,7 +202,7 @@ bool MetalTextureCache::TexRenameNoopEnabled() {
     const bool e = TexRenameEnabled() && EnvFlag("TEX_RENAME_NOOP", true);
     if (TexRenameEnabled()) {
       REXLOG_INFO(
-          "[tex-rename] no-op loads {} (FABLE2_TEX_RENAME_NOOP): planned loads "
+          "[tex-rename] no-op loads {} (REX_METAL_TEX_RENAME_NOOP): planned loads "
           "of textures already up to date, or fully kept by RTT, do not end "
           "the render pass",
           e ? "on" : "off");
@@ -252,7 +252,7 @@ bool MetalTextureCache::NxVerify() {
   static const bool on = [] {
     const bool e = NxKeepEnabled() && EnvFlag("TEX_UNCHANGED_VERIFY", false);
     if (e) {
-      REXLOG_WARN("[tex-unchanged] FABLE2_TEX_UNCHANGED_VERIFY=1: kept loads "
+      REXLOG_WARN("[tex-unchanged] REX_METAL_TEX_UNCHANGED_VERIFY=1: kept loads "
                   "are re-run as reference loads and compared ([rtt] verify)");
     }
     return e;

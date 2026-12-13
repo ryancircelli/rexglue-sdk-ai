@@ -36,7 +36,7 @@ struct Pass {
   uint32_t base = 0;  // first sample index
   uint32_t draws = 0, barriers = 0, fence_waits = 0;
   const char* end_reason = "";
-  std::vector<uint32_t> shaders;  // FABLE2_PASS_TRACE_PS
+  std::vector<uint32_t> shaders;  // REX_METAL_PASS_TRACE_PS
 };
 
 struct CbRecord {

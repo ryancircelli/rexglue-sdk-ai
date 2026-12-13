@@ -11,7 +11,7 @@
  */
 
 #include "frame_capture.h"
-#if defined(FABLE2_NO_CONVERTER)
+#if defined(REX_METAL_NO_CONVERTER)
 #include <rex/graphics/trace_writer.h>
 #endif
 
@@ -163,7 +163,7 @@ void FrameCapture::OnDrawEnd(CommandProcessor& cp, const DrawEvent& draw) {
       CaptureRange(fetch.address << 2, fetch.size << 2);
     }
     draw_util::ResolveInfo info;
-#if defined(FABLE2_NO_CONVERTER)
+#if defined(REX_METAL_NO_CONVERTER)
     // Built into rexgpu-metal: the plugin's private SDK copy keeps Xenia's
     // TraceWriter argument (a no-op in release builds).
     static ::rex::gpu::v10::TraceWriter unused_trace_writer(nullptr);

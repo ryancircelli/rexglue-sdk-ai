@@ -1,5 +1,5 @@
 #pragma once
-// [pass-trace] Trace-only per-encoder GPU timing (FABLE2_GPU_TIME_TRACE=1; FABLE2_PASS_TRACE=0
+// [pass-trace] Trace-only per-encoder GPU timing (REX_METAL_GPU_TIME_TRACE=1; REX_METAL_PASS_TRACE=0
 // turns just this part off). Every render/compute/blit encoder gets MTLCounterSampleBuffer
 // stage-boundary timestamps; rows go to passes-<stamp>-<pid>.csv beside the frame CSV.
 // With tracing off every function is a cheap no-op and encoders are created exactly as before.
@@ -24,7 +24,7 @@ PassRef BeginRender(MTL::CommandBuffer* cmd, MTL::RenderPassDescriptor* desc,
                     const char* site);
 void ClearRender(MTL::RenderPassDescriptor* desc);
 void NoteDraw(PassRef pass);
-// FABLE2_PASS_TRACE_PS=1: the pass key also lists its pixel shaders (ucode hash, high 32 bits).
+// REX_METAL_PASS_TRACE_PS=1: the pass key also lists its pixel shaders (ucode hash, high 32 bits).
 bool ShaderKeysEnabled();
 void NoteShader(PassRef pass, uint64_t ps);
 void NoteBarrier(PassRef pass);

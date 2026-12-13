@@ -1,6 +1,6 @@
 #pragma once
 // [startup-par] Startup pipeline work spread over the CPU cores (docs/native-shaders.md, "First launch").
-// FABLE2_STARTUP_PARALLEL (default on, =0 serial as before): the backend's own compute pipelines built in
+// REX_METAL_STARTUP_PARALLEL (default on, =0 serial as before): the backend's own compute pipelines built in
 // SetupContext (texture loads, resolves, host depth stores, EDRAM dumps) and the cached shader translations
 // installed before the startup pipeline warm-up are created on GCD worker threads. Each item writes its own
 // result slot; the pipelines are the same objects the serial loops made. On a Mac whose Metal system shader
@@ -21,7 +21,7 @@ inline bool ParallelEnabled() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("STARTUP_PARALLEL");
     const bool e = !(v && v[0] == '0');
-    REXLOG_INFO("[startup-par] {} (FABLE2_STARTUP_PARALLEL)", e ? "on" : "off");
+    REXLOG_INFO("[startup-par] {} (REX_METAL_STARTUP_PARALLEL)", e ? "on" : "off");
     return e;
   }();
   return on;

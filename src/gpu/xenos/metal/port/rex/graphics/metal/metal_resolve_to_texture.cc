@@ -199,10 +199,10 @@ uint32_t MetalTextureCache::RttDiagMode() {
     if (v && (v[0] == '1' || std::string(v) == "census")) m = 1;
     if (v && (v[0] == '2' || std::string(v) == "skip")) m = 2;
     if (m == 1) {
-      REXLOG_WARN("[rtt] FABLE2_RTT_DIAG=census (trace only)");
+      REXLOG_WARN("[rtt] REX_METAL_RTT_DIAG=census (trace only)");
     } else if (m == 2) {
       REXLOG_WARN(
-          "[rtt] FABLE2_RTT_DIAG=skip: matching textures are NOT reloaded "
+          "[rtt] REX_METAL_RTT_DIAG=skip: matching textures are NOT reloaded "
           "after a resolve (image wrong, measurement only)");
     }
     return m;
@@ -242,11 +242,11 @@ bool MetalTextureCache::RttFusedEnabled() {
 
 bool MetalTextureCache::RttMipsEnabled() {
   // [tex-resolve] fused writes into whole stored mip levels, and mips kept
-  // valid across them (FABLE2_RTT_MIPS=0: base level only, as before).
+  // valid across them (REX_METAL_RTT_MIPS=0: base level only, as before).
   static const bool on = [] {
     const bool e = RttFusedEnabled() && RttKeepEnabled() &&
                    RttEnvFlag("RTT_MIPS", true);
-    REXLOG_INFO("[rtt] mip-level targets {} (FABLE2_RTT_MIPS)",
+    REXLOG_INFO("[rtt] mip-level targets {} (REX_METAL_RTT_MIPS)",
                 e ? "on" : "off");
     return e;
   }();
@@ -255,10 +255,10 @@ bool MetalTextureCache::RttMipsEnabled() {
 
 bool MetalTextureCache::Rtt16Enabled() {
   // [tex-resolve] fused writes into 16 bpb textures (plain, 1_5_5_5 and
-  // 5_6_5 loads; FABLE2_RTT_16BPP=0: not fused, as before).
+  // 5_6_5 loads; REX_METAL_RTT_16BPP=0: not fused, as before).
   static const bool on = [] {
     const bool e = RttFusedEnabled() && RttEnvFlag("RTT_16BPP", true);
-    REXLOG_INFO("[rtt] 16 bpb targets {} (FABLE2_RTT_16BPP)", e ? "on" : "off");
+    REXLOG_INFO("[rtt] 16 bpb targets {} (REX_METAL_RTT_16BPP)", e ? "on" : "off");
     return e;
   }();
   return on;
@@ -268,7 +268,7 @@ bool MetalTextureCache::Rtt1xEnabled() {
   // [rtt-1x] keep / fused writes for unscaled textures at 1x.
   static const bool on = [] {
     const bool e = RttEnabled() && RttEnvFlag("RTT_1X", true);
-    REXLOG_INFO("[rtt] 1x resolve-to-texture {} (FABLE2_RTT_1X)",
+    REXLOG_INFO("[rtt] 1x resolve-to-texture {} (REX_METAL_RTT_1X)",
                 e ? "on" : "off");
     return e;
   }();
@@ -280,7 +280,7 @@ bool MetalTextureCache::Rtt1xFusedEnabled() {
   static const bool on = [] {
     const bool e = Rtt1xEnabled() && RttDiagMode() != 2 &&
                    RttEnvFlag("RTT_1X_FUSED", true);
-    REXLOG_INFO("[rtt] 1x fused resolve writes {} (FABLE2_RTT_1X_FUSED)",
+    REXLOG_INFO("[rtt] 1x fused resolve writes {} (REX_METAL_RTT_1X_FUSED)",
                 e ? "on" : "off");
     return e;
   }();
@@ -293,7 +293,7 @@ bool MetalTextureCache::Rtt1xNarrowEnabled() {
   static const bool on = [] {
     const bool e = Rtt1xEnabled() && RttEnvFlag("RTT_1X_KEEP", true);
     REXLOG_INFO("[rtt] 1x keep across unrelated invalidations {} "
-                "(FABLE2_RTT_1X_KEEP)",
+                "(REX_METAL_RTT_1X_KEEP)",
                 e ? "on" : "off");
     return e;
   }();
@@ -303,8 +303,8 @@ bool MetalTextureCache::Rtt1xNarrowEnabled() {
 bool MetalTextureCache::RttKeepActive() const {
   if (IsDrawResolutionScaled()) return RttKeepEnabled();
   // [rtt-1x] a load is skipped while the texture is valid: kept across
-  // unrelated invalidations (FABLE2_RTT_1X_KEEP) or written by a fused
-  // resolve (FABLE2_RTT_1X_FUSED). The upper bound (DIAG=skip) keeps too.
+  // unrelated invalidations (REX_METAL_RTT_1X_KEEP) or written by a fused
+  // resolve (REX_METAL_RTT_1X_FUSED). The upper bound (DIAG=skip) keeps too.
   static const bool on =
       Rtt1xEnabled() && (Rtt1xNarrowEnabled() || Rtt1xFusedEnabled());
   return on;
@@ -320,7 +320,7 @@ bool MetalTextureCache::RttVerify() {
   static const bool on = [] {
     bool e = RttEnvFlag("RTT_VERIFY", false);
     if (e) {
-      REXLOG_WARN("[rtt] FABLE2_RTT_VERIFY=1: every kept or fused texture is "
+      REXLOG_WARN("[rtt] REX_METAL_RTT_VERIFY=1: every kept or fused texture is "
                   "compared with a reference load (diagnostic)");
     }
     return e;
@@ -374,7 +374,7 @@ void MetalTextureCache::RttOnInvalidate(uint32_t address_first,
   // CPU write fault on another thread can take the global lock while a
   // resolve is being marked (rtt_in_resolve_ is set outside the lock), and
   // narrowing it to the resolve's extent would drop it
-  // (FABLE2_RTT_NARROW_CPU_FIX=0 restores the old condition).
+  // (REX_METAL_RTT_NARROW_CPU_FIX=0 restores the old condition).
   static const bool cpu_fix = RttEnvFlag("RTT_NARROW_CPU_FIX", true);
   if (rtt_in_resolve_ && (invalidated_by_gpu || !cpu_fix) &&
       (IsDrawResolutionScaled() || Rtt1xNarrowEnabled())) {
@@ -641,7 +641,7 @@ void MetalTextureCache::StartRttPrewarm() {
     });
   }
   REXLOG_INFO("[rtt-prewarm] building {} fused resolve pipelines on 2 "
-              "background threads (FABLE2_RTT_PREWARM)",
+              "background threads (REX_METAL_RTT_PREWARM)",
               state->todo.size());
 }
 
@@ -730,24 +730,24 @@ void MetalTextureCache::RttShutdown() {
 }
 
 bool MetalTextureCache::NxKeepEnabled() {
-  // [tex-unchanged] FABLE2_TEX_UNCHANGED (docs/tex-rename-20261013.md): at
+  // [tex-unchanged] REX_METAL_TEX_UNCHANGED (docs/tex-rename-20261013.md): at
   // scale > 1, unscaled textures (loaded from shared memory) keep their
   // contents when no write touched their exact guest ranges since their last
   // load; the reload after a page-wide invalidation is skipped.
   static const bool on = [] {
     const bool e = RttEnvFlag("TEX_UNCHANGED", false);
-    REXLOG_INFO("[tex-unchanged] {} (FABLE2_TEX_UNCHANGED)", e ? "on" : "off");
+    REXLOG_INFO("[tex-unchanged] {} (REX_METAL_TEX_UNCHANGED)", e ? "on" : "off");
     return e;
   }();
   return on;
 }
 
 bool MetalTextureCache::NxDiagAllEnabled() {
-  // FABLE2_TEX_NX_DIAG=1: track every candidate texture (counts only).
+  // REX_METAL_TEX_NX_DIAG=1: track every candidate texture (counts only).
   static const bool on = [] {
     const char* v = MetalDebugEnv("TEX_NX_DIAG");
     const bool diag = v && v[0] == '1';
-    if (diag) REXLOG_WARN("[tex-rename] FABLE2_TEX_NX_DIAG=1 (diagnostic)");
+    if (diag) REXLOG_WARN("[tex-rename] REX_METAL_TEX_NX_DIAG=1 (diagnostic)");
     return diag;
   }();
   return on;
@@ -871,7 +871,7 @@ bool MetalTextureCache::RttTryKeep(MetalTexture& texture, bool load_base,
       !RttKeepActive()) {
     return false;
   }
-  // [tex-resolve] with FABLE2_RTT_MIPS the stored mip levels are kept too
+  // [tex-resolve] with REX_METAL_RTT_MIPS the stored mip levels are kept too
   // while rtt_mips_valid_ (a mips-only load is skipped as a whole).
   const bool mips_on = RttMipsKeepActive();
   if (!load_base && !mips_on) return false;
@@ -929,7 +929,7 @@ bool MetalTextureCache::RttTryKeep(MetalTexture& texture, bool load_base,
 bool MetalTextureCache::LazyCensusEnabled() {
   static const bool on = [] {
     const bool e = RttEnvFlag("LAZY_CENSUS", false);
-    if (e) REXLOG_WARN("[tex-resolve] FABLE2_LAZY_CENSUS=1 (trace only)");
+    if (e) REXLOG_WARN("[tex-resolve] REX_METAL_LAZY_CENSUS=1 (trace only)");
     return e;
   }();
   return on;
@@ -1202,7 +1202,7 @@ bool MetalTextureCache::RttPrepareFused(
       case kLoadShaderIndexDepthUnorm: texel_bytes = 4; transform = 2; break;
       default: break;
     }
-    // Census (FABLE2_RTT_DIAG=census): why a fused candidate is dropped.
+    // Census (REX_METAL_RTT_DIAG=census): why a fused candidate is dropped.
     auto reject = [&](const char* why) {
       if (RttDiagMode() == 1) {
         auto global_lock = AcquireGlobalLock();

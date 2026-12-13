@@ -89,7 +89,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   void ResumeFromCheckpoint();
   // The register file was replaced without WriteRegister (save-point restore, trace replay).
   void OnRegistersRestoredExternally() override;
-  // [ring-reinit] FABLE2_RING_REINIT_FIX (docs/boot-hang-20261008.md "Fix"): called from the
+  // [ring-reinit] REX_METAL_RING_REINIT_FIX (docs/boot-hang-20261008.md "Fix"): called from the
   // guest thread around VdInitializeRingBuffer so the re-init cannot replay old ring packets.
   // ParkRingForReinit waits (bounded) until the worker has consumed everything up to the
   // current write index, then parks it with the 0xBAADF00D write-index sentinel. Returns true
@@ -275,7 +275,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   }
   // [upload-precommit] true when a staged shared-memory upload may go to a
   // pre-commit command buffer instead of ending the active render pass
-  // (FABLE2_UPLOAD_PRECOMMIT; see metal_shared_memory.h).
+  // (REX_METAL_UPLOAD_PRECOMMIT; see metal_shared_memory.h).
   bool SharedMemoryPrecommitAllowed() const;
   // [texture-precommit] whether a draw encoded in the open main command
   // buffer samples this (root) texture.
@@ -307,7 +307,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   // command buffer waits on the pre-commit event (RAW).
   MTL::BlitCommandEncoder* BeginSharedMemoryPrecommit(uint64_t wait_submission);
   void EndSharedMemoryPrecommit(uint32_t pages);
-  // [texture-precommit] FABLE2_TEXTURE_PRECOMMIT (default on; =0 kill
+  // [texture-precommit] REX_METAL_TEXTURE_PRECOMMIT (default on; =0 kill
   // switch): texture loads of a draw flush go to the pre-commit command
   // buffer instead of ending the open render pass when every load is
   // eligible (MetalTextureCache::ClassifyMaterializationPlan).
@@ -367,13 +367,13 @@ class MetalCommandProcessor final : public CommandProcessor {
   uint32_t TileResolvePassExtentHeight() const { return pass_extent_h_; }
   // [tile-resolve keep] After a tile resolve the pass stays open until the
   // resolve's clear (drawn in it when possible) is done, or with
-  // FABLE2_TILE_RESOLVE_KEEP_OPEN=1 until something else ends it. Later draws
+  // REX_METAL_TILE_RESOLVE_KEEP_OPEN=1 until something else ends it. Later draws
   // in it that read what the tile resolve wrote end it first.
   bool TileResolveKeptOpen() const {
     return current_render_encoder_ && tres_kept_gen_ == render_encoder_gen_;
   }
   void TileResolveKeep(MTL::Texture* const* written, uint32_t count);
-  // [ssmask] FABLE2_EFFECTS_FOOTPRINT_VARIANT: whether some 2D offset fetch
+  // [ssmask] REX_METAL_EFFECTS_FOOTPRINT_VARIANT: whether some 2D offset fetch
   // of this pixel shader can take the effects footprint in the current draw
   // (texel offset along a 2x/3x axis, resolution-scaled texture, format not
   // depth-like): then its translation needs the footprint code.
@@ -475,10 +475,10 @@ class MetalCommandProcessor final : public CommandProcessor {
   // The base class stores values in register_file_->values[] which we need.
   void OnPrimaryBufferEnd() override;
   // [zpd-stats] counts occlusion-query packets (begin/end) before the SDK's fake
-  // result path; FABLE2_ZPD_STATS=1 logs them (workaround audit, 2026-10-14).
+  // result path; REX_METAL_ZPD_STATS=1 logs them (workaround audit, 2026-10-14).
   bool ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* reader, uint32_t packet,
                                           uint32_t count) override;
-  // [hle-census] trace only (FABLE2_HLE_CENSUS=1, metal_hle_census.h).
+  // [hle-census] trace only (REX_METAL_HLE_CENSUS=1, metal_hle_census.h).
   void OnDrawPacketForCensus(const void* header, bool skipped) override;
   bool OnIndirectBufferForCensus(uint32_t ptr, uint32_t count) override;
   void OnType3PacketForCensus(uint32_t packet, const void* header,
@@ -486,7 +486,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
 
-  void MaybeLogMemReport();  // [rt-shrink] FABLE2_MEM_REPORT=<seconds>
+  void MaybeLogMemReport();  // [rt-shrink] REX_METAL_MEM_REPORT=<seconds>
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                  uint32_t frontbuffer_height) override;
 
@@ -497,12 +497,12 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                  IndexBufferInfo* index_buffer_info,
                  bool major_mode_explicit) override;
-  // Trace-only (FABLE2_DRAW_SKIP_TRACE=1): IssueDraw wraps this and records
+  // Trace-only (REX_METAL_DRAW_SKIP_TRACE=1): IssueDraw wraps this and records
   // per-frame counts of skipped/dropped draws by reason into the frame CSV.
   bool IssueDrawImpl(xenos::PrimitiveType primitive_type, uint32_t index_count,
                      IndexBufferInfo* index_buffer_info,
                      bool major_mode_explicit);
-  // [alias-clear] recognises an XDK clear rectangle (FABLE2_ALIAS_CLEAR_NATIVE)
+  // [alias-clear] recognises an XDK clear rectangle (REX_METAL_ALIAS_CLEAR_NATIVE)
   // and performs it as an EDRAM clear; false = draw it as usual.
   bool TryAliasClearDraw(xenos::PrimitiveType primitive_type,
                          uint32_t index_count,
@@ -702,7 +702,7 @@ class MetalCommandProcessor final : public CommandProcessor {
     uint32_t sample_stage_bits = 0;
   };
 
-  // FABLE2_NATIVE_TESS exact path: a D3D11 reference tessellator pattern
+  // REX_METAL_NATIVE_TESS exact path: a D3D11 reference tessellator pattern
   // (XeTessVert vertices, uint32 triangle list) and runs of patches using it.
   struct TessPattern {
     uint32_t factor_bits[6] = {};
@@ -718,7 +718,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   };
   struct PreparedDraw {
     std::string capture_label;
-    uint64_t trace_ps = 0;  // FABLE2_PASS_TRACE_PS
+    uint64_t trace_ps = 0;  // REX_METAL_PASS_TRACE_PS
     MTL::RenderPipelineState* pipeline = nullptr;
     MetalPipelineCache::TessellationPipelineState* tessellation_pipeline_state =
         nullptr;
@@ -732,7 +732,7 @@ class MetalCommandProcessor final : public CommandProcessor {
     IndexBufferInfo index_buffer_info = {};
     bool has_index_buffer_info = false;
 
-    // Copied only with FABLE2_DRAW_PREP_LITE=0; DispatchDraw reads only
+    // Copied only with REX_METAL_DRAW_PREP_LITE=0; DispatchDraw reads only
     // has_vertex_bindings (whether the vertex shader has any).
     std::vector<Shader::VertexBinding> vertex_bindings;
     bool has_vertex_bindings = false;
@@ -755,7 +755,7 @@ class MetalCommandProcessor final : public CommandProcessor {
 
     bool use_tessellation_emulation = false;
     bool use_geometry_emulation = false;
-    // FABLE2_NATIVE_TESS: hardware tessellation with per-patch half factors.
+    // REX_METAL_NATIVE_TESS: hardware tessellation with per-patch half factors.
     bool native_tess = false;
     bool native_tess_cpu = false;
     std::vector<TessRun> tess_runs;
@@ -763,9 +763,9 @@ class MetalCommandProcessor final : public CommandProcessor {
     MTL::Buffer* tess_merged_indices = nullptr;
     uint32_t tess_merged_offset = 0;
     uint32_t tess_merged_count = 0;
-    bool native_points = false;  // FABLE2_NATIVE_POINTS / _RECTS
+    bool native_points = false;  // REX_METAL_NATIVE_POINTS / _RECTS
     uint32_t native_geometry_vertices = 1;  // guest vertices per instance
-    bool native_points_mesh = false;  // FABLE2_NATIVE_POINTS=2
+    bool native_points_mesh = false;  // REX_METAL_NATIVE_POINTS=2
     MTL::Buffer* tess_factor_buffer = nullptr;
     uint32_t tess_factor_offset = 0;
     uint32_t tess_patch_count = 0;
@@ -803,20 +803,20 @@ class MetalCommandProcessor final : public CommandProcessor {
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask) const;
   bool SubmitPreparedDraw(std::unique_ptr<PreparedDraw> draw);
-  // [prepared-draw-pool] FABLE2_PREPARED_DRAW_POOL (default on, =0 restores the per-draw
+  // [prepared-draw-pool] REX_METAL_PREPARED_DRAW_POOL (default on, =0 restores the per-draw
   // allocations): reuse PreparedDraw records (their vectors keep their capacity), recycle
   // flushed queue entries and queue storage, and build resource sets in reused storage.
   static bool PreparedDrawPoolEnabled();
-  // [prepared-draw-slim] FABLE2_PREPARED_DRAW_SLIM (default on, =0 restores the whole-record
+  // [prepared-draw-slim] REX_METAL_PREPARED_DRAW_SLIM (default on, =0 restores the whole-record
   // reset and the build-locally-then-copy of the fixed arrays): reset a reused record field
   // by field, leaving the count-bounded arrays (hazard ranges, vertex ranges) as they are, and
   // build the arrays, uniforms and dynamic state in the record itself.
   static bool PreparedDrawSlimEnabled();
-  // [draw-prep-lite] FABLE2_DRAW_PREP_LITE (default on, =0 off; docs/gpucmd-cpu-20261014.md):
+  // [draw-prep-lite] REX_METAL_DRAW_PREP_LITE (default on, =0 off; docs/gpucmd-cpu-20261014.md):
   // per-draw host bookkeeping that recomputed or copied unchanged data (same draws, same
   // encoded state). Dev Launcher toggle.
   static bool DrawPrepLiteEnabled();
-  // [draw-prep-lite2] FABLE2_DRAW_PREP_LITE2 (default on, =0 off; docs/gpucmd-cpu-20261014.md
+  // [draw-prep-lite2] REX_METAL_DRAW_PREP_LITE2 (default on, =0 off; docs/gpucmd-cpu-20261014.md
   // round 2): more of the same kind of trims (same draws, same encoded state): the texture
   // load-data check result passed down instead of recomputed, the pending-write list rebuilt
   // in reused storage, constant packing by contiguous runs without double fills or copies,
@@ -848,7 +848,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   // Host draw path — bind vertex buffers and dispatch the actual draw call
   // (tessellation, geometry emulation, or standard path), then track
   // memexport writes.
-  // FABLE2_NATIVE_TESS / FABLE2_EMU_DRAW_STATS: the effective adaptive
+  // REX_METAL_NATIVE_TESS / REX_METAL_EMU_DRAW_STATS: the effective adaptive
   // tessellation factor of each control point (4 per quad patch), read from
   // the guest index buffer on the CPU and clamped like the adaptive host VS.
   bool ReadAdaptiveTessFactors(
@@ -858,7 +858,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   void GetTessellationFactorRange(const RegisterFile& regs, float& min_out,
                                   float& max_out);
   std::vector<float> tess_cp_scratch_;
-  // FABLE2_TERRAIN_ADAPTIVE=1 (docs/adaptive-terrain-flashes-20261014.md):
+  // REX_METAL_TERRAIN_ADAPTIVE=1 (docs/adaptive-terrain-flashes-20261014.md):
   // the adaptive terrain's per-patch factors of the current frame by ground
   // position (depth target, heightmap, world origin, patch size), so the
   // blended terrain layers over a patch tessellate exactly as the opaque
@@ -870,7 +870,7 @@ class MetalCommandProcessor final : public CommandProcessor {
       std::vector<float>& factors);
   std::unordered_map<uint64_t, std::array<float, 4>> terrain_patch_factors_;
   uint64_t terrain_patch_factors_frame_ = UINT64_MAX;
-  // FABLE2_NATIVE_TESS_TRACE=1: per-combination path log and counts.
+  // REX_METAL_NATIVE_TESS_TRACE=1: per-combination path log and counts.
   static bool NativeTessTraceEnabled();
   void NativeTessTrace(uint64_t vs, uint64_t ps, const char* path,
                        uint32_t mode, bool blended, uint32_t patches,
@@ -882,7 +882,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   uint32_t tess_arena_used_ = 0;
   static constexpr uint32_t kTessArenaPoints = 1u << 20;
   const TessPattern* GetTessPattern(const float factors[6]);
-  // Set by EncodePreparedDraw for DispatchDraw (FABLE2_NATIVE_TESS).
+  // Set by EncodePreparedDraw for DispatchDraw (REX_METAL_NATIVE_TESS).
   const PreparedDraw* dispatch_native_tess_ = nullptr;
   bool dispatch_native_points_ = false;
   uint32_t dispatch_native_geometry_vertices_ = 1;
@@ -1320,7 +1320,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   std::atomic<uint64_t> read_watch_waits_{0};
   std::atomic<uint64_t> read_watch_wait_us_{0};
   std::atomic<uint64_t> read_watch_copied_bytes_{0};
-  // Diagnostic (FABLE2_DIAG_RESOLVE_DUMP=<dir>, FABLE2_DIAG_RESOLVE_RANGE=
+  // Diagnostic (REX_METAL_DIAG_RESOLVE_DUMP=<dir>, REX_METAL_DIAG_RESOLVE_RANGE=
   // <lo>-<hi>): writes each resolve into the range to <dir> as 1x bytes
   // (downscaled at scale > 1). Guest RAM is not written.
   void DiagResolveDump(uint32_t written_address, uint32_t written_length);
@@ -1429,7 +1429,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   MTL::RenderPassDescriptor* current_render_pass_descriptor_ = nullptr;
   bool current_render_encoder_has_zpd_visibility_ = false;
 
-  // [occlusion-real] default on, FABLE2_OCCLUSION_REAL=0 off (metal_zpd_real.cc, CR-04): real
+  // [occlusion-real] default on, REX_METAL_OCCLUSION_REAL=0 off (metal_zpd_real.cc, CR-04): real
   // occlusion queries through Metal visibility results. BEGIN zeroes the guest
   // BEGIN record; draws inside the query count samples into visibility-buffer
   // slots (one per draw); END leaves D3D's 0xFFFFFEED sentinel in place until
@@ -1518,7 +1518,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   RenderResourceSet resource_set_scratch_;
   PreparedDrawRenderTargetKey prepared_draw_queue_render_target_key_ = {};
   bool prepared_draw_queue_render_target_key_valid_ = false;
-  // [native-scale] texture-space hint of the previous draw (FABLE2_TEXSPACE_NATIVE).
+  // [native-scale] texture-space hint of the previous draw (REX_METAL_TEXSPACE_NATIVE).
   bool last_texspace_hint_ = false;
   bool flushing_prepared_draw_queue_ = false;
 
@@ -1913,7 +1913,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   std::vector<uint8_t> descriptor_payload_scratch_;
   MTL::RenderStages active_render_encoder_shared_memory_write_stages_ =
       MTL::RenderStages(0);
-  // FABLE2_RENDER_BARRIER_DEDUP (default on): skip a render-encoder memory
+  // REX_METAL_RENDER_BARRIER_DEDUP (default on): skip a render-encoder memory
   // barrier or shared-memory fence wait that an earlier one in the same encoder
   // already covers (same producer generation, superset of stages).
   uint64_t shared_memory_active_write_gen_ = 0;

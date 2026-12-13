@@ -83,8 +83,7 @@ DEFINE_int32(anisotropic_override, -1, "Anisotropic filtering override (-1 follo
 DEFINE_bool(gpu_3d_to_2d_texture, true, "Handle 3D textures sampled as 2D using the first guest slice", "GPU");
 
 // ---------------------------------------------------------------------------
-// Settings that were FABLE2_* environment variables (README.md, "Settings").
-// Defaults match the old unset behaviour.
+// User-facing Metal cvars (README.md, "Settings").
 // ---------------------------------------------------------------------------
 DEFINE_bool(metal_native_shaders, true,
             "Optimize guest pixel shaders with metal-opt -O2 (native shaders). "
@@ -223,11 +222,6 @@ DEFINE_string(metal_title_quirks, "",
 const char* MetalDebugEnv(const char* name) {
   std::string key = "REX_METAL_";
   key += name;
-  if (const char* v = std::getenv(key.c_str())) {  // getenv-ok: callers read once
-    return v;
-  }
-  key = "FABLE2_";
-  key += name;
   return std::getenv(key.c_str());  // getenv-ok: callers read once
 }
 
@@ -253,70 +247,8 @@ bool MetalTitleQuirk(const char* quirk) {
   return std::find(quirks.begin(), quirks.end(), quirk) != quirks.end();
 }
 
-void ApplyLegacyMetalEnv() {
+void ApplyMetalEnv() {
   rex::cvar::ApplyEnvironment();
-  // How the old variable was parsed, so old launch scripts keep their meaning.
-  enum class Kind {
-    kRaw,        // passed through unchanged
-    kZeroOff,    // on unless the value starts with '0'
-    kOneOn,      // on only when the value starts with '1'
-    kOffWords,   // off for 0, off or false
-    kExactZero,  // off only for exactly "0"
-  };
-  struct Entry {
-    const char* cvar;
-    const char* legacy;
-    Kind kind;
-  };
-  static constexpr Entry kEntries[] = {
-      {"metal_native_shaders", "FABLE2_NATIVE_SHADERS", Kind::kZeroOff},
-      {"metal_native_xlate", "FABLE2_NATIVE_XLATE", Kind::kZeroOff},
-      {"metal_native_first", "FABLE2_NATIVE_FIRST", Kind::kZeroOff},
-      {"metal_native_tess", "FABLE2_NATIVE_TESS", Kind::kRaw},
-      {"metal_native_points", "FABLE2_NATIVE_POINTS", Kind::kRaw},
-      {"metal_ns_specialize", "FABLE2_NS_SPECIALIZE", Kind::kZeroOff},
-      {"metal_ns_cache_toolchain", "FABLE2_NS_CACHE_TOOLCHAIN", Kind::kRaw},
-      {"metal_msc_min_target", "FABLE2_MSC_MIN_TARGET", Kind::kRaw},
-      {"metal_warmup_threads", "FABLE2_WARMUP_THREADS", Kind::kRaw},
-      {"metal_shader_prep", "FABLE2_SHADER_PREP", Kind::kRaw},
-      {"metal_shader_prep_timeout_s", "FABLE2_SHADER_PREP_TIMEOUT_S", Kind::kRaw},
-      {"metal_res_scale", "FABLE2_RES_SCALE", Kind::kRaw},
-      {"metal_resolve_to_texture", "FABLE2_RESOLVE_TO_TEXTURE", Kind::kZeroOff},
-      {"metal_tile_resolve", "FABLE2_TILE_RESOLVE", Kind::kZeroOff},
-      {"metal_ssm_merge", "FABLE2_SSM_MERGE", Kind::kOneOn},
-      {"metal_occlusion_real", "FABLE2_OCCLUSION_REAL", Kind::kZeroOff},
-      {"metal_vsync_phase_lock", "FABLE2_VSYNC_PHASE_LOCK", Kind::kOffWords},
-      {"metal_present_drawables", "FABLE2_PRESENT_DRAWABLES", Kind::kRaw},
-      {"metal_retina", "FABLE2_RETINA", Kind::kExactZero},
-  };
-  for (const Entry& e : kEntries) {
-    const char* v = std::getenv(e.legacy);  // getenv-ok: once, at plugin creation
-    if (!v || !*v) continue;
-    if (rex::cvar::GetFlagSource(e.cvar) != rex::cvar::Source::kDefault) continue;
-    std::string value = v;
-    switch (e.kind) {
-      case Kind::kRaw:
-        break;
-      case Kind::kZeroOff:
-        value = v[0] == '0' ? "false" : "true";
-        break;
-      case Kind::kOneOn:
-        value = v[0] == '1' ? "true" : "false";
-        break;
-      case Kind::kOffWords:
-        value = (value == "0" || value == "off" || value == "false") ? "false" : "true";
-        break;
-      case Kind::kExactZero:
-        value = value == "0" ? "false" : "true";
-        break;
-    }
-    if (rex::cvar::SetFlagByName(e.cvar, value)) {
-      REXLOG_INFO("[settings] {}={} -> {} = {} (legacy name; prefer the cvar)", e.legacy, v,
-                  e.cvar, value);
-    } else {
-      REXLOG_WARN("[settings] {}={} ignored: not a valid {}", e.legacy, v, e.cvar);
-    }
-  }
 }
 
 DEFINE_string(metal_shader_live_dump, "", "Dump translated shaders by stage/hash/modification (restart required).", "Metal");

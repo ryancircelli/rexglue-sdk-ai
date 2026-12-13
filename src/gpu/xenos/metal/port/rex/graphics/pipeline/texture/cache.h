@@ -195,7 +195,7 @@ class TextureCache {
 
  protected:
   void RequestTextures(uint32_t used_texture_mask, bool load_data);
-  // [load-check-exact] FABLE2_LOAD_CHECK_EXACT: set by the caller around a
+  // [load-check-exact] REX_METAL_LOAD_CHECK_EXACT: set by the caller around a
   // RequestTextures that follows a "no load" MayRequestTexturesLoadData taken at
   // load-check epoch E (the LoadCheckState read before the check). A texture the
   // request would load only because a guest CPU write invalidated it after E is
@@ -700,7 +700,7 @@ class TextureCache {
   static void BindingInfoFromFetchConstant(
       const xenos::xe_gpu_texture_fetch_t& fetch, TextureKey& key_out,
       uint8_t* swizzled_signs_out);
-  // [tex-key-memo] FABLE2_TEX_KEY_MEMO (default on, =0 off): the same, memoized
+  // [tex-key-memo] REX_METAL_TEX_KEY_MEMO (default on, =0 off): the same, memoized
   // by the six fetch constant dwords (a pure function of them; only valid
   // results are memoized, so the warning/error paths run as before).
   void BindingInfoFromFetchConstantMemo(
@@ -789,7 +789,7 @@ class TextureCache {
   // constants again and again.
   uint32_t texture_bindings_in_sync_ = 0;
 
-  // [tex-key-memo] (FABLE2_TEX_KEY_MEMO). Command processor thread only, like
+  // [tex-key-memo] (REX_METAL_TEX_KEY_MEMO). Command processor thread only, like
   // textures_ and texture_bindings_.
   // Generation of scaled_resolve_pages_: bumped (under the global lock, after
   // the bits change) whenever a page's scaled-resolve bit actually changes.
@@ -817,7 +817,7 @@ class TextureCache {
   mutable std::array<FetchDecodeMemoEntry, size_t(1) << kFetchDecodeMemoSizeLog2>
       fetch_decode_memo_;
   TextureKey GetHostTextureKeyUncached(TextureKey key) const;
-  // [draw-prep-lite2] FABLE2_DRAW_PREP_LITE2 (default on): textures_.find by host
+  // [draw-prep-lite2] REX_METAL_DRAW_PREP_LITE2 (default on): textures_.find by host
   // key, memoized (direct-mapped, positive results only). Any erase from textures_
   // (eviction, destroy, clear) bumps textures_generation_ and so invalidates every
   // entry; inserts cannot make a positive entry wrong. Command processor thread only.

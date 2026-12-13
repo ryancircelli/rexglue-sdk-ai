@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FABLE2_FR_API_VERSION 1
+#define REX_METAL_FR_API_VERSION 1
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,7 +45,7 @@ typedef struct Fable2FrApi {
   // Heartbeat: hook id from hook_id(name); fired() marks it as having run.
   int (*hook_id)(const char* name);
   void (*fired)(int hook);
-  // Guest sampler counters for the old lr-sampler CSV rows (FABLE2_GPU_TIME_TRACE):
+  // Guest sampler counters for the old lr-sampler CSV rows (REX_METAL_GPU_TIME_TRACE):
   // thread_slot 0 = 3D Engine, 1 = GameThread, 2 = Audio Worker. Returns and resets the counts
   // of samples / samples in a known wait loop since the last call.
   void (*sampler_counts)(int thread_slot, uint32_t* total, uint32_t* wait);
@@ -55,7 +55,7 @@ typedef struct Fable2FrApi {
   uint32_t (*frame_id)(void);
 } Fable2FrApi;
 
-// Exported by the executable. NULL never; the table's functions are no-ops with FABLE2_TRACE=off.
+// Exported by the executable. NULL never; the table's functions are no-ops with REX_METAL_TRACE=off.
 const Fable2FrApi* fable2_fr_api(void);
 
 #ifdef __cplusplus

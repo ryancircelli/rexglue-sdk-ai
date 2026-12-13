@@ -97,7 +97,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
       needs_initial_clear_ = needs_initial_clear;
     }
 
-    // [rt-shrink] FABLE2_RT_SHRINK (docs/resolution-scale.md section 21):
+    // [rt-shrink] REX_METAL_RT_SHRINK (docs/resolution-scale.md section 21):
     // the host texture covers only the rows the game has addressed so far.
     // full_height: the EDRAM-height texture height the key would get without
     // the shrink. rows_needed: rows addressed so far (ownership claims, draw
@@ -164,18 +164,18 @@ class MetalRenderTargetCache final : public RenderTargetCache {
 
   bool Initialize();
   void Shutdown(bool from_destructor = false);
-  // [xfer-prewarm] FABLE2_XFER_PREWARM (docs/frame-pacing-20261012.md): build the
+  // [xfer-prewarm] REX_METAL_XFER_PREWARM (docs/frame-pacing-20261012.md): build the
   // ownership-transfer pipelines of earlier sessions (keys in
   // <title root>/<title>.xfer-keys.txt) on background threads, before the draws
   // need them. Called once the shader storage folder is known.
   // [tile-resolve prewarm] builds the tile resolve pipelines this cache has
   // used before (<title>.tres-keys.txt) plus built-in defaults on the tile
-  // pipeline thread at startup (FABLE2_TILE_RESOLVE_PREWARM=0: off).
+  // pipeline thread at startup (REX_METAL_TILE_RESOLVE_PREWARM=0: off).
   void StartTileResolvePrewarm(const std::filesystem::path& title_root,
                                uint32_t title_id);
   void StartTransferPrewarm(const std::filesystem::path& title_root,
                             uint32_t title_id);
-  // [shader-prep] FABLE2_SHADER_PREP: prewarm work still queued or building.
+  // [shader-prep] REX_METAL_SHADER_PREP: prewarm work still queued or building.
   uint32_t XferPrewarmPending();
   uint32_t TileResolvePrewarmPending();
 
@@ -233,7 +233,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
            pending_draw_pass_clear_mask_ != 0;
   }
 
-  // [raster-state] FABLE2_TRANSFER_QUAD_STATE_RESET (default on).
+  // [raster-state] REX_METAL_TRANSFER_QUAD_STATE_RESET (default on).
   static bool TransferQuadStateResetEnabled();
   static void ResetDrawPassRasterizerState(RenderEncoderRef encoder);
   // Ownership-transfer quads (not [deferred-clears] clears) wait to be drawn
@@ -299,11 +299,11 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   MTL::Texture* GetDummyColorTargetForDraw() const;
   double GetDepthTargetClearDepth() const;
   // [shadows-native] diagnostic pass / resolve / texture graph for two frames
-  // starting at frame FABLE2_SHADOW_TRACE=<N> (trace only, no behaviour change).
+  // starting at frame REX_METAL_SHADOW_TRACE=<N> (trace only, no behaviour change).
   static bool ShadowTraceActive();
   std::string DescribeCurrentTargetsForTrace() const;
 
-  // [alias-clear] FABLE2_ALIAS_CLEAR_NATIVE (default on; docs/alias-clear-20261013.md).
+  // [alias-clear] REX_METAL_ALIAS_CLEAR_NATIVE (default on; docs/alias-clear-20261013.md).
   // The XDK clear draws a constant rectangle into the EDRAM range of a
   // surface aliased at another MSAA level (usually 4x, a quarter of the
   // pixels). Every sample of the covered range gets the same 32-bit word, so
@@ -315,7 +315,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   // exactly that way (the caller then draws it as before).
   static bool AliasClearNativeEnabled();
   static bool AliasClearTraceEnabled();
-  // [main-depth] FABLE2_MAIN_DEPTH_NATIVE (default on; needs alias clears on;
+  // [main-depth] REX_METAL_MAIN_DEPTH_NATIVE (default on; needs alias clears on;
   // docs/main-depth-20261014.md). Two more alias-clear kinds, both exact:
   // - a nonzero depth word through a D24S8 alias (z on the unorm24 grid, e.g.
   //   0.75) with no D24S8 variant: written as that 32-bit word into an
@@ -363,8 +363,8 @@ class MetalRenderTargetCache final : public RenderTargetCache {
                                const AliasClearRequest& request);
   // [main-depth] the stencil-only kind of TryAliasClear.
   bool TryStencilOnlyAliasClear(const AliasClearRequest& request);
-  // [main-depth] diagnostic (FABLE2_MAIN_DEPTH_DUMP=<frame> with
-  // FABLE2_MAIN_DEPTH_DUMP_DIR=<dir>): the guest words of the whole EDRAM as
+  // [main-depth] diagnostic (REX_METAL_MAIN_DEPTH_DUMP=<frame> with
+  // REX_METAL_MAIN_DEPTH_DUMP_DIR=<dir>): the guest words of the whole EDRAM as
   // every owner holds them now (the resolve dump path, flushed deferred
   // clears first), written to <dir>/f<frame>-<tag>.bin after the GPU ran the
   // current command buffer. Layout: the EDRAM buffer (tile-major, 80x16
@@ -378,7 +378,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
 
   MTL::Buffer* GetEdramBuffer() const { return edram_buffer_; }
 
-  // [rt-shrink] memory report (FABLE2_MEM_REPORT).
+  // [rt-shrink] memory report (REX_METAL_MEM_REPORT).
   struct MemReportInfo {
     uint64_t rt_bytes = 0, rt_count = 0;
     uint64_t rt_full_bytes = 0;  // what full EDRAM-height textures would take
@@ -420,22 +420,22 @@ class MetalRenderTargetCache final : public RenderTargetCache {
                MTL::CommandBuffer* command_buffer = nullptr,
                const ResolvePlan* prepared_resolve_plan = nullptr);
 
-  // [tile-resolve] (docs/tile-resolve-20261013.md, FABLE2_TILE_RESOLVE)
+  // [tile-resolve] (docs/tile-resolve-20261013.md, REX_METAL_TILE_RESOLVE)
   // IssueCopy asks before ending the draw pass for a resolve: true keeps the
   // render encoder open, so the colour copy can run as a tile function inside
   // it. Resolve ends the pass itself (after the tile dispatch, or before any
   // other GPU work), exactly where it ends today otherwise.
   static bool TileResolveEnabled();
   // [tile-resolve extent] Draw passes open with a render area only as tall
-  // as their draws need (FABLE2_TILE_RESOLVE_EXTENT=0 disables; only with
+  // as their draws need (REX_METAL_TILE_RESOLVE_EXTENT=0 disables; only with
   // tile resolves on).
   static bool TileResolveExtentEnabled();
-  // [tile-resolve keep] FABLE2_TILE_RESOLVE_CLEAR=0: the resolve's clear is
-  // not drawn in the tile resolve's pass. FABLE2_TILE_RESOLVE_KEEP_OPEN=1:
+  // [tile-resolve keep] REX_METAL_TILE_RESOLVE_CLEAR=0: the resolve's clear is
+  // not drawn in the tile resolve's pass. REX_METAL_TILE_RESOLVE_KEEP_OPEN=1:
   // the pass also stays open for the next draws (default off).
   static bool TileResolveClearInPassEnabled();
   static bool TileResolveKeepOpenEnabled();
-  // [ssmask] FABLE2_CLEAR_LOAD_ACTION (default on): a deferred clear drawn at
+  // [ssmask] REX_METAL_CLEAR_LOAD_ACTION (default on): a deferred clear drawn at
   // the start of a new draw pass that covers its whole attachment becomes
   // that attachment's clear load action (no load, no clear quad). Applied to
   // the descriptor right before the encoder is made; returns the attachments
@@ -472,10 +472,10 @@ class MetalRenderTargetCache final : public RenderTargetCache {
       xenos::DepthRenderTargetFormat format) const override;
   // [native-scale] render targets kept at 1x while the draw resolution is
   // scaled (docs/resolution-scale.md section 16):
-  // - shadow maps (FABLE2_SHADOWS_NATIVE): depth-only passes on a depth
+  // - shadow maps (REX_METAL_SHADOWS_NATIVE): depth-only passes on a depth
   //   target (EDRAM base + pitch) learned as the source of a square depth
   //   resolve of at least 512x512 and never bound with colour;
-  // - effects (FABLE2_EFFECTS_NATIVE_TARGETS, experimental): colour-only
+  // - effects (REX_METAL_EFFECTS_NATIVE_TARGETS, experimental): colour-only
   //   1xMSAA passes at most half as wide as the widest depth-tested pass.
   uint32_t NativeScaleRenderTargets(uint32_t pitch_tiles_at_32bpp,
                                     xenos::MSAASamples msaa_samples,
@@ -778,7 +778,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   // draw pass opened, so the transfer quads can run inside the draw pass
   // (host_depth_source_is_copy). A standalone flush redoes the store.
   bool pending_draw_pass_self_host_depth_stored_ = false;
-  // [deferred-clears] resolve clears not encoded yet (FABLE2_DEFERRED_CLEARS,
+  // [deferred-clears] resolve clears not encoded yet (REX_METAL_DEFERRED_CLEARS,
   // default on). Ownership already changed at resolve time; only the GPU work
   // waits. At most one entry per render target. A clear is drawn first inside
   // the next draw pass that binds its target (pending_draw_pass_clear_*), or
@@ -797,7 +797,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   std::array<Transfer::Rectangle, 1 + xenos::kMaxColorRenderTargets>
       pending_draw_pass_clear_rects_ = {};
   uint32_t pending_draw_pass_clear_mask_ = 0;
-  // [ssm-merge] FABLE2_SSM_MERGE (default off, =1 on; docs/ssm-merge-20261015.md).
+  // [ssm-merge] REX_METAL_SSM_MERGE (default off, =1 on; docs/ssm-merge-20261015.md).
   // A stencil-only alias clear (main-depth P8a) changes ownership at once but
   // waits with its GPU work: the transfers into the variant (with the
   // variant's carried depth-word clear, still in deferred_clears_) and then
@@ -821,7 +821,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   bool pending_draw_pass_post_clear_ = false;
   DeferredClear pending_draw_pass_post_clear_value_;
   static bool SsmMergeEnabled();
-  // [ssm-merge] FABLE2_SSM_STENCIL_FOLD (default on): a pending whole-target
+  // [ssm-merge] REX_METAL_SSM_STENCIL_FOLD (default on): a pending whole-target
   // stencil-only clear of a 1x depth source whose tiles all move to other
   // targets in this update is never drawn. Those transfers read the stencil
   // from a constant texture holding the cleared byte, and the clear is
@@ -834,7 +834,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
                                           uint8_t value);
   std::unordered_map<const RenderTarget*, uint8_t> stencil_const_sources_;
   std::map<uint64_t, MTL::Texture*> stencil_const_textures_;
-  // [clear-const] FABLE2_CLEAR_CONST_SOURCE (default on;
+  // [clear-const] REX_METAL_CLEAR_CONST_SOURCE (default on;
   // docs/ssm-merge-20261015.md): a transfer whose source colour target has a
   // pending whole-target clear (the composite's resolve clear, flushed as a
   // pass of its own at the next frame's first transfer before) reads a
@@ -863,7 +863,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
     kReclear,     // another resolve clear of the same target
     kPreflight,   // bound, but the clear cannot be drawn in this pass
     kGuard,       // bound, but the draw was not encoded
-    kSwap,        // FABLE2_DEFERRED_CLEARS_SWAP_FLUSH=1 (conservative arm)
+    kSwap,        // REX_METAL_DEFERRED_CLEARS_SWAP_FLUSH=1 (conservative arm)
     kOther,       // snapshot restore, explicit flush
   };
   static bool DeferredClearsEnabled();
@@ -963,8 +963,8 @@ class MetalRenderTargetCache final : public RenderTargetCache {
                                  RenderTarget* const* render_targets,
                                  const std::vector<Transfer>& transfers,
                                  bool* self_host_depth_out = nullptr) const;
-  // [tile-edram] switches (env, read once). Master FABLE2_TILE_EDRAM=0 turns
-  // every kind off; FABLE2_TILE_EDRAM_SELFDEPTH=0 turns K1 off.
+  // [tile-edram] switches (env, read once). Master REX_METAL_TILE_EDRAM=0 turns
+  // every kind off; REX_METAL_TILE_EDRAM_SELFDEPTH=0 turns K1 off.
   static bool TileEdramSelfDepthEnabled();
   // Encodes the rt_depth_store compute (destination host depth -> EDRAM
   // buffer) for the transfers of one depth destination whose host depth
@@ -1092,7 +1092,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   MTL::ComputePipelineState* GetDirectHostDepthResolvePipeline(
       xenos::MSAASamples msaa_samples, bool scaled) const;
 
-  // [edram-transfer] trace (tr_n_xfer_*; FABLE2_XFER_TRACE=1 adds a 10 s log
+  // [edram-transfer] trace (tr_n_xfer_*; REX_METAL_XFER_TRACE=1 adds a 10 s log
   // line with the top source -> destination pairs and the reasons transfers
   // went to a separate pass, as CanQueueDrawPassTransfers source lines).
   static bool XferTraceEnabled();
@@ -1129,7 +1129,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   // Whether the current draw's render targets are native-scale.
   bool IsCurrentPassNativeScale() const;
 
-  // [rt-shrink] lazily sized host render targets (FABLE2_RT_SHRINK,
+  // [rt-shrink] lazily sized host render targets (REX_METAL_RT_SHRINK,
   // docs/resolution-scale.md section 21). Mode: 0 off (EDRAM-height
   // textures), 1 on, 2 census (track the rows, keep full textures).
   static uint32_t RtShrinkMode();
@@ -1146,7 +1146,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   bool RtShrinkApplyGrowth();
   bool RtShrinkGrow(MetalRenderTarget* rt, uint32_t new_height,
                     bool discard_contents = false);
-  // Verify (FABLE2_RT_SHRINK_VERIFY=1): logs an access past the texture.
+  // Verify (REX_METAL_RT_SHRINK_VERIFY=1): logs an access past the texture.
   void RtShrinkCheckRows(const MetalRenderTarget* rt, uint32_t rows,
                          const char* what);
   // Global EDRAM tiles [start, end) (end may exceed the tile count).
