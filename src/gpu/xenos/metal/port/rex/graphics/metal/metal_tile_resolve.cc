@@ -10,13 +10,13 @@
 // it ends today, so every later pass boundary, clear and transfer is
 // unchanged; only the compute encoder and its attachment read go away.
 //
-// Switches: FABLE2_TILE_RESOLVE=0 (default on), FABLE2_TILE_RESOLVE_VERIFY=1
-// (also run the compute resolve and compare bytes), FABLE2_TILE_RESOLVE_VERIFY_BREAK=1
-// (negative control), FABLE2_TILE_RESOLVE_AREA_RATIO=<x> (default 1.5),
-// FABLE2_TILE_RESOLVE_TRACE=1 (log fallback reasons), FABLE2_TILE_RESOLVE_MSAA=0
-// (MSAA sources stay on compute). Follow-ups: FABLE2_TILE_RESOLVE_EXTENT=0,
-// FABLE2_TILE_RESOLVE_DRAWN_GATE=0, FABLE2_TILE_RESOLVE_CLEAR=0,
-// FABLE2_TILE_RESOLVE_PREWARM=0 (kill switches), FABLE2_TILE_RESOLVE_KEEP_OPEN=1.
+// Switches: REX_METAL_TILE_RESOLVE=0 (default on), REX_METAL_TILE_RESOLVE_VERIFY=1
+// (also run the compute resolve and compare bytes), REX_METAL_TILE_RESOLVE_VERIFY_BREAK=1
+// (negative control), REX_METAL_TILE_RESOLVE_AREA_RATIO=<x> (default 1.5),
+// REX_METAL_TILE_RESOLVE_TRACE=1 (log fallback reasons), REX_METAL_TILE_RESOLVE_MSAA=0
+// (MSAA sources stay on compute). Follow-ups: REX_METAL_TILE_RESOLVE_EXTENT=0,
+// REX_METAL_TILE_RESOLVE_DRAWN_GATE=0, REX_METAL_TILE_RESOLVE_CLEAR=0,
+// REX_METAL_TILE_RESOLVE_PREWARM=0 (kill switches), REX_METAL_TILE_RESOLVE_KEEP_OPEN=1.
 
 #include "rex/graphics/metal/metal_render_target_cache.h"
 #include "rex/graphics/metal/metal_miplod_proof.h"
@@ -166,7 +166,7 @@ bool TraceOn() {
   static const bool on = EnvOn("TILE_RESOLVE_TRACE");
   return on;
 }
-// FABLE2_TILE_RESOLVE_MSAA=0: 2x/4x MSAA sources stay on the compute path.
+// REX_METAL_TILE_RESOLVE_MSAA=0: 2x/4x MSAA sources stay on the compute path.
 bool MsaaOn() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("TILE_RESOLVE_MSAA");  // getenv-ok: once
@@ -183,7 +183,7 @@ double AreaRatio() {
   return ratio;
 }
 
-// FABLE2_TILE_RESOLVE_DRAWN_GATE=0: the original gate (render area against
+// REX_METAL_TILE_RESOLVE_DRAWN_GATE=0: the original gate (render area against
 // the resolve rectangle). Default: render area against the area drawn.
 bool DrawnGate() {
   static const bool on = [] {
@@ -539,7 +539,7 @@ void MetalRenderTargetCache::StartTileResolvePrewarm(
     ++p.prewarm_queued;
   }
   REXLOG_INFO("[tile-resolve] prewarm: building {} tile pipelines in the "
-              "background (FABLE2_TILE_RESOLVE_PREWARM)",
+              "background (REX_METAL_TILE_RESOLVE_PREWARM)",
               p.prewarm_queued);
 }
 
@@ -932,7 +932,7 @@ bool MetalRenderTargetCache::TryTileResolveEncode(
   return true;
 }
 
-// Verify (FABLE2_TILE_RESOLVE_VERIFY=1): after the tile resolve, snapshot its
+// Verify (REX_METAL_TILE_RESOLVE_VERIFY=1): after the tile resolve, snapshot its
 // output (B); the caller then runs the reference compute resolve over the same
 // destination and calls TileResolveVerifyFinish, which snapshots it (A) and
 // compares A with B on completion. The game keeps the compute result.

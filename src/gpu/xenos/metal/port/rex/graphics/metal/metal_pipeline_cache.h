@@ -139,7 +139,7 @@ class MetalPipelineCache {
       const Shader& shader,
       Shader::HostVertexShaderType host_vertex_shader_type,
       uint32_t interpolator_mask) const;
-  // [ssmask] FABLE2_EFFECTS_FOOTPRINT_VARIANT: a Metal-only pixel-shader
+  // [ssmask] REX_METAL_EFFECTS_FOOTPRINT_VARIANT: a Metal-only pixel-shader
   // modification bit (dword 1 bit 28, unused by the DXBC translator): the
   // native translation includes the effects footprint code.
   static constexpr uint64_t kPixelModificationFootprint = uint64_t(1) << 60;
@@ -210,7 +210,7 @@ class MetalPipelineCache {
     bool startup_warmup = false;
     // Queued from the shipped shader seed (QueueShaderSeed).
     bool seeded = false;
-    // FABLE2_NATIVE_SHADERS (docs/native-shaders.md): the translations kept
+    // REX_METAL_NATIVE_SHADERS (docs/native-shaders.md): the translations kept
     // for the background rebuild with the optimized pixel shader (the
     // pending_* pointers are cleared after the first creation), whether
     // `state` already uses the optimized pixel function, and the plain
@@ -223,11 +223,11 @@ class MetalPipelineCache {
     // A swap found nothing ready yet (native-shaders workers): counted when a later swap delivers.
     std::atomic<bool> ns_swap_deferred{false};
     MTL::RenderPipelineState* ns_plain_state{nullptr};
-    // FABLE2_NATIVE_XLATE: `state` uses the native vertex function; pipelines
+    // REX_METAL_NATIVE_XLATE: `state` uses the native vertex function; pipelines
     // replaced by a second swap (kept alive like ns_plain_state).
     std::atomic<bool> ns_vs_native{false};
     std::vector<MTL::RenderPipelineState*> ns_retired_states;
-    // FABLE2_NS_SPECIALIZE (metal_ns_specialize.h): the same pipeline with the
+    // REX_METAL_NS_SPECIALIZE (metal_ns_specialize.h): the same pipeline with the
     // specialized pixel function, built in the background on the first draw
     // whose constants match the variant's guard. 0 none, 1 queued, 2 done.
     std::atomic<MTL::RenderPipelineState*> ns_spec_state{nullptr};
@@ -252,9 +252,9 @@ class MetalPipelineCache {
 
   // [ready] Background shader work still pending (readiness bg_busy; GPU Commands thread).
   readiness::Background ReadinessBackground();
-  // [shader-prep] counters for the FABLE2_SHADER_PREP status file (JSON members, no braces).
+  // [shader-prep] counters for the REX_METAL_SHADER_PREP status file (JSON members, no braces).
   std::string ShaderPrepCountsJson();
-  // [bank-prep] FABLE2_SHADER_PREP_BANK (docs/shader-precompile-20261015.md): headless prep only. Loads every
+  // [bank-prep] REX_METAL_SHADER_PREP_BANK (docs/shader-precompile-20261015.md): headless prep only. Loads every
   // shader of the player's disc shader bank, creates the translations the draw path most likely asks for
   // (modifications predicted from each shader alone) and translates + MSL-compiles them on background threads,
   // so the native translations and macOS's Metal cache are warm before the first play. Command-processor
@@ -265,7 +265,7 @@ class MetalPipelineCache {
   uint64_t TakeOwnerStageCompileTimeUs();
   MetalPipelineRuntimeStats GetAndResetRuntimeStats();
 
-  // FABLE2_NS_EMU_PIPELINES (docs/native-shaders.md, "Emulation pipelines"):
+  // REX_METAL_NS_EMU_PIPELINES (docs/native-shaders.md, "Emulation pipelines"):
   // a geometry- or tessellation-emulation pipeline created with a plain pixel
   // shader is rebuilt in the background with the optimized pixel library once
   // that is ready, and published here. The plain pipeline stays alive (in-flight
@@ -275,7 +275,7 @@ class MetalPipelineCache {
     std::vector<MTL::RenderPipelineState*> live_retired;
     std::atomic<MTL::RenderPipelineState*> optimized{nullptr};
     std::atomic<bool> queued{false};
-    // FABLE2_NS_SPECIALIZE: the rebuild with the specialized pixel library
+    // REX_METAL_NS_SPECIALIZE: the rebuild with the specialized pixel library
     // (0 none, 1 queued, 2 done).
     std::atomic<MTL::RenderPipelineState*> spec{nullptr};
     std::atomic<uint8_t> spec_status{0};
@@ -334,7 +334,7 @@ class MetalPipelineCache {
       const PipelineAttachmentFormats& attachment_formats,
       const PipelineRenderingKey& rendering_key);
 
-  // FABLE2_NATIVE_TESS (default 1 = exact only since 2026-10-13, =0 emulation):
+  // REX_METAL_NATIVE_TESS (default 1 = exact only since 2026-10-13, =0 emulation):
   // a plain render pipeline with Metal's hardware tessellator (fractional-even
   // quads, half factors per patch) and the native domain shader as the
   // post-tessellation vertex function. Null when the draw is not adaptive quad tessellation or the
@@ -349,7 +349,7 @@ class MetalPipelineCache {
       const PipelineAttachmentFormats& attachment_formats,
       const PipelineRenderingKey& rendering_key, bool cpu_pattern = false);
 
-  // FABLE2_NATIVE_POINTS / FABLE2_NATIVE_RECTS (default on since 2026-10-13,
+  // REX_METAL_NATIVE_POINTS / REX_METAL_NATIVE_RECTS (default on since 2026-10-13,
   // =0 emulation; points default to the mesh path, =1 this one): a standard
   // pipeline whose native vertex shader expands each guest point (rectangle)
   // to a triangle-strip instance with the point-list (rectangle-list)
@@ -368,7 +368,7 @@ class MetalPipelineCache {
                                   const char* stage_name);
   bool EnsureDxilTranslationReady(MetalShader::MetalTranslation* translation,
                                   const char* stage_name);
-  // FABLE2_NATIVE_SHADERS: cache key of the optimized form of a plain
+  // REX_METAL_NATIVE_SHADERS: cache key of the optimized form of a plain
   // pixel-shader metallib; disk-cache lookup (no tools run); and the
   // optimization itself (runs metal-opt + metallib, background threads only).
   bool LoadOptimizedPixelShader(const std::vector<uint8_t>& plain,
@@ -376,7 +376,7 @@ class MetalPipelineCache {
   bool OptimizeGuestPixelShader(uint64_t ucode_hash,
                                 const std::vector<uint8_t>& plain,
                                 std::vector<uint8_t>* optimized);
-  // FABLE2_NATIVE_FIRST: 1 installed natively, -1 another thread installed
+  // REX_METAL_NATIVE_FIRST: 1 installed natively, -1 another thread installed
   // the shader meanwhile, 0 not translatable (converter path).
   int TryNativeFirst(MetalShader::MetalTranslation* translation);
   // Translates (no compile) with `baked` and returns the baked dwords the
@@ -386,7 +386,7 @@ class MetalPipelineCache {
                            std::vector<MslBakedDword>* used);
   bool EnsureMetalTranslationReady(MetalShader::MetalTranslation* translation);
 
-  // FABLE2_NS_SPECIALIZE (metal_ns_specialize.h): the specialized pipeline of
+  // REX_METAL_NS_SPECIALIZE (metal_ns_specialize.h): the specialized pipeline of
   // a standard / emulation pipeline is built in the background on request
   // (the first draw whose constants match the guard); no-op once requested.
   void RequestSpecPipeline(PipelineHandle* handle);
@@ -406,7 +406,7 @@ class MetalPipelineCache {
   // Serialize pipeline binary archive to disk.
   void SerializePipelineBinaryArchive();
 
-  // FABLE2_NS2_ARCHIVE: save every dirty archive set synchronously (window
+  // REX_METAL_NS2_ARCHIVE: save every dirty archive set synchronously (window
   // close / quit: the app hard-exits without the renderer shutdown, so
   // pipelines added since the last periodic save would be lost).
   void FlushPipelineBinaryArchiveForQuit();
@@ -489,7 +489,7 @@ class MetalPipelineCache {
   std::atomic<uint64_t> dxil_cache_hits_{0};
   std::atomic<uint64_t> dxil_cache_misses_{0};
   std::atomic<uint64_t> dxil_convert_failures_{0};
-  // FABLE2_NATIVE_SHADERS (docs/native-shaders.md): optimized pixel shaders
+  // REX_METAL_NATIVE_SHADERS (docs/native-shaders.md): optimized pixel shaders
   // installed (and how many came from the disk cache), and fallbacks to the
   // plain converter output.
   std::atomic<uint64_t> native_shaders_optimized_{0};
@@ -564,7 +564,7 @@ class MetalPipelineCache {
   std::unordered_map<uint64_t, TessellationPipelineState>
       tessellation_pipeline_cache_;
   std::unique_ptr<GeneratedStageCache> generated_stages_;
-  // FABLE2_NATIVE_TESS: pipelines by key, native domain functions by domain
+  // REX_METAL_NATIVE_TESS: pipelines by key, native domain functions by domain
   // translation (null: no native translation). Render thread only.
   // Guards the native tessellation / points / rectangles maps below (draw
   // path and the background prewarm, PrewarmNativeGeometry).
@@ -572,7 +572,7 @@ class MetalPipelineCache {
   MTL::RenderPipelineState* PublishNativeGeomPipeline(
       std::unordered_map<uint64_t, MTL::RenderPipelineState*>& map,
       uint64_t key, MTL::RenderPipelineState* pipeline);
-  // FABLE2_NATIVE_GEOM_PERSIST: native point/rectangle/tessellation pipelines
+  // REX_METAL_NATIVE_GEOM_PERSIST: native point/rectangle/tessellation pipelines
   // are recorded in the pipeline list (so the next launch's storage init
   // prewarms them) and built through the binary archive.
   MTL::RenderPipelineState* NewNativeGeomPipelineState(
@@ -583,7 +583,7 @@ class MetalPipelineCache {
       MetalShader::MetalTranslation* pixel_translation);
   std::unordered_map<uint64_t, MTL::RenderPipelineState*> native_tess_pipelines_;
   std::unordered_map<const void*, MTL::Function*> native_ds_functions_;
-  // FABLE2_NATIVE_POINTS: pipelines by key; expansion functions by
+  // REX_METAL_NATIVE_POINTS: pipelines by key; expansion functions by
   // (translation, point coordinates).
   std::unordered_map<uint64_t, MTL::RenderPipelineState*> native_points_pipelines_;
   std::unordered_map<uint64_t, MTL::Function*> native_points_functions_;
@@ -625,7 +625,7 @@ class MetalPipelineCache {
   // pipeline archive sets (metal_shader_prebuild.h).
   std::unique_ptr<ShaderPrebuild> prebuild_;
   // One archive set per pixel-shader flavour: [0] plain pipelines (shared
-  // with FABLE2_NATIVE_SHADERS off), [1] pipelines with an optimized pixel
+  // with REX_METAL_NATIVE_SHADERS off), [1] pipelines with an optimized pixel
   // shader (".ns1" key, only used when the switch is on).
   struct ArchiveSet {
     std::filesystem::path path;
@@ -644,7 +644,7 @@ class MetalPipelineCache {
     // replaced at kArchiveSegmentRollAdds so no segment passes the size cap.
     uint32_t adds = 0;
   };
-  // [2] pipelines with a specialized pixel shader (".ns2", FABLE2_NS_SPECIALIZE).
+  // [2] pipelines with a specialized pixel shader (".ns2", REX_METAL_NS_SPECIALIZE).
   static constexpr size_t kArchiveSetCount = 3;
   ArchiveSet archive_sets_[kArchiveSetCount];
   void SerializeArchiveSet(size_t set_index);
@@ -676,7 +676,7 @@ class MetalPipelineCache {
   std::atomic<uint64_t> pipeline_compile_count_{0};
   std::atomic<uint64_t> pipeline_compile_ms_total_{0};
 
-  // FABLE2_NATIVE_SHADERS background optimizer pool (low QoS): optimizes
+  // REX_METAL_NATIVE_SHADERS background optimizer pool (low QoS): optimizes
   // queued pixel shaders (hottest first), then rebuilds the standard
   // pipelines that use them and swaps them in (docs/native-shaders.md).
   void NativeShaderThread();
@@ -684,14 +684,14 @@ class MetalPipelineCache {
       MetalShader::MetalTranslation* translation);
   void RegisterNativeShaderHandle(PipelineHandle* handle);
   void NativeShaderSwap(PipelineHandle* handle);
-  // FABLE2_NS_EMU_PIPELINES: choose the fragment library for a new emulation
+  // REX_METAL_NS_EMU_PIPELINES: choose the fragment library for a new emulation
   // pipeline and, when it is plain, register it for the background rebuild.
   MTL::Library* NsEmuFragmentLibrary(MetalShader::MetalTranslation* pixel_translation,
                                      bool* out_optimized);
   void RegisterNsEmuSwap(const std::shared_ptr<NsEmuSwap>& swap);
   void NsEmuRebuild(const std::shared_ptr<NsEmuSwap>& swap);
   void LogNativeShaderProgress(const char* what);
-  // FABLE2_NATIVE_XLATE (docs/native-translator.md): translate the guest pixel
+  // REX_METAL_NATIVE_XLATE (docs/native-translator.md): translate the guest pixel
   // shader to MSL, compile it and publish it as the optimized function.
   // False (nothing published) on any unsupported feature or compile error.
   bool TryNativeXlate(MetalShader::MetalTranslation* translation);
@@ -798,7 +798,7 @@ class MetalPipelineCache {
       bool* out_vertex_native = nullptr,
       MetalShader::MetalTranslation* live_translation = nullptr,
       MTL::Function* live_candidate = nullptr, bool live_restore = false);
-  // FABLE2_NS_SPECIALIZE background work.
+  // REX_METAL_NS_SPECIALIZE background work.
   void QueueSpecialization(MetalShader::MetalTranslation* translation);
   void NsSpecialize(MetalShader::MetalTranslation* translation);
   void NsSpecBuild(PipelineHandle* handle);
@@ -815,7 +815,7 @@ class MetalPipelineCache {
   std::atomic<uint64_t> ns_spec_pipelines_{0};
   std::atomic<uint64_t> ns_spec_pipeline_failed_{0};
   std::atomic<uint64_t> ns_spec_ms_{0};
-  // FABLE2_NS2_ARCHIVE: specialized (standard) pipelines found in the ".ns2"
+  // REX_METAL_NS2_ARCHIVE: specialized (standard) pipelines found in the ".ns2"
   // archive vs compiled, compile ms, thread CPU of the specialized pipeline
   // builds, time of the last add to the ".ns2" archive (steady ns, 0 = none
   // pending) and of the last specialized pipeline built.
@@ -832,7 +832,7 @@ class MetalPipelineCache {
   // exits once the creation queue is empty (kWarmupHelperIndex and up).
   static constexpr size_t kWarmupHelperIndex = 1000;
   std::vector<std::thread> warmup_helper_threads_;
-  // FABLE2_NATIVE_FIRST: native tessellation / point / rectangle pipelines of
+  // REX_METAL_NATIVE_FIRST: native tessellation / point / rectangle pipelines of
   // the stored pipeline list, built on a background thread at storage init
   // (not on the draw path). Counted in ReadinessBackground().pipelines_pending.
   struct NativeGeomPrewarmJob {

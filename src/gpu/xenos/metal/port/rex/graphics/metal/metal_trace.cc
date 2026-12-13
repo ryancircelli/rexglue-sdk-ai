@@ -15,9 +15,9 @@ const Fable2FrApi* Resolve() {
   using Fn = const Fable2FrApi* (*)();
   auto fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "fable2_fr_api"));
   const Fable2FrApi* api = fn ? fn() : nullptr;
-  if (api && (api->version != FABLE2_FR_API_VERSION || api->size < sizeof(Fable2FrApi))) {
+  if (api && (api->version != REX_METAL_FR_API_VERSION || api->size < sizeof(Fable2FrApi))) {
     REXLOG_WARN("[trace] flight recorder API version {} (size {}) does not match the plugin ({}); not used",
-                api->version, api->size, FABLE2_FR_API_VERSION);
+                api->version, api->size, REX_METAL_FR_API_VERSION);
     api = nullptr;
   }
   REXLOG_INFO("[trace] Metal plugin: flight recorder API {} (dlsym fable2_fr_api from the executable)",

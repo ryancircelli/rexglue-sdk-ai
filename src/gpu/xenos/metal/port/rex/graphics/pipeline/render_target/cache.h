@@ -626,7 +626,7 @@ class RenderTargetCache {
   // access to the host texture (transfers in and out, resolves, dumps,
   // clears) addresses rows within ranges claimed this way, so an
   // implementation may size the host texture lazily from it
-  // (FABLE2_RT_SHRINK, docs/resolution-scale.md section 21).
+  // (REX_METAL_RT_SHRINK, docs/resolution-scale.md section 21).
   virtual void OnOwnershipClaimed(RenderTargetKey dest,
                                   uint32_t end_tiles_base_relative) {}
 

@@ -54,7 +54,7 @@ class MetalShader : public DxbcShader {
     // Check if translation succeeded
     bool is_valid() const { return metal_function_ != nullptr; }
 
-    // FABLE2_NATIVE_SHADERS (docs/native-shaders.md): the AIR-optimized entry
+    // REX_METAL_NATIVE_SHADERS (docs/native-shaders.md): the AIR-optimized entry
     // point, once available (published by a background optimizer thread, or
     // at install when the optimized library came from the disk cache). Null
     // until then; pipelines fall back to metal_function().
@@ -80,13 +80,13 @@ class MetalShader : public DxbcShader {
                                const std::vector<uint8_t>& metallib);
     // Marks the installed library as the optimized one (cache hit at install).
     void MarkInstalledAsOptimized();
-    // FABLE2_NATIVE_XLATE (docs/native-translator.md): publishes a library
+    // REX_METAL_NATIVE_XLATE (docs/native-translator.md): publishes a library
     // compiled from the native Xenos -> MSL translation as the optimized
     // function (same ABI as the converter's; its own entry point name).
     // Takes ownership of library and function. False if one is published.
     bool InstallNativeMetal(MTL::Library* library, MTL::Function* function,
                             const std::string& function_name);
-    // FABLE2_NATIVE_FIRST (docs/no-converter.md): installs the native
+    // REX_METAL_NATIVE_FIRST (docs/no-converter.md): installs the native
     // translation as the shader's only library, before (and instead of) any
     // converter library. It is also published as the optimized function, so
     // pipelines take the native path from their first build. Takes ownership
@@ -114,7 +114,7 @@ class MetalShader : public DxbcShader {
     // 0 none, 1 queued for background optimization, 2 done (ready or failed).
     std::atomic<uint8_t>& native_shader_state() { return native_shader_state_; }
 
-    // FABLE2_NS_SPECIALIZE (metal_ns_specialize.h): hash of the plain
+    // REX_METAL_NS_SPECIALIZE (metal_ns_specialize.h): hash of the plain
     // (converter) library, set before install; and the specialized variant
     // once published (owned by the translation, never replaced).
     void SetPlainKey(const ns_spec::PlainKey& key) { plain_key_ = key; }
@@ -128,7 +128,7 @@ class MetalShader : public DxbcShader {
     }
     // 0 none, 1 queued, 2 done (published, nothing to do, or failed).
     std::atomic<uint8_t>& spec_state() { return spec_state_; }
-    // Auto-learn (FABLE2_NS_SPECIALIZE_AUTOLEARN): set by the background
+    // Auto-learn (REX_METAL_NS_SPECIALIZE_AUTOLEARN): set by the background
     // specialization when no converged learn data exists (sampling wanted);
     // the sampling state itself is command-processor thread only.
     std::atomic<uint8_t>& spec_needs_learn() { return spec_needs_learn_; }
@@ -205,7 +205,7 @@ class MetalShader : public DxbcShader {
     sampler_binding_layout_user_uid_ = uid;
   }
 
-  // [ssmask] FABLE2_EFFECTS_FOOTPRINT_VARIANT: the fetch constants of the 2D
+  // [ssmask] REX_METAL_EFFECTS_FOOTPRINT_VARIANT: the fetch constants of the 2D
   // texture fetches with a nonzero texel offset along x (bits 0-31) and
   // along y (bits 32-63), from the analyzed ucode (computed once). These are
   // the only fetches the native translator's effects footprint can touch.

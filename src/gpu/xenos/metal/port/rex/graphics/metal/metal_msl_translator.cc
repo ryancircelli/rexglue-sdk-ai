@@ -3784,7 +3784,7 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
     const char* domain_vec = domain_tri ? "float3" : "float2";
     const char* domain_var = domain_tri ? "xe_bary" : "xe_uv";
     if (domain) {
-      // Post-tessellation vertex function (FABLE2_NATIVE_TESS). The patch
+      // Post-tessellation vertex function (REX_METAL_NATIVE_TESS). The patch
       // index is the adaptive hull shader's control-point phase:
       // (primitive + vertex_index_offset) & 0xFFFFFF, clamped to the index
       // min/max, as a float.

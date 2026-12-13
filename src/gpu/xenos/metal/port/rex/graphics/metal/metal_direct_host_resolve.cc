@@ -583,7 +583,7 @@ bool MetalRenderTargetCache::PrepareResolveDestinationBuffer(
     // was marked valid without ever reaching the shared buffer, and textures
     // there loaded zeros (Bower Lake water heightmaps). Upload the pages
     // first, as at 1x; pages already valid cost nothing.
-    // FABLE2_SCALED_RESOLVE_PAGE_FILL=0 restores the old behaviour.
+    // REX_METAL_SCALED_RESOLVE_PAGE_FILL=0 restores the old behaviour.
     static const bool page_fill = [] {
       const char* v = MetalDebugEnv("SCALED_RESOLVE_PAGE_FILL");  // getenv-ok: once
       return !(v && v[0] == '0');
@@ -649,7 +649,7 @@ MetalRenderTargetCache::GetDirectHostDepthResolvePipeline(
   return direct_host_depth_resolve_pipelines_[msaa_index][scaled ? 1u : 0u];
 }
 
-// [rtt-cover] FABLE2_DHR_REJECT_TRACE=1 (diagnostic): why resolves fall back
+// [rtt-cover] REX_METAL_DHR_REJECT_TRACE=1 (diagnostic): why resolves fall back
 // to the EDRAM-dump path (which is never fused into textures). Counts per
 // reject site and resolve shape, logged every 4096 rejects.
 namespace {
@@ -879,7 +879,7 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
       pipeline = GetDirectHostDepthResolvePipeline(key.msaa_samples,
                                                    IsResolveScaled());
     } else {
-      // [rtt-cover] FABLE2_DHR_STORAGE_FORMAT (default on): the render target
+      // [rtt-cover] REX_METAL_DHR_STORAGE_FORMAT (default on): the render target
       // key holds the storage format (GetColorResourceFormat = GetStorageColorFormat
       // for non-gamma formats; gamma was rejected above), so a resolve of
       // a blending-precision variant (k_2_10_10_10_FLOAT_AS_16_16_16_16, ...)
@@ -1282,7 +1282,7 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
       constants.flags = source.flags;
       encoder->setBytes(&constants, sizeof(constants), 2);
 
-      // [tex-resolve] threadgroup shape (FABLE2_RESOLVE_TG=WxH, 64 threads;
+      // [tex-resolve] threadgroup shape (REX_METAL_RESOLVE_TG=WxH, 64 threads;
       // the resolve shaders use only global thread IDs, so any shape writes
       // the same bytes).
       static const std::pair<uint32_t, uint32_t> tg = [] {

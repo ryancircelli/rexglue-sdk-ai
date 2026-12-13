@@ -36,7 +36,7 @@ namespace {
 
 struct Tools {
   bool available = false;
-  // No tools, but FABLE2_NS_CACHE_TOOLCHAIN names the toolchain a bundled
+  // No tools, but REX_METAL_NS_CACHE_TOOLCHAIN names the toolchain a bundled
   // cache was optimized with (portable build, docs/portable-build.md): cached
   // optimized libraries are used, nothing new is optimized.
   bool cache_only = false;
@@ -142,7 +142,7 @@ std::string Capture(const std::vector<std::string>& args) {
 }
 
 // True when a developer directory exists, so /usr/bin/xcrun can answer
-// without prompting. FABLE2_NS_ASSUME_NO_XCODE=1 simulates a Mac without
+// without prompting. REX_METAL_NS_ASSUME_NO_XCODE=1 simulates a Mac without
 // Xcode or the command-line tools (testing, docs/portable-build.md).
 bool HaveDeveloperTools() {
   const char* assume = MetalDebugEnv("NS_ASSUME_NO_XCODE");  // getenv-ok: toolchain discovery (compile worker)
@@ -184,7 +184,7 @@ const Tools& GetTools() {
     } done;
     auto start = std::chrono::steady_clock::now();
     CleanStaleTemp();
-    // FABLE2_NS_TOOL_DIR=<dir>: take metal-opt/metallib from <dir> instead of
+    // REX_METAL_NS_TOOL_DIR=<dir>: take metal-opt/metallib from <dir> instead of
     // xcrun (testing: a missing dir simulates a missing Metal Toolchain).
     const char* tool_dir = MetalDebugEnv("NS_TOOL_DIR");  // getenv-ok: toolchain discovery (compile worker)
     const char* why = "Metal Toolchain";
@@ -323,7 +323,7 @@ bool Run(const std::vector<std::string>& args, std::string* error,
 }  // namespace
 
 bool ConverterBuiltIn() {
-#if FABLE2_NO_CONVERTER
+#if REX_METAL_NO_CONVERTER
   return false;
 #else
   return true;
@@ -331,7 +331,7 @@ bool ConverterBuiltIn() {
 }
 
 bool NoConverterForcesNative() {
-  // FABLE2_NOCONV_ALLOW_OFF=1 (diagnostic only, no launcher toggle): honour
+  // REX_METAL_NOCONV_ALLOW_OFF=1 (diagnostic only, no launcher toggle): honour
   // the native-path switches in a no-converter build anyway, to test how the
   // renderer copes with refused draws.
   static const bool force = [] {
@@ -415,8 +415,8 @@ bool NativeFirstMode() {
   static const bool on = [] {
     if (!NativeXlateMode()) {
       if (!ConverterBuiltIn()) {
-        REXLOG_ERROR("[no-converter] FABLE2_NATIVE_XLATE / FABLE2_NATIVE_SHADERS "
-                     "are off (FABLE2_NOCONV_ALLOW_OFF=1), but this build has "
+        REXLOG_ERROR("[no-converter] REX_METAL_NATIVE_XLATE / REX_METAL_NATIVE_SHADERS "
+                     "are off (REX_METAL_NOCONV_ALLOW_OFF=1), but this build has "
                      "no converter: every guest shader will fail");
       }
       return false;
@@ -536,7 +536,7 @@ bool NativeTessSnapUvMode() {
     const bool enabled = v && v[0] == '1';
     // Confirms in the log that the switch reached the game (flash kit, docs/flash-kit.md); the translator
     // logs each domain shader compiled with the snap ([tess-trace] snap-uv ... compiled).
-    REXLOG_INFO("[tess-trace] snap-uv: {} (FABLE2_NATIVE_TESS_SNAP_UV={})", enabled ? "on" : "off",
+    REXLOG_INFO("[tess-trace] snap-uv: {} (REX_METAL_NATIVE_TESS_SNAP_UV={})", enabled ? "on" : "off",
                 v ? v : "unset");
     return enabled;
   }();
@@ -549,7 +549,7 @@ bool EffectsFootprintMode() {
     const bool enabled = !(v && v[0] == '0');
     REXLOG_INFO(
         "[effects-footprint] offset texture fetches cover their guest "
-        "texel at scaled resolution: {} (FABLE2_EFFECTS_FOOTPRINT={})",
+        "texel at scaled resolution: {} (REX_METAL_EFFECTS_FOOTPRINT={})",
         enabled ? "on" : "off", v ? v : "unset");
     return enabled;
   }();
@@ -562,7 +562,7 @@ bool EffectsFootprintVariantMode() {
     const bool enabled = !(v && v[0] == '0');
     REXLOG_INFO(
         "[effects-footprint] footprint code only in pixel-shader variants of "
-        "draws it can apply to: {} (FABLE2_EFFECTS_FOOTPRINT_VARIANT={})",
+        "draws it can apply to: {} (REX_METAL_EFFECTS_FOOTPRINT_VARIANT={})",
         enabled ? "on" : "off", v ? v : "unset");
     return enabled;
   }();

@@ -128,7 +128,7 @@ uint32_t EstimateRenderTargetBytesPerPixel(bool is_64bpp) {
   return is_64bpp ? 8u : 4u;
 }
 
-// [hitch] Diagnostic FABLE2_MSL_SALT=<text>: prepend a comment to every MSL source compiled at run
+// [hitch] Diagnostic REX_METAL_MSL_SALT=<text>: prepend a comment to every MSL source compiled at run
 // time here, so Metal's system shader cache misses (what a first launch after a shader-source change,
 // or on a new Mac / OS update, sees). Unset: empty.
 const std::string& MslSalt() {
@@ -352,7 +352,7 @@ AttachmentLoadStoreActions GetTransientAttachmentLoadStoreActions() {
   return {MTL::LoadActionDontCare, MTL::StoreActionDontCare};
 }
 
-// [rt-store-audit] FABLE2_RT_STORE_DIAG=stencil|depth|both: DIAGNOSTIC ONLY,
+// [rt-store-audit] REX_METAL_RT_STORE_DIAG=stencil|depth|both: DIAGNOSTIC ONLY,
 // UNSAFE (discards EDRAM contents the game may read later). Upper bound of
 // what DontCare stores could save; bit 0 stencil, bit 1 depth.
 uint32_t RtStoreDiag() {
@@ -363,7 +363,7 @@ uint32_t RtStoreDiag() {
     if (v && !std::strcmp(v, "depth")) m = 2;
     if (v && !std::strcmp(v, "both")) m = 3;
     if (m) {
-      REXLOG_WARN("[rt-store-audit] FABLE2_RT_STORE_DIAG={}: diagnostic "
+      REXLOG_WARN("[rt-store-audit] REX_METAL_RT_STORE_DIAG={}: diagnostic "
                   "DontCare stores (unsafe)", v);
     }
     return m;
@@ -798,7 +798,7 @@ bool MetalRenderTargetCache::Initialize() {
   // [rt-shrink] growing render targets release their old textures; inside
   // power-of-two heaps (32 MB minimum, never returned) that left ~200 MB of
   // holes at 3x. Render targets are created rarely, so with the shrink they
-  // are separate allocations (FABLE2_RT_SHRINK_HEAPS=1 keeps the heap pool).
+  // are separate allocations (REX_METAL_RT_SHRINK_HEAPS=1 keeps the heap pool).
   const bool rt_heaps =
       RtShrinkMode() != 1 || [] {
         const char* v = MetalDebugEnv("RT_SHRINK_HEAPS");  // getenv-ok: once, at cache setup
@@ -1947,7 +1947,7 @@ bool MetalRenderTargetCache::Update(
   // deferred clears of every render target a transfer reads or writes. A
   // bound target with a deferred clear and no transfers gets its clear drawn
   // first inside this draw pass; otherwise it is flushed now.
-  // [pass-merge] FABLE2_PASS_MERGE_CLEAR_DST: a destination's own clear is
+  // [pass-merge] REX_METAL_PASS_MERGE_CLEAR_DST: a destination's own clear is
   // kept for its draw pass, where it is drawn before the transfer quads, the
   // same order as the separate clear pass followed by the transfers. Not when
   // a transfer reads the destination's own host depth (K1 stores it before
@@ -3193,7 +3193,7 @@ void MetalRenderTargetCache::SetUpRenderTargetViews(
 }
 
 // ---------------------------------------------------------------------------
-// [rt-shrink] Lazily sized host render targets (FABLE2_RT_SHRINK,
+// [rt-shrink] Lazily sized host render targets (REX_METAL_RT_SHRINK,
 // docs/resolution-scale.md section 21).
 //
 // A host render target used to span the whole EDRAM height times the
@@ -3213,7 +3213,7 @@ void MetalRenderTargetCache::SetUpRenderTargetViews(
 //   the target has claimed.
 // Growth is applied right after those points (Update, Resolve, tile
 // conversion) and always before the GPU work that addresses the rows.
-// FABLE2_RT_SHRINK=0 restores the EDRAM-height textures; =census keeps them
+// REX_METAL_RT_SHRINK=0 restores the EDRAM-height textures; =census keeps them
 // and only tracks the rows (memory report).
 // ---------------------------------------------------------------------------
 uint32_t MetalRenderTargetCache::RtShrinkMode() {
@@ -3222,7 +3222,7 @@ uint32_t MetalRenderTargetCache::RtShrinkMode() {
     uint32_t m = 1;
     if (v && v[0] == '0') m = 0;
     if (v && std::strcmp(v, "census") == 0) m = 2;
-    REXLOG_INFO("[rt-shrink] {} (FABLE2_RT_SHRINK)",
+    REXLOG_INFO("[rt-shrink] {} (REX_METAL_RT_SHRINK)",
                 m == 1 ? "on" : (m == 2 ? "census" : "off"));
     return m;
   }();
@@ -3233,15 +3233,15 @@ bool MetalRenderTargetCache::RtShrinkVerify() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("RT_SHRINK_VERIFY");
     bool e = v && v[0] == '1';
-    if (e) REXLOG_WARN("[rt-shrink] FABLE2_RT_SHRINK_VERIFY=1 (diagnostic)");
+    if (e) REXLOG_WARN("[rt-shrink] REX_METAL_RT_SHRINK_VERIFY=1 (diagnostic)");
     return e;
   }();
   return on;
 }
 
-// FABLE2_RT_SHRINK_TRACE: read once. It used to be a getenv per draw and per
+// REX_METAL_RT_SHRINK_TRACE: read once. It used to be a getenv per draw and per
 // ownership claim (~5% of the GPU Commands thread at 1x, docs/archive/perf-gpucmd-20261012.md).
-// FABLE2_GETENV_PER_CALL=1 (A/B diagnostic only) reads it on every call again.
+// REX_METAL_GETENV_PER_CALL=1 (A/B diagnostic only) reads it on every call again.
 bool MetalRenderTargetCache::RtShrinkTrace() {
   static const bool on = MetalDebugEnv("RT_SHRINK_TRACE") != nullptr;
   static const bool per_call = [] {
@@ -5208,14 +5208,14 @@ bool MetalRenderTargetCache::UnifyResolveSourceScale(
 bool MetalRenderTargetCache::EffectsNativeEnabled() {
   static const bool enabled = [] {
     // Experimental, opt-in: the effect size itself comes from
-    // draw_resolution_scaled_texture_offsets (FABLE2_EFFECTS_NATIVE in the
+    // draw_resolution_scaled_texture_offsets (REX_METAL_EFFECTS_NATIVE in the
     // executable); these targets only save GPU time (section 12).
     const char* v = MetalDebugEnv("EFFECTS_NATIVE_TARGETS");
     const bool on = v && v[0] == '1';
     REXLOG_INFO(
         "[native-scale] effect render targets at native 1x resolution "
         "when the draw resolution is scaled: {} "
-        "(FABLE2_EFFECTS_NATIVE_TARGETS={}, experimental)",
+        "(REX_METAL_EFFECTS_NATIVE_TARGETS={}, experimental)",
         on ? "on" : "off", v ? v : "unset");
     return on;
   }();
@@ -5232,7 +5232,7 @@ bool MetalRenderTargetCache::ShadowsNativeEnabled() {
     const bool on = v && v[0] ? v[0] != '0' : MetalFable2Quirks();
     REXLOG_INFO(
         "[native-scale] shadow maps at native 1x resolution when the draw "
-        "resolution is scaled: {} (FABLE2_SHADOWS_NATIVE={})",
+        "resolution is scaled: {} (REX_METAL_SHADOWS_NATIVE={})",
         on ? "on" : "off", v ? v : "unset");
     return on;
   }();
@@ -5254,7 +5254,7 @@ bool MetalRenderTargetCache::TexSpaceNativeEnabled() {
     REXLOG_INFO(
         "[native-scale] texture-space passes (morph, dog lighting) at native "
         "1x resolution when the draw resolution is scaled: {} "
-        "(FABLE2_TEXSPACE_NATIVE={})",
+        "(REX_METAL_TEXSPACE_NATIVE={})",
         on ? "on" : "off", v ? v : "unset");
     return on;
   }();
@@ -5414,7 +5414,7 @@ bool MetalRenderTargetCache::ShadowTraceActive() {
   if (!first) {
     return false;
   }
-  // FABLE2_SHADOW_TRACE_FRAMES=<n>: trace window length (default 2 frames).
+  // REX_METAL_SHADOW_TRACE_FRAMES=<n>: trace window length (default 2 frames).
   static const uint64_t count = [] {
     const char* v = MetalDebugEnv("SHADOW_TRACE_FRAMES");
     const uint64_t n = v ? std::strtoull(v, nullptr, 10) : 0ull;
@@ -5533,7 +5533,7 @@ bool MetalRenderTargetCache::AliasClearNativeEnabled() {
     REXLOG_INFO(
         "[alias-clear] XDK alias-MSAA clear quads done as EDRAM clears of the "
         "surface's existing variant, no-op draws skipped "
-        "(FABLE2_ALIAS_CLEAR_NATIVE): {}",
+        "(REX_METAL_ALIAS_CLEAR_NATIVE): {}",
         enabled ? "on" : "off");
     return enabled;
   }();
@@ -5555,7 +5555,7 @@ bool MetalRenderTargetCache::MainDepthNativeEnabled() {
     REXLOG_INFO(
         "[main-depth] depth-word alias clears into a unorm colour variant and "
         "stencil-only alias clears on the same-format variant "
-        "(FABLE2_MAIN_DEPTH_NATIVE): {}",
+        "(REX_METAL_MAIN_DEPTH_NATIVE): {}",
         enabled ? "on" : "off");
     return enabled;
   }();
@@ -5822,7 +5822,7 @@ bool MetalRenderTargetCache::SsmStencilFoldEnabled() {
     const bool enabled = !(v && v[0] == '0');
     REXLOG_INFO("[ssm-merge] dead stencil-only clears folded into the "
                 "transfers that move their tiles away {} "
-                "(FABLE2_SSM_STENCIL_FOLD={})",
+                "(REX_METAL_SSM_STENCIL_FOLD={})",
                 enabled ? "on" : "off", v ? v : "unset");
     return enabled;
   }();
@@ -5913,7 +5913,7 @@ bool MetalRenderTargetCache::ClearConstSourceEnabled() {
     const char* v = MetalDebugEnv("CLEAR_CONST_SOURCE");  // getenv-ok: once
     const bool enabled = !(v && v[0] == '0');
     REXLOG_INFO("[clear-const] transfers read a pending whole-target clear "
-                "from a constant texture {} (FABLE2_CLEAR_CONST_SOURCE={})",
+                "from a constant texture {} (REX_METAL_CLEAR_CONST_SOURCE={})",
                 enabled ? "on" : "off", v ? v : "unset");
     return enabled;
   }();
@@ -6703,7 +6703,7 @@ bool MetalRenderTargetCache::ClearLoadActionEnabled() {
     const char* v = MetalDebugEnv("CLEAR_LOAD_ACTION");  // getenv-ok: once
     const bool enabled = !(v && v[0] == '0');
     REXLOG_INFO("[ssmask] whole-target in-pass clears as load actions {} "
-                "(FABLE2_CLEAR_LOAD_ACTION={})",
+                "(REX_METAL_CLEAR_LOAD_ACTION={})",
                 enabled ? "on" : "off", v ? v : "unset");
     return enabled;
   }();
@@ -6729,7 +6729,7 @@ uint32_t MetalRenderTargetCache::ApplyClearLoadActions(
     // exists for depth targets only: a 32bpp colour clear value is repeated
     // in both halves, so bit 63 is just the colour word's top bit there
     // ([clear-const]: such colour clears were drawn as quads before;
-    // FABLE2_CLEAR_CONST_SOURCE=0 keeps that).
+    // REX_METAL_CLEAR_CONST_SOURCE=0 keeps that).
     if ((value & kClearValueStencilOnly) &&
         (key.is_depth || !ClearConstSourceEnabled())) {
       continue;
@@ -7282,7 +7282,7 @@ bool MetalRenderTargetCache::Resolve(rex::memory::Memory& memory, uint32_t& writ
                 ? resolve_info.rb_color_clear_lo |
                       (uint64_t(resolve_info.rb_color_clear) << 32)
                 : resolve_info.rb_color_clear;
-        // [deferred-clears] DIAGNOSTICS (FABLE2_DEFERRED_CLEARS_DIAG):
+        // [deferred-clears] DIAGNOSTICS (REX_METAL_DEFERRED_CLEARS_DIAG):
         // skip: UNSAFE (wrong image), drops clear-only resolve clears to bound
         // the gain of deferring them. dup<N>: encodes each clear-only resolve
         // clear pass N extra times (same image, clears are idempotent) to
@@ -7492,7 +7492,7 @@ bool MetalRenderTargetCache::ClearValueAsLoadAction(
     const RenderTargetKey& key, uint64_t clear_value, MTL::ClearColor* color,
     double* depth, uint32_t* stencil) const {
   // Shared by the transfer pass's whole-target clears and the in-pass ones
-  // (FABLE2_CLEAR_LOAD_ACTION), so both convert the guest value the same way.
+  // (REX_METAL_CLEAR_LOAD_ACTION), so both convert the guest value the same way.
   bool ok = false;
   if (key.is_depth) {
     uint32_t depth_guest_clear_value =
@@ -9217,7 +9217,7 @@ MTL::RenderPipelineState* MetalRenderTargetCache::GetOrCreateTransferPipelines(
 }
 
 // Thread-safe: reads only the key and settings fixed at initialization
-// (FABLE2_XFER_PREWARM builds on background threads).
+// (REX_METAL_XFER_PREWARM builds on background threads).
 MTL::RenderPipelineState* MetalRenderTargetCache::BuildTransferPipeline(
     const TransferPipelineKey& pipeline_key, bool dest_is_uint) const {
   const TransferShaderKey& key = pipeline_key.shader_key;
@@ -11241,7 +11241,7 @@ fragment TransferDepthOut transfer_ps(
 // publishes appended or new cache files); the next launch builds them on two
 // background threads right after shader storage init. A draw that needs a
 // key takes the prebuilt pipeline, waits for one being built, or builds it
-// itself if no thread has started it. FABLE2_XFER_PREWARM=0: off (keys are
+// itself if no thread has started it. REX_METAL_XFER_PREWARM=0: off (keys are
 // not recorded either).
 // ---------------------------------------------------------------------------
 namespace {
@@ -11295,7 +11295,7 @@ void MetalRenderTargetCache::StartTransferPrewarm(
   }
   uint32_t from_default = 0;
   // The cache's own keys first (this Mac's order of first use), then the
-  // built-in defaults (FABLE2_XFER_PREWARM_DEFAULTS=0: cache keys only).
+  // built-in defaults (REX_METAL_XFER_PREWARM_DEFAULTS=0: cache keys only).
   auto parse = [&](std::istream& in, bool defaults) {
     std::string line;
     {

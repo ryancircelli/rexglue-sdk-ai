@@ -1,5 +1,5 @@
 // [occlusion-real] Real Xenos occlusion queries (EVENT_WRITE_ZPD) on Metal
-// visibility results. Default on; FABLE2_OCCLUSION_REAL=0 = fake answer. CR-04,
+// visibility results. Default on; REX_METAL_OCCLUSION_REAL=0 = fake answer. CR-04,
 // docs/occlusion-queries-20261014.md.
 //
 // Guest contract (Fable II's D3D, read from the recompiled code):

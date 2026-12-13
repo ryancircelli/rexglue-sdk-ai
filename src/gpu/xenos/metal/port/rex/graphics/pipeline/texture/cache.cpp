@@ -932,7 +932,7 @@ namespace {
 bool TexKeyMemoVerifyEnabled() {
   // getenv-ok: read once.
   static const bool enabled = [] {
-    const char* v = std::getenv("FABLE2_TEX_KEY_MEMO_VERIFY");
+    const char* v = MetalDebugEnv("TEX_KEY_MEMO_VERIFY");
     return v && v[0] == '1';
   }();
   return enabled;
@@ -959,9 +959,9 @@ void TexKeyMemoMaybeLog(const TextureCache::TexKeyMemoStats& st) {
 bool TextureCache::TexKeyMemoEnabled() {
   // getenv-ok: read once.
   static const bool enabled = [] {
-    const char* v = std::getenv("FABLE2_TEX_KEY_MEMO");
+    const char* v = MetalDebugEnv("TEX_KEY_MEMO");
     const bool on = !(v && v[0] == '0');
-    REXLOG_INFO("[tex-key-memo] {} (FABLE2_TEX_KEY_MEMO={}){}",
+    REXLOG_INFO("[tex-key-memo] {} (REX_METAL_TEX_KEY_MEMO={}){}",
                 on ? "on" : "off", v ? v : "unset",
                 TexKeyMemoVerifyEnabled() ? ", verify on" : "");
     return on;
@@ -1025,7 +1025,7 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
 bool TextureCache::TextureFindMemoEnabled() {
   // getenv-ok: read once.
   static const bool enabled = [] {
-    const char* v = std::getenv("FABLE2_DRAW_PREP_LITE2");
+    const char* v = MetalDebugEnv("DRAW_PREP_LITE2");
     return !(v && v[0] == '0');
   }();
   return enabled;

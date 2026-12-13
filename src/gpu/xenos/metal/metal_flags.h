@@ -47,9 +47,7 @@ DECLARE_bool(occlusion_query_log);
 DECLARE_bool(snorm16_render_target_full_range);
 DECLARE_bool(submit_on_primary_buffer_end);
 
-// Settings formerly read from FABLE2_* environment variables (README.md,
-// "Settings"). User-facing ones are the cvars below (env REX_METAL_<NAME>, or
-// the legacy FABLE2_<NAME> through ApplyLegacyMetalEnv).
+// User-facing Metal cvars (README.md, "Settings"; env REX_METAL_<NAME>).
 DECLARE_bool(metal_native_first);
 DECLARE_int32(metal_native_points);
 DECLARE_bool(metal_native_shaders);
@@ -81,7 +79,7 @@ DECLARE_bool(metal_vsync_phase_lock);
 DECLARE_int32(metal_warmup_threads);
 
 // Debug and diagnostic switch <name>: the environment variable
-// REX_METAL_<name>, else the legacy FABLE2_<name>; nullptr when neither is set.
+// REX_METAL_<name>; nullptr when unset.
 // Not cached: call it once (static or setup), never per draw.
 const char* MetalDebugEnv(const char* name);
 
@@ -95,9 +93,8 @@ inline bool MetalFable2Quirks() {
   return on;
 }
 
-// Maps legacy FABLE2_<NAME> variables onto the user-facing cvars above when the
-// cvar was not set by a config file, REX_METAL_<NAME> or the command line.
-void ApplyLegacyMetalEnv();
+// Applies REX_* environment variables onto the Metal cvars at plugin creation.
+void ApplyMetalEnv();
 
 DECLARE_string(metal_shader_live_dump);
 DECLARE_string(metal_shader_live_overrides);

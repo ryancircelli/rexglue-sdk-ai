@@ -14,7 +14,7 @@
  */
 
 #include "frame_replay.h"
-#if defined(FABLE2_NO_CONVERTER)
+#if defined(REX_METAL_NO_CONVERTER)
 #include <rex/graphics/trace_writer.h>
 #endif
 
@@ -1661,7 +1661,7 @@ void Replayer::RecordDraw(const DrawEvent& draw) {
   if (texcheck_) {
     if (modecontrol.edram_mode == xenos::EdramMode::kCopy) {
       draw_util::ResolveInfo info;
-#if defined(FABLE2_NO_CONVERTER)
+#if defined(REX_METAL_NO_CONVERTER)
       // Built into rexgpu-metal: the plugin's private SDK copy keeps Xenia's
       // TraceWriter argument (a no-op in release builds).
       static ::rex::gpu::v10::TraceWriter unused_trace_writer(nullptr);

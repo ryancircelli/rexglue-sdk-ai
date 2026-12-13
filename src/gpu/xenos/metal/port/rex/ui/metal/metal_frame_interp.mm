@@ -123,7 +123,7 @@ void NoteDrawableWait(double seconds) {
   ++g_wait_n;
 }
 
-// Present log (dev: FABLE2_FRAME_INTERP_PRESENT_LOG=<file>): one CSV row per present with its presentedTime.
+// Present log (dev: REX_METAL_FRAME_INTERP_PRESENT_LOG=<file>): one CSV row per present with its presentedTime.
 FILE* PresentLog() {
   static FILE* f = [] {
     const char* e = MetalDebugEnv("FRAME_INTERP_PRESENT_LOG");  // getenv-ok: once
@@ -201,7 +201,7 @@ std::atomic<double> g_grid_atomic{0.0};
 std::atomic<double> g_sched_lead{0.0};  // commit -> display lead needed (learned), seconds
 std::atomic<uint32_t> g_sched_slips{0}, g_sched_late{0}, g_sched_pullins{0};
 std::atomic<uint64_t> g_presents_ok{0};
-double g_lead_floor = 0.0;  // lowest lead: two refreshes (or a lower FABLE2_FRAME_INTERP_LEAD_MS)
+double g_lead_floor = 0.0;  // lowest lead: two refreshes (or a lower REX_METAL_FRAME_INTERP_LEAD_MS)
 
 double Period() {
   double period = 0, unused = 0;
@@ -212,7 +212,7 @@ double Period() {
 double SchedLead(double period) {
   double lead = g_sched_lead.load(std::memory_order_relaxed);
   if (lead > 0) return lead;
-  // Dev tuning: FABLE2_FRAME_INTERP_LEAD_MS = initial lead.
+  // Dev tuning: REX_METAL_FRAME_INTERP_LEAD_MS = initial lead.
   static const double ms = [] {
     const char* e = MetalDebugEnv("FRAME_INTERP_LEAD_MS");  // getenv-ok: once
     return e ? std::strtod(e, nullptr) : 0.0;
@@ -324,7 +324,7 @@ void OnScheduledPresented(double target, double taken, double presented) {
       g_sched_lead.store(std::min(2 * period + 0.006, lead + 0.001), std::memory_order_relaxed);
     }
   } else if (g_presents_ok.fetch_add(1, std::memory_order_relaxed) + 1 >= 600) {
-    // 10 s on time: try a little less lead (not below two refreshes, or a lower FABLE2_FRAME_INTERP_LEAD_MS).
+    // 10 s on time: try a little less lead (not below two refreshes, or a lower REX_METAL_FRAME_INTERP_LEAD_MS).
     g_presents_ok.store(0, std::memory_order_relaxed);
     g_sched_lead.store(std::max(g_lead_floor > 0 ? g_lead_floor : 2 * period, lead - 0.00025),
                        std::memory_order_relaxed);

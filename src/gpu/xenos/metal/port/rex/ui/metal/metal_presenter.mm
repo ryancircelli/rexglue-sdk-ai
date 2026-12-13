@@ -86,11 +86,11 @@ DEFINE_bool(metal_allow_tearing, false,
             "tearing and redundant/skipped presentations.", "Metal");
 
 namespace rex::gpu::v10::metal::gpu_time_trace {
-bool Enabled();  // metal_command_processor.cc (FABLE2_GPU_TIME_TRACE=1)
+bool Enabled();  // metal_command_processor.cc (REX_METAL_GPU_TIME_TRACE=1)
 }  // namespace rex::gpu::v10::metal::gpu_time_trace
 
 namespace {
-// Test sessions only (FABLE2_TEST_CONTROL_DIR set): FABLE2_TEST_DRAWABLE=WxH renders the
+// Test sessions only (REX_METAL_TEST_CONTROL_DIR set): REX_METAL_TEST_DRAWABLE=WxH renders the
 // presenter into a drawable of that pixel size instead of the window's, so a background test
 // window can measure and capture (`capture screen`) the 4K fullscreen path without covering the
 // screen. Core Animation scales the drawable down into the small window for display.
@@ -103,11 +103,11 @@ bool TestDrawableOverride(uint32_t& width, uint32_t& height) {
     if (!control || !*control || !env || std::sscanf(env, "%ux%u", &w, &h) != 2 || w < 64 ||
         h < 64 || w > 8192 || h > 8192) {
       if (env && *env) {
-        REXLOG_WARN("[metalfx] FABLE2_TEST_DRAWABLE='{}' ignored (test sessions only, WxH)", env);
+        REXLOG_WARN("[metalfx] REX_METAL_TEST_DRAWABLE='{}' ignored (test sessions only, WxH)", env);
       }
       return std::pair<uint32_t, uint32_t>(0, 0);
     }
-    REXLOG_INFO("[metalfx] test drawable override {}x{} (FABLE2_TEST_DRAWABLE)", w, h);
+    REXLOG_INFO("[metalfx] test drawable override {}x{} (REX_METAL_TEST_DRAWABLE)", w, h);
     return std::pair<uint32_t, uint32_t>(w, h);
   }();
   if (!size.first) return false;
@@ -1457,7 +1457,7 @@ bool MetalPresenter::DriverRefreshGuestOutput(
   if (frame_capture_pending_.load(std::memory_order_acquire)) {
     MaybeReadBackGuestOutputForFrameCapture(mailbox_index);
   }
-  // Flash kit (FABLE2_FLASH_DETECT, metal_flash_detect.h): per-frame reduced readback while its window is open.
+  // Flash kit (REX_METAL_FLASH_DETECT, metal_flash_detect.h): per-frame reduced readback while its window is open.
   if (flash::Enabled()) {
     flash::Detector::Get().OnRefresh((__bridge id<MTLDevice>)device_, (id<MTLCommandQueue>)command_queue_,
                                      guest_output_texture, guest_output_frame_ids_[mailbox_index]);

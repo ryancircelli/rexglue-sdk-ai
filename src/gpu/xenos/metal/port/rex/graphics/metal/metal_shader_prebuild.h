@@ -6,7 +6,7 @@
 // The app bundle carries a "shader_prebuild" folder (built at app build time,
 // beside the shader seed):
 //   index.tsv     one line per artifact: "shader <file> <vs|ps> <entry>" for a
-//                 translated shader library (the FABLE2_NS_DUMP_DIR harvest,
+//                 translated shader library (the REX_METAL_NS_DUMP_DIR harvest,
 //                 translated Metal that CompileNativeXlate would otherwise
 //                 produce at runtime), "archive <set-suffix> <file>" for a
 //                 metal-tt universal binary archive of the seed's pipelines.

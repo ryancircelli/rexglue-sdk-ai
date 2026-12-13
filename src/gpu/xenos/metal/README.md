@@ -35,7 +35,7 @@ What configure does:
    compiler `-ivfsoverlay` without copying or mutating the downloaded XeniOS source tree.
 3. Compiles `rexgpu-xenos-metal` directly from this single source tree (`sources.cmake`).
 
-This is the converter-free configuration (`FABLE2_NO_CONVERTER=1`): guest shaders are translated by the native
+This is the converter-free configuration (`REX_METAL_NO_CONVERTER=1`): guest shaders are translated by the native
 Xenos to MSL translator only. The DXBC to DXIL to Metal Shader Converter wrapper sources were deleted (tag `rejected/msc-converter-sources`), so
 neither dxilconv nor Apple's converter library is needed.
 
@@ -78,12 +78,9 @@ config, on the command line (`--metal_retina=false`) or through the environment 
 | `metal_present_drawables` | 2 | CAMetalLayer drawable count: 2 (lower latency) or 3. |
 | `metal_retina` | true | Render at the display backing scale. |
 
-The old Fable II names (`FABLE2_RETINA=0` and so on) still work: when a cvar was not set any other way, its
-`FABLE2_<NAME>` variable is applied at plugin load and a line in the log says so.
-
 Debug, trace and tuning switches (about 200, for example `TILE_RESOLVE_VERIFY`, `RTT_TRACE`,
-`VSYNC_LOCK_MARGIN_MS`) are not cvars. Each is read once from `REX_METAL_<NAME>`, falling back to the legacy
-`FABLE2_<NAME>`, through `MetalDebugEnv()` in `metal_flags.cpp`.
+`VSYNC_LOCK_MARGIN_MS`) are not cvars. Each is read once from `REX_METAL_<NAME>` through `MetalDebugEnv()` in
+`metal_flags.cpp`.
 
 ### Title quirks
 

@@ -1,4 +1,4 @@
-// FABLE2_NO_CONVERTER builds (docs/no-converter.md): stand-ins for the
+// REX_METAL_NO_CONVERTER builds (docs/no-converter.md): stand-ins for the
 // DXBC -> DXIL (dxilconv) and DXIL -> Metal (Metal Shader Converter) wrappers,
 // the only implementation (the real wrappers were deleted; restore from tag
 // rejected/msc-converter-sources).
@@ -18,7 +18,7 @@ namespace metal {
 
 namespace {
 constexpr const char* kNoConverter =
-    "this build has no shader converter (FABLE2_NO_CONVERTER)";
+    "this build has no shader converter (REX_METAL_NO_CONVERTER)";
 }
 
 DxbcToDxilConverter::DxbcToDxilConverter() = default;

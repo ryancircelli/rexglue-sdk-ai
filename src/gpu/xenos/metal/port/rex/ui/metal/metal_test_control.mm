@@ -89,7 +89,7 @@ SDL_Scancode Key(const std::string& name) {
     {"f11", SDL_SCANCODE_F11}};
   auto it = keys.find(name); return it == keys.end() ? SDL_SCANCODE_UNKNOWN : it->second;
 }
-// Background test mode (FABLE2_TEST_BACKGROUND=1, see src/input/test_background.h).
+// Background test mode (REX_METAL_TEST_BACKGROUND=1, see src/input/test_background.h).
 // Keep these in sync with fable2::testbg in that header.
 constexpr Uint32 kTestKeyEventType = 0xF2B5;
 constexpr Sint32 kTestKeyDownBit = 0x10000;
@@ -165,7 +165,7 @@ bool SendPad(int button, Sint32 flags) {
 
 // Input-isolation check (local agent docs): push events exactly as SDL delivers real
 // hardware input - a window focus gain then a genuine SDL key down/up, or a gamepad button from a
-// device id that is not the test virtual pad. A test-only instance (FABLE2_PHYSICAL_INPUT=0) must
+// device id that is not the test virtual pad. A test-only instance (REX_METAL_PHYSICAL_INPUT=0) must
 // ignore them; an instance with physical input on reacts (F7 toggles the turbo tag, Share asks
 // for a quick save). The OS-level HID path can't be driven without Accessibility permission.
 constexpr SDL_JoystickID kFakePhysicalPad = 0x7FFFFFF0;
@@ -256,7 +256,7 @@ void StartMetalTestControl(Presenter* presenter) {
     if (BackgroundMode()) {
       context->CallInUIThreadDeferred([] {
         // Keep frames advancing while hidden/occluded unless the test asks to
-        // measure App Nap (FABLE2_TEST_APP_NAP=1). The token lives for the process.
+        // measure App Nap (REX_METAL_TEST_APP_NAP=1). The token lives for the process.
         const char* nap = MetalDebugEnv("TEST_APP_NAP");  // getenv-ok: once, at start
         static id activity = nil;
         if (!(nap && nap[0] == '1') && !activity) {
@@ -446,7 +446,7 @@ void StartMetalTestControl(Presenter* presenter) {
             else result = screen ? "error screen capture unavailable (no paint within 3 s)" : "error no rendered output yet";
           } else if (command == "trace") {
             // trace dump [reason] | trace mark <text> | trace tag <key>=<value>
-            if (!api) result = "error flight recorder unavailable (FABLE2_TRACE=off?)";
+            if (!api) result = "error flight recorder unavailable (REX_METAL_TRACE=off?)";
             else if (argument == "dump") {
               std::string reason = "user";
               std::string extra = rest.substr(0, rest.find(' '));

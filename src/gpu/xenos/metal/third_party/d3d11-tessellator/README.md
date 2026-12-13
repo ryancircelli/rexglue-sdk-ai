@@ -9,5 +9,5 @@
   `LICENSE` (and to `backends/metal/licenses/D3D11-Tessellator-LICENSE`). The files carry no licence header of
   their own. The repository's main `LICENSE` is CC-BY-4.0 and covers the specification documents, not this code.
 
-Used by the native tessellation path (`FABLE2_NATIVE_TESS`, docs/native-translator.md) to generate the same
+Used by the native tessellation path (`REX_METAL_NATIVE_TESS`, docs/native-translator.md) to generate the same
 domain points and triangle order as the D3D11 tessellation that the converter's emulation reproduces.

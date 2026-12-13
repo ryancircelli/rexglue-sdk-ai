@@ -192,9 +192,9 @@ bool MetalShader::MetalTranslation::InstallMetal(
   metallib_data_ = result.metallib_data;
 
   // Trace-only shader experiments (docs/native-shaders.md, step 0):
-  // FABLE2_NS_DUMP_DIR=<dir> writes every installed metallib as
+  // REX_METAL_NS_DUMP_DIR=<dir> writes every installed metallib as
   //   <dir>/<vs|ps>_<hash>_<modification>.metallib
-  // FABLE2_NS_OVERRIDE_DIR=<dir> replaces a shader's metallib with
+  // REX_METAL_NS_OVERRIDE_DIR=<dir> replaces a shader's metallib with
   //   <dir>/<vs|ps>_<hash>_<modification>.metallib when that file exists (same
   //   MSC ABI and entry point; used to A/B hand-optimized AIR in game).
   {
@@ -313,7 +313,7 @@ bool MetalShader::MetalTranslation::InstallMetal(
     return false;
   }
 
-  // Trace-only (FABLE2_SHADER_LABELS=1): label the library with the guest
+  // Trace-only (REX_METAL_SHADER_LABELS=1): label the library with the guest
   // shader hash so GPU captures can attribute shader cost.
   static const bool shader_labels = [] {
     const char* v = MetalDebugEnv("SHADER_LABELS");

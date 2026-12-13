@@ -380,7 +380,7 @@ bool LoadFile(const std::filesystem::path& path, RecordMap& out) {
       } else {
         r.flags = LearnRecord::kConverged;
       }
-      // The file is an append-only journal (FABLE2_NS_LEARN_APPEND): every
+      // The file is an append-only journal (REX_METAL_NS_LEARN_APPEND): every
       // record is a complete snapshot, so a later record replaces an earlier
       // one of the same key. (Files written as one snapshot hold each key once.)
       LearnRecord& slot = out[r.key];
@@ -430,7 +430,7 @@ void WriteRecord(std::string& out, const LearnRecord& r) {
 }
 
 // [learn-append] The learn file is an append-only journal (default on;
-// FABLE2_NS_LEARN_APPEND=0 = one snapshot rewritten in place, as before). The
+// REX_METAL_NS_LEARN_APPEND=0 = one snapshot rewritten in place, as before). The
 // launcher publishes a session's grown cache to the live cache only when every
 // changed file is an extension of the live one (tools/fable2_dev_session.py
 // publish_cache); a rewrite blocked the whole publish from the second session
@@ -450,7 +450,7 @@ bool LearnAppendMode() {
 }
 
 constexpr char kLearnHeader[] = "NS2LEARN 2\n";
-// Testing: FABLE2_NS_LEARN_COMPACT_KB=<n> compacts once the file passes n KB
+// Testing: REX_METAL_NS_LEARN_COMPACT_KB=<n> compacts once the file passes n KB
 // (instead of max(1 MB, 4x the compacted size)).
 uint64_t LearnCompactTestBytes() {
   static const uint64_t n = [] {

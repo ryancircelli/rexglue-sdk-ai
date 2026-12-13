@@ -1,5 +1,5 @@
 // The D3D11 reference tessellator (third_party/d3d11-tessellator, MIT) for the
-// exact native tessellation path (FABLE2_NATIVE_TESS, docs/native-translator.md):
+// exact native tessellation path (REX_METAL_NATIVE_TESS, docs/native-translator.md):
 // the domain points and the triangle list, in the reference order, of a quad
 // patch with fractional-even partitioning and clockwise output, as the hull
 // shaders declare.

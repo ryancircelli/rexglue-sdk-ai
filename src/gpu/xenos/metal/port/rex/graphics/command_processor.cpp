@@ -338,7 +338,7 @@ void CommandProcessor::WorkerThreadMain() {
                                        read_ptr_index);
     }
     // [ring-wait] The writeback is visible now: wake the guest's read-pointer poll
-    // (Metal plugin, metal_command_processor.cc; FABLE2_RING_WAIT_NOSPIN).
+    // (Metal plugin, metal_command_processor.cc; REX_METAL_RING_WAIT_NOSPIN).
     fable2_ring_writeback_stored();
     // Publish the read index last: InitializeRingBuffer (another thread) takes
     // read == write to mean this batch, writeback included, is complete.

@@ -1,7 +1,7 @@
 // Metal plugin side of the flight recorder (telemetry phase 1). The recorder lives in the
 // executable (src/diagnostics/fable2_flight_recorder.*); this resolves its C API once with
 // dlsym(RTLD_DEFAULT, "fable2_fr_api") and forwards frame events. Every call is a no-op when the
-// executable has no recorder or FABLE2_TRACE=off.
+// executable has no recorder or REX_METAL_TRACE=off.
 #pragma once
 #include <cstdint>
 

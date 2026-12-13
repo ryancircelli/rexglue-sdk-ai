@@ -148,9 +148,9 @@ DEFINE_bool(
     "Skip recomputing viewport/scissor/system constants when none of their inputs changed. Runtime-switchable at a drained frame boundary Default on; env REX_METAL_DRAW_CONSTS_DIRTY=0/1 overrides.",
     "Metal");
 
-// [gpu-capture] Trace-only (docs/native-shaders.md): FABLE2_GPU_CAPTURE_PATH=<x.gputrace>
-// with FABLE2_GPU_CAPTURE_AT_S=<seconds after the first swap> and optional
-// FABLE2_GPU_CAPTURE_FRAMES=<n> (default 1) writes an in-process Metal GPU trace of the
+// [gpu-capture] Trace-only (docs/native-shaders.md): REX_METAL_GPU_CAPTURE_PATH=<x.gputrace>
+// with REX_METAL_GPU_CAPTURE_AT_S=<seconds after the first swap> and optional
+// REX_METAL_GPU_CAPTURE_FRAMES=<n> (default 1) writes an in-process Metal GPU trace of the
 // command queue between swaps, for `gpudebug ... profile run`. Needs
 // MTL_CAPTURE_ENABLED=1 in the environment. Unset: one getenv at the first swap.
 namespace {
@@ -215,7 +215,7 @@ void GpuCaptureTick(MTL::CommandQueue* queue) {
 }
 }  // namespace
 
-// [ring-wait] FABLE2_RING_WAIT (docs/weak-mac-perf-20261008.md): the guest 3D Engine
+// [ring-wait] REX_METAL_RING_WAIT (docs/weak-mac-perf-20261008.md): the guest 3D Engine
 // spins in the D3D read-pointer poll (loop 82242628 -> poll 82B9BF90) until the command
 // processor has consumed the ring past a position. The SDK worker writes the read-pointer
 // writeback right after ExecutePrimaryBuffer returns, i.e. right after OnPrimaryBufferEnd.
@@ -233,7 +233,7 @@ void NotifyRingProgress() {
     g_ring_progress_cv.notify_all();
   }
 }
-// FABLE2_RING_WAIT_NOSPIN (default on, =0 restores the old order): signal progress from the
+// REX_METAL_RING_WAIT_NOSPIN (default on, =0 restores the old order): signal progress from the
 // SDK worker right after it stores the read-pointer writeback (fable2_ring_writeback_stored,
 // hook added by sdk-metal.patch), not from OnPrimaryBufferEnd just before the store. The
 // waiter (src/core/fable2_spin_wait.h, same switch) then sees the new value as soon as it
@@ -275,7 +275,7 @@ namespace rex {
 namespace gpu::v10 {
 namespace metal {
 
-// [gpu-time-trace] Trace-only (FABLE2_GPU_TIME_TRACE=1, off by default, no behaviour
+// [gpu-time-trace] Trace-only (REX_METAL_GPU_TIME_TRACE=1, off by default, no behaviour
 // change): per command buffer GPUStartTime/GPUEndTime, command-processor idle/GPU waits and
 // per-frame CPU of named threads, written to the frame CSV. Events tagged frame F cover the
 // interval from guest swap F to swap F+1.
@@ -351,7 +351,7 @@ struct ThreadCpu {
   }
 };
 // Guest wait sampler (smp_* rows): moved to the flight recorder's all-thread sampler in the
-// executable (src/diagnostics/fable2_flight_recorder.cpp; FABLE2_GPU_TIME_TRACE expands to sampler:3,
+// executable (src/diagnostics/fable2_flight_recorder.cpp; REX_METAL_GPU_TIME_TRACE expands to sampler:3,
 // i.e. 1 kHz). It reads the guest link register of every guest thread without suspending it and
 // keeps the old per-frame counts for 3D Engine (ring/read-pointer spin, 82242628 loop -> poll
 // 82B9BF90), GameThread (yield path 82CBD098) and Audio Worker; the "[gpu-time-trace] guest lr top"
@@ -374,7 +374,7 @@ GuestSamplerRows& Sampler() {
   return rows;
 }
 // Per-frame counters (GPU Commands thread): pending shared-memory write list collapses to
-// the whole buffer, and render barriers / fence waits skipped by FABLE2_RENDER_BARRIER_DEDUP.
+// the whole buffer, and render barriers / fence waits skipped by REX_METAL_RENDER_BARRIER_DEDUP.
 uint32_t n_collapse = 0, n_barrier_skipped = 0, n_fence_wait_skipped = 0;
 void SampleThreadCpu() {
   if (!Enabled()) return;
@@ -1555,7 +1555,7 @@ int UploadBreakCauseOf(MetalSharedMemory::PageAccess access, bool guard) {
 }
 }  // namespace
 
-// Diagnostics only (unsafe): FABLE2_UPLOAD_PRECOMMIT_DIAG=nowar skips the
+// Diagnostics only (unsafe): REX_METAL_UPLOAD_PRECOMMIT_DIAG=nowar skips the
 // pre-commit command buffer's wait for the last reader (WAR), to measure what
 // that wait costs. Never on by default.
 static bool PrecommitDiagSkipWar() {
@@ -1978,7 +1978,7 @@ void MetalCommandProcessor::RegisterInitialResidencySetResources() {
 }
 
 bool MetalCommandProcessor::SetupContext() {
-  // FABLE2_GPU_CMD_QOS (default on, =0 off; docs/weak-mac-perf-20261008.md): SetupContext
+  // REX_METAL_GPU_CMD_QOS (default on, =0 off; docs/weak-mac-perf-20261008.md): SetupContext
   // runs on the GPU Commands worker. It is the CPU critical path (translation + Metal
   // encoding, ~5 ms per frame), so ask for user-interactive QoS to keep it on a P-core.
   {
@@ -1991,13 +1991,13 @@ bool MetalCommandProcessor::SetupContext() {
       REXLOG_INFO("[gpu-cmd-qos] GPU Commands thread QoS 0x{:x} -> user-interactive: {}",
                   uint32_t(before), r == 0 ? "ok" : fmt::format("failed ({})", r));
     } else {
-      REXLOG_INFO("[gpu-cmd-qos] off (FABLE2_GPU_CMD_QOS=0)");
+      REXLOG_INFO("[gpu-cmd-qos] off (REX_METAL_GPU_CMD_QOS=0)");
     }
   }
   hle_census_hooks_ = hle_census::Enabled() ||
                       hle_census::Collapse() != hle_census::CollapseMode::kOff;
   if (hle_census::Collapse() != hle_census::CollapseMode::kOff) {
-    REXLOG_WARN("[tiling-collapse] FABLE2_TILING_COLLAPSE=skip2: UNSAFE diagnostic, second "
+    REXLOG_WARN("[tiling-collapse] REX_METAL_TILING_COLLAPSE=skip2: UNSAFE diagnostic, second "
                 "EDRAM tile skipped (bottom rows stale)");
   }
   saw_swap_ = false;
@@ -2019,7 +2019,7 @@ bool MetalCommandProcessor::SetupContext() {
   const metal::MetalProvider& provider = GetMetalProvider();
   device_ = provider.GetDevice();
   command_queue_ = provider.GetCommandQueue();
-  pass_trace::Initialize(device_);  // [pass-trace] no-op unless FABLE2_GPU_TIME_TRACE=1
+  pass_trace::Initialize(device_);  // [pass-trace] no-op unless REX_METAL_GPU_TIME_TRACE=1
 
   if (!device_ || !command_queue_) {
     REXLOG_ERROR("MetalCommandProcessor: No Metal device or command queue available");
@@ -2207,7 +2207,7 @@ bool MetalCommandProcessor::SetupContext() {
   constant_buffer_pool_->SetPageCreatedCallback(
       [this](MTL::Buffer* buffer) { AddResidencySetResource(buffer); });
 
-  // [occlusion-real] FABLE2_OCCLUSION_REAL: visibility-result occlusion queries.
+  // [occlusion-real] REX_METAL_OCCLUSION_REAL: visibility-result occlusion queries.
   ZpdInitialize();
 
   render_encoder_resource_usage_table_.reserve(256);
@@ -2781,7 +2781,7 @@ void MetalCommandProcessor::InitializeShaderStorage(
     // [xfer-prewarm] Start before the shader storage init: on a first launch
     // (empty Metal system cache) the cached translations take seconds to
     // install, and the transfer pipelines build beside them instead of after.
-    // FABLE2_XFER_PREWARM_EARLY=0: after storage init, as before.
+    // REX_METAL_XFER_PREWARM_EARLY=0: after storage init, as before.
     static const bool early = [] {
       const char* v = MetalDebugEnv("XFER_PREWARM_EARLY");
       return !(v && v[0] == '0');
@@ -2809,7 +2809,7 @@ void MetalCommandProcessor::InitializeShaderStorage(
   shader_storage_ready_.store(true, std::memory_order_release);
 }
 
-// [rt-shrink] FABLE2_MEM_REPORT=<seconds>: every N seconds (at a swap) log the
+// [rt-shrink] REX_METAL_MEM_REPORT=<seconds>: every N seconds (at a swap) log the
 // process footprint and the main Metal allocations. Log only, no GPU work.
 void MetalCommandProcessor::MaybeLogMemReport() {
   static const double interval = [] {
@@ -3208,9 +3208,9 @@ bool MetalCommandProcessor::CanEndSubmissionImmediately() {
 // ============================================================================
 
 // [occlusion-real] real queries on Metal visibility results (metal_zpd_real.cc,
-// default on). FABLE2_OCCLUSION_REAL=0 falls back to the ReXGlue PM4 path:
+// default on). REX_METAL_OCCLUSION_REAL=0 falls back to the ReXGlue PM4 path:
 // every finished query reads query_occlusion_fake_sample_count (1000) samples.
-// [zpd-stats] FABLE2_ZPD_STATS=1: count the game's query begins/ends and log a
+// [zpd-stats] REX_METAL_ZPD_STATS=1: count the game's query begins/ends and log a
 // summary every 600 calls, so the audit can tell whether Fable II uses them.
 bool MetalCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(
     ringv10::RingBuffer* reader, uint32_t packet, uint32_t count) {
@@ -3238,7 +3238,7 @@ bool MetalCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(
                   frame_current_, begins, ends, no_addr);
     }
   }
-  // FABLE2_ZPD_DIAG=zero (diagnostic only): finished queries report 0 passed
+  // REX_METAL_ZPD_DIAG=zero (diagnostic only): finished queries report 0 passed
   // samples, so the audit can see what the game gates on its queries.
   static const bool zero = [] {
     const char* v = MetalDebugEnv("ZPD_DIAG");
@@ -3715,7 +3715,7 @@ bool MetalCommandProcessor::EncodeSharedMemoryRenderReadDependencies(
     }
   }
 
-  // FABLE2_RENDER_BARRIER_DEDUP (default on, =0 off; docs/weak-mac-perf-20261008.md):
+  // REX_METAL_RENDER_BARRIER_DEDUP (default on, =0 off; docs/weak-mac-perf-20261008.md):
   // a barrier orders every earlier command's producer stages before every later
   // command's consumer stages, and a fence wait covers every update encoded
   // before it. So once this encoder has a barrier (or wait) for the current
@@ -3725,7 +3725,7 @@ bool MetalCommandProcessor::EncodeSharedMemoryRenderReadDependencies(
   static const bool dedup = [] {
     const char* v = MetalDebugEnv("RENDER_BARRIER_DEDUP");
     const bool on = !(v && v[0] == '0');
-    REXLOG_INFO("[barrier-dedup] {} (FABLE2_RENDER_BARRIER_DEDUP={})",
+    REXLOG_INFO("[barrier-dedup] {} (REX_METAL_RENDER_BARRIER_DEDUP={})",
                 on ? "on: redundant render-encoder barriers/fence waits skipped"
                    : "off",
                 v ? v : "unset");
@@ -3798,7 +3798,7 @@ Shader* MetalCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_
 }
 
 namespace {
-// Trace-only per-frame draw outcome counters (FABLE2_DRAW_SKIP_TRACE=1).
+// Trace-only per-frame draw outcome counters (REX_METAL_DRAW_SKIP_TRACE=1).
 // Default off: no behavior change. Emits "ds_<reason>" rows into the frame CSV
 // (duration_us column = count) only for frames with at least one real skip.
 struct DrawSkipTrace {
@@ -4008,7 +4008,7 @@ bool MetalCommandProcessor::TryAliasClearDraw(
   // or neither touched.
   const bool depth_used = normalized_depth_control.z_enable ||
                           normalized_depth_control.stencil_enable;
-  // [main-depth] FABLE2_MAIN_DEPTH_NATIVE (docs/main-depth-20261014.md): a
+  // [main-depth] REX_METAL_MAIN_DEPTH_NATIVE (docs/main-depth-20261014.md): a
   // stencil-only clear (depth test and write off, stencil ALWAYS/REPLACE,
   // write mask 0xFF) keeps the depth and replaces every stencil byte.
   const bool main_depth_native =
@@ -4359,7 +4359,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   if (regs.Get<reg::RB_SURFACE_INFO>().surface_pitch == 0) {
     // Doesn't actually draw.
     draw_skip_reason_ = "ds_pitch0";
-    // CR-06 audit counter (FABLE2_DRAW_SKIP_TRACE=1): D3D12/Vulkan skip pitch-0
+    // CR-06 audit counter (REX_METAL_DRAW_SKIP_TRACE=1): D3D12/Vulkan skip pitch-0
     // draws only when rasterization is done, so a memexport draw with
     // rasterization off still runs there. Count the ones dropped here.
     if (Shader* vs = DrawSkipTrace::Enabled() ? active_vertex_shader() : nullptr) {
@@ -4387,7 +4387,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     vertex_shader->AnalyzeUcode(pipeline_cache_->ucode_disasm_buffer());
   }
   bool memexport_used_vertex = vertex_shader->memexport_eM_written() != 0;
-  // Diagnostic (FABLE2_LOG_MEMEXPORT_FORMATS=1, docs/native-translator.md):
+  // Diagnostic (REX_METAL_LOG_MEMEXPORT_FORMATS=1, docs/native-translator.md):
   // log each distinct memexport stream constant (format, signedness) once.
   if (memexport_used_vertex) {
     static const bool log_streams = [] {
@@ -4520,7 +4520,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   }
 
   // [main-depth] diagnostic EDRAM dumps at three points of the screen-space
-  // shadow-mask sequence in one frame (FABLE2_MAIN_DEPTH_DUMP=<frame>,
+  // shadow-mask sequence in one frame (REX_METAL_MAIN_DEPTH_DUMP=<frame>,
   // docs/main-depth-20261014.md): the z = 0.75 alias clear, the shadow-mask
   // draw and the first main colour pass draw, each before its own handling.
   if (render_target_cache_ && MetalRenderTargetCache::MainDepthDumpFrame() &&
@@ -4541,7 +4541,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       tag = "c-mainpass";
       bit = 4;
     }
-    // FABLE2_MAIN_DEPTH_DUMP_SKIP=<bits>: checkpoints left out (2 = b: the b
+    // REX_METAL_MAIN_DEPTH_DUMP_SKIP=<bits>: checkpoints left out (2 = b: the b
     // dump flushes work [ssm-merge] would draw in the shadow-mask pass).
     static const uint32_t skip = [] {
       const char* v = MetalDebugEnv("MAIN_DEPTH_DUMP_SKIP");  // getenv-ok: once
@@ -4555,7 +4555,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     }
   }
 
-  // [alias-clear] FABLE2_ALIAS_CLEAR_NATIVE (default on,
+  // [alias-clear] REX_METAL_ALIAS_CLEAR_NATIVE (default on,
   // docs/alias-clear-20261013.md).
   if (render_target_cache_ && MetalRenderTargetCache::AliasClearNativeEnabled() &&
       !use_tessellation_emulation) {
@@ -4600,7 +4600,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       }
     }
     // [native-scale] Fable II texture-space draws at 1x
-    // (FABLE2_TEXSPACE_NATIVE). The bound target's scale changes with the
+    // (REX_METAL_TEXSPACE_NATIVE). The bound target's scale changes with the
     // hint, so queued draws go out first when it flips.
     const bool texspace_hint =
         pixel_shader && texture_cache_ &&
@@ -4613,8 +4613,8 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       return false;
     }
     last_texspace_hint_ = texspace_hint;
-    // [alias-clear] diagnostic (FABLE2_ALIAS_CLEAR_TRACE=1 inside the
-    // FABLE2_SHADOW_TRACE window): full state of clear-like draws.
+    // [alias-clear] diagnostic (REX_METAL_ALIAS_CLEAR_TRACE=1 inside the
+    // REX_METAL_SHADOW_TRACE window): full state of clear-like draws.
     {
       static const bool ac_trace = [] {
         const char* v = MetalDebugEnv("ALIAS_CLEAR_TRACE");
@@ -4759,7 +4759,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
                          *pixel_shader, interpolator_mask, ps_param_gen_pos,
                          normalized_depth_control)
                    : DxbcShaderTranslator::Modification(0);
-  // [ssmask] FABLE2_EFFECTS_FOOTPRINT_VARIANT: the variant with the effects
+  // [ssmask] REX_METAL_EFFECTS_FOOTPRINT_VARIANT: the variant with the effects
   // footprint code only when it can apply in this draw.
   if (pixel_shader && FootprintVariantNeeded(*pixel_shader)) {
     pixel_shader_modification.value |=
@@ -4774,7 +4774,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     pixel_shader_modification.pixel.render_target_native_scale = 1;
   }
 
-  // CR-03 (FABLE2_MEMEXPORT_GEOM_FALLBACK; docs/cr-fixes-20261007.md,
+  // CR-03 (REX_METAL_MEMEXPORT_GEOM_FALLBACK; docs/cr-fixes-20261007.md,
   // docs/weak-mac-perf-20261008.md): a memexport point/rect/quad-list draw
   // without a pixel shader needs geometry emulation, but Metal Shader
   // Converter fails to link (materializeAll) the emulated pipeline that carries
@@ -4798,7 +4798,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         !v ? 1
            : (v[0] == '0' ? 0 : (v[0] == '2' ? 2 : (v[0] == '3' ? 3 : 1)));
     REXLOG_INFO(
-        "[memexport-geom] mode {} (FABLE2_MEMEXPORT_GEOM_FALLBACK={}): {}",
+        "[memexport-geom] mode {} (REX_METAL_MEMEXPORT_GEOM_FALLBACK={}): {}",
         mode, v ? v : "unset",
         mode == 1 ? "VS 695413A9 export-only (vertex pipeline, no fragment "
                     "stage); other no-PS memexport geometry draws drop user "
@@ -4999,10 +4999,10 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   MetalPipelineCache::TessellationPipelineState* tessellation_pipeline_state =
       nullptr;
   MetalPipelineCache::GeometryPipelineState* geometry_pipeline_state = nullptr;
-  // FABLE2_NS_SPECIALIZE: the standard pipeline handle of this draw (null for
+  // REX_METAL_NS_SPECIALIZE: the standard pipeline handle of this draw (null for
   // emulation pipelines), for the specialized-pipeline lookup below.
   MetalPipelineCache::PipelineHandle* spec_pipeline_handle = nullptr;
-  // Diagnostic: FABLE2_SKIP_VS=<hash hex>[,<hash hex>...] skips every draw
+  // Diagnostic: REX_METAL_SKIP_VS=<hash hex>[,<hash hex>...] skips every draw
   // with those vertex shaders (what disappears shows what they draw).
   {
     static const std::vector<uint64_t> skip_vs = [] {
@@ -5019,8 +5019,8 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       }
       return list;
     }();
-    // FABLE2_SKIP_VS_PS=<ps hash hex> narrows the skip to that pixel shader,
-    // FABLE2_SKIP_VS_N=<n> to draws with that guest index count.
+    // REX_METAL_SKIP_VS_PS=<ps hash hex> narrows the skip to that pixel shader,
+    // REX_METAL_SKIP_VS_N=<n> to draws with that guest index count.
     static const uint64_t skip_vs_ps = [] {
       const char* v = MetalDebugEnv("SKIP_VS_PS");  // getenv-ok: once
       return v ? std::strtoull(v, nullptr, 16) : 0ull;
@@ -5038,7 +5038,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       draw_skip_reason_ = "ds_skip_vs";
       return pending_draw_pass_transfer_guard.Flush();
     }
-    // Diagnostic: FABLE2_SKIP_SRM=<RB_STENCILREFMASK hex> skips draws with
+    // Diagnostic: REX_METAL_SKIP_SRM=<RB_STENCILREFMASK hex> skips draws with
     // exactly that stencil ref/mask/writemask word.
     static const uint64_t skip_srm = [] {
       const char* v = MetalDebugEnv("SKIP_SRM");  // getenv-ok: once
@@ -5050,7 +5050,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       return pending_draw_pass_transfer_guard.Flush();
     }
   }
-  // FABLE2_EMU_DRAW_STATS (census) and FABLE2_NATIVE_TESS (default 1, exact):
+  // REX_METAL_EMU_DRAW_STATS (census) and REX_METAL_NATIVE_TESS (default 1, exact):
   // docs/native-translator.md, "Geometry and tessellation emulation".
   bool native_tess = false;
   bool native_tess_cpu = false;  // reference tessellator pattern runs
@@ -5062,25 +5062,25 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   uint32_t native_tess_patches = 0;
   bool native_points = false;  // points or rectangles: native_geometry_vertices per instance
   uint32_t native_geometry_vertices = 1;
-  bool native_points_mesh = false;  // FABLE2_NATIVE_POINTS=2: mesh function
+  bool native_points_mesh = false;  // REX_METAL_NATIVE_POINTS=2: mesh function
   if ((use_tessellation_emulation || use_geometry_emulation) &&
       (emu_stats::Enabled() || NativeTessMode() || NativePointsMode() ||
        NativeRectsMode())) {
     const uint64_t vs_hash = vertex_shader->ucode_data_hash();
     if (use_geometry_emulation) {
-      // FABLE2_NATIVE_POINTS: point sprites expanded by the native VS.
+      // REX_METAL_NATIVE_POINTS: point sprites expanded by the native VS.
       const bool expand_points =
           NativePointsMode() &&
           geometry_shader_key.type == PipelineGeometryShader::kPointList;
       const bool expand_rects =
           NativeRectsMode() &&
           geometry_shader_key.type == PipelineGeometryShader::kRectangleList;
-      // Diagnostic: FABLE2_NATIVE_POINTS_ONLY=<VS hash hex> limits the native
+      // Diagnostic: REX_METAL_NATIVE_POINTS_ONLY=<VS hash hex> limits the native
       // point/rectangle expansion to that vertex shader.
       static const uint64_t native_points_only = [] {
         const char* v = MetalDebugEnv("NATIVE_POINTS_ONLY");
         if (v && v[0] && NoConverterForcesNative()) {
-          REXLOG_WARN("[no-converter] FABLE2_NATIVE_POINTS_ONLY={} ignored: "
+          REXLOG_WARN("[no-converter] REX_METAL_NATIVE_POINTS_ONLY={} ignored: "
                       "no converter fallback in this build",
                       v);
           return 0ull;
@@ -5088,7 +5088,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         return v ? std::strtoull(v, nullptr, 16) : 0ull;
       }();
       // Memory-exporting point lists: only the mesh expansion (the VS runs
-      // once per point), FABLE2_NATIVE_POINTS_MEMEXPORT.
+      // once per point), REX_METAL_NATIVE_POINTS_MEMEXPORT.
       if ((expand_points || expand_rects) &&
           (!memexport_used_vertex ||
            (expand_points && NativePointsMemexportMode())) &&
@@ -5148,7 +5148,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
             factor_max);
         have_factors = !tess_cp_scratch_.empty();
       }
-      // FABLE2_TERRAIN_ADAPTIVE: every pass over a terrain patch tessellates
+      // REX_METAL_TERRAIN_ADAPTIVE: every pass over a terrain patch tessellates
       // with the same factors on the same path (the layers inherit the
       // opaque passes' per-patch factors).
       const bool terrain_shared_path =
@@ -5206,13 +5206,13 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
               uint32_t(normalized_depth_control.zfunc));
         }
       }
-      // FABLE2_NATIVE_TESS: which path a draw takes.
+      // REX_METAL_NATIVE_TESS: which path a draw takes.
       // 1 (exact): patches all uniform and half-exact -> Metal's tessellator
       //   (bit-identical to the emulation); otherwise the D3D11 reference
       //   tessellator's pattern (exact D3D semantics, correct edges).
       // 2: Metal's tessellator for everything. 3: the reference for
       //   everything. Blended draws: Metal's tessellator when their factors
-      //   are uniform and half-exact and FABLE2_NATIVE_TESS_BLENDED is on
+      //   are uniform and half-exact and REX_METAL_NATIVE_TESS_BLENDED is on
       //   (default; triangle order inside a draw accepted as is, 2026-10-14),
       //   all of them in mode 2, otherwise emulated.
       const uint32_t tess_mode = NativeTessMode();
@@ -5233,7 +5233,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         if (tess_blended) {
           // Only the tessellator order was accepted for blended draws.
           // No-converter build: there is no emulation to keep non-uniform
-          // blended draws on (FABLE2_TERRAIN_ADAPTIVE=1), so they take
+          // blended draws on (REX_METAL_TERRAIN_ADAPTIVE=1), so they take
           // Metal's tessellator as in mode 2 instead of being refused.
           tess_exact = uniform || NoConverterForcesNative();
           if (!uniform && NoConverterForcesNative()) {
@@ -5250,7 +5250,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
           tess_cpu = !uniform;
         }
       }
-      // Terrain under FABLE2_TERRAIN_ADAPTIVE: the opaque passes and the
+      // Terrain under REX_METAL_TERRAIN_ADAPTIVE: the opaque passes and the
       // blended layers all take the reference pattern path in modes 1 and 3
       // (one vertex function type and one pattern per factor tuple, so the
       // same patch gets bit-identical positions in every pass; mixing
@@ -5351,7 +5351,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         ++inexact_draws;
         if ((inexact_draws & (inexact_draws - 1)) == 0) {
           REXLOG_INFO("[native-tess] {} draws kept on emulation (blended: "
-                      "FABLE2_NATIVE_TESS_BLENDED off or non-uniform factors)",
+                      "REX_METAL_NATIVE_TESS_BLENDED off or non-uniform factors)",
                       inexact_draws);
         }
       }
@@ -5378,7 +5378,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         if (data) {
           // The adaptive hull shader: edge i = control point (i + 3) & 3,
           // inside U = min(cp2, cp0), inside V = min(cp1, cp3). Experiment
-          // knob FABLE2_NATIVE_TESS_EDGE_MAP=<4 digits> (control point per
+          // knob REX_METAL_NATIVE_TESS_EDGE_MAP=<4 digits> (control point per
           // Metal edge) for the parity harness.
           static const std::array<uint32_t, 4> edge_map = [] {
             std::array<uint32_t, 4> m = {3, 0, 1, 2};
@@ -5432,7 +5432,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
           pipeline = native_pipeline;
         }
       }
-      // FABLE2_NATIVE_TESS_TRACE=1 (diagnostic, docs/native-translator.md):
+      // REX_METAL_NATIVE_TESS_TRACE=1 (diagnostic, docs/native-translator.md):
       // which path every tessellated draw took and why, once per combination,
       // plus counts every 600 frames.
       if (NativeTessTraceEnabled()) {
@@ -5468,13 +5468,13 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
                         uint32_t(normalized_depth_control.zfunc),
                         uint32_t(normalized_depth_control.z_write_enable));
       }
-      // FABLE2_TESS_FRAME_DUMP=<file> (diagnostic, default off,
+      // REX_METAL_TESS_FRAME_DUMP=<file> (diagnostic, default off,
       // docs/adaptive-terrain-flashes-20261014.md): every tessellated draw of
       // selected frames as one JSON line: shaders, path, depth state, the
       // patch indices (continuous) or per-patch factors (adaptive) and the
       // terrain constants, so tools/tess_frame_match.py can pair the patches
       // of the opaque pass with the blended layers over the same ground.
-      // FABLE2_TESS_FRAME_DUMP_FRAMES=<first>:<every>:<count> (600:60:20).
+      // REX_METAL_TESS_FRAME_DUMP_FRAMES=<first>:<every>:<count> (600:60:20).
       static FILE* tess_dump_file = [] () -> FILE* {
         const char* v = MetalDebugEnv("TESS_FRAME_DUMP");
         return (v && *v) ? std::fopen(v, "w") : nullptr;
@@ -5556,7 +5556,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
           }
           line += "}";
           // The factors each patch was drawn with (adaptive; continuous
-          // layers after FABLE2_TERRAIN_LAYER_MATCH), then the indices.
+          // layers after REX_METAL_TERRAIN_LAYER_MATCH), then the indices.
           if (have_factors) {
             line += ",\"factors\":[";
             for (size_t i = 0; i < tess_cp_scratch_.size(); ++i) {
@@ -5611,7 +5611,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         pipeline_cache_->GetOrCreateTessellationPipelineState(
             vertex_translation, pixel_translation, primitive_processing_result,
             attachment_formats, rendering_key);
-    // current_pipeline(): the optimized rebuild once FABLE2_NS_EMU_PIPELINES
+    // current_pipeline(): the optimized rebuild once REX_METAL_NS_EMU_PIPELINES
     // has published it.
     pipeline = tessellation_pipeline_state
                    ? tessellation_pipeline_state->current_pipeline()
@@ -5620,7 +5620,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     // 2026-10-14 the draw went on to DispatchDraw with a null state; its
     // null dereference re-faulted forever in the exception handler, so the
     // GPU Commands thread never finished the frame (no-converter build with
-    // FABLE2_NATIVE_TESS=0: audio and input on, the screen black).
+    // REX_METAL_NATIVE_TESS=0: audio and input on, the screen black).
     if (!tessellation_pipeline_state || !pipeline) {
       static bool tessellation_pipeline_failure_logged = false;
       if (!tessellation_pipeline_failure_logged) {
@@ -5636,7 +5636,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     geometry_pipeline_state = pipeline_cache_->GetOrCreateGeometryPipelineState(
         vertex_translation, pixel_translation, geometry_shader_key,
         attachment_formats, rendering_key);
-    // FABLE2_MEMEXPORT_GEOM_FALLBACK (above): keep the memexport side
+    // REX_METAL_MEMEXPORT_GEOM_FALLBACK (above): keep the memexport side
     // effects of a vertex shader whose geometry-emulation pipeline failed by
     // drawing it as plain points instead of skipping it.
     if ((!geometry_pipeline_state || !geometry_pipeline_state->pipeline) &&
@@ -5662,7 +5662,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   }
   if (!use_tessellation_emulation && !use_geometry_emulation && !native_tess &&
       !native_points) {
-    // Trace-only (docs/native-shaders.md): FABLE2_NS_LOG_FETCH=<PS hash hex>
+    // Trace-only (docs/native-shaders.md): REX_METAL_NS_LOG_FETCH=<PS hash hex>
     // logs the fetch constants used by the first 16 draws of that pixel
     // shader, for specialization experiments.
     {
@@ -5845,7 +5845,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
 
   // [prepared-draw-pool] The draw record is built in place: the texture plan and the
   // shared-memory range list below are its own members (no move at the end), and with
-  // FABLE2_PREPARED_DRAW_POOL it is a reused scratch whose vectors keep their capacity.
+  // REX_METAL_PREPARED_DRAW_POOL it is a reused scratch whose vectors keep their capacity.
   // [prepared-draw-slim] the record is owned here until SubmitPreparedDraw takes it; on an
   // early return it goes back to the pool.
   struct PreparedDrawLease {
@@ -5856,7 +5856,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     }
   } prepared_draw_lease{this, AcquirePreparedDraw()};
   PreparedDraw& prepared_draw = *prepared_draw_lease.ptr;
-  // [prepared-draw-slim] With FABLE2_PREPARED_DRAW_SLIM=0 the fixed arrays, uniforms and
+  // [prepared-draw-slim] With REX_METAL_PREPARED_DRAW_SLIM=0 the fixed arrays, uniforms and
   // dynamic state are built in locals and copied into the record at the end, as before.
   const bool prepared_draw_slim = PreparedDrawSlimEnabled();
   struct PreparedDrawLegacyLocals {
@@ -6051,7 +6051,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     }
   }
 
-  // Trace-only (FABLE2_SHMEM_CHECK=1): for vertex/index ranges the shared
+  // Trace-only (REX_METAL_SHMEM_CHECK=1): for vertex/index ranges the shared
   // memory considers valid, compare the GPU-visible shared buffer contents with
   // guest RAM at command-processor time. A mismatch means the GPU would read
   // data that differs from what the guest wrote (stale upload / missed
@@ -6108,8 +6108,8 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     }
   }
 
-  // Trace-only (FABLE2_DRAW_DUMP=<file>): append one fixed-size record per
-  // draw for frames in FABLE2_DRAW_DUMP_FRAMES=<first>-<last>. Default off.
+  // Trace-only (REX_METAL_DRAW_DUMP=<file>): append one fixed-size record per
+  // draw for frames in REX_METAL_DRAW_DUMP_FRAMES=<first>-<last>. Default off.
   {
     struct DrawDumpConfig {
       FILE* file = nullptr;
@@ -6383,8 +6383,8 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
                         NS::UInteger(memexport_write_stages));
 
   // [shadows-native] diagnostic: one line per draw in the trace window, with
-  // the bound render targets and every fetched texture (FABLE2_SHADOW_TRACE).
-  // FABLE2_SHADOW_TRACE_STENCIL=1 narrows the draw lines to stencil-writing
+  // the bound render targets and every fetched texture (REX_METAL_SHADOW_TRACE).
+  // REX_METAL_SHADOW_TRACE_STENCIL=1 narrows the draw lines to stencil-writing
   // draws and stencil-tested colour draws (long windows stay small).
   static const bool trace_stencil_only = [] {
     const char* v = MetalDebugEnv("SHADOW_TRACE_STENCIL");  // getenv-ok: once
@@ -6431,7 +6431,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
                                   uint32_t(primitive_type), index_count)
                     : std::string());
   }
-  // Diagnostic (FABLE2_TRACE_VSC=<vs hash hex>:<c>,<c>,...): log these VS
+  // Diagnostic (REX_METAL_TRACE_VSC=<vs hash hex>:<c>,<c>,...): log these VS
   // float constants for that vertex shader's draws in the shadow-trace window.
   if (render_target_cache_ && MetalRenderTargetCache::ShadowTraceActive()) {
     static const std::pair<uint64_t, std::vector<uint32_t>> trace_vsc = [] {
@@ -6456,7 +6456,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
                           regs.Get<float>(base + 1), regs.Get<float>(base + 2),
                           regs.Get<float>(base + 3));
       }
-      // FABLE2_TRACE_TEXDUMP=<dir>: raw guest bytes of each fetched texture
+      // REX_METAL_TRACE_TEXDUMP=<dir>: raw guest bytes of each fetched texture
       // (base level region, 1 MB max) as <dir>/<base hex>.bin, once each.
       static const char* texdump_dir = MetalDebugEnv("TRACE_TEXDUMP");  // getenv-ok: once
       if (texdump_dir) {
@@ -6552,7 +6552,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
                                         vertex_shader->ucode_data_hash(),
                                         uint32_t(primitive_type));
   }
-  // FABLE2_NS_SPECIALIZE (metal_ns_specialize.h, docs/native-shaders.md
+  // REX_METAL_NS_SPECIALIZE (metal_ns_specialize.h, docs/native-shaders.md
   // "Hot-shader specialization"): the constant bytes bound for the pixel
   // stage are final here. Learn mode records them; a pixel shader with a
   // specialized variant binds its specialized pipeline only when every guarded
@@ -6569,14 +6569,14 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     if (variant && variant->demoted.load(std::memory_order_relaxed)) {
       variant = nullptr;
     }
-    // FABLE2_NATIVE_XLATE: a natively translated shader replaces the
+    // REX_METAL_NATIVE_XLATE: a natively translated shader replaces the
     // converter library its variant was specialized from (specialization of
     // native shaders is future work, docs/native-translator.md).
     const bool pixel_native = pixel_translation->is_native_xlate();
     if (pixel_native && variant && !variant->native) {
       variant = nullptr;
     }
-    // FABLE2_NS_SPECIALIZE_AUTOLEARN: candidate shaders without learn data
+    // REX_METAL_NS_SPECIALIZE_AUTOLEARN: candidate shaders without learn data
     // sample every Nth draw until their statistics converge.
     ns_spec::AutoLearn* auto_learn = nullptr;
     if (auto_on && !variant) {
@@ -6710,7 +6710,7 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
           const uint64_t m =
               variant->misses.fetch_add(1, std::memory_order_relaxed);
           counters.misses.fetch_add(1, std::memory_order_relaxed);
-          // FABLE2_NS_SPECIALIZE_LOG_MISSES=N (default 1): the first N
+          // REX_METAL_NS_SPECIALIZE_LOG_MISSES=N (default 1): the first N
           // misses of each variant name the dwords that differ.
           static const uint32_t log_misses = [] {
             const char* v = MetalDebugEnv("NS_SPECIALIZE_LOG_MISSES");
@@ -6933,7 +6933,7 @@ bool MetalCommandProcessor::PrepareDrawConstants(
   scissor.extent[0] *= draw_resolution_scale_x;
   scissor.extent[1] *= draw_resolution_scale_y;
 
-  // [rt-shrink] FABLE2_RT_SHRINK_VERIFY: the textures must reach the rows
+  // [rt-shrink] REX_METAL_RT_SHRINK_VERIFY: the textures must reach the rows
   // this draw can rasterize (scissor and, with clipping, the viewport).
   if (render_target_cache_) {
     const double vp_bottom = std::max(
@@ -7031,9 +7031,9 @@ bool MetalCommandProcessor::PrepareDrawConstants(
     k.dynamic.rasterization_enabled = dynamic_state_out.rasterization_enabled;
   }
 
-  // Diagnostic (FABLE2_DIAG_TEX_VS=<vs hash hex>): log the texture fetch
+  // Diagnostic (REX_METAL_DIAG_TEX_VS=<vs hash hex>): log the texture fetch
   // constants and the resolution-scaled flag of draws with this vertex shader,
-  // first 64 draws of every 120th frame, or of frame FABLE2_DIAG_TEX_FRAME=N.
+  // first 64 draws of every 120th frame, or of frame REX_METAL_DIAG_TEX_FRAME=N.
   // Default off (docs/lake-water-20261014.md).
   {
     static const uint64_t diag_tex_vs = [] {
@@ -7116,9 +7116,9 @@ bool MetalCommandProcessor::PrepareDrawConstants(
   }
 
   // Trace-only (Bet A shader ceiling, docs/engine-options-20261011.md §9):
-  // FABLE2_NS_LOG_CONSTS=<PS hash hex>[,...] logs, for the first FABLE2_NS_LOG_CONSTS_N (default 256)
+  // REX_METAL_NS_LOG_CONSTS=<PS hash hex>[,...] logs, for the first REX_METAL_NS_LOG_CONSTS_N (default 256)
   // draws of that pixel shader on every pipeline kind (also tessellation/geometry emulation,
-  // which FABLE2_NS_LOG_FETCH skips), the system constants, bool/loop constants and all 32
+  // which REX_METAL_NS_LOG_FETCH skips), the system constants, bool/loop constants and all 32
   // fetch constants as hex, for offline specialization. Unset: one getenv.
   {
     // Up to 8 comma-separated hashes; the draw counter is shared.
@@ -8824,7 +8824,7 @@ bool MetalCommandProcessor::CanQueuePreparedDraw(
     const PreparedDraw& draw,
     PreparedDrawQueueRejectReason& reject_reason) const {
   reject_reason = PreparedDrawQueueRejectReason::kNone;
-  // A/B only (default off): FABLE2_NO_DRAW_QUEUE=1 materializes every draw
+  // A/B only (default off): REX_METAL_NO_DRAW_QUEUE=1 materializes every draw
   // immediately instead of deferring guest-memory uploads to a queue flush.
   static const bool no_draw_queue = [] {
     const char* v = MetalDebugEnv("NO_DRAW_QUEUE");
@@ -9091,7 +9091,7 @@ bool MetalCommandProcessor::TexturePrecommitEnabled() {
     const char* v = MetalDebugEnv("TEXTURE_PRECOMMIT");
     const bool on = !(v && v[0] == '0');
     REXLOG_INFO(
-        "[texture-precommit] {} (FABLE2_TEXTURE_PRECOMMIT={})",
+        "[texture-precommit] {} (REX_METAL_TEXTURE_PRECOMMIT={})",
         on ? "on: texture loads that no draw of the open command buffer has "
              "sampled and whose source is not GPU-written in it go to the "
              "pre-commit command buffer instead of ending the render pass"
@@ -9149,7 +9149,7 @@ void MetalCommandProcessor::EndTexturePrecommit() {
   texture_precommit_active_ = false;
   texture_cache_->SetPrecommitTarget(nullptr);
   if (texture_cache_->HasPendingPrecommitVerify()) {
-    // FABLE2_TEXTURE_PRECOMMIT_VERIFY (trace-only): copy the same source
+    // REX_METAL_TEXTURE_PRECOMMIT_VERIFY (trace-only): copy the same source
     // ranges here, at the position the in-command-buffer load would have
     // used; this ends the render pass (verify runs are not perf runs).
     if (current_render_encoder_) {
@@ -9419,7 +9419,7 @@ bool MetalCommandProcessor::PreparedDrawPoolEnabled() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("PREPARED_DRAW_POOL");
     const bool e = !(v && v[0] == '0');
-    REXLOG_INFO("[prepared-draw-pool] {} (FABLE2_PREPARED_DRAW_POOL)", e ? "on" : "off");
+    REXLOG_INFO("[prepared-draw-pool] {} (REX_METAL_PREPARED_DRAW_POOL)", e ? "on" : "off");
     return e;
   }();
   return on;
@@ -9453,7 +9453,7 @@ void MetalCommandProcessor::ResetPreparedDrawKeepCapacity(PreparedDraw& draw) {
 }
 
 bool FlatPtrSetLite2Enabled() {
-  // Same switch as DrawPrepLite2Enabled (FABLE2_DRAW_PREP_LITE2), read once.
+  // Same switch as DrawPrepLite2Enabled (REX_METAL_DRAW_PREP_LITE2), read once.
   static const bool on = [] {
     const char* v = MetalDebugEnv("DRAW_PREP_LITE2");  // getenv-ok: read once
     return !(v && v[0] == '0');
@@ -9462,7 +9462,7 @@ bool FlatPtrSetLite2Enabled() {
 }
 
 bool FlatPtrSetEnabled() {
-  // Same switch as DrawPrepLiteEnabled (FABLE2_DRAW_PREP_LITE), read once.
+  // Same switch as DrawPrepLiteEnabled (REX_METAL_DRAW_PREP_LITE), read once.
   static const bool on = [] {
     const char* v = MetalDebugEnv("DRAW_PREP_LITE");  // getenv-ok: read once
     return !(v && v[0] == '0');
@@ -9474,7 +9474,7 @@ bool MetalCommandProcessor::DrawPrepLiteEnabled() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("DRAW_PREP_LITE");  // getenv-ok: read once
     const bool e = !(v && v[0] == '0');
-    REXLOG_INFO("[draw-prep-lite] {} (FABLE2_DRAW_PREP_LITE)", e ? "on" : "off");
+    REXLOG_INFO("[draw-prep-lite] {} (REX_METAL_DRAW_PREP_LITE)", e ? "on" : "off");
     return e;
   }();
   return on;
@@ -9484,7 +9484,7 @@ bool MetalCommandProcessor::DrawPrepLite2Enabled() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("DRAW_PREP_LITE2");  // getenv-ok: read once
     const bool e = !(v && v[0] == '0');
-    REXLOG_INFO("[draw-prep-lite2] {} (FABLE2_DRAW_PREP_LITE2)", e ? "on" : "off");
+    REXLOG_INFO("[draw-prep-lite2] {} (REX_METAL_DRAW_PREP_LITE2)", e ? "on" : "off");
     return e;
   }();
   return on;
@@ -9494,7 +9494,7 @@ bool MetalCommandProcessor::PreparedDrawSlimEnabled() {
   static const bool on = [] {
     const char* v = MetalDebugEnv("PREPARED_DRAW_SLIM");
     const bool e = !(v && v[0] == '0');
-    REXLOG_INFO("[prepared-draw-slim] {} (FABLE2_PREPARED_DRAW_SLIM)", e ? "on" : "off");
+    REXLOG_INFO("[prepared-draw-slim] {} (REX_METAL_PREPARED_DRAW_SLIM)", e ? "on" : "off");
     return e;
   }();
   return on;
@@ -9785,7 +9785,7 @@ void MetalCommandProcessor::NativeTessTrace(uint64_t vs, uint64_t ps,
     REXLOG_INFO(
         "[tess-trace] device {} apple7 {} apple8 {} apple9 {} apple10 {}; "
         "tessellator fractional-even, half factors, CCW output, max 64; "
-        "FABLE2_NATIVE_TESS={} blended={} terrain-adaptive={} "
+        "REX_METAL_NATIVE_TESS={} blended={} terrain-adaptive={} "
         "layer-match={} snap-uv={}",
         device_->name()->utf8String(),
         device_->supportsFamily(MTL::GPUFamilyApple7) ? 1 : 0,
@@ -10179,7 +10179,7 @@ bool MetalCommandProcessor::DispatchDraw(
   };
 
   if (dispatch_native_points_) {
-    // FABLE2_NATIVE_POINTS: one 4-vertex strip instance per guest point; the
+    // REX_METAL_NATIVE_POINTS: one 4-vertex strip instance per guest point; the
     // vertex shader reads the guest index itself (XePointDraw at buffer 3).
     dispatch_native_points_ = false;
     struct {
@@ -10207,7 +10207,7 @@ bool MetalCommandProcessor::DispatchDraw(
       point_draw.format = index_type == MTL::IndexTypeUInt16 ? 1u : 2u;
     }
     if (dispatch_native_points_mesh_) {
-      // FABLE2_NATIVE_POINTS=2: the mesh function reads the graphics root
+      // REX_METAL_NATIVE_POINTS=2: the mesh function reads the graphics root
       // arguments itself (64 points per threadgroup).
       dispatch_native_points_mesh_ = false;
       const StageRootArgumentAllocation& root =
@@ -10228,7 +10228,7 @@ bool MetalCommandProcessor::DispatchDraw(
           NS::UInteger(instances));
     }
   } else if (const PreparedDraw* native = dispatch_native_tess_) {
-    // FABLE2_NATIVE_TESS: hardware tessellation, factors per patch.
+    // REX_METAL_NATIVE_TESS: hardware tessellation, factors per patch.
     dispatch_native_tess_ = nullptr;
     struct {
       uint64_t index;
@@ -10499,7 +10499,7 @@ bool MetalCommandProcessor::DispatchDraw(
   return true;
 }
 
-  // [ssmask] FABLE2_EFFECTS_FOOTPRINT_VARIANT: the footprint applies only to
+  // [ssmask] REX_METAL_EFFECTS_FOOTPRINT_VARIANT: the footprint applies only to
   // 2D fetches with a texel offset along an axis scaled 2x or 3x, and only
   // when the texture's format is not depth-like (k_24_8, k_24_8_FLOAT, k_16,
   // k_16_FLOAT, k_32_FLOAT; the translator's per-fetch rule, before its
@@ -10543,7 +10543,7 @@ bool MetalCommandProcessor::FootprintVariantNeeded(const Shader& shader) {
       }
       fp_variant_chosen_ = true;
       ++UploadTrace().fp_variant;
-      // Diagnostic: FABLE2_EFFECTS_FOOTPRINT_TRACE=1 logs each distinct
+      // Diagnostic: REX_METAL_EFFECTS_FOOTPRINT_TRACE=1 logs each distinct
       // (shader, fetch constant, format) that selects the footprint variant.
       static const bool trace = [] {
         const char* v = MetalDebugEnv("EFFECTS_FOOTPRINT_TRACE");
@@ -10652,7 +10652,7 @@ bool MetalCommandProcessor::IssueCopy() {
   // [tile-resolve] never leave the offered pass open past the resolve.
   render_target_cache_->TileResolveEnd("resolve:tile-exit");
   // [tile-resolve keep] the tile resolve's pass (its clear drawn in it) ends
-  // here unless FABLE2_TILE_RESOLVE_KEEP_OPEN=1.
+  // here unless REX_METAL_TILE_RESOLVE_KEEP_OPEN=1.
   if (!MetalRenderTargetCache::TileResolveKeepOpenEnabled()) {
     TileResolveEndKept("resolve:tile");
   }
@@ -11004,7 +11004,7 @@ void MetalCommandProcessor::NoteMorphReadback(const uint8_t* data,
                                               bool scaled) {
   static uint32_t morph_readbacks = 0;
   const uint32_t index = ++morph_readbacks;
-  // Validation only: FABLE2_MORPH_READBACK_DUMP=<dir> writes the bytes copied
+  // Validation only: REX_METAL_MORPH_READBACK_DUMP=<dir> writes the bytes copied
   // to guest RAM (morph-<n>-<bytes>.bin) for a per-pixel diff across scales.
   static const char* dump_dir = MetalDebugEnv("MORPH_READBACK_DUMP");
   if (dump_dir && *dump_dir && index <= 64) {
@@ -12948,7 +12948,7 @@ void MetalCommandProcessor::PublishRenderResourceSet(RenderResourceSet& current,
   if (!next_serial) {
     next_serial = 1;
   }
-  // Swap (not move): with FABLE2_PREPARED_DRAW_POOL `next` is the reused scratch set, which
+  // Swap (not move): with REX_METAL_PREPARED_DRAW_POOL `next` is the reused scratch set, which
   // keeps the old storage for the next build. Same contents either way.
   current.resources.swap(next.resources);
   current.serial = next_serial;
@@ -13806,7 +13806,7 @@ bool MetalCommandProcessor::TileResolveKeptHazard(
 }
 
 namespace {
-// FABLE2_TILE_RESOLVE_TRACE=1: why passes keep their full render area.
+// REX_METAL_TILE_RESOLVE_TRACE=1: why passes keep their full render area.
 void PassExtentTrace(const std::string& what) {
   static const bool on = [] {
     const char* v = MetalDebugEnv("TILE_RESOLVE_TRACE");  // getenv-ok: once
@@ -13979,7 +13979,7 @@ bool MetalCommandProcessor::BeginRenderEncoderForDraw(
     uint32_t extent_h = 0;
     {
       ScopedAutoreleasePool autorelease_pool;
-      // [ssmask] FABLE2_CLEAR_LOAD_ACTION: whole-attachment deferred clears
+      // [ssmask] REX_METAL_CLEAR_LOAD_ACTION: whole-attachment deferred clears
       // of this new pass become its clear load actions (restored on the
       // cache's descriptor right after the encoder is made). Before the
       // extent choice: a cleared attachment keeps the full render area.
@@ -14365,7 +14365,7 @@ void MetalCommandProcessor::UpdateSystemConstantValues(
   update_dirty_uint32_cmp(system_constants_.textures_resolution_scaled,
                           textures_resolution_scaled);
   system_constants_.textures_resolution_scaled = textures_resolution_scaled;
-  // [ssmask] FABLE2_EFFECTS_FOOTPRINT_VARIANT check: a draw given the variant
+  // [ssmask] REX_METAL_EFFECTS_FOOTPRINT_VARIANT check: a draw given the variant
   // without the footprint code must have no scaled texture behind an offset
   // fetch of a non-depth format (tr_n_fp_variant_miss stays 0).
   if (!fp_variant_chosen_ &&

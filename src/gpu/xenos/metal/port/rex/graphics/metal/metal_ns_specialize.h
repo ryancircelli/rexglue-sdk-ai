@@ -1,4 +1,4 @@
-// Hot-shader specialization (FABLE2_NS_SPECIALIZE, docs/native-shaders.md,
+// Hot-shader specialization (REX_METAL_NS_SPECIALIZE, docs/native-shaders.md,
 // "Hot-shader specialization").
 //
 // A guest pixel shader reads the system, bool/loop and fetch constants at run
@@ -6,7 +6,7 @@
 // flags). For the hot shaders most of those dwords never change. This module:
 //
 // - learns, per pixel-shader translation, which of the constant dwords bound
-//   for the pixel stage are invariant (FABLE2_NS_SPECIALIZE_LEARN=1, written to
+//   for the pixel stage are invariant (REX_METAL_NS_SPECIALIZE_LEARN=1, written to
 //   a learn file in the shader cache; nothing game-derived goes to the repo);
 // - bakes those dwords into the shader's AIR as literals (only loads at
 //   constant offsets of the system, bool/loop and pixel fetch buffers, found by
@@ -43,27 +43,27 @@ constexpr uint32_t kTopLevelOffsetBoolLoop = 12 * 8;
 constexpr uint32_t kTopLevelOffsetPixelFetch = 22 * 8;
 
 // --- Switches (env only; read once) ---------------------------------------
-// FABLE2_NS_SPECIALIZE: default on; =0 off. Needs FABLE2_NATIVE_SHADERS.
+// REX_METAL_NS_SPECIALIZE: default on; =0 off. Needs REX_METAL_NATIVE_SHADERS.
 bool Enabled();
-// FABLE2_NS_SPECIALIZE_LEARN=1: record constant statistics (learn file).
+// REX_METAL_NS_SPECIALIZE_LEARN=1: record constant statistics (learn file).
 bool LearnMode();
-// FABLE2_NS_SPECIALIZE_VERIFY=1: on every guard hit, re-check the guarded
+// REX_METAL_NS_SPECIALIZE_VERIFY=1: on every guard hit, re-check the guarded
 // dwords against the guest registers / system constants (misbind counter).
 bool VerifyMode();
-// FABLE2_NS_SPECIALIZE_FLOATS (default 1): bake float-typed loads too.
+// REX_METAL_NS_SPECIALIZE_FLOATS (default 1): bake float-typed loads too.
 bool BakeFloats();
-// FABLE2_NS_SPECIALIZE_MIN_DRAWS (default 16).
+// REX_METAL_NS_SPECIALIZE_MIN_DRAWS (default 16).
 uint32_t MinDraws();
-// FABLE2_NS_SPECIALIZE_AUTOLEARN (default on; =0 off): low-rate learning
-// during normal play. Off in a learn session (FABLE2_NS_SPECIALIZE_LEARN=1),
+// REX_METAL_NS_SPECIALIZE_AUTOLEARN (default on; =0 off): low-rate learning
+// during normal play. Off in a learn session (REX_METAL_NS_SPECIALIZE_LEARN=1),
 // which records everything.
 bool AutoLearnEnabled();
-// FABLE2_NS_SPECIALIZE_DEMOTE_PCT (default 5; 0 = never): a variant whose
+// REX_METAL_NS_SPECIALIZE_DEMOTE_PCT (default 5; 0 = never): a variant whose
 // guard misses more than this share of a window's checks is demoted.
 uint32_t DemotePercent();
-// FABLE2_NS_SPECIALIZE_LIST=<hash>[,...] | all: which pixel shaders
+// REX_METAL_NS_SPECIALIZE_LIST=<hash>[,...] | all: which pixel shaders
 // (ucode hashes) are specialized. Unset = the built-in list of hot shaders.
-// FABLE2_NS_SPECIALIZE_SKIP=<hash>[,...]: never (per-shader A/B); unset = the
+// REX_METAL_NS_SPECIALIZE_SKIP=<hash>[,...]: never (per-shader A/B); unset = the
 // built-in list of shaders measured not faster.
 bool Candidate(uint64_t ucode_hash);
 
@@ -105,7 +105,7 @@ struct Variant {
   MTL::Function* function = nullptr;
   uint64_t ucode_hash = 0;
   uint64_t modification = 0;
-  // FABLE2_NATIVE_XLATE: library/function come from the native MSL
+  // REX_METAL_NATIVE_XLATE: library/function come from the native MSL
   // translation with the guarded bits baked (else the converter's AIR).
   bool native = false;
   // Draw counters (command-processor thread; relaxed).
@@ -212,11 +212,11 @@ void LearnNote(const void* owner, const PlainKey& key, uint64_t ucode_hash,
 // LearnNote and at shutdown (auto-learn: final synchronous save).
 void LearnSave();
 
-// --- Auto-learn (FABLE2_NS_SPECIALIZE_AUTOLEARN) ------------------------------
+// --- Auto-learn (REX_METAL_NS_SPECIALIZE_AUTOLEARN) ------------------------------
 // Per pixel-shader translation without a variant whose shader is a candidate:
-// every Nth draw (FABLE2_NS_SPECIALIZE_AUTOLEARN_SAMPLE, default 4) notes the
+// every Nth draw (REX_METAL_NS_SPECIALIZE_AUTOLEARN_SAMPLE, default 4) notes the
 // bound constants until the statistics converge: at least
-// FABLE2_NS_SPECIALIZE_AUTOLEARN_MIN_SAMPLES (default 64) samples over at
+// REX_METAL_NS_SPECIALIZE_AUTOLEARN_MIN_SAMPLES (default 64) samples over at
 // least 5 s, the last 48 of them and the last 3 s without a new varying bit. The record then
 // goes into the learn data and the translation is specialized in the
 // background. Once a variant exists its guard is the learning signal: misses

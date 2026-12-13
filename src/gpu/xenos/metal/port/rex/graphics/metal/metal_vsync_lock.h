@@ -1,5 +1,5 @@
 #pragma once
-// Vsync phase lock (FABLE2_VSYNC_PHASE_LOCK, docs/macos-metal.md "Vsync phase lock").
+// Vsync phase lock (REX_METAL_VSYNC_PHASE_LOCK, docs/macos-metal.md "Vsync phase lock").
 //
 // The guest vblank interrupt comes from a host timer (60 Hz guest video mode) that is not aligned with the
 // display. Each launch the finished guest frame therefore lands at a random phase before the UI thread's paint loop
@@ -18,9 +18,9 @@
 #include <cstdint>
 
 namespace rex::gpu::v10::metal::vsync_lock {
-// FABLE2_VSYNC_PHASE_LOCK (default on; =0 turns it off). Read once.
+// REX_METAL_VSYNC_PHASE_LOCK (default on; =0 turns it off). Read once.
 bool Enabled();
-// FABLE2_VSYNC_LOCK_TRACE=1: per-frame lock rows in the frame CSV (vlock_*).
+// REX_METAL_VSYNC_LOCK_TRACE=1: per-frame lock rows in the frame CSV (vlock_*).
 bool TraceEnabled();
 // Mach uptime in seconds (the clock of CAMetalDrawable.presentedTime).
 double NowSeconds();

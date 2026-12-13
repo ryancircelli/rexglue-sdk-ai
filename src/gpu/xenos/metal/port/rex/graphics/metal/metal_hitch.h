@@ -1,14 +1,14 @@
 #pragma once
 // [hitch] Long-frame attribution on the GPU Commands thread (docs/frame-pacing-20261012.md).
-// FABLE2_HITCH_TRACE (default on, =0 off): the command processor's swap-to-swap interval is split
+// REX_METAL_HITCH_TRACE (default on, =0 off): the command processor's swap-to-swap interval is split
 // into the time spent in a few known blocking or expensive places (exclusive: a nested scope
 // pauses its parent). When an interval is a hitch, one log line names where it went:
 //   [hitch] f<frame> <interval> ms (cpu <GPU Commands CPU ms>, base <baseline ms>): idle .. slot .. pso_wait ..
-// Hitch rule (relative, default): interval >= clamp(FABLE2_HITCH_RATIO (1.5) x median of the previous 32
-// intervals, FABLE2_HITCH_MS (40), FABLE2_HITCH_CEIL_MS (100)). Steady GPU-bound frames (e.g. ~47 ms at 3x on
+// Hitch rule (relative, default): interval >= clamp(REX_METAL_HITCH_RATIO (1.5) x median of the previous 32
+// intervals, REX_METAL_HITCH_MS (40), REX_METAL_HITCH_CEIL_MS (100)). Steady GPU-bound frames (e.g. ~47 ms at 3x on
 // an M3 Pro, the wait charged to slot/idle) are not hitches; a spike above the recent baseline is, and any
 // frame of 100 ms or more always is. Fewer than 8 previous intervals: the floor alone.
-// FABLE2_HITCH_RELATIVE=0: the old absolute rule (every interval >= FABLE2_HITCH_MS), line without "base".
+// REX_METAL_HITCH_RELATIVE=0: the old absolute rule (every interval >= REX_METAL_HITCH_MS), line without "base".
 // Categories:
 //   idle      the command processor had no guest commands (guest-side: game, loading, streaming)
 //   slot      waiting for a frame slot (GPU still busy with frame N-3)

@@ -115,7 +115,7 @@ target_compile_definitions(rexgpu-xenos-metal PRIVATE
   REX_PLATFORM_MAC=1
   METAL_SHADER_CONVERTER_AVAILABLE=1
   IR_RUNTIME_METALCPP=1
-  FABLE2_NO_CONVERTER=1
+  REX_METAL_NO_CONVERTER=1
   FMT_HEADER_ONLY=1
 )
 target_compile_options(rexgpu-xenos-metal PRIVATE
