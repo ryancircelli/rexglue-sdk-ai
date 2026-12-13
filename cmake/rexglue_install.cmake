@@ -105,6 +105,7 @@ install(
   TARGETS rexglue
   EXPORT rexglueTargets
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} CONFIGURATIONS Release
+  BUNDLE DESTINATION ${CMAKE_INSTALL_BINDIR} CONFIGURATIONS Release
 )
 
 # Install public headers
@@ -127,7 +128,7 @@ install(FILES thirdparty/imgui/imgui.h thirdparty/imgui/imconfig.h thirdparty/im
               thirdparty/imgui/imstb_truetype.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-if (APPLE)
+if (APPLE AND REXGLUE_GPU_VULKAN)
   install(
     FILES "$<TARGET_FILE:Vulkan::Vulkan>"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}

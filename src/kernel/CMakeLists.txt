@@ -159,7 +159,7 @@ set(REXKERNEL_SOURCES
 )
 
 # Save points park threads and rewrite host stacks with Mach calls: macOS arm64 only.
-if (APPLE)
+if (APPLE AND NOT IOS)
   list(
     APPEND
     REXKERNEL_SOURCES

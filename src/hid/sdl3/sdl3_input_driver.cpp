@@ -433,7 +433,7 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
           return;
         }
         SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
         // Test runs set SDL_JOYSTICK_HIDAPI=0 / SDL_HIDAPI_LIBUSB=0 so no real USB device is ever opened. The
         // driver specific Xbox 360 hints below would switch HIDAPI back on past the master switch, so when either
         // variable is set by the caller we set none of them.
@@ -446,6 +446,10 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
           SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX_360, "1");
           SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX_360_WIRELESS, "1");
         }
+#elif REX_PLATFORM_IOS
+        // iOS uses Apple's GameController framework (GCController) via SDL3 for Bluetooth/MFi pads;
+        // raw libusb USB HID access is unavailable on iOS.
+        SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB, "0");
 #endif
         // Minimized/unfocused test runs (virtual test pad) must still get pad events.
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");

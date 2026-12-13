@@ -3,10 +3,17 @@ cmake_minimum_required(VERSION 3.25)
 
 if (APPLE)
   set(REXGLUE_LANGUAGES C CXX OBJC OBJCXX)
-  set(CMAKE_OSX_DEPLOYMENT_TARGET
-      "13.3"
-      CACHE STRING "Minimum macOS version to build for"
-  )
+  if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET
+        "17.0"
+        CACHE STRING "Minimum iOS version to build for"
+    )
+  else ()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET
+        "13.3"
+        CACHE STRING "Minimum macOS version to build for"
+    )
+  endif ()
 else ()
   set(REXGLUE_LANGUAGES C CXX)
 endif ()
@@ -72,7 +79,13 @@ else ()
   set(REXGLUE_GPU_D3D12 OFF)
 endif ()
 
-if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+if (IOS)
+  option(REXGLUE_GPU_VULKAN "Build the Vulkan Xenos GPU driver" OFF)
+else ()
+  option(REXGLUE_GPU_VULKAN "Build the Vulkan Xenos GPU driver" ON)
+endif ()
+
+if (APPLE AND (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" OR "arm64" IN_LIST CMAKE_OSX_ARCHITECTURES))
   option(REXGLUE_USE_METAL "Build the native Metal Xenos driver" ON)
 else ()
   set(REXGLUE_USE_METAL OFF)
@@ -203,7 +216,13 @@ elseif (UNIX AND NOT APPLE)
     set(REX_PLATFORM "linux-${REX_TARGET_PROCESSOR}")
   endif ()
 elseif (APPLE)
-  if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+  if (IOS)
+    if (REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+      set(REX_PLATFORM "ios-arm64")
+    else ()
+      set(REX_PLATFORM "ios-${REX_TARGET_PROCESSOR}")
+    endif ()
+  elseif (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
     set(REX_PLATFORM "mac-amd64")
   elseif (REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
     set(REX_PLATFORM "mac-arm64")
@@ -351,7 +370,7 @@ message(STATUS "  Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSIO
 message(STATUS "  Configurations: ${CMAKE_CONFIGURATION_TYPES}")
 message(STATUS "  Output Dir: ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 message(STATUS "  C++ Standard: C++${CMAKE_CXX_STANDARD}")
-message(STATUS "  GPU: D3D12=${REXGLUE_GPU_D3D12} Vulkan=ON")
+message(STATUS "  GPU: D3D12=${REXGLUE_GPU_D3D12} Vulkan=${REXGLUE_GPU_VULKAN} Metal=${REXGLUE_USE_METAL}")
 message(STATUS "  Tracy: ${REXGLUE_ENABLE_TRACY}")
 message(STATUS "  Perf Counters: ${REXGLUE_ENABLE_PERF_COUNTERS}")
 message(STATUS "===========================================")

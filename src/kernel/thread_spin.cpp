@@ -87,7 +87,7 @@ u64 PollPark::generation() const {
 
 void PollPark::Park(u32 us, u64 seen) {
 #if defined(REX_POLL_ADDRESS_WAIT)
-  if (__builtin_available(macOS 14.4, *)) {
+  if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
     // Mach-suspended threads may be abandoned by save-state load. Keep all wait queue state
     // in the OS so no abandoned thread can leave a userspace lock or waiter count behind.
     os_sync_wait_on_address_with_timeout(&generation_, seen, sizeof(generation_), OS_SYNC_WAIT_ON_ADDRESS_NONE,
@@ -102,7 +102,7 @@ void PollPark::Park(u32 us, u64 seen) {
 void PollPark::Kick() {
   std::atomic_ref<u64>(generation_).fetch_add(1, std::memory_order_seq_cst);
 #if defined(REX_POLL_ADDRESS_WAIT)
-  if (__builtin_available(macOS 14.4, *)) {
+  if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
     os_sync_wake_by_address_all(&generation_, sizeof(generation_), OS_SYNC_WAKE_BY_ADDRESS_NONE);
   }
 #endif

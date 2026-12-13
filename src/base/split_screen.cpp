@@ -19,9 +19,10 @@
 #include <thread>
 
 #include <rex/logging/log_category.h>
+#include <rex/platform.h>
 #include <rex/platform/file.h>
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -31,7 +32,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !REX_PLATFORM_IOS
 #include <crt_externs.h>
 #endif
 
@@ -153,7 +154,7 @@ std::optional<uint32_t> PickPortOffset(int copies, const PortProbe& is_free, uin
 }
 
 bool UdpPortFree(uint16_t port) {
-#if defined(_WIN32)
+#if defined(_WIN32) || REX_PLATFORM_IOS
   (void)port;
   return false;
 #else
@@ -192,6 +193,9 @@ std::vector<std::string> SoloEnvironment(std::vector<std::string> base) {
 
 std::vector<std::string> ProcessEnvironment() {
   std::vector<std::string> out;
+#if REX_PLATFORM_IOS
+  return out;
+#else
 #if defined(__APPLE__)
   char** env = *_NSGetEnviron();
 #elif defined(_WIN32)
@@ -202,6 +206,7 @@ std::vector<std::string> ProcessEnvironment() {
 #endif
   for (char** entry = env; entry && *entry; ++entry) out.emplace_back(*entry);
   return out;
+#endif
 }
 
 std::optional<std::string> FindVariable(const std::vector<std::string>& env, std::string_view name) {
@@ -249,7 +254,7 @@ std::optional<Request> PeekRequest() {
 }
 
 bool Supported() {
-#if defined(_WIN32)
+#if defined(_WIN32) || REX_PLATFORM_IOS
   return false;
 #else
   return true;
@@ -272,7 +277,7 @@ Result<void> AskCoordinatorForSolo(const std::filesystem::path& session) {
 
 namespace {
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
 struct CStrings {
   explicit CStrings(const std::vector<std::string>& items) : storage(items) {
     for (std::string& item : storage) pointers.push_back(item.data());
@@ -343,7 +348,7 @@ void ExecImage(const std::filesystem::path& exe, std::span<const std::string> ar
 
 Result<long> SpawnCopy(const std::filesystem::path& exe, std::span<const std::string> args,
                        const std::vector<std::string>& env) {
-#if defined(_WIN32)
+#if defined(_WIN32) || REX_PLATFORM_IOS
   (void)args;
   (void)env;
   return Err<long>(ErrorCategory::kPlatform, std::format("cannot start {}: not supported here", exe.string()));
@@ -378,7 +383,7 @@ Result<long> SpawnCopy(const std::filesystem::path& exe, std::span<const std::st
 
 std::vector<long> ReapExited(const std::vector<long>& pids) {
   std::vector<long> gone;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
   for (long pid : pids) {
     int status = 0;
     const pid_t got = waitpid(pid_t(pid), &status, WNOHANG);
@@ -391,7 +396,7 @@ std::vector<long> ReapExited(const std::vector<long>& pids) {
 }
 
 void StopProcesses(const std::vector<long>& pids, std::chrono::milliseconds grace) {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
   std::vector<long> live = pids;
   std::erase_if(live, [](long pid) { return pid <= 1; });
   // Only our own children: a pid that is not one (already reaped elsewhere) may belong to someone else by now.
@@ -490,7 +495,7 @@ bool StartSupervisor(SupervisorOptions options) {
   if (!options.getenv_fn) options.getenv_fn = SystemGetenv;
   if (!options.force_exit) options.force_exit = [] { std::_Exit(0); };
   if (!options.parent_alive) {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
     options.parent_alive = [](long parent) { return long(getppid()) == parent; };
 #else
     options.parent_alive = [](long) { return true; };
@@ -555,7 +560,7 @@ void ForgetSiblings() {
   s.coordinator_ready = false;
 }
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
 // Starts copies 1..N-1, then becomes copy 0. Falls back to a solo run when the copies cannot start.
 void LaunchCopies(const Request& request, const std::filesystem::path& exe, std::span<const std::string> args) {
   const std::vector<std::string> env = ProcessEnvironment();
@@ -617,7 +622,7 @@ void Finish(char** argv) {
     }
   }
   if (!request || (role != Role::kSolo && role != Role::kCoordinator)) return;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
   const std::filesystem::path exe = rex::platform::GetExecutablePath();
   std::vector<std::string> args;
   for (char** a = argv && *argv ? argv + 1 : argv; a && *a; ++a) args.emplace_back(*a);

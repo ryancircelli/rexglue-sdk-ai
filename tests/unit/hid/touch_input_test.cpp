@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: 0BSD
+#include <limits>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <rex/hid/touch_input.h>
+
+using namespace rex::hid;
+
+TEST_CASE("NormalizeTouchState clamps sticks, triggers, and NaN/Inf safely", "[hid][touch]") {
+  TouchPadState touch{};
+  touch.buttons = static_cast<u16>(kPadA | kPadRightShoulder | kPadDPadUp);
+  touch.left_trigger = 0.5f;
+  touch.right_trigger = 2.5f;  // clamped to 1.0
+  touch.left_stick_x = 1.0f;
+  touch.left_stick_y = -1.0f;
+  touch.right_stick_x = -2.0f;  // clamped to -1.0
+  touch.right_stick_y = std::numeric_limits<f32>::quiet_NaN();
+
+  const PadState pad = NormalizeTouchState(touch);
+  CHECK(pad.buttons == static_cast<u16>(kPadA | kPadRightShoulder | kPadDPadUp));
+  CHECK(pad.left_trigger == 128);
+  CHECK(pad.right_trigger == 255);
+  CHECK(pad.thumb_lx == 32767);
+  CHECK(pad.thumb_ly == -32768);
+  CHECK(pad.thumb_rx == -32768);
+  CHECK(pad.thumb_ry == 0);
+
+  TouchPadState neg{};
+  neg.left_trigger = -0.4f;
+  neg.right_trigger = std::numeric_limits<f32>::infinity();
+  neg.left_stick_x = -std::numeric_limits<f32>::infinity();
+  const PadState neg_pad = NormalizeTouchState(neg);
+  CHECK(neg_pad.left_trigger == 0);
+  CHECK(neg_pad.right_trigger == 0);
+  CHECK(neg_pad.thumb_lx == 0);
+}
+
+TEST_CASE("MergeTouchWithPad combines virtual touch state with physical Bluetooth/MFi pad",
+          "[hid][touch]") {
+  PadState physical{};
+  physical.buttons = kPadX;
+  physical.left_trigger = 40;
+  physical.right_trigger = 220;
+  physical.thumb_lx = 24000;
+  physical.thumb_ly = -5000;
+  physical.thumb_rx = 0;
+  physical.thumb_ry = -16000;
+
+  TouchPadState touch{};
+  touch.buttons = kPadA | kPadStart;
+  touch.left_trigger = 1.0f;   // 255 > 40 -> touch wins
+  touch.right_trigger = 0.2f;  // 51 < 220 -> physical wins
+  touch.left_stick_x = -0.25f; // |-8192| < |24000| -> physical wins
+  touch.left_stick_y = 0.5f;   // |16384| > |-5000| -> touch wins
+  touch.right_stick_x = 1.0f;  // |32767| > 0 -> touch wins
+  touch.right_stick_y = 0.1f;  // |3277| < |-16000| -> physical wins
+
+  const PadState merged = MergeTouchWithPad(physical, touch);
+  CHECK(merged.buttons == static_cast<u16>(kPadX | kPadA | kPadStart));
+  CHECK(merged.left_trigger == 255);
+  CHECK(merged.right_trigger == 220);
+  CHECK(merged.thumb_lx == 24000);
+  CHECK(merged.thumb_ly == 16384);
+  CHECK(merged.thumb_rx == 32767);
+  CHECK(merged.thumb_ry == -16000);
+}
+
+TEST_CASE("TouchInputBridge implements IInputDriver lifecycle, revision, and vibration",
+          "[hid][touch]") {
+  TouchInputBridge bridge;
+  CHECK(bridge.GetName() == "touch");
+  CHECK_FALSE(bridge.IsConnected());
+
+  std::vector<PadDevice> devices;
+  bridge.EnumerateDevices(devices);
+  CHECK(devices.empty());
+  CHECK_FALSE(bridge.GetDeviceState(TouchInputBridge::kVirtualDeviceID).has_value());
+
+  const u64 rev0 = bridge.GetDeviceRevision();
+  bridge.SetConnected(true);
+  CHECK(bridge.IsConnected());
+  CHECK(bridge.GetDeviceRevision() == rev0 + 1);
+
+  bridge.EnumerateDevices(devices);
+  REQUIRE(devices.size() == 1);
+  CHECK(devices[0].id == TouchInputBridge::kVirtualDeviceID);
+  CHECK(devices[0].identity.local);
+  CHECK(devices[0].info.type == PadType::kX360);
+
+  bridge.SetButtons(kPadB);
+  bridge.SetTriggers(0.0f, 1.0f);
+  bridge.SetSticks(0.5f, -0.5f, 0.0f, 1.0f);
+
+  const auto state = bridge.GetDeviceState(TouchInputBridge::kVirtualDeviceID);
+  REQUIRE(state.has_value());
+  CHECK(state->buttons == kPadB);
+  CHECK(state->left_trigger == 0);
+  CHECK(state->right_trigger == 255);
+  CHECK(state->thumb_lx == 16384);
+  CHECK(state->thumb_ly == -16384);
+  CHECK(state->thumb_ry == 32767);
+
+  const auto caps = bridge.GetDeviceCapabilities(TouchInputBridge::kVirtualDeviceID);
+  REQUIRE(caps.has_value());
+  CHECK((caps->supported.buttons & kPadA) != 0);
+  CHECK(caps->motors.left_motor == 0xFFFF);
+
+  const PadVibration vib{12000, 45000};
+  REQUIRE(bridge.SetDeviceVibration(TouchInputBridge::kVirtualDeviceID, vib).has_value());
+  CHECK(bridge.GetVibration().left_motor == 12000);
+  CHECK(bridge.GetVibration().right_motor == 45000);
+
+  PadState physical{};
+  physical.buttons = kPadY;
+  const PadState merged = bridge.MergeWith(physical);
+  CHECK(merged.buttons == static_cast<u16>(kPadY | kPadB));
+
+  bridge.Shutdown();
+  CHECK_FALSE(bridge.IsConnected());
+  CHECK(bridge.GetDeviceRevision() == rev0 + 2);
+  CHECK(bridge.MergeWith(physical).buttons == kPadY);
+}

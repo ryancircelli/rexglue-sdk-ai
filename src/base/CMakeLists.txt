@@ -180,6 +180,8 @@ target_link_libraries(
 
 if (WIN32)
   target_link_libraries(rexbase PRIVATE winmm ws2_32)
+elseif (IOS)
+  target_link_libraries(rexbase PUBLIC iconv)
 else ()
   find_package(Iconv REQUIRED)
   target_link_libraries(rexbase PUBLIC Iconv::Iconv)

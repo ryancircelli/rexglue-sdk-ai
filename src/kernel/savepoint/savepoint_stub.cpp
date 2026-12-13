@@ -7,9 +7,14 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <filesystem>
 #include <rex/kernel/savepoint.h>
 
 namespace rex::kernel::savepoint {
+
+bool RecoverInterruptedCacheRestore(const std::filesystem::path&) {
+  return false;
+}
 
 void SetGraphicsHook(void*, GraphicsHook) {}
 
@@ -19,16 +24,12 @@ void VdSwapSafePoint(X_HANDLE) {}
 
 void NoteGuestThreadStart(u32) {}
 
-std::string Check(const std::string&) {
-  return "save points are not in this engine build (macOS only)";
-}
-
 bool LoadAtLaunch(const std::string&) {
   return false;
 }
 
 std::string Check(const std::string&) {
-  return "save points are not in this engine build";
+  return "save points are not in this engine build (macOS only)";
 }
 
 std::string Control(std::string_view, u32) {
@@ -36,6 +37,10 @@ std::string Control(std::string_view, u32) {
 }
 
 }  // namespace rex::kernel::savepoint
+
+extern "C" rex::u64 rex_sp_park(void*) {
+  return 0;
+}
 
 extern "C" REX_KERNEL_API void rex_savepoint_call(const char* operation, const char*, unsigned,
                                                     std::string* out) {
