@@ -43,6 +43,9 @@
 #include <rex/kernel/thread_registry.h>
 #include <rex/kernel/patch.h>
 #include <rex/kernel/savepoint.h>
+#if defined(__APPLE__)
+#include "kernel/savepoint/savepoint_internal.h"
+#endif
 #include "base/settings/settings_control.h"
 #include "ui/ui_control.h"
 #include "kernel/thread_wait.h"
@@ -263,6 +266,9 @@ Result<void> TitleState::LoadKernel() {
       return fail(X_STATUS_UNSUCCESSFUL, mounted.error().message);
     }
     if (!user_data_root_.empty()) {
+#if defined(__APPLE__)
+      savepoint::RecoverInterruptedCacheRestore(user_data_root_);
+#endif
       // Named cache files must retain their bytes: replay and streaming users reopen and seek
       // these files. A raw partition sink cannot serve them.
       constexpr std::string_view kCacheMount = "\\Device\\Harddisk0\\PartitionCache";

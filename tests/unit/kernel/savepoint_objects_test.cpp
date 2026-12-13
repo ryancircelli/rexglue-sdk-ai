@@ -936,6 +936,49 @@ REX_TEST_CASE("Save point cache restore stages atomically and rolls back on fail
     CHECK_FALSE(std::filesystem::exists(user_root / "cache" / "files" / "incoming.bin"));
     CHECK_FALSE(has_temp_cache_dirs(user_root));
   }
+
+  // 4. Rollback preserves backup_dir_ when rename fails, and startup recovery restores it.
+  {
+    rex::test::TempFolder folder("rex_savepoint_cache_recover_");
+    const auto user_root = folder.path / "user";
+    std::filesystem::create_directories(user_root / "cache" / "files");
+    std::filesystem::create_directories(user_root / "cache" / "cache0");
+    std::ofstream(user_root / "cache" / "files" / "precious.bin") << "precious-files";
+    std::ofstream(user_root / "cache" / "cache0" / "precious0.bin") << "precious-cache0";
+
+    savepoint::CacheRestoreTransaction txn;
+    savepoint::CacheFile incoming{"cache/files/incoming.bin", {'n', 'e', 'w'}};
+    REQUIRE(txn.StageAndActivate(user_root, true, {incoming}));
+    const auto backup_dir = txn.backup_dir();
+    REQUIRE_FALSE(backup_dir.empty());
+    REQUIRE(std::filesystem::is_directory(backup_dir));
+
+    // Block rename(backup_part, live_part) by removing write permission on backup_dir.
+    std::filesystem::permissions(
+        backup_dir,
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+        std::filesystem::perm_options::replace);
+    const bool rolled_back = txn.Rollback();
+    // Restore permissions immediately so cleanup/recovery can access backup_dir.
+    std::filesystem::permissions(
+        backup_dir,
+        std::filesystem::perms::owner_all,
+        std::filesystem::perm_options::replace);
+
+    CHECK_FALSE(rolled_back);
+    CHECK(std::filesystem::is_directory(backup_dir));
+    CHECK(read_text(backup_dir / "files" / "precious.bin") == "precious-files");
+    CHECK(read_text(backup_dir / "cache0" / "precious0.bin") == "precious-cache0");
+    CHECK_FALSE(std::filesystem::exists(user_root / "cache" / "files"));
+    CHECK_FALSE(std::filesystem::exists(user_root / "cache" / "cache0"));
+
+    // Startup recovery restores the missing live partitions from .cache-backup-* and cleans up.
+    CHECK(savepoint::RecoverInterruptedCacheRestore(user_root));
+    CHECK(read_text(user_root / "cache" / "files" / "precious.bin") == "precious-files");
+    CHECK(read_text(user_root / "cache" / "cache0" / "precious0.bin") == "precious-cache0");
+    CHECK_FALSE(std::filesystem::exists(backup_dir));
+    CHECK_FALSE(has_temp_cache_dirs(user_root));
+  }
 #endif
 }
 
