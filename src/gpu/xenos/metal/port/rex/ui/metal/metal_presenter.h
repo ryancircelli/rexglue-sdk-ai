@@ -105,6 +105,10 @@ class MetalPresenter : public Presenter {
   // layer switch to framebufferOnly = NO (restored right after), so it costs nothing otherwise.
   // Call from a non-UI thread; waits for the next paint.
   bool CaptureScreen(RawImage& image_out, uint32_t timeout_ms, uint64_t* frame_id_out);
+  // Captures screen only while `presenter` is still the live one; holds teardown off meanwhile.
+  static bool CaptureScreenIfLive(MetalPresenter* presenter, RawImage& image_out, uint32_t timeout_ms,
+                                  uint64_t* frame_id_out);
+  void CloseScreenCaptures();
   // Test control `capture at <frame> ...` (frame-matched parity, docs/readiness.md): the guest output of
   // exactly these guest frames, read back on the GPU thread as each frame's output is refreshed, so
   // arms of an A/B capture the same guest moments. Returns 1 when all were captured, 0 on timeout,
@@ -197,7 +201,12 @@ class MetalPresenter : public Presenter {
   std::shared_ptr<ScreenCaptureRequest> screen_capture_;  // guarded by screen_capture_mutex_
   std::mutex screen_capture_mutex_;
   std::atomic<bool> screen_capture_pending_{false};
+  bool screen_capture_closed_ = false;           // guarded by screen_capture_mutex_
+  int screen_capture_callers_ = 0;               // guarded by screen_capture_mutex_
+  std::condition_variable screen_capture_idle_;  // screen_capture_callers_ reached 0
   bool screen_capture_restore_fbo_ = false;  // UI thread
+  bool WaitForScreenCapture(std::shared_ptr<ScreenCaptureRequest> request, RawImage& image_out, uint32_t timeout_ms,
+                            uint64_t* frame_id_out);
   id command_queue_ = nullptr;  // id<MTLCommandQueue>
   id shared_event_ = nullptr;   // id<MTLSharedEvent>
 

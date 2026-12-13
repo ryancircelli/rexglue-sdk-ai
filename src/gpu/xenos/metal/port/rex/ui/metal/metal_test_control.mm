@@ -439,7 +439,7 @@ void StartMetalTestControl(Presenter* presenter) {
             if (screen) {
               started = MonotonicUs();
               uint64_t frame = 0;
-              captured = static_cast<MetalPresenter*>(presenter)->CaptureScreen(image, 3000, &frame);
+              captured = MetalPresenter::CaptureScreenIfLive(static_cast<MetalPresenter*>(presenter), image, 3000, &frame);
               completed = MonotonicUs();
               timing.frame_id = frame;
             } else {

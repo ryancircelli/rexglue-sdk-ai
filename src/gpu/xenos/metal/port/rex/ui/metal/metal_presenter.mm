@@ -225,6 +225,7 @@ bool MetalPresenter::Initialize() {
 
 void MetalPresenter::Shutdown() {
   CloseFrameCaptures();
+  CloseScreenCaptures();
   frame_interp::StopPresentThread();
   uint64_t last_submission = guest_output_submission_counter_.load(std::memory_order_acquire);
   if (shared_event_ && last_submission) {
@@ -641,35 +642,79 @@ void MetalPresenter::CloseFrameCaptures() {
 struct MetalPresenter::ScreenCaptureRequest {
   std::mutex mutex;
   std::condition_variable cv;
-  bool done = false, ok = false;
+  bool done = false, ok = false, cancelled = false;
   RawImage image;
   uint64_t frame_id = 0;
 };
+
+bool MetalPresenter::WaitForScreenCapture(std::shared_ptr<ScreenCaptureRequest> request, RawImage& image_out,
+                                          uint32_t timeout_ms, uint64_t* frame_id_out) {
+  // Last touch of *this on the way out: CloseScreenCaptures waits for it before the presenter goes away.
+  struct CallerExit {
+    MetalPresenter* self;
+    std::shared_ptr<ScreenCaptureRequest> request;
+    ~CallerExit() {
+      std::lock_guard<std::mutex> lock(self->screen_capture_mutex_);
+      if (self->screen_capture_ == request) {
+        self->screen_capture_.reset();
+        self->screen_capture_pending_.store(false, std::memory_order_release);
+      }
+      if (--self->screen_capture_callers_ == 0) self->screen_capture_idle_.notify_all();
+    }
+  } caller_exit{this, request};
+  std::unique_lock<std::mutex> lock(request->mutex);
+  request->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                       [&] { return request->done || request->cancelled; });
+  const bool ok = request->done && request->ok && !request->cancelled;
+  if (ok) {
+    image_out = std::move(request->image);
+    if (frame_id_out) *frame_id_out = request->frame_id;
+  }
+  return ok;
+}
 
 bool MetalPresenter::CaptureScreen(RawImage& image_out, uint32_t timeout_ms, uint64_t* frame_id_out) {
   auto request = std::make_shared<ScreenCaptureRequest>();
   {
     std::lock_guard<std::mutex> lock(screen_capture_mutex_);
-    if (screen_capture_) return false;  // one at a time
+    if (screen_capture_closed_ || screen_capture_) return false;  // one at a time; none while closing
     screen_capture_ = request;
+    screen_capture_pending_.store(true, std::memory_order_release);
+    ++screen_capture_callers_;
   }
-  screen_capture_pending_.store(true, std::memory_order_release);
-  bool ok = false;
+  return WaitForScreenCapture(std::move(request), image_out, timeout_ms, frame_id_out);
+}
+
+bool MetalPresenter::CaptureScreenIfLive(MetalPresenter* presenter, RawImage& image_out, uint32_t timeout_ms,
+                                         uint64_t* frame_id_out) {
+  auto request = std::make_shared<ScreenCaptureRequest>();
   {
-    std::unique_lock<std::mutex> lock(request->mutex);
-    request->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return request->done; });
-    ok = request->done && request->ok;
-    if (ok) {
-      image_out = std::move(request->image);
-      if (frame_id_out) *frame_id_out = request->frame_id;
-    }
+    std::lock_guard<std::mutex> live_lock(g_live_presenter_mutex);
+    if (!presenter || presenter != g_live_presenter) return false;
+    std::lock_guard<std::mutex> lock(presenter->screen_capture_mutex_);
+    if (presenter->screen_capture_closed_ || presenter->screen_capture_) return false;
+    presenter->screen_capture_ = request;
+    presenter->screen_capture_pending_.store(true, std::memory_order_release);
+    ++presenter->screen_capture_callers_;
   }
+  return presenter->WaitForScreenCapture(std::move(request), image_out, timeout_ms, frame_id_out);
+}
+
+void MetalPresenter::CloseScreenCaptures() {
+  std::shared_ptr<ScreenCaptureRequest> request;
   {
     std::lock_guard<std::mutex> lock(screen_capture_mutex_);
-    screen_capture_.reset();
+    screen_capture_closed_ = true;
+    request = screen_capture_;
   }
-  screen_capture_pending_.store(false, std::memory_order_release);
-  return ok;
+  // The waiter takes request->mutex before screen_capture_mutex_, so never hold both here.
+  if (request) {
+    std::lock_guard<std::mutex> request_lock(request->mutex);
+    request->cancelled = true;
+    request->cv.notify_all();
+  }
+  std::unique_lock<std::mutex> lock(screen_capture_mutex_);
+  screen_capture_idle_.wait(lock, [&] { return screen_capture_callers_ == 0; });
 }
 
 // Present queue depth (docs/macos-metal.md "Present queue", 2026-10-22). With display sync on, the game renders
