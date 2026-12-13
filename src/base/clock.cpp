@@ -19,9 +19,14 @@
 #include <rex/chrono.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
+#include <rex/platform.h>
 #include <rex/settings_registry.h>
 
 #include "base/core_settings.h"
+
+#if REX_ARCH_ARM64 && REX_COMPILER_MSVC
+#include <intrin.h>
+#endif
 
 namespace rex {
 
@@ -89,6 +94,18 @@ struct FastClock {
 };
 FastClock g_fast;
 
+/** Finishes every earlier instruction before a later one starts. ARM64 may run a later load ahead
+ * of a host tick read, or a host tick read ahead of an earlier store. x86 keeps that order. */
+void FinishEarlierInstructions() {
+#if REX_ARCH_ARM64
+#if REX_COMPILER_MSVC
+  __isb(_ARM64_BARRIER_SY);
+#else
+  __asm__ volatile("isb");
+#endif
+#endif
+}
+
 void InitFrameLockLocked(u64 host_tick_count);
 
 u64 GuestTicksAtLocked(u64 host_tick_count) {
@@ -114,7 +131,7 @@ void PublishLocked(u64 host_tick_count, u64 guest_tick_count) {
   g_fast.seq.store(seq + 2, std::memory_order_release);
 }
 
-bool FastGuestTicks(u64 host_tick_count, u64* out) {
+bool FastGuestTicks(u64* out) {
   const u32 seq = g_fast.seq.load(std::memory_order_acquire);
   if (seq == 0 || (seq & 1)) {
     return false;
@@ -123,6 +140,8 @@ bool FastGuestTicks(u64 host_tick_count, u64* out) {
   const u64 guest_base = g_fast.guest_base.load(std::memory_order_relaxed);
   const u64 num = g_fast.num.load(std::memory_order_relaxed);
   const u64 den = g_fast.den.load(std::memory_order_relaxed);
+  const u64 host_tick_count = Clock::GetHostTickCount();
+  FinishEarlierInstructions();
   std::atomic_thread_fence(std::memory_order_acquire);
   if (g_fast.seq.load(std::memory_order_relaxed) != seq) {
     return false;
@@ -207,6 +226,7 @@ void ChangeRatioLocked(F&& change) {
   const u32 seq = g_fast.seq.load(std::memory_order_relaxed);
   g_fast.seq.store(seq + 1, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_seq_cst);
+  FinishEarlierInstructions();
   const u64 host_tick_count = Clock::GetHostTickCount();
   g_last_guest_tick_count = std::max(g_last_guest_tick_count, GuestTicksAtLocked(host_tick_count));
   g_last_host_tick_count = host_tick_count;
@@ -298,7 +318,7 @@ u64 Clock::QueryGuestTickCount() {
   }
 
   u64 ticks;
-  if (FastGuestTicks(GetHostTickCount(), &ticks)) {
+  if (FastGuestTicks(&ticks)) {
     return ticks;
   }
   const auto lock = LockAndUpdateGuestClock();
