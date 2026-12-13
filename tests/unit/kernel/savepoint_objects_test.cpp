@@ -807,6 +807,138 @@ REX_TEST_CASE("Save point restores writable cache partitions under a cloned user
   CHECK_FALSE(rex::kernel::savepoint::RestoreCacheFiles(root_b, true, {traversal}));
 }
 
+REX_TEST_CASE("Save point cache restore stages atomically and rolls back on failure",
+              "[kernel][savepoint][review]") {
+#if defined(__APPLE__)
+  auto read_text = [](const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  auto has_temp_cache_dirs = [](const std::filesystem::path& root) {
+    for (const auto& entry : std::filesystem::directory_iterator(root)) {
+      const std::string entry_name = entry.path().filename().string();
+      if (entry_name.starts_with(".cache-stage-") || entry_name.starts_with(".cache-backup-")) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 1. Symlink at cache root is refused without deleting the symlink.
+  {
+    rex::test::TempFolder folder("rex_savepoint_cache_symlink_");
+    const auto real_target = folder.path / "real_cache";
+    const auto user_root = folder.path / "user";
+    std::filesystem::create_directories(real_target / "files");
+    std::filesystem::create_directories(user_root);
+    std::ofstream(real_target / "files" / "keep.bin") << "symlink-target";
+    std::filesystem::create_directory_symlink(real_target, user_root / "cache");
+
+    rex::kernel::savepoint::CacheFile incoming{"cache/files/new.bin", {'n', 'e', 'w'}};
+    CHECK_FALSE(rex::kernel::savepoint::RestoreCacheFiles(user_root, true, {incoming}));
+    CHECK(std::filesystem::is_symlink(std::filesystem::symlink_status(user_root / "cache")));
+    CHECK(read_text(real_target / "files" / "keep.bin") == "symlink-target");
+    CHECK_FALSE(has_temp_cache_dirs(user_root));
+  }
+
+  // 2. Mid-staging failure (file/directory path collision) preserves original cache untouched.
+  {
+    rex::test::TempFolder folder("rex_savepoint_cache_collision_");
+    const auto user_root = folder.path / "user";
+    std::filesystem::create_directories(user_root / "cache" / "files");
+    std::filesystem::create_directories(user_root / "cache" / "cache0");
+    std::filesystem::create_directories(user_root / "cache" / "shaders");
+    std::ofstream(user_root / "cache" / "files" / "orig.bin") << "orig-files";
+    std::ofstream(user_root / "cache" / "cache0" / "orig0.bin") << "orig-cache0";
+    std::ofstream(user_root / "cache" / "shaders" / "keep.bin") << "orig-shader";
+
+    rex::kernel::savepoint::CacheFile file_node{"cache/files/collide", {'a'}};
+    rex::kernel::savepoint::CacheFile dir_child{"cache/files/collide/nested.bin", {'b'}};
+    CHECK_FALSE(
+        rex::kernel::savepoint::RestoreCacheFiles(user_root, true, {file_node, dir_child}));
+    CHECK(read_text(user_root / "cache" / "files" / "orig.bin") == "orig-files");
+    CHECK(read_text(user_root / "cache" / "cache0" / "orig0.bin") == "orig-cache0");
+    CHECK(read_text(user_root / "cache" / "shaders" / "keep.bin") == "orig-shader");
+    CHECK_FALSE(std::filesystem::exists(user_root / "cache" / "files" / "collide"));
+    CHECK_FALSE(has_temp_cache_dirs(user_root));
+  }
+
+  // 3. A failed LoadFile after cache activation rolls back the writable cache to its prior state.
+  {
+    rex::test::KernelFixture title;
+    const auto user_root = savepoint::State().GetUserDataRoot();
+    REQUIRE_FALSE(user_root.empty());
+    std::filesystem::create_directories(user_root / "cache" / "files");
+    std::filesystem::create_directories(user_root / "cache" / "cache0");
+    std::filesystem::create_directories(user_root / "cache" / "shaders");
+    std::ofstream(user_root / "cache" / "files" / "original.bin") << "original-content";
+    std::ofstream(user_root / "cache" / "cache0" / "slot.dat") << "original-slot";
+    std::ofstream(user_root / "cache" / "shaders" / "keep.bin") << "shader-content";
+
+    rex::test::TempFolder folder("rex_savepoint_cache_rollback_");
+    const auto sp_path = folder.path / "late_fail.sp";
+    u8 uuid[16];
+    REQUIRE(savepoint::BuildUuid(uuid));
+    const auto main_image = std::filesystem::path(_dyld_get_image_name(0)).filename().string();
+    auto& dispatcher = static_cast<Dispatcher&>(savepoint::State().GetDPCQueue());
+
+    Writer file;
+    file.Put("REXSP3\0\0", 8);
+    file.Put<u32>(9);
+    file.Put(uuid, 16);
+    for (int i = 0; i < 4; ++i) file.Put<u64>(0);
+    file.Put<u64>(dispatcher.GetDPCListHead());
+    file.Put<u64>(0);
+    for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // modules and packages
+    file.Put<u32>(1);
+    file.Str(main_image);
+    file.Put(reinterpret_cast<u64>(_dyld_get_image_header(0)));
+    file.Put<u32>(0);  // heaps
+    file.Put<u32>(0);  // regions
+    file.Put<u32>(0);  // gfx_state
+    file.Put<u32>(0);  // gfx_pages
+    // Kernel block passes preflight, then fails after cache staging when resolving the invalid
+    // thunk offset inside the main image.
+    file.Block([&] {
+      file.Put<u32>(1);           // 1 thunk pool
+      file.Put<u32>(0x82000000);  // code_base
+      file.Put<u32>(0x82000004);  // next_thunk_address
+      file.Put<u32>(0);           // free_thunks
+      file.Put<u32>(1);           // 1 thunk
+      file.Put<u32>(0x82000000);  // addr
+      file.Str(main_image);
+      file.Put<u64>(0xFFFFFFFFFFFFFFF0ull);  // impossible offset -> FuncFromFile fails
+      file.Block([] {});          // objects
+      file.Put<u32>(0);           // listeners
+      file.Put<u8>(0);            // has_notified_startup
+      file.Put<u32>(0);           // signed_in_user_mask
+      file.Put<u32>(0);           // audio clients
+      file.Put<u8>(0);            // has_xma = false
+    });
+    file.Put<u8>(1);   // has_cache_root = true
+    file.Put<u32>(1);  // 1 incoming cache file
+    file.Str("cache/files/incoming.bin");
+    const std::string incoming_payload = "incoming-content";
+    file.Put<u32>(u32(incoming_payload.size()));
+    file.Put(incoming_payload.data(), incoming_payload.size());
+    file.Put<u32>(0);  // threads
+    file.Put<u32>(0x21444E45);
+    REQUIRE(std::ofstream(sp_path, std::ios::binary)
+                .write(reinterpret_cast<const char*>(file.bytes.data()),
+                       std::streamsize(file.bytes.size())));
+
+    REQUIRE(savepoint::Check(sp_path.string()).empty());
+    CHECK_FALSE(savepoint::LoadFile(sp_path.string(), false));
+
+    CHECK(read_text(user_root / "cache" / "files" / "original.bin") == "original-content");
+    CHECK(read_text(user_root / "cache" / "cache0" / "slot.dat") == "original-slot");
+    CHECK(read_text(user_root / "cache" / "shaders" / "keep.bin") == "shader-content");
+    CHECK_FALSE(std::filesystem::exists(user_root / "cache" / "files" / "incoming.bin"));
+    CHECK_FALSE(has_temp_cache_dirs(user_root));
+  }
+#endif
+}
+
 REX_TEST_CASE("Save point restores every table-owned object type at its handles and names",
               "[kernel][savepoint]") {
   ObjectTable table(nullptr);
