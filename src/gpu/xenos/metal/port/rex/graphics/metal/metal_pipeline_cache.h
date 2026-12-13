@@ -551,14 +551,20 @@ class MetalPipelineCache {
 
   // MSC pipeline caches (keyed by shader combination).
   std::unordered_map<uint64_t, std::unique_ptr<PipelineHandle>> pipeline_cache_;
-  // [draw-fastpath] last standard-pipeline lookup (command thread only).
-  PipelineHandle* last_fast_handle_ = nullptr;
+  // [draw-fastpath] direct-mapped standard-pipeline lookup (command thread only).
+  struct FastPipelineLookupEntry {
+    PipelineHandle* handle = nullptr;
+    MetalShader::MetalTranslation* vertex_translation = nullptr;
+    MetalShader::MetalTranslation* pixel_translation = nullptr;
+    PipelineAttachmentFormats formats = {};
+    PipelineRenderingKey rendering_key = {};
+  };
+  static constexpr size_t kFastPipelineLookupSize = 256;
+  std::array<FastPipelineLookupEntry, kFastPipelineLookupSize>
+      fast_pipeline_lookup_{};
+  void ClearFastPipelineLookup() { fast_pipeline_lookup_.fill({}); }
   // [cmdcost-all] master latch, set by the command processor at a frame boundary.
   bool draw_fastpath_all_ = false;
-  MetalShader::MetalTranslation* last_fast_vertex_translation_ = nullptr;
-  MetalShader::MetalTranslation* last_fast_pixel_translation_ = nullptr;
-  PipelineAttachmentFormats last_fast_formats_ = {};
-  PipelineRenderingKey last_fast_rendering_key_ = {};
   std::unordered_map<uint64_t, GeometryPipelineState> geometry_pipeline_cache_;
   PipelineFailureBackoff geometry_pipeline_failures_;
   std::unordered_map<uint64_t, TessellationPipelineState>
@@ -608,7 +614,7 @@ class MetalPipelineCache {
   // [cmdcost-all] command thread only; call at a frame boundary.
   void SetDrawFastpathAll(bool on) {
     draw_fastpath_all_ = on;
-    last_fast_handle_ = nullptr;
+    ClearFastPipelineLookup();
   }
   const std::filesystem::path& shader_storage_title_root() const {
     return shader_storage_title_root_;

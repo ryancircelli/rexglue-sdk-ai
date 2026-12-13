@@ -4180,6 +4180,9 @@ void MetalTextureCache::ClearCache() {
     command_processor_->ReleaseSamplerBindlessIndex(sampler_index);
   }
   sampler_bindless_indices_.clear();
+  sampler_bindless_fast_cache_.fill({});
+  has_miplod_candidates_ = false;
+  std::memset(miplod_view_levels_, 0, sizeof(miplod_view_levels_));
 
   for (auto& sampler_pair : sampler_cache_) {
     ReleaseOrRetireSamplerState(sampler_pair.second);
@@ -4831,14 +4834,27 @@ uint32_t MetalTextureCache::GetBindlessSamplerIndexForBinding(
 
 uint32_t MetalTextureCache::GetBindlessSamplerIndexForParameters(
     SamplerParameters parameters) {
+  const uint32_t key = parameters.value;
+  SamplerBindlessFastEntry& fast =
+      sampler_bindless_fast_cache_[((key ^ (key >> 8) ^ (key >> 16))) &
+                                   (kSamplerBindlessFastCacheSize - 1)];
+  if (fast.valid && fast.params_value == key) {
+    return fast.bindless_index;
+  }
+  auto it = sampler_bindless_indices_.find(key);
+  if (it != sampler_bindless_indices_.end()) {
+    fast = {key, it->second, true};
+    return it->second;
+  }
   // GetOrCreateSampler will create the sampler and allocate a persistent
   // bindless slot if it doesn't exist yet.
   MTL::SamplerState* sampler_state = GetOrCreateSampler(parameters);
   if (!sampler_state) {
     return null_sampler_bindless_index_;
   }
-  auto it = sampler_bindless_indices_.find(parameters.value);
+  it = sampler_bindless_indices_.find(key);
   if (it != sampler_bindless_indices_.end()) {
+    fast = {key, it->second, true};
     return it->second;
   }
   return null_sampler_bindless_index_;
@@ -6534,6 +6550,18 @@ uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndView(
   if (!metal_texture_) {
     return UINT32_MAX;
   }
+  const uint64_t raw_key =
+      (uint64_t(host_swizzle) & 0xFFFFu) |
+      ((uint64_t(dimension) & 0xFFu) << 16) |
+      ((uint64_t(is_signed ? 1u : 0u)) << 24) |
+      ((uint64_t(view_levels) & 0xFFu) << 32);
+  if (raw_key == last_bindless_srv_raw_key_ &&
+      last_bindless_srv_index_ != UINT32_MAX) {
+    if (view_out) {
+      *view_out = last_bindless_srv_view_;
+    }
+    return last_bindless_srv_index_;
+  }
   if (view_levels >= MtlLevelCount() ||
       is_3d_as_2d_wrapper_ || key().dimension == xenos::DataDimension::k3D) {
     view_levels = 0;
@@ -6600,6 +6628,9 @@ uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndView(
   if (srv_index == UINT32_MAX) {
     return UINT32_MAX;
   }
+  last_bindless_srv_raw_key_ = raw_key;
+  last_bindless_srv_index_ = srv_index;
+  last_bindless_srv_view_ = view;
   if (view_out) {
     *view_out = view;
   }

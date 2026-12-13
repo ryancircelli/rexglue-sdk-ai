@@ -537,24 +537,35 @@ void MetalSharedMemory::MarkGpuAccess(uint32_t start, uint32_t length,
   if (end <= start) {
     return;
   }
-  MarkedGpuAccessRange& marked =
-      marked_gpu_access_cache_[((start >> 8) ^ (length * 0x9E3779B1u)) &
-                               (kMarkedGpuAccessCacheSize - 1)];
-  if (dedupe_gpu_access_ && marked.start == start && marked.length == length &&
-      marked.submission >= submission_index) {
+  const uint32_t max_page =
+      static_cast<uint32_t>(page_last_main_gpu_access_submission_.size() - 1);
+  const uint32_t page_first = start >> page_size_log2();
+  if (page_first > max_page) {
     return;
   }
-  marked.start = start;
-  marked.length = length;
+  const uint32_t page_last = std::min<uint32_t>(
+      static_cast<uint32_t>((end - 1) >> page_size_log2()), max_page);
+  uint64_t* pages = page_last_main_gpu_access_submission_.data();
+  if (page_first == page_last) {
+    if (pages[page_first] < submission_index) {
+      pages[page_first] = submission_index;
+    }
+    return;
+  }
+  MarkedGpuAccessRange& marked =
+      marked_gpu_access_cache_[(page_first ^ (page_last * 0x9E3779B1u)) &
+                               (kMarkedGpuAccessCacheSize - 1)];
+  if (dedupe_gpu_access_ && marked.page_first == page_first &&
+      marked.page_last == page_last && marked.submission >= submission_index) {
+    return;
+  }
+  marked.page_first = page_first;
+  marked.page_last = page_last;
   marked.submission = submission_index;
-  uint32_t page_first = start >> page_size_log2();
-  uint32_t page_last = static_cast<uint32_t>((end - 1) >> page_size_log2());
-  page_last = std::min<uint32_t>(
-      page_last,
-      static_cast<uint32_t>(page_last_main_gpu_access_submission_.size() - 1));
   for (uint32_t page = page_first; page <= page_last; ++page) {
-    page_last_main_gpu_access_submission_[page] =
-        std::max(page_last_main_gpu_access_submission_[page], submission_index);
+    if (pages[page] < submission_index) {
+      pages[page] = submission_index;
+    }
   }
 }
 

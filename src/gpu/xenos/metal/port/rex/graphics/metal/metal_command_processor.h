@@ -694,6 +694,7 @@ class MetalCommandProcessor final : public CommandProcessor {
     std::vector<RenderResourceRef> resources;
     uint64_t serial = 0;
     uint64_t source_serial = 0;
+    uint64_t residency_generation = 0;
   };
   struct EncoderResourceUsageState {
     uint32_t usage_bits = 0;
@@ -1117,6 +1118,8 @@ class MetalCommandProcessor final : public CommandProcessor {
   void ShutdownResidencySet();
   void RegisterInitialResidencySetResources();
   bool AddResidencySetResource(MTL::Resource* resource);
+  bool AddResidencySetResource(MTL::Buffer* buffer);
+  bool AddResidencySetResourceImpl(MTL::Resource* resource, bool is_buffer);
   bool IsResidencySetResourceCovered(MTL::Resource* resource) const;
   bool IsResidencySetHeapCovered(MTL::Heap* heap) const;
   bool AnySharedMemoryRangeInvalid(const SharedMemory::Range* ranges,
@@ -1156,7 +1159,13 @@ class MetalCommandProcessor final : public CommandProcessor {
                                  uint32_t count, MTL::ResourceUsage usage);
   void UseRenderEncoderResources(const MTL::Resource* const resources[],
                                  uint32_t count, MTL::ResourceUsage usage,
-                                 MTL::RenderStages stages);
+                                 MTL::RenderStages stages,
+                                 bool skip_residency_check = false);
+  void GetActiveRenderTargetSizeCached(MTL::RenderPassDescriptor* pass_descriptor,
+                                       uint32_t fallback_width,
+                                       uint32_t fallback_height,
+                                       uint32_t& width_out,
+                                       uint32_t& height_out);
   void UseRenderEncoderHeap(MTL::Heap* heap);
   uint64_t GetBindlessDescriptorRetirementSubmission() const;
   void FreeViewBindlessIndexNow(uint32_t index);
@@ -1489,13 +1498,26 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   // Tracks resources marked via useResource for the current render encoder to
   // avoid redundant driver calls across draws within the same encoder.
-  struct EncoderResourceUsageTableEntry {
+  // Padded to 32 bytes (power of two) so table indexing uses shifts instead of
+  // 24-byte integer division/multiplication on every resource probe.
+  struct alignas(32) EncoderResourceUsageTableEntry {
     MTL::Resource* resource = nullptr;
     EncoderResourceUsageState state = {};
   };
+  static_assert(sizeof(EncoderResourceUsageTableEntry) == 32);
   std::vector<EncoderResourceUsageTableEntry>
       render_encoder_resource_usage_table_;
   size_t render_encoder_resource_usage_count_ = 0;
+  size_t render_encoder_resource_usage_mask_ = 0;
+  uint64_t residency_set_generation_ = 1;
+  bool residency_set_null_texture_covered_ = false;
+  bool residency_set_has_other_textures_ = false;
+  uint64_t cached_rpd_vis_gen_ = 0;
+  MTL::Buffer* cached_rpd_vis_buffer_ = nullptr;
+  MTL::RenderPassDescriptor* cached_rt_size_rpd_ = nullptr;
+  uint64_t cached_rt_size_rpd_gen_ = 0;
+  uint32_t cached_rt_size_width_ = 0;
+  uint32_t cached_rt_size_height_ = 0;
   std::vector<MTL::Heap*> render_encoder_heap_usage_;
   bool shmem_precommit_in_tex_precommit_ = false;  // [pass-merge]
   BackendTelemetryStats backend_telemetry_;
@@ -1574,6 +1596,7 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   // Null resources for unbound slots
   MTL::Buffer* null_buffer_ = nullptr;
+  uint64_t cached_null_buffer_gpu_address_ = 0;
   MTL::Texture* null_texture_ = nullptr;
   MTL::SamplerState* null_sampler_ = nullptr;
 
@@ -1589,10 +1612,13 @@ class MetalCommandProcessor final : public CommandProcessor {
   static constexpr uint32_t kViewBindlessHeapSize = 1048576;
   static constexpr uint32_t kSamplerBindlessHeapSize = 2048;
   MTL::Buffer* view_bindless_heap_ = nullptr;
+  uint64_t cached_view_heap_gpu_address_ = 0;
   MTL::Buffer* sampler_bindless_heap_ = nullptr;
+  uint64_t cached_sampler_heap_gpu_address_ = 0;
   // Explicit-layout top-level bindings for shared memory / EDRAM use small
   // dedicated system tables rather than overlapping the bindless texture heap.
   MTL::Buffer* system_view_tables_ = nullptr;
+  uint64_t cached_system_view_gpu_address_ = 0;
   static constexpr uint32_t kSystemViewTableSRVSharedMemory = 0;
   static constexpr uint32_t kSystemViewTableSRVNull = 1;
   static constexpr uint32_t kSystemViewTableUAVNullStart = 2;
@@ -1731,10 +1757,11 @@ class MetalCommandProcessor final : public CommandProcessor {
   std::vector<MetalTextureCache::SamplerParameters> current_samplers_vertex_;
   std::vector<MetalTextureCache::SamplerParameters> current_samplers_pixel_;
   // [draw-fastpath] sampler parameters in current_samplers_<stage>_ were built
-  // for this key; they stay valid while no fetch register changed value.
+  // for this key; they stay valid while none of the stage's used texture fetch
+  // slots changed value (vertex fetch slot updates do not bust pixel samplers).
   struct SamplerFastKey {
     bool valid = false;
-    uint64_t fetch_epoch = 0;
+    uint32_t used_fetch_mask = 0;
     const void* bindings = nullptr;
     size_t count = 0;
     size_t layout_uid = 0;
@@ -1742,6 +1769,8 @@ class MetalCommandProcessor final : public CommandProcessor {
   };
   SamplerFastKey sampler_fast_vertex_;
   SamplerFastKey sampler_fast_pixel_;
+  uint32_t sampler_fast_dirty_fetch_mask_vertex_ = UINT32_MAX;
+  uint32_t sampler_fast_dirty_fetch_mask_pixel_ = UINT32_MAX;
   // Command-thread state early-outs (latched at a drained frame boundary).
   bool reg_early_out_active_ = false;
   uint64_t reg_early_out_hits_[2] = {0, 0};  // [0] fetch constants, [1] bool/loop constants
