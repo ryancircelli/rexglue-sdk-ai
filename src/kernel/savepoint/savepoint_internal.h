@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <chrono>
 #include <filesystem>
@@ -68,6 +69,37 @@ std::string CaptureCacheFiles(const std::filesystem::path& user_root,
 /** Replaces the writable cache partitions with a previously captured snapshot. */
 bool RestoreCacheFiles(const std::filesystem::path& user_root, bool has_cache_root,
                        const std::vector<CacheFile>& files);
+/** Recovers writable cache partitions from leftover .cache-backup-* directories after an interrupted swap. */
+bool RecoverInterruptedCacheRestore(const std::filesystem::path& user_root);
+
+/** Stages and atomically activates writable cache partitions, preserving backups if rollback rename fails. */
+class CacheRestoreTransaction {
+ public:
+  CacheRestoreTransaction() = default;
+  CacheRestoreTransaction(const CacheRestoreTransaction&) = delete;
+  CacheRestoreTransaction& operator=(const CacheRestoreTransaction&) = delete;
+  ~CacheRestoreTransaction();
+
+  bool StageAndActivate(const std::filesystem::path& user_root, bool has_cache_root,
+                        const std::vector<CacheFile>& files);
+  void Commit();
+  bool Rollback();
+
+  [[nodiscard]] const std::filesystem::path& backup_dir() const { return backup_dir_; }
+
+ private:
+  void CleanupTempDirs(bool preserve_backup);
+
+  std::filesystem::path root_;
+  std::filesystem::path cache_root_;
+  std::filesystem::path staging_dir_;
+  std::filesystem::path backup_dir_;
+  std::array<bool, 3> moved_to_backup_{};
+  std::array<bool, 3> installed_staged_{};
+  bool created_cache_root_ = false;
+  bool active_ = false;
+  bool committed_ = false;
+};
 
 /** Collects committed guest regions and host-readable reserved virtual pages. */
 void CollectRegions(BaseHeap* heap, u32 space, const u8* membase, std::vector<Region>& out);

@@ -1085,180 +1085,303 @@ std::filesystem::path CreateTempSiblingDir(const std::filesystem::path& parent,
   if (!::mkdtemp(tmpl.data())) return {};
   return std::filesystem::path(tmpl);
 }
+}  // namespace
 
-class CacheRestoreTransaction {
- public:
-  CacheRestoreTransaction() = default;
-  CacheRestoreTransaction(const CacheRestoreTransaction&) = delete;
-  CacheRestoreTransaction& operator=(const CacheRestoreTransaction&) = delete;
+static_assert(kWritableCachePartitions.size() == 3);
 
-  ~CacheRestoreTransaction() {
-    if (active_ && !committed_) {
-      Rollback();
-    } else {
-      CleanupTempDirs();
+bool RecoverInterruptedCacheRestore(const std::filesystem::path& user_root) {
+  if (user_root.empty()) return true;
+  const auto root = std::filesystem::absolute(user_root).lexically_normal();
+  std::error_code ec;
+  const auto root_status = std::filesystem::symlink_status(root, ec);
+  if (ec == std::errc::no_such_file_or_directory ||
+      (!ec && root_status.type() == std::filesystem::file_type::not_found)) {
+    return true;
+  }
+  if (ec || std::filesystem::is_symlink(root_status) ||
+      !std::filesystem::is_directory(root_status)) {
+    return false;
+  }
+
+  const auto cache_root = root / "cache";
+  ec.clear();
+  const auto cache_status = std::filesystem::symlink_status(cache_root, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory) return false;
+  if (!ec && std::filesystem::is_symlink(cache_status)) {
+    REXSYS_ERROR("[savepoint] cache recovery refused: cache root '{}' is a symlink",
+                 cache_root.string());
+    return false;
+  }
+
+  struct BackupCandidate {
+    std::filesystem::path path;
+    std::filesystem::file_time_type mtime{};
+  };
+  std::vector<BackupCandidate> backups;
+  ec.clear();
+  for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_ec;
+    const auto status = it->symlink_status(entry_ec);
+    if (entry_ec || std::filesystem::is_symlink(status) || !std::filesystem::is_directory(status)) {
+      continue;
+    }
+    const std::string name = it->path().filename().string();
+    if (!name.starts_with(".cache-backup-")) continue;
+    auto mtime = it->last_write_time(entry_ec);
+    backups.push_back({it->path(), entry_ec ? std::filesystem::file_time_type{} : mtime});
+  }
+  if (ec) return false;
+  if (backups.empty()) return true;
+
+  // Recover newest backup first if more than one leftover backup directory exists.
+  std::ranges::sort(backups, [](const BackupCandidate& a, const BackupCandidate& b) {
+    return a.mtime > b.mtime;
+  });
+
+  bool all_ok = true;
+  for (const auto& backup : backups) {
+    bool backup_ok = true;
+    for (const std::string_view partition : kWritableCachePartitions) {
+      const auto backup_part = backup.path / partition;
+      ec.clear();
+      const auto backup_part_status = std::filesystem::symlink_status(backup_part, ec);
+      if (ec == std::errc::no_such_file_or_directory ||
+          (!ec && backup_part_status.type() == std::filesystem::file_type::not_found)) {
+        continue;
+      }
+      if (ec || std::filesystem::is_symlink(backup_part_status)) {
+        backup_ok = false;
+        all_ok = false;
+        continue;
+      }
+
+      const auto live_part = cache_root / partition;
+      ec.clear();
+      const auto live_status = std::filesystem::symlink_status(live_part, ec);
+      if (ec && ec != std::errc::no_such_file_or_directory) {
+        REXSYS_ERROR(
+            "[savepoint] cache recovery: cannot inspect live partition '{}' ({}); "
+            "preserving backup '{}'",
+            live_part.string(), ec.message(), backup.path.string());
+        backup_ok = false;
+        all_ok = false;
+        continue;
+      }
+      const bool live_missing =
+          ec == std::errc::no_such_file_or_directory ||
+          live_status.type() == std::filesystem::file_type::not_found;
+      if (!live_missing) {
+        continue;
+      }
+      if (!EnsureCacheDirectories(root, cache_root)) {
+        REXSYS_ERROR(
+            "[savepoint] cache recovery: cannot create cache root '{}'; preserving backup '{}'",
+            cache_root.string(), backup.path.string());
+        backup_ok = false;
+        all_ok = false;
+        continue;
+      }
+      ec.clear();
+      std::filesystem::rename(backup_part, live_part, ec);
+      if (ec) {
+        REXSYS_ERROR(
+            "[savepoint] cache recovery: failed to restore '{}' -> '{}' ({}); "
+            "preserving backup '{}'",
+            backup_part.string(), live_part.string(), ec.message(), backup.path.string());
+        backup_ok = false;
+        all_ok = false;
+      } else {
+        REXSYS_WARN("[savepoint] cache recovery: restored missing partition '{}' from '{}'",
+                    live_part.string(), backup.path.string());
+      }
+    }
+    if (backup_ok) {
+      ec.clear();
+      std::filesystem::remove_all(backup.path, ec);
+    }
+  }
+  return all_ok;
+}
+
+CacheRestoreTransaction::~CacheRestoreTransaction() {
+  if (active_ && !committed_) {
+    Rollback();
+  } else {
+    CleanupTempDirs(/*preserve_backup=*/false);
+  }
+}
+
+bool CacheRestoreTransaction::StageAndActivate(const std::filesystem::path& user_root,
+                                               bool has_cache_root,
+                                               const std::vector<CacheFile>& files) {
+  if (!has_cache_root) return files.empty();
+  if (user_root.empty()) return false;
+  for (const CacheFile& file : files) {
+    if (!ValidCacheRelativePath(file.relative_path) ||
+        file.data.size() > std::numeric_limits<u32>::max()) {
+      return false;
+    }
+  }
+  root_ = std::filesystem::absolute(user_root).lexically_normal();
+  cache_root_ = root_ / "cache";
+
+  std::error_code ec;
+  const auto cache_status = std::filesystem::symlink_status(cache_root_, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory) return false;
+  if (!ec && std::filesystem::is_symlink(cache_status)) {
+    // Never remove a symlink at the cache root.
+    return false;
+  }
+  const bool cache_root_missing =
+      ec == std::errc::no_such_file_or_directory ||
+      cache_status.type() == std::filesystem::file_type::not_found;
+  if (!cache_root_missing && !std::filesystem::is_directory(cache_status)) {
+    return false;
+  }
+
+  ec.clear();
+  std::filesystem::create_directories(root_, ec);
+  if (ec) return false;
+
+  staging_dir_ = CreateTempSiblingDir(root_, ".cache-stage");
+  backup_dir_ = CreateTempSiblingDir(root_, ".cache-backup");
+  if (staging_dir_.empty() || backup_dir_.empty()) {
+    CleanupTempDirs(/*preserve_backup=*/false);
+    return false;
+  }
+
+  for (const std::string_view partition : kWritableCachePartitions) {
+    if (!EnsureCacheDirectories(staging_dir_, staging_dir_ / "cache" / partition)) {
+      CleanupTempDirs(/*preserve_backup=*/false);
+      return false;
+    }
+  }
+  for (const CacheFile& file : files) {
+    const auto destination = staging_dir_ / file.relative_path;
+    if (!EnsureCacheDirectories(staging_dir_, destination.parent_path()) ||
+        !WriteCacheFileAtomically(destination, file.data)) {
+      CleanupTempDirs(/*preserve_backup=*/false);
+      return false;
     }
   }
 
-  bool StageAndActivate(const std::filesystem::path& user_root, bool has_cache_root,
-                        const std::vector<CacheFile>& files) {
-    if (!has_cache_root) return files.empty();
-    if (user_root.empty()) return false;
-    for (const CacheFile& file : files) {
-      if (!ValidCacheRelativePath(file.relative_path) ||
-          file.data.size() > std::numeric_limits<u32>::max()) {
-        return false;
-      }
+  if (cache_root_missing) {
+    if (!EnsureCacheDirectories(root_, cache_root_)) {
+      CleanupTempDirs(/*preserve_backup=*/false);
+      return false;
     }
-    root_ = std::filesystem::absolute(user_root).lexically_normal();
-    cache_root_ = root_ / "cache";
+    created_cache_root_ = true;
+  }
 
-    std::error_code ec;
-    const auto cache_status = std::filesystem::symlink_status(cache_root_, ec);
-    if (ec && ec != std::errc::no_such_file_or_directory) return false;
-    if (!ec && std::filesystem::is_symlink(cache_status)) {
-      // Never remove a symlink at the cache root.
-      return false;
-    }
-    const bool cache_root_missing =
-        ec == std::errc::no_such_file_or_directory ||
-        cache_status.type() == std::filesystem::file_type::not_found;
-    if (!cache_root_missing && !std::filesystem::is_directory(cache_status)) {
-      return false;
-    }
+  active_ = true;
+  for (size_t i = 0; i < kWritableCachePartitions.size(); ++i) {
+    const auto live_part = cache_root_ / kWritableCachePartitions[i];
+    const auto backup_part = backup_dir_ / kWritableCachePartitions[i];
+    const auto staged_part = staging_dir_ / "cache" / kWritableCachePartitions[i];
 
     ec.clear();
-    std::filesystem::create_directories(root_, ec);
-    if (ec) return false;
-
-    staging_dir_ = CreateTempSiblingDir(root_, ".cache-stage");
-    backup_dir_ = CreateTempSiblingDir(root_, ".cache-backup");
-    if (staging_dir_.empty() || backup_dir_.empty()) {
-      CleanupTempDirs();
+    const auto part_status = std::filesystem::symlink_status(live_part, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+      Rollback();
       return false;
     }
-
-    for (const std::string_view partition : kWritableCachePartitions) {
-      if (!EnsureCacheDirectories(staging_dir_, staging_dir_ / "cache" / partition)) {
-        CleanupTempDirs();
-        return false;
-      }
-    }
-    for (const CacheFile& file : files) {
-      const auto destination = staging_dir_ / file.relative_path;
-      if (!EnsureCacheDirectories(staging_dir_, destination.parent_path()) ||
-          !WriteCacheFileAtomically(destination, file.data)) {
-        CleanupTempDirs();
-        return false;
-      }
-    }
-
-    if (cache_root_missing) {
-      if (!EnsureCacheDirectories(root_, cache_root_)) {
-        CleanupTempDirs();
-        return false;
-      }
-      created_cache_root_ = true;
-    }
-
-    active_ = true;
-    for (size_t i = 0; i < kWritableCachePartitions.size(); ++i) {
-      const auto live_part = cache_root_ / kWritableCachePartitions[i];
-      const auto backup_part = backup_dir_ / kWritableCachePartitions[i];
-      const auto staged_part = staging_dir_ / "cache" / kWritableCachePartitions[i];
-
+    const bool live_exists =
+        !ec && part_status.type() != std::filesystem::file_type::not_found;
+    if (live_exists) {
       ec.clear();
-      const auto part_status = std::filesystem::symlink_status(live_part, ec);
-      if (ec && ec != std::errc::no_such_file_or_directory) {
-        Rollback();
-        return false;
-      }
-      const bool live_exists =
-          !ec && part_status.type() != std::filesystem::file_type::not_found;
-      if (live_exists) {
-        ec.clear();
-        std::filesystem::rename(live_part, backup_part, ec);
-        if (ec) {
-          Rollback();
-          return false;
-        }
-        moved_to_backup_[i] = true;
-      }
-
-      ec.clear();
-      std::filesystem::rename(staged_part, live_part, ec);
+      std::filesystem::rename(live_part, backup_part, ec);
       if (ec) {
         Rollback();
         return false;
       }
-      installed_staged_[i] = true;
+      moved_to_backup_[i] = true;
     }
 
     ec.clear();
-    std::filesystem::remove_all(staging_dir_, ec);
-    staging_dir_.clear();
+    std::filesystem::rename(staged_part, live_part, ec);
+    if (ec) {
+      Rollback();
+      return false;
+    }
+    installed_staged_[i] = true;
+  }
+
+  ec.clear();
+  std::filesystem::remove_all(staging_dir_, ec);
+  staging_dir_.clear();
+  return true;
+}
+
+void CacheRestoreTransaction::Commit() {
+  if (!active_ || committed_) return;
+  CleanupTempDirs(/*preserve_backup=*/false);
+  committed_ = true;
+}
+
+bool CacheRestoreTransaction::Rollback() {
+  if (!active_ || committed_) {
+    CleanupTempDirs(/*preserve_backup=*/false);
     return true;
   }
-
-  void Commit() {
-    if (!active_ || committed_) return;
-    CleanupTempDirs();
-    committed_ = true;
-  }
-
-  void Rollback() {
-    if (!active_ || committed_) {
-      CleanupTempDirs();
-      return;
-    }
-    for (size_t i = 0; i < kWritableCachePartitions.size(); ++i) {
-      const auto live_part = cache_root_ / kWritableCachePartitions[i];
-      const auto backup_part = backup_dir_ / kWritableCachePartitions[i];
-      std::error_code ec;
-      if (installed_staged_[i]) {
-        std::filesystem::remove_all(live_part, ec);
-        installed_staged_[i] = false;
+  bool all_restored = true;
+  for (size_t i = 0; i < kWritableCachePartitions.size(); ++i) {
+    const auto live_part = cache_root_ / kWritableCachePartitions[i];
+    const auto backup_part = backup_dir_ / kWritableCachePartitions[i];
+    std::error_code ec;
+    if (installed_staged_[i]) {
+      std::filesystem::remove_all(live_part, ec);
+      if (ec) {
+        all_restored = false;
+        REXSYS_ERROR(
+            "[savepoint] cache rollback: failed to remove staged partition '{}' ({}); "
+            "preserving original cache backup at '{}'",
+            live_part.string(), ec.message(), backup_dir_.string());
+        continue;
       }
-      if (moved_to_backup_[i]) {
-        ec.clear();
-        std::filesystem::rename(backup_part, live_part, ec);
+      installed_staged_[i] = false;
+    }
+    if (moved_to_backup_[i]) {
+      ec.clear();
+      std::filesystem::rename(backup_part, live_part, ec);
+      if (ec) {
+        all_restored = false;
+        REXSYS_ERROR(
+            "[savepoint] cache rollback: failed to restore '{}' -> '{}' ({}); "
+            "preserving original cache backup at '{}'",
+            backup_part.string(), live_part.string(), ec.message(), backup_dir_.string());
+      } else {
         moved_to_backup_[i] = false;
       }
     }
-    CleanupTempDirs();
-    if (created_cache_root_) {
-      std::error_code ec;
-      std::filesystem::remove(cache_root_, ec);
-      created_cache_root_ = false;
-    }
-    active_ = false;
   }
-
- private:
-  void CleanupTempDirs() {
+  CleanupTempDirs(/*preserve_backup=*/!all_restored);
+  if (all_restored && created_cache_root_) {
     std::error_code ec;
-    if (!staging_dir_.empty()) {
-      std::filesystem::remove_all(staging_dir_, ec);
-      staging_dir_.clear();
-    }
-    if (!backup_dir_.empty()) {
+    std::filesystem::remove(cache_root_, ec);
+    created_cache_root_ = false;
+  }
+  active_ = false;
+  return all_restored;
+}
+
+void CacheRestoreTransaction::CleanupTempDirs(bool preserve_backup) {
+  std::error_code ec;
+  if (!staging_dir_.empty()) {
+    std::filesystem::remove_all(staging_dir_, ec);
+    staging_dir_.clear();
+  }
+  if (!backup_dir_.empty()) {
+    if (preserve_backup) {
+      REXSYS_ERROR(
+          "[savepoint] cache rollback incomplete; leaving backup directory intact at '{}'",
+          backup_dir_.string());
+    } else {
       ec.clear();
       std::filesystem::remove_all(backup_dir_, ec);
-      backup_dir_.clear();
     }
+    backup_dir_.clear();
   }
-
-  std::filesystem::path root_;
-  std::filesystem::path cache_root_;
-  std::filesystem::path staging_dir_;
-  std::filesystem::path backup_dir_;
-  std::array<bool, kWritableCachePartitions.size()> moved_to_backup_{};
-  std::array<bool, kWritableCachePartitions.size()> installed_staged_{};
-  bool created_cache_root_ = false;
-  bool active_ = false;
-  bool committed_ = false;
-};
-}  // namespace
+}
 
 std::string CaptureCacheFiles(const std::filesystem::path& user_root,
                               std::vector<CacheFile>& files) {
