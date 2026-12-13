@@ -177,7 +177,6 @@ inline constexpr std::array<std::string_view, 3> kWritableCachePartitions = {
 
 // savepoint_quiesce_mac.cpp
 bool FuncToFile(const void* f, std::string& image, u64& offset);
-void* FileToFunc(const std::string& image, u64 offset);
 std::vector<NativeImage> GetNativeImages(ModuleRegistry& modules);
 std::pair<u64, u64> ExeTlsBlock();
 bool LookupTlsBlock(u32 thread_id, std::pair<u64, u64>& out);

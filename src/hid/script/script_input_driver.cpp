@@ -342,15 +342,18 @@ ScriptFile ParseScriptFile(std::string_view text) {
     const std::string key = Lower(Trim(line.substr(0, eq)));
     const std::string_view value = Trim(line.substr(eq + 1));
     int pad = -1;
-    if (key == "pad1" || key == "p1") {
+    if (key == "pad1" || key == "p1" || key == "bo2zm_test_buttons") {
       pad = 0;
     } else if (key.size() == 4 && key.starts_with("pad") && key[3] >= '2' && key[3] <= '4') {
       pad = key[3] - '1';
     } else if (key.size() == 2 && key[0] == 'p' && key[1] >= '2' && key[1] <= '4') {
       pad = key[1] - '1';
+    } else if (key.starts_with("bo2zm_test_buttons_p") && key.size() == 21 && key[20] >= '2' &&
+               key[20] <= '4') {
+      pad = key[20] - '1';
     } else if (key == "pads" || key == "players") {
       file.pad_count = ParseInt(value);
-    } else if (key == "look_speed") {
+    } else if (key == "look_speed" || key == "bo2zm_test_look_speed") {
       file.look_speed = ParseInt(value);
     }
     if (pad >= 0) {

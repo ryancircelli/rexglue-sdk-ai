@@ -10,7 +10,7 @@
  *   1. picks a REX_NET_SYSTEM_PORT_OFFSET whose System Link ports are free for every copy (PickPortOffset),
  *   2. makes a session folder (the copies' shared pad claims file and the Return to Solo request live there),
  *   3. starts copies 1..N-1 of its own executable with the same arguments (REX_INSTANCE=i, REX_INSTANCE_COUNT=N,
- *      REX_AUDIO_MUTE=true unless ui.split_screen_audio is "all", REX_SPLIT_SCREEN_PARENT=<this pid>),
+ *      REX_APU_MUTE=true unless ui.split_screen_audio is "all", REX_SPLIT_SCREEN_PARENT=<this pid>),
  *   4. replaces itself (same pid, so the app's launcher still waits on it) with copy 0, which knows its siblings'
  *      pids from REX_SPLIT_SCREEN_SIBLINGS.
  *

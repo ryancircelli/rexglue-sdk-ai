@@ -1385,5 +1385,13 @@ REX_TEST_CASE("Tagged savepoint sections parse GVAR, skip unknown optional tags,
     file.Put<u32>(savepoint::kEnd);
     CHECK(check_file("bad_gvar.sp", file) == "the file is damaged (state)");
   }
+
+  // 4. Empty (0-byte) GVAR section -> damaged state error, not "too many".
+  {
+    Writer file = build_base();
+    savepoint::WriteTaggedSection(file, savepoint::kGuestVariables, [](Writer&) {});
+    file.Put<u32>(savepoint::kEnd);
+    CHECK(check_file("empty_gvar.sp", file) == "the file is damaged (state)");
+  }
 }
 #endif

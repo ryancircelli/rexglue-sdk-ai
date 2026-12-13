@@ -621,7 +621,8 @@ struct SnapshotBody {
       if (tag == kGuestVariables) {
         Reader sec{std::span<const u8>{section_bytes, section_len}};
         const u32 count = sec.Get<u32>();
-        if (!sec.ok || count > 4096) return "the file has too many guest variable backups";
+        if (!sec.ok) return "the file is damaged (state)";
+        if (count > 4096) return "the file has too many guest variable backups";
         for (u32 i = 0; i < count && sec.ok; ++i) {
           auto name = sec.Str();
           const u32 address = sec.Get<u32>();

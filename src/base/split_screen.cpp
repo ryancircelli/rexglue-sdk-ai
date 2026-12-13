@@ -180,7 +180,7 @@ std::vector<std::string> CopyEnvironment(std::vector<std::string> base, const Co
     if (!spec.siblings.empty()) SetVariable(base, kEnvSiblings, FormatPids(spec.siblings));
   } else {
     SetVariable(base, kEnvParent, std::to_string(spec.parent_pid));
-    if (spec.audio == Audio::kFirstCopyOnly) SetVariable(base, "REX_AUDIO_MUTE", "true");
+    if (spec.audio == Audio::kFirstCopyOnly) SetVariable(base, "REX_APU_MUTE", "true");
   }
   return base;
 }
@@ -321,7 +321,9 @@ void ExecImage(const std::filesystem::path& exe, std::span<const std::string> ar
     short flags = POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT;
     ResetSignals(attr, flags);
     posix_spawnattr_setflags(&attr, flags);
-    for (int fd : {0, 1, 2}) posix_spawn_file_actions_addinherit_np(&actions, fd);
+    for (int fd : {0, 1, 2}) {
+      if (fcntl(fd, F_GETFD) >= 0) posix_spawn_file_actions_addinherit_np(&actions, fd);
+    }
     pid_t ignored = 0;
     const int err = posix_spawn(&ignored, argv.storage[0].c_str(), &actions, &attr, argv.pointers.data(),
                                 envp.pointers.data());
@@ -355,7 +357,9 @@ Result<long> SpawnCopy(const std::filesystem::path& exe, std::span<const std::st
   ResetSignals(attr, flags);
 #if defined(__APPLE__)
   flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-  for (int fd : {0, 1, 2}) posix_spawn_file_actions_addinherit_np(&actions, fd);
+  for (int fd : {0, 1, 2}) {
+    if (fcntl(fd, F_GETFD) >= 0) posix_spawn_file_actions_addinherit_np(&actions, fd);
+  }
 #else
   MarkDescriptorsCloseOnExec();
 #endif
@@ -423,6 +427,7 @@ struct Supervisor {
   std::thread thread;
   bool coordinator_ready = false;   // live_siblings holds copy 0's own list
   std::vector<long> live_siblings;  // copy 0: siblings not yet seen ending
+  ~Supervisor() { StopSupervisor(); }
 };
 
 Supervisor& TheSupervisor() {

@@ -204,12 +204,12 @@ TEST_CASE("Split screen copy environments name each copy and share the group's s
   // Copy 0 knows its siblings, plays sound and has no parent.
   CHECK(ss::FindVariable(first, ss::kEnvSiblings) == "101,102");
   CHECK_FALSE(ss::FindVariable(first, ss::kEnvParent));
-  CHECK_FALSE(ss::FindVariable(first, "REX_AUDIO_MUTE"));
+  CHECK_FALSE(ss::FindVariable(first, "REX_APU_MUTE"));
   // Siblings know copy 0 and are muted with First Copy Only.
   CHECK(ss::FindVariable(second, ss::kEnvParent) == "99");
-  CHECK(ss::FindVariable(second, "REX_AUDIO_MUTE") == "true");
+  CHECK(ss::FindVariable(second, "REX_APU_MUTE") == "true");
   CHECK_FALSE(ss::FindVariable(second, ss::kEnvSiblings));
-  CHECK_FALSE(ss::FindVariable(third_loud, "REX_AUDIO_MUTE"));
+  CHECK_FALSE(ss::FindVariable(third_loud, "REX_APU_MUTE"));
   CHECK(ss::RoleFromEnvironment(Lookup({{"REX_INSTANCE", "0"}, {ss::kEnvSession, "/tmp/rex-split-screen-99"}})) ==
         ss::Role::kCoordinator);
 

@@ -51,3 +51,33 @@ TEST_CASE("Live pad input lands on the script pad", "[hid][script][live]") {
   CHECK_FALSE(d.press.Run("a p2"));
   CHECK_FALSE(d.stick_command.Run("l 2 0"));
 }
+
+TEST_CASE("ParseScriptFile reads standard and legacy BO2 route keys", "[hid][script]") {
+  const ScriptFile std_file = ParseScriptFile(
+      "# comment\n"
+      "pads = 3\n"
+      "look_speed = 65\n"
+      "pad1 = 1:a\n"
+      "p2 = 2:b\n"
+      "pad3 = 3:x\n");
+  CHECK(std_file.pad_count == 3);
+  CHECK(std_file.look_speed == 65);
+  CHECK(std_file.pads[0] == "1:a");
+  CHECK(std_file.pads[1] == "2:b");
+  CHECK(std_file.pads[2] == "3:x");
+  CHECK(std_file.pads[3].empty());
+
+  const ScriptFile route_file = ParseScriptFile(
+      "players = 4\n"
+      "BO2ZM_TEST_LOOK_SPEED = 40\n"
+      "BO2ZM_TEST_BUTTONS = 5:start\n"
+      "BO2ZM_TEST_BUTTONS_P2 = 6:a\n"
+      "BO2ZM_TEST_BUTTONS_P3 = 7:b\n"
+      "BO2ZM_TEST_BUTTONS_P4 = 8:y\n");
+  CHECK(route_file.pad_count == 4);
+  CHECK(route_file.look_speed == 40);
+  CHECK(route_file.pads[0] == "5:start");
+  CHECK(route_file.pads[1] == "6:a");
+  CHECK(route_file.pads[2] == "7:b");
+  CHECK(route_file.pads[3] == "8:y");
+}

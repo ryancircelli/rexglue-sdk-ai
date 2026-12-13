@@ -274,9 +274,14 @@ void StartMetalTestControl(Presenter* presenter) {
         // shortcut: reads the env names only, so a start_minimized set in a toml file is not seen; upgrade
         // by having the SDL driver publish the state as a window property.
         auto env_true = [](const char* name) { const char* v = std::getenv(name); return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T'); };
-        const char* window_mode_env = std::getenv("REX_UI_WINDOW_MODE");
-        const bool hidden_mode = window_mode_env &&
-            (std::strcmp(window_mode_env, "hidden") == 0 || std::strcmp(window_mode_env, "offscreen") == 0);
+        const bool hidden_mode = [] {
+          for (const char* name : {"REX_UI_WINDOW_MODE", "REX_CVAR_UI__WINDOW_MODE", "REX_CVAR_UI_WINDOW_MODE"}) {
+            if (const char* v = std::getenv(name); v && *v) {
+              return std::strcmp(v, "hidden") == 0 || std::strcmp(v, "offscreen") == 0;
+            }
+          }
+          return false;
+        }();
         const bool minimized = hidden_mode || env_true("REX_UI_SDL_START_MINIMIZED") || env_true("REX_WINDOW_START_MINIMIZED");
         if (!NSApp.active && !minimized) {
           for (NSWindow* window in NSApp.windows) {

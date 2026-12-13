@@ -53,7 +53,11 @@ config, on the command line (`--metal_retina=false`) or through the environment 
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `metal_title_quirks` | empty | Per-title workarounds, comma separated. Only `fable2` exists (see below). |
+| `metal_shadows_native` | false | Keep detected shadow-map passes at native 1x resolution when draw resolution is scaled. |
+| `metal_texspace_native` | false | Keep texture-space passes at native 1x resolution when draw resolution is scaled. |
+| `metal_xfer_prewarm_defaults` | false | Prewarm built-in transfer pipeline keys on startup. |
+| `metal_uniform_tessellation` | false | Clamp tessellation factor range to the guest maximum on flagged terrain shaders. |
+| `metal_memexport_export_only` | false | Use the export-only memexport geometry path for flagged vertex shaders. |
 | `metal_encode_thread` | false | Record render encoder calls and replay them into Metal on a second thread. |
 | `metal_dedupe_gpu_access` | true | Skip re-marking a shared memory range as GPU-accessed within the same submission. |
 | `metal_tile_resolve_half_bits` | true | Run integer 64bpp resolves of RGBA16Float targets in the open draw pass (tile resolve). Bit-exact: see `tools/half_bits_tile_test.mm`. |
@@ -82,21 +86,14 @@ Debug, trace and tuning switches (about 200, for example `TILE_RESOLVE_VERIFY`, 
 `VSYNC_LOCK_MARGIN_MS`) are not cvars. Each is read once from `REX_METAL_<NAME>` through `MetalDebugEnv()` in
 `metal_flags.cpp`.
 
-### Title quirks
+### Capability switches
 
-`metal_title_quirks=fable2` turns on Fable II-only behaviour, which is off for every other title:
-
-- texture-space and shadow-map passes kept at native resolution (Fable II pixel shader hashes and shadow heuristic)
-- built-in shader lists for native-shader specialization, its skip list and the keep-plain list
-- the export-only memexport geometry path for Fable II's vertex shader
-- morph texture readback (`metal_fable_morph_readback`, copy destination 0x12704000) and keeping the morph draw
-- uniform terrain tessellation (`metal_fable_terrain_uniform_tessellation`)
-- transfer pipeline prewarm defaults, the automatic shader bank path, and the "Loading Fable II" startup text
-
-The matching debug switches (`SHADOWS_NATIVE`, `TEXSPACE_NATIVE`, `NS_SPECIALIZE_LIST`, ...) still override the
-quirk default when set explicitly.
+Per-title rendering policies are configured via the generic capability cvars above (`metal_shadows_native`,
+`metal_texspace_native`, `metal_xfer_prewarm_defaults`, `metal_uniform_tessellation`, `metal_memexport_export_only`),
+all disabled by default. The matching debug switches (`SHADOWS_NATIVE`, `TEXSPACE_NATIVE`, `NS_SPECIALIZE_LIST`, ...)
+override the cvar default when set explicitly.
 
 ## Known limits
 
-- The trace hooks still use Fable II's exported symbol names (`fable2_fr_api`, `fable2_zpd_*` and similar).
+- The trace and query hooks resolve exported symbols (`rex_metal_fr_api`, `rex_metal_zpd_*`) from the host executable when present.
 - No fallback for a shader the native translator cannot handle in this configuration.
