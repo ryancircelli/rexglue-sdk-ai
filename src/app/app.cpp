@@ -534,6 +534,7 @@ Result<void> App::Init(const CLIArgList& args) {
   }
   ISettingsRegistryControl& settings_control = *state.private_host->Get<ISettingsRegistryControl>();
   State::DrainNotices(settings_control);
+  REXLOG_INFO("{}", settings.EffectiveConfigSummary());
   detail::SetShutdownWake([ui = state.ui_control] { ui->EndFrameLoop(); });
 
   settings_control.Freeze(SettingLife::kStartupOnly);

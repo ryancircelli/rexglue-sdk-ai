@@ -188,6 +188,27 @@ class REX_API SettingsRegistry final : public ISettingsRegistry {
   [[nodiscard]] Result<void> Load(const std::filesystem::path& file,
                                   SettingLayer layer = SettingLayer::kRuntime) override;
 
+  /**
+   * Maps a REX_CVAR_<name> environment variable key to a dot-separated setting name.
+   *
+   * Mapping rules:
+   * - Keys must start with "REX_CVAR_" followed by a non-empty suffix.
+   * - If the suffix contains "__" (double underscore), every "__" becomes "." and single "_"
+   *   characters are preserved (e.g. REX_CVAR_UI__SDL__VIDEO_DRIVER -> "ui.sdl.video_driver",
+   *   REX_CVAR_UI__WINDOW_MODE -> "ui.window_mode"). Empty segments are rejected.
+   * - Otherwise (no "__"), leading/trailing "_" are rejected and the first "_" becomes "."
+   *   (e.g. REX_CVAR_UI_WINDOW_MODE -> "ui.window_mode"). During environment application,
+   *   single-underscore keys also match multi-segment registered names (e.g.
+   *   REX_CVAR_UI_SDL_VIDEO_DRIVER -> "ui.sdl.video_driver").
+   */
+  [[nodiscard]] static std::optional<std::string> ParseCvarEnvName(std::string_view env_key);
+
+  /**
+   * Returns a deterministic summary of all effective non-default settings and active
+   * REX_CVAR_* environment overrides for startup and benchmark/perf logging.
+   */
+  [[nodiscard]] std::string EffectiveConfigSummary() const;
+
  private:
   friend REX_API SettingsRegistry& GetSettingsRegistry();
   friend class ProcessSettingsControl;
