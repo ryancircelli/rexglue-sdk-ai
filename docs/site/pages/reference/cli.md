@@ -79,7 +79,7 @@ The limits bound the analysis passes and the size of the output files. Changing 
 | `--max_vtable_iterations` | 100 | 1 to 100000 | Vtable resolution passes. |
 | `--max_resolve_iterations` | 100 | 1 to 100000 | Merge resolution passes. |
 | `--backward_scan_limit` | 64 | 1 to 10000 | Instructions scanned backward to find a jump table base. |
-| `--max_jump_table_entries` | 512 | 1 to 100000 | Jump table entries accepted. |
+| `--max_jump_table_entries` | 512 | 1 to 100000 | Largest number of entries read from a jump table with no range check on its index. |
 | `--max_file_size_bytes` | 1048576 | 65536 to 67108864 | Largest generated source file in bytes. |
 | `--max_eh_states` | 100 | 1 to 100000 | C++ exception states per function. |
 | `--max_eh_try_blocks` | 50 | 1 to 100000 | C++ try blocks per function. |
