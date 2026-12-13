@@ -14639,6 +14639,7 @@ void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally(
   DirtyFetchConstantDwords(all);
   if (texture_cache_) {
     texture_cache_->TextureFetchConstantsWritten(0, 31);
+    texture_cache_->MarkTextureBindingsOutdatedCheck();
   }
   bindless_cache_key_.valid = false;
   attachment_formats_gen_ = 0;

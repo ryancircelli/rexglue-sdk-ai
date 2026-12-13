@@ -129,6 +129,12 @@ class TextureCache {
 
     texture_bindings_in_sync_ &= ~res;
   }
+  // Forces all texture bindings to be checked for outdated textures at next use
+  // (e.g. after savepoint register restore).
+  void MarkTextureBindingsOutdatedCheck() {
+    texture_bindings_outdated_check_ = UINT32_MAX;
+    BumpLoadCheckEpoch();
+  }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
   // Returns whether RequestTextures(used_texture_mask) may need to process
@@ -788,6 +794,8 @@ class TextureCache {
   // Bit vector with bits reset on fetch constant writes to avoid parsing fetch
   // constants again and again.
   uint32_t texture_bindings_in_sync_ = 0;
+  // Bindings to check for outdated textures at their next use (upstream #762).
+  uint32_t texture_bindings_outdated_check_ = 0;
 
   // [tex-key-memo] (REX_METAL_TEX_KEY_MEMO). Command processor thread only, like
   // textures_ and texture_bindings_.
@@ -847,10 +855,12 @@ class TextureCache {
     uint64_t epoch = 0;
     uint64_t scaled_resolve_generation = 0;
     uint32_t bindings_in_sync = 0;
+    uint32_t bindings_outdated_check = 0;
     bool operator==(const LoadCheckState& o) const {
       return epoch == o.epoch &&
              scaled_resolve_generation == o.scaled_resolve_generation &&
-             bindings_in_sync == o.bindings_in_sync;
+             bindings_in_sync == o.bindings_in_sync &&
+             bindings_outdated_check == o.bindings_outdated_check;
     }
   };
   LoadCheckState GetLoadCheckState() const {
@@ -859,6 +869,7 @@ class TextureCache {
     st.scaled_resolve_generation =
         scaled_resolve_generation_.load(std::memory_order_acquire);
     st.bindings_in_sync = texture_bindings_in_sync_;
+    st.bindings_outdated_check = texture_bindings_outdated_check_;
     return st;
   }
   // [tex-key-memo] counters for the frame CSV / logs (command processor thread).

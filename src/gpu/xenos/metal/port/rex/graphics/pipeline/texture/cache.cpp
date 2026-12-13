@@ -363,13 +363,22 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
 void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
   const auto& regs = register_file();
 
-  // Clear the aggregate flag, but invalidate only actually used outdated
-  // bindings below to avoid resyncing all slots on unrelated texture updates.
-  texture_became_outdated_.exchange(false, std::memory_order_acquire);
-  InvalidateUsedOutdatedBindings(used_texture_mask);
+  // Only scan used bindings when a texture actually became outdated (or was
+  // left pending from a prior load-deferred / load_data=false request).
+  if (texture_became_outdated_.load(std::memory_order_relaxed) &&
+      texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
+    texture_bindings_outdated_check_ = UINT32_MAX;
+  }
+  const uint32_t outdated_check =
+      used_texture_mask & texture_bindings_outdated_check_;
+  texture_bindings_outdated_check_ &= ~used_texture_mask;
+  if (outdated_check) {
+    InvalidateUsedOutdatedBindings(outdated_check);
+  }
 
   // Update the texture keys and the textures.
   uint32_t bindings_changed = 0;
+  uint32_t pending_load_slots = 0;
   uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
   uint32_t index = 0;
 
@@ -383,8 +392,10 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
     xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(index);
     TextureKey old_key = binding.key;
     uint8_t old_swizzled_signs = binding.swizzled_signs;
+    Texture* old_texture = binding.texture;
+    Texture* old_texture_signed = binding.texture_signed;
     const bool binding_was_outdated =
-        old_key.is_valid && IsBindingOutdatedForUse(binding);
+        (outdated_check & index_bit) && IsBindingOutdatedForUse(binding);
     BindingInfoFromFetchConstantMemo(index, fetch, binding.key,
                                      &binding.swizzled_signs);
     texture_bindings_in_sync_ |= index_bit;
@@ -416,6 +427,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
         any_sign_is_signed != any_sign_was_signed) {
       bindings_changed |= index_bit;
     }
+    const bool find_textures = key_changed || binding_was_outdated;
     bool load_unsigned_data = false, load_signed_data = false;
     if (IsSignedVersionSeparateForFormat(binding.key)) {
       // Can reuse previously loaded unsigned/signed versions if the key is the
@@ -425,24 +437,18 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
       // prevents repeated attempts to load the texture if it has failed to
       // load).
       if (any_sign_is_not_signed) {
-        if (key_changed || !any_sign_was_not_signed) {
+        if (find_textures || !any_sign_was_not_signed) {
           binding.texture = FindOrCreateTexture(binding.key);
-          load_unsigned_data = true;
-        } else if (binding_was_outdated && binding.texture != nullptr) {
-          // Fetch constants unchanged but watched guest memory changed - force
-          // a data upload against the same Texture*.
           load_unsigned_data = true;
         }
       } else {
         binding.texture = nullptr;
       }
       if (any_sign_is_signed) {
-        if (key_changed || !any_sign_was_signed) {
+        if (find_textures || !any_sign_was_signed) {
           TextureKey signed_key = binding.key;
           signed_key.signed_separate = 1;
           binding.texture_signed = FindOrCreateTexture(signed_key);
-          load_signed_data = true;
-        } else if (binding_was_outdated && binding.texture_signed != nullptr) {
           load_signed_data = true;
         }
       } else {
@@ -451,19 +457,23 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
     } else {
       // Same resource for both unsigned and signed, but descriptor formats may
       // be different.
-      if (key_changed) {
+      if (find_textures) {
         binding.texture = FindOrCreateTexture(binding.key);
-        load_unsigned_data = true;
-      } else if (binding_was_outdated && binding.texture != nullptr) {
         load_unsigned_data = true;
       }
       binding.texture_signed = nullptr;
     }
+    if (binding.texture != old_texture ||
+        binding.texture_signed != old_texture_signed) {
+      bindings_changed |= index_bit;
+    }
     if (load_unsigned_data && binding.texture != nullptr) {
       textures_to_load[num_textures_to_load++] = binding.texture;
+      pending_load_slots |= index_bit;
     }
     if (load_signed_data && binding.texture_signed != nullptr) {
       textures_to_load[num_textures_to_load++] = binding.texture_signed;
+      pending_load_slots |= index_bit;
     }
   }
 
@@ -500,6 +510,22 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
   }
   if (load_data) {
     LoadTexturesData(textures_to_load, num_textures_to_load);
+  }
+  if (pending_load_slots) {
+    if (!load_data) {
+      // Queued draws materialize later; keep these slots checked until loaded.
+      texture_bindings_outdated_check_ |= pending_load_slots;
+    } else {
+      uint32_t check_remaining = pending_load_slots;
+      uint32_t slot = 0;
+      while (rex::bit_scan_forward(check_remaining, &slot)) {
+        const uint32_t slot_bit = UINT32_C(1) << slot;
+        check_remaining = rex::clear_lowest_bit(check_remaining);
+        if (IsBindingOutdatedForUse(texture_bindings_[slot])) {
+          texture_bindings_outdated_check_ |= slot_bit;
+        }
+      }
+    }
   }
 
   if (bindings_changed) {
@@ -608,14 +634,19 @@ uint32_t TextureCache::GetUsedTextureRequestWorkMask(
   }
   // Any used slot that is out of sync needs work.
   uint32_t work_mask = used_texture_mask & ~texture_bindings_in_sync_;
-  // Any in-sync slot whose backing texture data is outdated also needs work.
-  uint32_t used_in_sync = used_texture_mask & texture_bindings_in_sync_;
+  // Only scan in-sync slots if a texture became outdated or was flagged to
+  // recheck, avoiding per-draw pointer chases into Texture* on clean draws.
+  const uint32_t outdated_check =
+      texture_became_outdated_.load(std::memory_order_acquire)
+          ? used_texture_mask
+          : (used_texture_mask & texture_bindings_outdated_check_);
+  uint32_t used_in_sync = outdated_check & texture_bindings_in_sync_;
   uint32_t index = 0;
   while (rex::bit_scan_forward(used_in_sync, &index)) {
     uint32_t index_bit = UINT32_C(1) << index;
     used_in_sync = rex::clear_lowest_bit(used_in_sync);
     const TextureBinding& binding = texture_bindings_[index];
-    if (binding.key.is_valid && IsBindingOutdatedForUse(binding)) {
+    if (IsBindingOutdatedForUse(binding)) {
       work_mask |= index_bit;
     }
   }
@@ -689,12 +720,21 @@ uint32_t TextureCache::GetUsedTextureRangeOverlapMask(
 
 bool TextureCache::IsBindingOutdatedForUse(
     const TextureBinding& binding) const {
+  if (!binding.key.is_valid) {
+    return false;
+  }
+  bool needs_texture = true;
+  bool needs_texture_signed = false;
+  if (IsSignedVersionSeparateForFormat(binding.key)) {
+    needs_texture = texture_util::IsAnySignNotSigned(binding.swizzled_signs);
+    needs_texture_signed = texture_util::IsAnySignSigned(binding.swizzled_signs);
+  }
   auto is_texture_outdated = [](const Texture* texture) {
-    return texture && (texture->base_outdated_lockless() ||
-                       texture->mips_outdated_lockless());
+    return texture == nullptr || texture->base_outdated_lockless() ||
+           texture->mips_outdated_lockless();
   };
-  return is_texture_outdated(binding.texture) ||
-         is_texture_outdated(binding.texture_signed);
+  return (needs_texture && is_texture_outdated(binding.texture)) ||
+         (needs_texture_signed && is_texture_outdated(binding.texture_signed));
 }
 
 // Clears the in-sync bit for used slots whose backing texture data is stale so
@@ -1535,6 +1575,7 @@ void TextureCache::ResetTextureBindings(bool from_destructor) {
     bindings_reset |= UINT32_C(1) << i;
   }
   texture_bindings_in_sync_ &= ~bindings_reset;
+  texture_bindings_outdated_check_ &= ~bindings_reset;
   BumpLoadCheckEpoch();  // [draw-prep-lite2]
   if (!from_destructor && bindings_reset) {
     UpdateTextureBindingsImpl(bindings_reset);
