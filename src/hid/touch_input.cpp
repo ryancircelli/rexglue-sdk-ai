@@ -63,9 +63,21 @@ PadState MergeTouchWithPad(const PadState& physical, const TouchPadState& touch)
   return merged;
 }
 
-TouchInputBridge::TouchInputBridge() = default;
+TouchInputBridge& TouchInputBridge::Global() {
+  static TouchInputBridge instance(true);
+  return instance;
+}
+
+TouchInputBridge::TouchInputBridge() : TouchInputBridge(false) {}
+
+TouchInputBridge::TouchInputBridge(bool use_global_store)
+    : use_global_store_(use_global_store) {}
 
 void TouchInputBridge::SetConnected(bool connected) {
+  if (use_global_store_) {
+    rex_touch_input_set_connected(connected ? 1u : 0u);
+    return;
+  }
   const bool previous = connected_.exchange(connected, std::memory_order_acq_rel);
   if (previous != connected) {
     if (!connected) {
@@ -76,26 +88,64 @@ void TouchInputBridge::SetConnected(bool connected) {
 }
 
 bool TouchInputBridge::IsConnected() const {
+  if (use_global_store_) {
+    return rex_touch_input_read(nullptr) != 0;
+  }
   return connected_.load(std::memory_order_acquire);
 }
 
 void TouchInputBridge::UpdateState(const TouchPadState& state) {
+  if (use_global_store_) {
+    const uint8_t active = rex_touch_input_read(nullptr);
+    rex_touch_input_set(state.left_stick_x, state.left_stick_y, state.right_stick_x,
+                        state.right_stick_y, state.left_trigger, state.right_trigger, state.buttons,
+                        active);
+    return;
+  }
   std::lock_guard lock(mutex_);
   touch_state_ = state;
 }
 
 void TouchInputBridge::SetButtons(u16 buttons) {
+  if (use_global_store_) {
+    TouchPadState state = GetTouchState();
+    state.buttons = buttons;
+    rex_touch_input_set(state.left_stick_x, state.left_stick_y, state.right_stick_x,
+                        state.right_stick_y, state.left_trigger, state.right_trigger, state.buttons,
+                        1u);
+    return;
+  }
   std::lock_guard lock(mutex_);
   touch_state_.buttons = buttons;
 }
 
 void TouchInputBridge::SetTriggers(f32 left_trigger, f32 right_trigger) {
+  if (use_global_store_) {
+    TouchPadState state = GetTouchState();
+    state.left_trigger = left_trigger;
+    state.right_trigger = right_trigger;
+    rex_touch_input_set(state.left_stick_x, state.left_stick_y, state.right_stick_x,
+                        state.right_stick_y, state.left_trigger, state.right_trigger, state.buttons,
+                        1u);
+    return;
+  }
   std::lock_guard lock(mutex_);
   touch_state_.left_trigger = left_trigger;
   touch_state_.right_trigger = right_trigger;
 }
 
 void TouchInputBridge::SetSticks(f32 left_x, f32 left_y, f32 right_x, f32 right_y) {
+  if (use_global_store_) {
+    TouchPadState state = GetTouchState();
+    state.left_stick_x = left_x;
+    state.left_stick_y = left_y;
+    state.right_stick_x = right_x;
+    state.right_stick_y = right_y;
+    rex_touch_input_set(state.left_stick_x, state.left_stick_y, state.right_stick_x,
+                        state.right_stick_y, state.left_trigger, state.right_trigger, state.buttons,
+                        1u);
+    return;
+  }
   std::lock_guard lock(mutex_);
   touch_state_.left_stick_x = left_x;
   touch_state_.left_stick_y = left_y;
@@ -104,12 +154,33 @@ void TouchInputBridge::SetSticks(f32 left_x, f32 left_y, f32 right_x, f32 right_
 }
 
 void TouchInputBridge::Reset() {
+  if (use_global_store_) {
+    const uint8_t was_active = rex_touch_input_read(nullptr);
+    rex_touch_input_clear();
+    if (was_active) {
+      rex_touch_input_set_connected(1u);
+    }
+    return;
+  }
   std::lock_guard lock(mutex_);
   touch_state_ = {};
   vibration_ = {};
 }
 
 TouchPadState TouchInputBridge::GetTouchState() const {
+  if (use_global_store_) {
+    RexTouchInputSnapshot snap{};
+    rex_touch_input_read(&snap);
+    TouchPadState state{};
+    state.buttons = snap.buttons;
+    state.left_trigger = snap.left_trigger;
+    state.right_trigger = snap.right_trigger;
+    state.left_stick_x = snap.left_stick_x;
+    state.left_stick_y = snap.left_stick_y;
+    state.right_stick_x = snap.right_stick_x;
+    state.right_stick_y = snap.right_stick_y;
+    return state;
+  }
   std::lock_guard lock(mutex_);
   return touch_state_;
 }
@@ -126,6 +197,11 @@ PadState TouchInputBridge::MergeWith(const PadState& physical) const {
 }
 
 PadVibration TouchInputBridge::GetVibration() const {
+  if (use_global_store_) {
+    PadVibration vib{};
+    rex_touch_input_get_vibration(&vib.left_motor, &vib.right_motor);
+    return vib;
+  }
   std::lock_guard lock(mutex_);
   return vibration_;
 }
@@ -144,6 +220,9 @@ void TouchInputBridge::Shutdown() {
 }
 
 u64 TouchInputBridge::GetDeviceRevision() const {
+  if (use_global_store_) {
+    return rex_touch_input_revision();
+  }
   return revision_.load(std::memory_order_acquire);
 }
 
@@ -192,6 +271,10 @@ Result<PadCapabilities> TouchInputBridge::GetDeviceCapabilities(PadDeviceID id) 
 Result<void> TouchInputBridge::SetDeviceVibration(PadDeviceID id, const PadVibration& vibration) {
   if (!IsConnected() || id != kVirtualDeviceID) {
     return Err<void>(ErrorCategory::kNotFound, "virtual touch pad is not connected");
+  }
+  if (use_global_store_) {
+    rex_touch_input_set_vibration(vibration.left_motor, vibration.right_motor);
+    return Ok();
   }
   std::lock_guard lock(mutex_);
   vibration_ = vibration;

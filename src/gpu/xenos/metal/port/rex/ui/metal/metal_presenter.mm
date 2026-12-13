@@ -44,19 +44,19 @@
 #include "rex/ui/shaders/bytecode/metal/guest_output_bilinear_ps.h"
 #include "rex/ui/shaders/bytecode/metal/guest_output_triangle_strip_rect_vs.h"
 
-#if XE_PLATFORM_IOS
+#import <TargetConditionals.h>
+#if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
-#include "rex/ui/ios/game/surface_ios.h"
 #else
 #import <Cocoa/Cocoa.h>
-#include "gpu/xenos/host/surface.h"
 #endif
+#include "gpu/xenos/host/surface.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
-#if !XE_PLATFORM_IOS && __has_include(<MetalFX/MetalFX.h>)
+#if !TARGET_OS_IPHONE && __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
 #define XE_METALFX_AVAILABLE 1
 #else
@@ -396,11 +396,7 @@ MTL::Texture* MetalPresenter::GetCachedPresenterTextureView(
 }
 
 Surface::TypeFlags MetalPresenter::GetSupportedSurfaceTypes() const {
-#if XE_PLATFORM_IOS
-  return Surface::kTypeFlag_iOSUIView;
-#else
   return Surface::kTypeFlagCAMetalLayer;
-#endif
 }
 
 bool MetalPresenter::CaptureGuestOutput(RawImage& image_out) {
@@ -1294,26 +1290,14 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   CAMetalLayer* metal_layer = nullptr;
   CGFloat surface_scale = 1.0;
 
-#if XE_PLATFORM_IOS
-  if (surface_type != Surface::kTypeIndex_iOSUIView) {
-    REXLOG_ERROR("Metal presenter requires iOSUIView surface, got: {}", static_cast<int>(surface_type));
-    return SurfacePaintConnectResult::kFailure;
-  }
-  iOSUIViewSurface& ios_surface = static_cast<iOSUIViewSurface&>(new_surface);
-  metal_layer = ios_surface.GetOrCreateMetalLayer();
-  // iOS intentionally presents to a fixed 720p-class drawable and lets the
-  // UIView frame handle screen placement, Fit/Stretch/Zoom, and device scaling.
-  surface_scale = 1.0;
-#else
   if (surface_type != Surface::kTypeIndexCAMetalLayer) {
-    REXLOG_ERROR("Metal presenter requires MacNSView surface, got: {}", static_cast<int>(surface_type));
+    REXLOG_ERROR("Metal presenter requires CAMetalLayer surface, got: {}", static_cast<int>(surface_type));
     return SurfacePaintConnectResult::kFailure;
   }
   // ReXGlue's SDL surface already supplies a Metal layer and physical pixels.
   auto& surface = static_cast<NativeSurface&>(new_surface);
   metal_layer = (__bridge CAMetalLayer*)surface.GetLayer();
   surface_scale = 1.0;
-#endif
 
   if (!metal_layer) {
     REXLOG_ERROR("Metal presenter failed to get CAMetalLayer from surface");
@@ -1325,22 +1309,73 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   if (surface_scale <= 0.0) {
     surface_scale = 1.0;
   }
-#if !XE_PLATFORM_IOS
+#if !TARGET_OS_IPHONE
   if (!REXCVAR_GET(metal_presenter_use_backing_scale)) {
     surface_scale = 1.0;
   }
 #endif
   surface_scale_ = static_cast<float>(surface_scale);
-  surface_width_in_points_ = new_surface_width;
-  surface_height_in_points_ = new_surface_height;
-  // contentsScale follows the window's backing scale (Retina 2, else 1). On macOS the SDL surface
-  // already reports pixels (SDL_GetWindowSizeInPixels), so the drawable is the full pixel size
-  // either way; this only stops the presenter overwriting the scale SDL's Metal view sets.
+  // contentsScale follows the window's backing scale (Retina 2/3, else 1). On macOS/iOS the SDL
+  // surface already reports pixels (SDL_GetWindowSizeInPixels), so the drawable is the full pixel
+  // size either way; this only stops the presenter overwriting the scale SDL's Metal view sets.
   // metal_retina=false restores the old contentsScale = 1. The SDK reconnects on every pixel-size
   // change (resize, move to a display with another backing scale), so this is re-read then.
   CGFloat backing_scale = 1.0;
   bool retina = true;
-#if !XE_PLATFORM_IOS
+#if TARGET_OS_IPHONE
+  retina = REXCVAR_GET(metal_retina);
+  {
+    id delegate = metal_layer.delegate;
+    UIView* ui_view = [delegate isKindOfClass:[UIView class]] ? (UIView*)delegate : nil;
+    UIWindow* ui_window = ui_view ? ui_view.window : nil;
+    auto current_screen = ^UIScreen*(UIWindow* win) {
+      if (win && win.windowScene && win.windowScene.screen) {
+        return win.windowScene.screen;
+      }
+      if (win && win.screen) {
+        return win.screen;
+      }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      return [UIScreen mainScreen];
+#pragma clang diagnostic pop
+    };
+    UIScreen* screen = current_screen(ui_window);
+    backing_scale = screen ? screen.nativeScale : 1.0;
+    if (!(backing_scale > 0.0)) {
+      backing_scale = 1.0;
+    }
+    if ((!new_surface_width || !new_surface_height) && ui_view &&
+        ui_view.bounds.size.width > 0.0 && ui_view.bounds.size.height > 0.0) {
+      new_surface_width = static_cast<uint32_t>(ui_view.bounds.size.width * backing_scale + 0.5);
+      new_surface_height = static_cast<uint32_t>(ui_view.bounds.size.height * backing_scale + 0.5);
+    }
+    if (metal::vsync_lock::Enabled()) {
+      auto update_refresh = [ui_view, current_screen] {
+        UIWindow* win = ui_view ? ui_view.window : nil;
+        UIScreen* s = current_screen(win);
+        metal::vsync_lock::SetDisplayRefreshHz(s ? double(s.maximumFramesPerSecond) : 60.0);
+      };
+      update_refresh();
+      static bool vsync_lock_observing = false;
+      if (!vsync_lock_observing) {
+        vsync_lock_observing = true;
+        NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [center addObserverForName:UIScreenModeDidChangeNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification*) { update_refresh(); }];
+#pragma clang diagnostic pop
+      }
+    }
+  }
+  surface_width_in_points_ = new_surface_width;
+  surface_height_in_points_ = new_surface_height;
+#else
+  surface_width_in_points_ = new_surface_width;
+  surface_height_in_points_ = new_surface_height;
   retina = REXCVAR_GET(metal_retina);
   {
     id delegate = metal_layer.delegate;
@@ -1391,7 +1426,7 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   metal_layer.minificationFilter = kCAFilterNearest;
   metal_layer.magnificationFilter = kCAFilterNearest;
 
-#if XE_PLATFORM_IOS
+#if TARGET_OS_IPHONE
   is_vsync_implicit_out = true;
 #else
   const bool tearing_allowed = REXCVAR_GET(metal_allow_tearing);

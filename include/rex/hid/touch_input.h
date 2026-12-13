@@ -13,6 +13,7 @@
 
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/touch_input_c.h>
 #include <rex/platform.h>
 #include <rex/result.h>
 #include <rex/types.h>
@@ -59,6 +60,9 @@ class REX_HID_API TouchInputBridge final : public IInputDriver {
  public:
   static constexpr PadDeviceID kVirtualDeviceID{1};
 
+  /// Process-wide singleton used by C/SwiftUI touch overlays and SDL3InputDriver pad slot 0.
+  static TouchInputBridge& Global();
+
   TouchInputBridge();
   ~TouchInputBridge() override = default;
 
@@ -89,6 +93,9 @@ class REX_HID_API TouchInputBridge final : public IInputDriver {
                                                 const PadVibration& vibration) override;
 
  private:
+  explicit TouchInputBridge(bool use_global_store);
+
+  bool use_global_store_ = false;
   mutable std::mutex mutex_;
   TouchPadState touch_state_{};
   PadVibration vibration_{};

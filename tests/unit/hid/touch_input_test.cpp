@@ -122,3 +122,31 @@ TEST_CASE("TouchInputBridge implements IInputDriver lifecycle, revision, and vib
   CHECK(bridge.GetDeviceRevision() == rev0 + 2);
   CHECK(bridge.MergeWith(physical).buttons == kPadY);
 }
+
+TEST_CASE("C ABI rex_touch_input_set and rex_touch_input_clear drive TouchInputBridge::Global",
+          "[hid][touch]") {
+  struct ClearGuard {
+    ~ClearGuard() { rex_touch_input_clear(); }
+  } guard;
+
+  rex_touch_input_clear();
+  auto& global = TouchInputBridge::Global();
+  CHECK_FALSE(global.IsConnected());
+
+  rex_touch_input_set(0.5f, -0.25f, -1.0f, 1.0f, 0.2f, 0.8f,
+                      static_cast<uint16_t>(kPadA | kPadRightShoulder), 1);
+  CHECK(global.IsConnected());
+
+  const PadState pad = global.GetPadState();
+  CHECK(pad.buttons == static_cast<u16>(kPadA | kPadRightShoulder));
+  CHECK(pad.left_trigger == 51);
+  CHECK(pad.right_trigger == 204);
+  CHECK(pad.thumb_lx == 16384);
+  CHECK(pad.thumb_ly == -8192);
+  CHECK(pad.thumb_rx == -32768);
+  CHECK(pad.thumb_ry == 32767);
+
+  rex_touch_input_set(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0);
+  CHECK_FALSE(global.IsConnected());
+  CHECK(global.GetPadState().buttons == 0);
+}

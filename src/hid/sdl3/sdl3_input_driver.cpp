@@ -15,6 +15,8 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -27,6 +29,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/hid/input_driver.h>
 #include <rex/hid/pad.h>
+#include <rex/hid/touch_input_c.h>
 #include <rex/platform.h>
 #include <rex/platform/file.h>
 #include <rex/settings_registry.h>
@@ -49,6 +52,57 @@ constexpr u8 kSubtypeArcadePad = 0x13;
 constexpr u16 kCapsWireless = 0x0002;
 constexpr u16 kCapsNoNavigation = 0x0010;
 constexpr u16 kSupportedButtons = 0xF3FF | kPadGuide;
+constexpr PadDeviceID kTouchSlot0DeviceID{0x7F000001u};
+
+u8 NormalizeTouchTrigger(f32 value) {
+  if (!std::isfinite(value)) {
+    return 0;
+  }
+  const f32 clamped = std::clamp(value, 0.0f, 1.0f);
+  return static_cast<u8>(std::lround(clamped * 255.0f));
+}
+
+i16 NormalizeTouchAxis(f32 value) {
+  if (!std::isfinite(value)) {
+    return 0;
+  }
+  const f32 clamped = std::clamp(value, -1.0f, 1.0f);
+  const long scaled =
+      clamped >= 0.0f ? std::lround(clamped * 32767.0f) : std::lround(clamped * 32768.0f);
+  return static_cast<i16>(std::clamp(scaled, -32768L, 32767L));
+}
+
+i16 LargerTouchMagnitude(i16 a, i16 b) {
+  return std::abs(static_cast<int>(a)) >= std::abs(static_cast<int>(b)) ? a : b;
+}
+
+PadState TouchSnapshotToPad(const RexTouchInputSnapshot& snap) {
+  PadState out{};
+  out.buttons = snap.buttons;
+  out.left_trigger = NormalizeTouchTrigger(snap.left_trigger);
+  out.right_trigger = NormalizeTouchTrigger(snap.right_trigger);
+  out.thumb_lx = NormalizeTouchAxis(snap.left_stick_x);
+  out.thumb_ly = NormalizeTouchAxis(snap.left_stick_y);
+  out.thumb_rx = NormalizeTouchAxis(snap.right_stick_x);
+  out.thumb_ry = NormalizeTouchAxis(snap.right_stick_y);
+  return out;
+}
+
+PadState MergeTouchSnapshotWithPad(const PadState& physical, const RexTouchInputSnapshot& snap) {
+  if (!snap.active) {
+    return physical;
+  }
+  const PadState virt = TouchSnapshotToPad(snap);
+  PadState merged{};
+  merged.buttons = static_cast<u16>(physical.buttons | virt.buttons);
+  merged.left_trigger = std::max(physical.left_trigger, virt.left_trigger);
+  merged.right_trigger = std::max(physical.right_trigger, virt.right_trigger);
+  merged.thumb_lx = LargerTouchMagnitude(physical.thumb_lx, virt.thumb_lx);
+  merged.thumb_ly = LargerTouchMagnitude(physical.thumb_ly, virt.thumb_ly);
+  merged.thumb_rx = LargerTouchMagnitude(physical.thumb_rx, virt.thumb_rx);
+  merged.thumb_ry = LargerTouchMagnitude(physical.thumb_ry, virt.thumb_ry);
+  return merged;
+}
 
 Error NotConnected() {
   return Error(ErrorCategory::kNotFound, "the pad disconnected");
@@ -529,7 +583,7 @@ u64 SDL3InputDriver::GetDeviceRevision() const {
     return 0;
   }
   state_->QueuePump(state_);
-  return state_->revision.load();
+  return state_->revision.load() + rex_touch_input_revision();
 }
 
 void SDL3InputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
@@ -557,6 +611,16 @@ void SDL3InputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
     device.identity.path = path ? path : "";
     out.push_back(std::move(device));
   }
+  if (state_->controllers.empty() && rex_touch_input_read(nullptr) != 0) {
+    PadDevice device{};
+    device.id = kTouchSlot0DeviceID;
+    device.name = "Virtual Touch Controller";
+    device.info.type = PadType::kX360;
+    device.identity.xinput_slot = 0;
+    device.identity.path = "touch://virtual-0";
+    device.identity.local = true;
+    out.push_back(std::move(device));
+  }
 }
 
 Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
@@ -565,9 +629,22 @@ Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
   }
   state_->QueuePump(state_);
   auto guard = state_->DrainAndLock();
+  if (id == kTouchSlot0DeviceID) {
+    RexTouchInputSnapshot snap{};
+    if (!rex_touch_input_read(&snap)) {
+      return std::unexpected(NotConnected());
+    }
+    return TouchSnapshotToPad(snap);
+  }
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());
+  }
+  if (!state_->controllers.empty() && controller == &state_->controllers.front()) {
+    RexTouchInputSnapshot snap{};
+    if (rex_touch_input_read(&snap)) {
+      return MergeTouchSnapshotWithPad(controller->state, snap);
+    }
   }
   return controller->state;
 }
@@ -578,6 +655,23 @@ Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
   }
   state_->QueuePump(state_);
   auto guard = state_->DrainAndLock();
+  if (id == kTouchSlot0DeviceID) {
+    if (!rex_touch_input_read(nullptr)) {
+      return std::unexpected(NotConnected());
+    }
+    PadCapabilities caps{};
+    caps.subtype = kSubtypeGamepad;
+    caps.supported.buttons = kSupportedButtons;
+    caps.supported.left_trigger = 0xFF;
+    caps.supported.right_trigger = 0xFF;
+    caps.supported.thumb_lx = static_cast<i16>(0xFFFFu);
+    caps.supported.thumb_ly = static_cast<i16>(0xFFFFu);
+    caps.supported.thumb_rx = static_cast<i16>(0xFFFFu);
+    caps.supported.thumb_ry = static_cast<i16>(0xFFFFu);
+    caps.motors.left_motor = 0xFFFF;
+    caps.motors.right_motor = 0xFFFF;
+    return caps;
+  }
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());
@@ -627,6 +721,13 @@ Result<void> SDL3InputDriver::SetDeviceVibration(PadDeviceID id, const PadVibrat
   }
   state_->QueuePump(state_);
   auto guard = state_->DrainAndLock();
+  if (id == kTouchSlot0DeviceID) {
+    if (!rex_touch_input_read(nullptr)) {
+      return std::unexpected(NotConnected());
+    }
+    rex_touch_input_set_vibration(vibration.left_motor, vibration.right_motor);
+    return {};
+  }
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());

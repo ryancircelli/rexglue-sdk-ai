@@ -47,7 +47,7 @@ set(_metal_helpers_stamp ${_metal_gen}/helpers.stamp)
 add_custom_command(
   OUTPUT ${_metal_helpers_stamp}
   COMMAND ${Python3_EXECUTABLE} -I ${_metal_dir}/tools/compile_metal_helpers.py
-          ${_xenios} ${_metal_gen} 8
+          ${_xenios} ${_metal_gen} 8 $<IF:$<BOOL:${IOS}>,ios,macos>
   COMMAND ${CMAKE_COMMAND} -E touch ${_metal_helpers_stamp}
   DEPENDS ${_metal_dir}/tools/compile_metal_helpers.py ${_metal_helper_wrappers}
   COMMENT "rexgpu-xenos-metal: compiling built-in Metal helper shaders"

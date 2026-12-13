@@ -20,10 +20,16 @@ inline float xenos_half_to_float(uint16_t v) { return rex::xenos::HalfToFloat(v)
 namespace rex {
 template <typename T> constexpr T clear_lowest_bit(T value) { return value & (value - 1); }
 }
+#include <TargetConditionals.h>
 #define XE_PLATFORM_APPLE 1
 #define XE_PLATFORM_MAC 1
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define XE_PLATFORM_MACOS 0
+#define XE_PLATFORM_IOS 1
+#else
 #define XE_PLATFORM_MACOS 1
 #define XE_PLATFORM_IOS 0
+#endif
 #define XE_PLATFORM_WIN32 0
 #define XE_ARCH_ARM64 1
 #define XE_TARGET_ARM64 1

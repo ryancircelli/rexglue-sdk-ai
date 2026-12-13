@@ -50,6 +50,7 @@ target_sources(
           host_thread_registry.cpp
           threading.cpp
           timer_queue.cpp
+          touch_input_c.cpp
           utf8.cpp
           utility.cpp
           virtual_key.cpp

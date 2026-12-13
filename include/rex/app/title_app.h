@@ -164,3 +164,22 @@ class REX_APP_API TitleApp : public App {
     return Function(rex_app, args);                         \
   }                                                         \
   REX_DETAIL_ENTRY_POINTS(ReXTitleEntry)
+
+/**
+ * Defines an exported C entrypoint (`rex_ios_run_title`) for a title compiled as an embedded
+ * dynamic library (e.g. `Frameworks/libgame_<id>.dylib` inside an iOS SwiftUI/UIKit host app).
+ * The host dlopens the game module and invokes `rex_ios_run_title(argc, argv)` without colliding
+ * with the host's own `main` / `UIApplicationMain`.
+ */
+#define REX_TITLE_DYLIB(AppClass)                                       \
+  extern "C" REX_DETAIL_EXPORT int rex_ios_run_title(int argc,          \
+                                                     char** argv) {     \
+    return ::rex::app::detail::RunGuarded([&] {                         \
+      AppClass rex_app;                                                 \
+      if (rex_app.Init(::rex::CLIArgList::Parse(argc, argv)) &&         \
+          rex_app.LaunchTitle()) {                                      \
+        rex_app.Run();                                                  \
+      }                                                                 \
+      return rex_app.Shutdown();                                        \
+    });                                                                 \
+  }
