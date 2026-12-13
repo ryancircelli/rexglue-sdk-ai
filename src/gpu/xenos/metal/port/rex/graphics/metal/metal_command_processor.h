@@ -244,6 +244,12 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool RequestSharedMemoryRanges(SharedMemoryRequestReason reason,
                                  const SharedMemory::Range* ranges,
                                  uint32_t range_count);
+  bool RequestSharedMemoryRangesPreCoalesced(
+      SharedMemoryRequestReason reason, uint32_t raw_range_count,
+      const SharedMemory::Range* coalesced_ranges,
+      uint32_t coalesced_range_count);
+  static void CoalesceSharedMemoryRangesInPlace(
+      std::vector<SharedMemory::Range>& ranges);
   void RecordSharedMemoryRequestOutcome(SharedMemoryRequestOutcome outcome);
   MTL::BlitCommandEncoder* GetSharedMemoryUploadBlitEncoder();
   void EndSharedMemoryUploadBlitEncoder(
@@ -1964,8 +1970,12 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   // Memexport tracking for shared memory invalidation.
   std::vector<draw_util::MemExportRange> memexport_ranges_;
-  // Reusable scratch buffer for RequestSharedMemoryRanges range coalescing.
+  // Reusable scratch buffers for RequestSharedMemoryRanges and
+  // FlushPreparedDrawQueue range/plan coalescing (avoid per-flush heap allocs).
   std::vector<SharedMemory::Range> shared_memory_coalesced_ranges_;
+  std::vector<SharedMemory::Range> flush_shared_memory_ranges_;
+  std::vector<const MetalTextureCache::TextureMaterializationPlan*>
+      flush_texture_plans_;
 
   bool gamma_ramp_256_entry_table_up_to_date_ = false;
   bool gamma_ramp_pwl_up_to_date_ = false;

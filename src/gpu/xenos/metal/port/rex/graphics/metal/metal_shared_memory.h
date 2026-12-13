@@ -422,6 +422,14 @@ class MetalSharedMemory : public SharedMemory {
   std::vector<uint64_t> page_last_precommit_copy_submission_;
   std::mutex standalone_gpu_access_mutex_;
   std::vector<uint32_t> page_standalone_gpu_access_counts_;
+  struct UploadRun {
+    uint32_t start;
+    uint32_t end;
+    bool direct_safe;
+    uint8_t route;
+    uint64_t wait;
+  };
+  std::vector<UploadRun> upload_runs_scratch_;
   MTL::Buffer* buffer_ = nullptr;
 };
 

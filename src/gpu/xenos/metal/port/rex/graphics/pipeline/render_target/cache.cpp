@@ -509,6 +509,7 @@ void RenderTargetCache::InitializeCommon() {
 }
 
 void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
+  ++ownership_generation_;
   ownership_ranges_.clear();
   if (!shutting_down) {
     ownership_ranges_.emplace(
@@ -529,6 +530,7 @@ void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
 void RenderTargetCache::ShutdownCommon() { DestroyAllRenderTargets(true); }
 
 void RenderTargetCache::ClearCache() {
+  ++ownership_generation_;
   // Keep only render targets currently owning any EDRAM data.
   if (!render_targets_.empty()) {
     std::unordered_set<RenderTargetKey, RenderTargetKey::Hasher>
@@ -641,10 +643,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       uint32_t rt_bit_index = 1 + i;
       depth_and_color_rts_used_bits |= uint32_t(1) << rt_bit_index;
       edram_bases[rt_bit_index] = color_info.color_base;
-      xenos::ColorRenderTargetFormat color_format =
-          regs.Get<reg::RB_COLOR_INFO>(
-                  reg::RB_COLOR_INFO::rt_register_indices[i])
-              .color_format;
+      xenos::ColorRenderTargetFormat color_format = color_info.color_format;
       bool is_64bpp = xenos::IsColorRenderTargetFormat64bpp(color_format);
       if (is_64bpp) {
         rts_are_64bpp |= uint32_t(1) << rt_bit_index;
@@ -768,7 +767,21 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     edram_bases_sorted[edram_bases_sorted_count++] =
         std::make_pair(edram_bases[rt_index], rt_index);
   }
-  std::sort(edram_bases_sorted, edram_bases_sorted + edram_bases_sorted_count);
+  if (edram_bases_sorted_count == 2) {
+    if (edram_bases_sorted[1] < edram_bases_sorted[0]) {
+      std::swap(edram_bases_sorted[0], edram_bases_sorted[1]);
+    }
+  } else if (edram_bases_sorted_count > 2) {
+    for (uint32_t i = 1; i < edram_bases_sorted_count; ++i) {
+      auto key = edram_bases_sorted[i];
+      uint32_t j = i;
+      while (j > 0 && key < edram_bases_sorted[j - 1]) {
+        edram_bases_sorted[j] = edram_bases_sorted[j - 1];
+        --j;
+      }
+      edram_bases_sorted[j] = key;
+    }
+  }
   // "As if it was 64bpp" (contribution of 32bpp render targets multiplied by 2,
   // and clamping for 32bpp render targets divides this by 2) because 32bpp
   // render targets can be combined with twice as long 64bpp render targets. An
@@ -1410,6 +1423,7 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
   }
   // Change ownership, but don't transfer the contents - they will be replaced
   // anyway.
+  ++ownership_generation_;
   ownership_ranges_.clear();
   ownership_ranges_.emplace(
       std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
@@ -1420,6 +1434,7 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
 
 void RenderTargetCache::PixelShaderInterlockFullEdramBarrierPlaced() {
   assert_true(GetPath() == Path::kPixelShaderInterlock);
+  ++ownership_generation_;
   // Clear ownership - any overlap of data written before the barrier is safe.
   OwnershipRange empty_range(xenos::kEdramTileCount, RenderTargetKey(),
                              RenderTargetKey(), RenderTargetKey());
@@ -1560,6 +1575,7 @@ RenderTargetCache::RenderTarget* RenderTargetCache::ReuseRenderTarget(
   RenderTarget* render_target = node.mapped();
   render_target->SetKey(key);
   render_targets_.insert(std::move(node));
+  ++ownership_generation_;
   XELOGGPU("Reusing render target {} as {}", old_key.GetDebugName(),
            key.GetDebugName());
   RenderTargetReused(*render_target, old_key);
@@ -1645,6 +1661,7 @@ void RenderTargetCache::ChangeOwnership(
   if (length_tiles == 0) {
     return;
   }
+  ++ownership_generation_;
   OnOwnershipClaimed(dest, start_tiles_base_relative + length_tiles);
   uint32_t dest_pitch_tiles = dest.GetPitchTiles();
   bool dest_is_64bpp = dest.Is64bpp();

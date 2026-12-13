@@ -586,7 +586,13 @@ class RenderTargetCache {
 
   void ResetAccumulatedRenderTargets() {
     are_accumulated_render_targets_valid_ = false;
+    ++ownership_generation_;
   }
+  bool are_accumulated_render_targets_valid() const {
+    return are_accumulated_render_targets_valid_;
+  }
+  uint64_t ownership_generation() const { return ownership_generation_; }
+  void BumpOwnershipGeneration() { ++ownership_generation_; }
   RenderTarget* const* last_update_accumulated_render_targets() const {
     assert_true(GetPath() == Path::kHostRenderTargets);
     return last_update_accumulated_render_targets_;
@@ -805,6 +811,10 @@ class RenderTargetCache {
   // since standard containers use dynamic allocation for elements, though
   // changes to this throughout a frame are pretty rare.
   std::map<uint32_t, OwnershipRange> ownership_ranges_;
+  // Monotonically incremented whenever ownership_ranges_, accumulated bindings,
+  // or render-target reuse state mutates so backends can validate clean-pass
+  // fast paths in O(1).
+  uint64_t ownership_generation_ = 1;
 
   // Render targets actually used by the draw call with the last successful
   // update. 0 is depth, color starting from 1, nullptr if not bound.

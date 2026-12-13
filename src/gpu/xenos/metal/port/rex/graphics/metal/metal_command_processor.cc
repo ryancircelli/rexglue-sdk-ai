@@ -9357,7 +9357,6 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
   prepared_draw_queue_render_target_key_valid_ = false;
   prepared_draw_queue_render_target_key_ = {};
 
-  std::vector<SharedMemory::Range> ranges;
   size_t range_count = 0;
   uint64_t byte_count = 0;
   bool has_invalid_shared_memory = false;
@@ -9374,13 +9373,8 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
       byte_count += range.length;
     }
   }
-  ranges.reserve(range_count);
-  for (const PreparedDrawPtr& draw : draws) {
-    ranges.insert(ranges.end(), draw->materialization_ranges.begin(),
-                  draw->materialization_ranges.end());
-  }
   backend_telemetry_.prepared_draw_queue_draws_flushed += draws.size();
-  backend_telemetry_.prepared_draw_queue_ranges_flushed += ranges.size();
+  backend_telemetry_.prepared_draw_queue_ranges_flushed += range_count;
   backend_telemetry_.prepared_draw_queue_bytes_flushed += byte_count;
   if (has_invalid_shared_memory) {
     ++backend_telemetry_.prepared_draw_queue_invalid_flushes;
@@ -9389,14 +9383,29 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
   const bool previous_flushing = flushing_prepared_draw_queue_;
   flushing_prepared_draw_queue_ = true;
 
-  if (has_invalid_shared_memory && shared_memory_ && !ranges.empty()) {
-    PrepareSharedMemoryUploadBeforeDrawPass(
-        ranges.data(), static_cast<uint32_t>(ranges.size()));
-    if (!RequestSharedMemoryRanges(
-            SharedMemoryRequestReason::kDrawMaterialization, ranges.data(),
-            static_cast<uint32_t>(ranges.size()))) {
+  if (has_invalid_shared_memory && shared_memory_ && range_count) {
+    flush_shared_memory_ranges_.clear();
+    if (flush_shared_memory_ranges_.capacity() < range_count) {
+      flush_shared_memory_ranges_.reserve(range_count);
+    }
+    for (const PreparedDrawPtr& draw : draws) {
+      for (const SharedMemory::Range& range : draw->materialization_ranges) {
+        if (range.length) {
+          flush_shared_memory_ranges_.push_back(range);
+        }
+      }
+    }
+    CoalesceSharedMemoryRangesInPlace(flush_shared_memory_ranges_);
+    const uint32_t coalesced_count =
+        static_cast<uint32_t>(flush_shared_memory_ranges_.size());
+    PrepareSharedMemoryUploadBeforeDrawPass(flush_shared_memory_ranges_.data(),
+                                            coalesced_count);
+    if (!RequestSharedMemoryRangesPreCoalesced(
+            SharedMemoryRequestReason::kDrawMaterialization,
+            static_cast<uint32_t>(range_count),
+            flush_shared_memory_ranges_.data(), coalesced_count)) {
       REXLOG_ERROR("Failed to request {} prepared-draw shared-memory ranges",
-             ranges.size());
+                   range_count);
       flushing_prepared_draw_queue_ = previous_flushing;
       return false;
     }
@@ -9407,15 +9416,15 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
   if (has_texture_materialization && texture_cache_) {
     bool texture_precommit = false;
     {
-      std::vector<const MetalTextureCache::TextureMaterializationPlan*> plans;
-      plans.reserve(draws.size());
+      flush_texture_plans_.clear();
       for (const PreparedDrawPtr& draw : draws) {
         if (draw->texture_materialization_plan.NeedsTextureUpload()) {
-          plans.push_back(&draw->texture_materialization_plan);
+          flush_texture_plans_.push_back(&draw->texture_materialization_plan);
         }
       }
       texture_precommit =
-          ClassifyTextureMaterialization(plans.data(), plans.size()) &&
+          ClassifyTextureMaterialization(flush_texture_plans_.data(),
+                                         flush_texture_plans_.size()) &&
           BeginTexturePrecommit();
     }
     const bool texture_break = current_render_encoder_ != nullptr;
@@ -9463,11 +9472,12 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
     }
     if (MetalTextureCache::TexRenameEnabled() &&
         texture_cache_->TexRenameHasOrphans()) {
-      std::vector<const MetalTextureCache::TextureMaterializationPlan*> plans;
+      flush_texture_plans_.clear();
       for (const PreparedDrawPtr& draw : draws) {
-        plans.push_back(&draw->texture_materialization_plan);
+        flush_texture_plans_.push_back(&draw->texture_materialization_plan);
       }
-      TexRenameAfterLoads(plans.data(), plans.size());
+      TexRenameAfterLoads(flush_texture_plans_.data(),
+                          flush_texture_plans_.size());
     }
     if (!texture_materialization_succeeded) {
       flushing_prepared_draw_queue_ = previous_flushing;
@@ -9725,15 +9735,32 @@ bool MetalCommandProcessor::SubmitPreparedDraw(
 
   if (draw.has_invalid_shared_memory && shared_memory_ &&
       !draw.materialization_ranges.empty()) {
-    PrepareSharedMemoryUploadBeforeDrawPass(
-        draw.materialization_ranges.data(),
-        static_cast<uint32_t>(draw.materialization_ranges.size()));
-    if (!RequestSharedMemoryRanges(
-            SharedMemoryRequestReason::kDrawMaterialization,
-            draw.materialization_ranges.data(),
-            static_cast<uint32_t>(draw.materialization_ranges.size()))) {
+    const uint32_t raw_range_count =
+        static_cast<uint32_t>(draw.materialization_ranges.size());
+    const SharedMemory::Range* upload_ranges = draw.materialization_ranges.data();
+    uint32_t upload_range_count = raw_range_count;
+    if (raw_range_count == 1) {
+      if (!upload_ranges[0].length) {
+        upload_range_count = 0;
+      }
+    } else {
+      flush_shared_memory_ranges_.clear();
+      for (const SharedMemory::Range& range : draw.materialization_ranges) {
+        if (range.length) {
+          flush_shared_memory_ranges_.push_back(range);
+        }
+      }
+      CoalesceSharedMemoryRangesInPlace(flush_shared_memory_ranges_);
+      upload_ranges = flush_shared_memory_ranges_.data();
+      upload_range_count =
+          static_cast<uint32_t>(flush_shared_memory_ranges_.size());
+    }
+    PrepareSharedMemoryUploadBeforeDrawPass(upload_ranges, upload_range_count);
+    if (!RequestSharedMemoryRangesPreCoalesced(
+            SharedMemoryRequestReason::kDrawMaterialization, raw_range_count,
+            upload_ranges, upload_range_count)) {
       REXLOG_ERROR("Failed to request {} current-draw shared-memory ranges",
-             draw.materialization_ranges.size());
+                   draw.materialization_ranges.size());
       return false;
     }
     EndSharedMemoryUploadBlitEncoder(
@@ -12543,9 +12570,42 @@ bool MetalCommandProcessor::RequestSharedMemoryRangeBeforeDrawPass(
   return RequestSharedMemoryRanges(reason, &range, 1);
 }
 
-bool MetalCommandProcessor::RequestSharedMemoryRanges(
-    SharedMemoryRequestReason reason, const SharedMemory::Range* ranges,
-    uint32_t range_count) {
+void MetalCommandProcessor::CoalesceSharedMemoryRangesInPlace(
+    std::vector<SharedMemory::Range>& ranges) {
+  if (ranges.size() <= 1) {
+    return;
+  }
+  std::sort(ranges.begin(), ranges.end(),
+            [](const SharedMemory::Range& a, const SharedMemory::Range& b) {
+              return a.start < b.start;
+            });
+  size_t coalesced_count = 0;
+  for (SharedMemory::Range range : ranges) {
+    uint64_t range_end = uint64_t(range.start) + range.length;
+    if (range_end > SharedMemory::kBufferSize) {
+      ranges[coalesced_count++] = range;
+      continue;
+    }
+    if (!coalesced_count) {
+      ranges[coalesced_count++] = range;
+      continue;
+    }
+    SharedMemory::Range& previous = ranges[coalesced_count - 1];
+    uint64_t previous_end = uint64_t(previous.start) + previous.length;
+    if (range.start <= previous_end) {
+      uint64_t merged_end = std::max(previous_end, range_end);
+      previous.length = static_cast<uint32_t>(merged_end - previous.start);
+    } else {
+      ranges[coalesced_count++] = range;
+    }
+  }
+  ranges.resize(coalesced_count);
+}
+
+bool MetalCommandProcessor::RequestSharedMemoryRangesPreCoalesced(
+    SharedMemoryRequestReason reason, uint32_t raw_range_count,
+    const SharedMemory::Range* coalesced_ranges,
+    uint32_t coalesced_range_count) {
   const bool was_active = current_render_encoder_ != nullptr;
   const size_t reason_index = static_cast<size_t>(reason);
   const bool reason_valid = reason_index < kSharedMemoryRequestReasonCount;
@@ -12557,7 +12617,7 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
     }
     return false;
   }
-  if (range_count && !ranges) {
+  if (coalesced_range_count && !coalesced_ranges) {
     if (reason_valid) {
       ++backend_telemetry_.shared_memory_request_failures[reason_index];
     }
@@ -12566,62 +12626,11 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
     return false;
   }
 
-  const SharedMemory::Range* request_ranges = ranges;
-  uint32_t request_range_count = range_count;
-  if (ranges && range_count) {
-    if (range_count == 1) {
-      if (!ranges[0].length) {
-        request_range_count = 0;
-      }
-    } else {
-      shared_memory_coalesced_ranges_.clear();
-      shared_memory_coalesced_ranges_.reserve(range_count);
-      for (uint32_t i = 0; i < range_count; ++i) {
-        const SharedMemory::Range& range = ranges[i];
-        if (!range.length) {
-          continue;
-        }
-        shared_memory_coalesced_ranges_.push_back(range);
-      }
-      if (!shared_memory_coalesced_ranges_.empty()) {
-        std::sort(shared_memory_coalesced_ranges_.begin(),
-                  shared_memory_coalesced_ranges_.end(),
-                  [](const SharedMemory::Range& a, const SharedMemory::Range& b) {
-                    return a.start < b.start;
-                  });
-        size_t coalesced_count = 0;
-        for (SharedMemory::Range range : shared_memory_coalesced_ranges_) {
-          uint64_t range_end = uint64_t(range.start) + range.length;
-          if (range_end > SharedMemory::kBufferSize) {
-            shared_memory_coalesced_ranges_[coalesced_count++] = range;
-            continue;
-          }
-          if (!coalesced_count) {
-            shared_memory_coalesced_ranges_[coalesced_count++] = range;
-            continue;
-          }
-          SharedMemory::Range& previous =
-              shared_memory_coalesced_ranges_[coalesced_count - 1];
-          uint64_t previous_end = uint64_t(previous.start) + previous.length;
-          if (range.start <= previous_end) {
-            uint64_t merged_end = std::max(previous_end, range_end);
-            previous.length = static_cast<uint32_t>(merged_end - previous.start);
-          } else {
-            shared_memory_coalesced_ranges_[coalesced_count++] = range;
-          }
-        }
-        shared_memory_coalesced_ranges_.resize(coalesced_count);
-      }
-      request_ranges = shared_memory_coalesced_ranges_.data();
-      request_range_count =
-          static_cast<uint32_t>(shared_memory_coalesced_ranges_.size());
-    }
-    if (request_range_count) {
-      ++backend_telemetry_.shared_memory_upload_batches;
-      backend_telemetry_.shared_memory_upload_batch_input_ranges += range_count;
-      backend_telemetry_.shared_memory_upload_batch_coalesced_ranges +=
-          request_range_count;
-    }
+  if (coalesced_range_count) {
+    ++backend_telemetry_.shared_memory_upload_batches;
+    backend_telemetry_.shared_memory_upload_batch_input_ranges += raw_range_count;
+    backend_telemetry_.shared_memory_upload_batch_coalesced_ranges +=
+        coalesced_range_count;
   }
 
   SharedMemory::RequestRangeStats stats;
@@ -12629,7 +12638,7 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
       current_shared_memory_upload_reason_;
   current_shared_memory_upload_reason_ = reason;
   const bool success = shared_memory_->RequestRanges(
-      request_ranges, request_range_count, &stats);
+      coalesced_ranges, coalesced_range_count, &stats);
   current_shared_memory_upload_reason_ = previous_upload_reason;
   backend_telemetry_.shared_memory_upload_batch_bytes += stats.upload_bytes;
   if (reason_valid) {
@@ -12655,6 +12664,41 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
   }
 
   return success;
+}
+
+bool MetalCommandProcessor::RequestSharedMemoryRanges(
+    SharedMemoryRequestReason reason, const SharedMemory::Range* ranges,
+    uint32_t range_count) {
+  if (range_count && !ranges) {
+    return RequestSharedMemoryRangesPreCoalesced(reason, range_count, ranges,
+                                                 range_count);
+  }
+  const SharedMemory::Range* request_ranges = ranges;
+  uint32_t request_range_count = range_count;
+  if (ranges && range_count) {
+    if (range_count == 1) {
+      if (!ranges[0].length) {
+        request_range_count = 0;
+      }
+    } else {
+      shared_memory_coalesced_ranges_.clear();
+      shared_memory_coalesced_ranges_.reserve(range_count);
+      for (uint32_t i = 0; i < range_count; ++i) {
+        const SharedMemory::Range& range = ranges[i];
+        if (!range.length) {
+          continue;
+        }
+        shared_memory_coalesced_ranges_.push_back(range);
+      }
+      CoalesceSharedMemoryRangesInPlace(shared_memory_coalesced_ranges_);
+      request_ranges = shared_memory_coalesced_ranges_.data();
+      request_range_count =
+          static_cast<uint32_t>(shared_memory_coalesced_ranges_.size());
+    }
+  }
+  return RequestSharedMemoryRangesPreCoalesced(reason, range_count,
+                                               request_ranges,
+                                               request_range_count);
 }
 
 void MetalCommandProcessor::RecordSharedMemoryRequestOutcome(
@@ -14845,6 +14889,9 @@ void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally(
   if (texture_cache_) {
     texture_cache_->TextureFetchConstantsWritten(0, 31);
     texture_cache_->MarkTextureBindingsOutdatedCheck();
+  }
+  if (render_target_cache_) {
+    render_target_cache_->InvalidateFastUpdateCache();
   }
   bindless_cache_key_.valid = false;
   attachment_formats_gen_ = 0;
