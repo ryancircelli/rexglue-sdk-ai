@@ -7,7 +7,6 @@ endif()
 
 enable_language(OBJCXX)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_program(REXGPU_METAL_PATCH patch REQUIRED)
 include(FetchContent)
 
 set(_metal_dir ${CMAKE_CURRENT_SOURCE_DIR})
@@ -34,17 +33,7 @@ foreach(_i RANGE ${_metal_pin_last})
 endforeach()
 
 set(_msc ${_metal_deps}/metal-shader-converter)
-set(_xenios_uint ${_metal_work}/xenios-uint)
-file(REMOVE_RECURSE ${_xenios_uint})
-file(COPY ${_metal_deps}/xenios-source/ DESTINATION ${_xenios_uint})
-execute_process(
-  COMMAND ${REXGPU_METAL_PATCH} --batch -p1 -i ${_metal_dir}/patches/sdk-metal-resolve-uint.patch
-  WORKING_DIRECTORY ${_xenios_uint}
-  RESULT_VARIABLE _uint_patch_rc)
-if(NOT _uint_patch_rc EQUAL 0)
-  message(FATAL_ERROR "Integer resolve shader patch failed")
-endif()
-set(_xenios ${_xenios_uint})
+set(_xenios ${_metal_deps}/xenios-source)
 
 file(MAKE_DIRECTORY ${_metal_deps}/third_party)
 foreach(_name metal-cpp metal-shader-converter)
@@ -61,7 +50,6 @@ add_custom_command(
           ${_xenios} ${_metal_gen} 8
   COMMAND ${CMAKE_COMMAND} -E touch ${_metal_helpers_stamp}
   DEPENDS ${_metal_dir}/tools/compile_metal_helpers.py ${_metal_helper_wrappers}
-          ${_metal_dir}/patches/sdk-metal-resolve-uint.patch
   COMMENT "rexgpu-xenos-metal: compiling built-in Metal helper shaders"
   VERBATIM
 )
@@ -69,7 +57,10 @@ add_custom_target(rexgpu-metal-helpers DEPENDS ${_metal_helpers_stamp})
 
 file(MAKE_DIRECTORY ${_metal_gen}/include/fmt)
 foreach(_h format chrono ostream core)
-  file(WRITE ${_metal_gen}/include/fmt/${_h}.h "#include <spdlog/fmt/bundled/${_h}.h>\n")
+  set(_fmt_hdr ${_metal_gen}/include/fmt/${_h}.h)
+  if(NOT EXISTS ${_fmt_hdr})
+    file(WRITE ${_fmt_hdr} "#include <spdlog/fmt/bundled/${_h}.h>\n")
+  endif()
 endforeach()
 
 include(${_metal_dir}/sources.cmake)

@@ -5,6 +5,7 @@ Usage: compile_metal_helpers.py <xenios-source dir> <generated dir> [jobs]
 Writes <generated>/rex/{graphics,ui}/shaders/bytecode/metal/<name>.h.
 """
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -15,9 +16,54 @@ xenios_root=Path(sys.argv[1]).resolve()
 root=Path(sys.argv[2]).resolve()
 max_jobs=int(sys.argv[3]) if len(sys.argv)>3 else 4
 # Xcode 27's default wrapper may ignore the installed asset toolchain.
-component=__import__('json').loads(subprocess.check_output(['xcodebuild','-showComponent','MetalToolchain','-json'],text=True))
+component=json.loads(subprocess.check_output(['xcodebuild','-showComponent','MetalToolchain','-json'],text=True))
 metal_bin=Path(component['toolchainSearchPath'])/'Metal.xctoolchain/usr/bin'
 xenia=xenios_root/'src/xenia'
+
+def build_resolve_vfs_overlay():
+ src=xenia/'gpu/shaders/resolve.xesli'
+ orig=src.read_text()
+ a1='    uint dest_format;\n    float dest_exp_bias_factor;'
+ r1='    uint dest_format;\n    uint dest_number;\n    float dest_exp_bias_factor;'
+ a2=(
+     '    resolve_info.dest_exp_bias_factor = int_bits_to_float_xe(\n'
+     '        (int(dest_info) << (32 - (16 + 6)) >> (32 - 6) << 23) +\n'
+     '        float_bits_to_int_xe(1.0f));'
+ )
+ r2=a2+(
+     '\n    // Unsigned-integer 16-bit destinations (copy_dest_number == 2) store\n'
+     '    // integer units; the UNorm packers multiply by 65535, so pre-divide.\n'
+     '    resolve_info.dest_number = (dest_info >> 13u) & 7u;\n'
+     '    if (resolve_info.dest_number == 2u &&\n'
+     '        (resolve_info.dest_format == kXenosFormat_16 ||\n'
+     '         resolve_info.dest_format == kXenosFormat_16_16 ||\n'
+     '         resolve_info.dest_format == kXenosFormat_16_16_16_16)) {\n'
+     '      resolve_info.dest_exp_bias_factor *= 1.0f / 65535.0f;\n'
+     '    }'
+ )
+ if a1 not in orig or a2 not in orig:
+  raise RuntimeError(f'Unexpected resolve.xesli layout in {src}')
+ patched=orig.replace(a1,r1,1).replace(a2,r2,1)
+ vfs_dir=root/'vfs'
+ vfs_dir.mkdir(parents=True,exist_ok=True)
+ ov_file=vfs_dir/'resolve.xesli'
+ if not ov_file.exists() or ov_file.read_text()!=patched:
+  ov_file.write_text(patched)
+ ov_spec=json.dumps({
+     'version':0,
+     'case-sensitive':'false',
+     'roots':[{
+         'type':'file',
+         'name':str(src.resolve()),
+         'external-contents':str(ov_file.resolve()),
+     }],
+ })
+ ov_yaml=vfs_dir/'overlay.yaml'
+ if not ov_yaml.exists() or ov_yaml.read_text()!=ov_spec:
+  ov_yaml.write_text(ov_spec)
+ return ov_yaml,ov_file
+
+vfs_overlay,vfs_resolve=build_resolve_vfs_overlay()
 jobs=[]
 for area in ['gpu','ui']:
  for p in (xenia/area/'shaders').glob('*.xesl'):
@@ -81,18 +127,21 @@ for full,bpp,uint in tile_variants:
     defines=[f'{prefix}_BPP={bpp}',f'XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES={msaa}',f'XE_RESOLVE_HOST_COLOR_SOURCE_UINT={uint}']
     if scaled:defines.append('XE_RESOLVE_RESOLUTION_SCALED=1')
     jobs.append(('gpu',tile_wrapper,name,defines,[xenia/'gpu/shaders'],tile_deps))
-shared_mtime=max(p.stat().st_mtime for a in ('gpu','ui') for p in (xenia/a/'shaders').glob('*.xesli'))
+shared_mtime=max(
+    [p.stat().st_mtime for a in ('gpu','ui') for p in (xenia/a/'shaders').glob('*.xesli')]
+    +[Path(__file__).stat().st_mtime,vfs_resolve.stat().st_mtime]
+)
 def compile(job):
  area,source,name,defines=job[:4]
  includes=job[4] if len(job)>4 else []
  deps=job[5] if len(job)>5 else [source]
  dest=root/'rex'/area.replace('gpu','graphics')/'shaders/bytecode/metal'/(name+'.h')
- # Shared .xesli headers (e.g. the patched resolve.xesli) count as deps too.
+ # Shared .xesli headers (including the VFS-overlaid resolve.xesli) count as deps too.
  if dest.exists() and dest.stat().st_mtime>=max([d.stat().st_mtime for d in deps]+[shared_mtime]):return None
  dest.parent.mkdir(parents=True,exist_ok=True)
- with tempfile.TemporaryDirectory(prefix='fable-metal-helper-') as tmp:
+ with tempfile.TemporaryDirectory(prefix='rex-metal-helper-') as tmp:
   air=Path(tmp)/'shader.air';lib=Path(tmp)/'shader.metallib'
-  cmd=[str(metal_bin/'metal'),'-x','metal','-std=macos-metal2.3','-mmacosx-version-min=15.0','-D','SHADING_LANGUAGE_MSL_XE=1','-w','-I',str(source.parent)]
+  cmd=[str(metal_bin/'metal'),'-x','metal','-std=macos-metal2.3','-mmacosx-version-min=15.0','-D','SHADING_LANGUAGE_MSL_XE=1','-w','-ivfsoverlay',str(vfs_overlay),'-I',str(source.parent)]
   for inc in includes:cmd+=['-I',str(inc)]
   for d in defines:cmd+=['-D',d]
   cmd+=['-c',str(source),'-o',str(air)]

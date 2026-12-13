@@ -13,10 +13,8 @@ It is built next to `rexgpu-xenos` and loaded the same way.
   [mtld3d](https://github.com/athei/mtld3d) (zlib, Alexander Theissen); no mtld3d code is used, its notice is in
   `licenses/mtld3d-LICENSE`.
 - `licenses/` holds every upstream notice; `provenance.json` records what came from where.
-- This copy is the `metal-renderer` branch of ryancircelli/rexglue-sdk, rebuilt for this repository's SDK fork.
-  `patches/` is regenerated against this fork's graphics sources: four hunks of `sdk-metal.patch` were fixed by hand
-  (`pipeline/shader/interpreter.cpp`, `primitive_processor.cpp`, and two in `command_processor.cpp`, where this fork
-  had already changed the same lines).
+- This copy is integrated directly into this repository's single source tree (`src/gpu/xenos/metal/`), without
+  configure-time SDK copying or `patch` invocations.
 
 ## Building
 
@@ -26,20 +24,16 @@ cmake --preset mac-arm64 -DREXGLUE_USE_METAL=ON
 cmake --build out/build/mac-arm64 --config Release --target rexgpu-metal
 ```
 
-`REXGLUE_USE_METAL` is OFF by default and only exists on macOS; configuring it on an Intel Mac fails.
+`REXGLUE_USE_METAL` is ON by default on Apple Silicon macOS (OFF elsewhere); configuring it on an Intel Mac fails.
 
 What configure does:
 
 1. Downloads the pinned, hash-checked dependencies in `dependencies.json` (metal-cpp, the Metal Shader Converter
    runtime headers, XeniOS source for the built-in helper shaders) into the build directory.
-2. Copies `include/rex/graphics`, `src/graphics` and `thirdparty/dxbc` into `<build>/src/graphics/metal/sdk-private`
-   and applies `patches/*.patch` there. Only this plugin compiles that copy; the runtime and `rexgpu-xenos` keep
-   the stock sources. The copy is remade when any SDK graphics file or patch changes.
-3. Adds a build step that compiles the XeniOS helper shaders to metallib headers with the Xcode Metal toolchain
-   (`tools/compile_metal_helpers.py`).
-
-The SDK changes every module must see the same way (in `xenos.h`, `texture/info.h`, `math.h`) are in the SDK
-itself, not in the patches.
+2. Adds a build step that compiles the XeniOS helper shaders to metallib headers with the Xcode Metal toolchain
+   (`tools/compile_metal_helpers.py`), applying the uint16 resolve destination bias override in-place via a
+   compiler `-ivfsoverlay` without copying or mutating the downloaded XeniOS source tree.
+3. Compiles `rexgpu-xenos-metal` directly from this single source tree (`sources.cmake`).
 
 This is the converter-free configuration (`FABLE2_NO_CONVERTER=1`): guest shaders are translated by the native
 Xenos to MSL translator only. The DXBC to DXIL to Metal Shader Converter wrapper sources were deleted (tag `rejected/msc-converter-sources`), so
