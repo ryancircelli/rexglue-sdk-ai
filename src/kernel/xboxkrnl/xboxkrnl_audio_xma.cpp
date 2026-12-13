@@ -132,6 +132,9 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
                  output_buffer_guest_ptr);
   }
 
+  // The clear runs first to keep the input read offset the title passes.
+  StoreXMAContextIndexedRegister(kernel::GetCurrent(), 0x1A80, context_ptr.GetGuestAddress());
+
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 
   XMA_CONTEXT_DATA context(context_ptr);
@@ -161,8 +164,6 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
   context.loop_subframe_skip = context_init->loop_data.loop_subframe_skip;
 
   context.Store(context_ptr);
-
-  StoreXMAContextIndexedRegister(kernel::GetCurrent(), 0x1A80, context_ptr.GetGuestAddress());
 
   return 0;
 }
