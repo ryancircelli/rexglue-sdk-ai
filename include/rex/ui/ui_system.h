@@ -267,7 +267,7 @@ REX_DECLARE_INTERFACE(IUISystem, 2)
 
   /**
    * Builds one overlay frame on the UI thread and has the renderer draw it on the calling thread.
-   * Called once per presented frame. Any thread.
+   * Called once per presented frame. Any thread. Builds no frame while a title unloads.
    */
   virtual void DrawOverlays(IOverlayRenderer& renderer) = 0;
 

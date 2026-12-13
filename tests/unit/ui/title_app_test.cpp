@@ -32,6 +32,7 @@
 #include <rex/platform/thread.h>
 #include <rex/app_info.h>
 #include <rex/platform/sync.h>
+#include <rex/overlay_renderer.h>
 #include <rex/ui/ui_system.h>
 #include <rex/app/title_app.h>
 
@@ -39,6 +40,7 @@
 #include "kernel/title_entries.h"
 #include "kernel/title_fakes.h"
 #include "kernel/title_image.h"
+#include "ui/ui_control.h"
 #include "kernel/settings_access.h"
 #include "temp_folder.h"
 #include "ui/ui_harness.h"
@@ -318,6 +320,61 @@ class Watchdog {
 };
 
 }  // namespace
+
+namespace {
+
+class RestartingFooApp final : public FooApp {
+ public:
+  explicit RestartingFooApp(const rex::ppc::PPCImage& image) : FooApp(true, image) {}
+
+  void Restart() { RestartTitle(); }
+  bool ServeUI() {
+    return GetControlFactory().Get<rex::ui::IUIControl>()->ServePosts(std::chrono::milliseconds(2));
+  }
+};
+
+struct CountingOverlayRenderer final : rex::IOverlayRenderer {
+  void RenderOverlays(ImDrawData&) override { ++frames; }
+  std::atomic<int> frames{0};
+};
+
+}  // namespace
+
+REX_TEST_CASE("RestartTitle finishes while a thread draws overlays and waits on the UI thread",
+              "[ui][title_app]") {
+  rex::test::g_entry.Reset();
+  const rex::test::TempFolder folder("rex_title_app_draw_");
+  rex::test::WriteTitle(folder.path);
+  RestartingFooApp app(rex::test::MakeTitleImage(rex::test::kDelayingEntry));
+  app.game_root = folder.path;
+  REQUIRE(Open(app));
+  Watchdog watchdog(std::chrono::seconds(30));
+  REQUIRE(app.LaunchTitle());
+  {
+    // A dialog the test holds survives CancelPrompts, so DrawOverlays has a frame to build.
+    CountedDialog dialog;
+    const rex::ScopeGuard added = app.GetUI().AddDialog(dialog);
+    REQUIRE(app.GetUI().HasDialogs());
+    std::atomic<bool> stop{false};
+    std::atomic<bool> finished{false};
+    std::thread drawer([&] {
+      CountingOverlayRenderer renderer;
+      while (!stop.load()) {
+        app.GetUI().DrawOverlays(renderer);
+      }
+      finished = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    app.Restart();
+    stop = true;
+    while (!finished.load() && app.ServeUI()) {}
+    drawer.join();
+    CountingOverlayRenderer after;
+    app.GetUI().DrawOverlays(after);
+    CHECK(after.frames == 1);
+  }
+  CHECK(app.Shutdown() == 0);
+}
 
 REX_TEST_CASE("A title that exits on its own ends Run and unloads on the UI thread",
               "[ui][title_app]") {
