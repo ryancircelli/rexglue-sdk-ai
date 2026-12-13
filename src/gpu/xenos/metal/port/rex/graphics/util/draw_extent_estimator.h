@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "rex/graphics/register_file.h"
 #include "rex/graphics/pipeline/shader/shader.h"
@@ -70,6 +71,11 @@ class DrawExtentEstimator {
   TraceWriter* trace_writer_;
 
   ShaderInterpreter shader_interpreter_;
+
+  // One bit per 24-bit vertex index, allocated on first use.
+  std::vector<uint64_t> executed_index_bits_;
+  // Indices with a set bit, to clear after the draw.
+  std::vector<uint32_t> executed_indices_;
 };
 
 }  // namespace gpu

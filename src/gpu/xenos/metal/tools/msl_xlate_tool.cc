@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
   DxbcShader shader(is_pixel ? xenos::ShaderType::kPixel : xenos::ShaderType::kVertex, 0,
                     dwords.data(), dwords.size(), std::endian::little);
   rex::string::StringBuffer disasm;
-  shader.AnalyzeUcode(disasm);
+  shader.AnalyzeUcode(disasm, true);
   for (int i = 4; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--disasm")) {
       std::fputs(shader.ucode_disassembly().c_str(), stderr);

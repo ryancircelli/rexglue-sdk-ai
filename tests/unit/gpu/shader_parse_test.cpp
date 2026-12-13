@@ -2,12 +2,15 @@
 // ALU microcode parsing checks for fixes ported from Xenia Canary
 // (BSD-3-Clause).
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <rex/graphics/pipeline/shader/shader.h>
+#include <rex/string/text.h>
 
 using namespace rex::gpu::v10;
 
@@ -41,4 +44,37 @@ TEST_CASE("Two-component scalar b follows the vector operand count", "[shader]")
   REQUIRE(add.scalar_operand_count == 1);
   CHECK(add.scalar_operands[0].components[0] == SwizzleSource::kW);
   CHECK(add.scalar_operands[0].components[1] == SwizzleSource::kX);
+}
+
+// b319ecd12f (#766): Metal Shader::AnalyzeUcode skips disassembly formatting
+// when disassemble is false and produces identical analysis metadata.
+TEST_CASE("Metal AnalyzeUcode matches with and without disassembly", "[shader]") {
+  // Single exec_end running one ALU add (r1.xyzw = r0 + c2).
+  std::vector<uint32_t> ucode(6, 0);
+  ucode[0] = 1u | (1u << 12);
+  ucode[1] = (uint32_t(1) << 9) | (uint32_t(ucode::ControlFlowOpcode::kExecEnd) << 12);
+  ucode[3] = 1u | (0b1111u << 16) | (uint32_t(ucode::AluScalarOpcode::kRetainPrev) << 26);
+  ucode[5] = 0u | (2u << 8) | (0u << 16) |
+             (uint32_t(ucode::AluVectorOpcode::kAdd) << 24) | (1u << 29) | (0u << 30) |
+             (1u << 31);
+
+  Shader with_disasm(xenos::ShaderType::kVertex, 1, ucode.data(), ucode.size(),
+                     std::endian::native);
+  Shader without_disasm(xenos::ShaderType::kVertex, 1, ucode.data(), ucode.size(),
+                        std::endian::native);
+  rex::string::StringBuffer buf;
+  with_disasm.AnalyzeUcode(buf, true);
+  without_disasm.AnalyzeUcode(buf, false);
+
+  REQUIRE(with_disasm.is_ucode_analyzed());
+  REQUIRE(without_disasm.is_ucode_analyzed());
+  CHECK_FALSE(with_disasm.ucode_disassembly().empty());
+  CHECK(without_disasm.ucode_disassembly().empty());
+  CHECK(with_disasm.constant_register_map().float_count ==
+        without_disasm.constant_register_map().float_count);
+  CHECK(std::ranges::equal(with_disasm.constant_register_map().float_bitmap,
+                           without_disasm.constant_register_map().float_bitmap));
+  CHECK(with_disasm.cf_pair_index_bound() == without_disasm.cf_pair_index_bound());
+  CHECK(with_disasm.register_static_address_bound() ==
+        without_disasm.register_static_address_bound());
 }

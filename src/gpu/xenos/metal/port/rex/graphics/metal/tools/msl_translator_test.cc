@@ -50,7 +50,7 @@ std::string Translate(const std::vector<uint32_t>& ucode) {
   DxbcShader shader(xenos::ShaderType::kPixel, 0, ucode.data(), ucode.size(),
                     std::endian::little);
   rex::string::StringBuffer disassembly;
-  shader.AnalyzeUcode(disassembly);
+  shader.AnalyzeUcode(disassembly, true);
   DxbcShaderTranslator dxbc(rex::gpu::v10::GraphicsProvider::GpuVendorID::kApple,
                             true, false, true, true, 1, 1, false);
   if (!dxbc.TranslateAnalyzedShader(*shader.GetOrCreateTranslation(0))) {

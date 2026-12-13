@@ -867,12 +867,17 @@ class Shader {
   bool is_ucode_analyzed() const { return is_ucode_analyzed_; }
   // ucode_disasm_buffer is temporary storage for disassembly (provided
   // externally so it won't need to be reallocated for every shader).
+  // Formats the disassembly only when dump_shaders is set or the gpu log
+  // category is enabled at kDev.
   void AnalyzeUcode(rex::string::StringBuffer& ucode_disasm_buffer);
+  // Explicit disassembly control; forced on when dump_shaders is set.
+  void AnalyzeUcode(rex::string::StringBuffer& ucode_disasm_buffer,
+                    bool disassemble);
 
   // The following parameters, until the translation, are valid if ucode
   // information has been gathered.
 
-  // Microcode disassembly in D3D format.
+  // Microcode disassembly in D3D format. Empty when analyzed without disassembly.
   const std::string& ucode_disassembly() const { return ucode_disassembly_; }
 
   // All vertex bindings used in the shader.
@@ -1094,17 +1099,17 @@ class Shader {
   void GatherExecInformation(
       const ParsedExecInstruction& instr,
       ucode::VertexFetchInstruction& previous_vfetch_full,
-      uint32_t& unique_texture_bindings, rex::string::StringBuffer& ucode_disasm_buffer);
+      uint32_t& unique_texture_bindings, rex::string::StringBuffer* ucode_disasm);
   void GatherVertexFetchInformation(
       const ucode::VertexFetchInstruction& op,
       ucode::VertexFetchInstruction& previous_vfetch_full,
-      rex::string::StringBuffer& ucode_disasm_buffer);
+      rex::string::StringBuffer* ucode_disasm);
   void GatherTextureFetchInformation(const ucode::TextureFetchInstruction& op,
                                      uint32_t& unique_texture_bindings,
-                                     rex::string::StringBuffer& ucode_disasm_buffer);
+                                     rex::string::StringBuffer* ucode_disasm);
   void GatherAluInstructionInformation(const ucode::AluInstruction& op,
                                        uint32_t exec_cf_index,
-                                       rex::string::StringBuffer& ucode_disasm_buffer);
+                                       rex::string::StringBuffer* ucode_disasm);
   void GatherOperandInformation(const InstructionOperand& operand);
   void GatherFetchResultInformation(const InstructionResult& result);
   void GatherAluResultInformation(const InstructionResult& result,

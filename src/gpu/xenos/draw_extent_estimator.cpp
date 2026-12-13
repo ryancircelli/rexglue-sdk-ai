@@ -133,6 +133,9 @@ u32 DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
 
   PositionYExportSink position_y_export_sink;
   shader_interpreter_.SetExportSink(&position_y_export_sink);
+  if (executed_index_bits_.empty()) {
+    executed_index_bits_.resize((size_t{1} << 24) / 64);
+  }
   for (u32 i = 0; i < vgt_draw_initiator.num_indices; ++i) {
     u32 vertex_index;
     if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
@@ -156,6 +159,15 @@ u32 DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
     }
     vertex_index =
         std::min(max_index, std::max(min_index, (vertex_index + index_offset) & 0xFFFFFF));
+
+    // The result depends only on the clamped index.
+    u64& index_bits = executed_index_bits_[vertex_index >> 6];
+    const u64 index_bit = u64{1} << (vertex_index & 63);
+    if (index_bits & index_bit) {
+      continue;
+    }
+    index_bits |= index_bit;
+    executed_indices_.push_back(vertex_index);
 
     position_y_export_sink.Reset();
 
@@ -196,6 +208,10 @@ u32 DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
 
     max_y = std::max(max_y, vertex_y);
   }
+  for (u32 index : executed_indices_) {
+    executed_index_bits_[index >> 6] = 0;
+  }
+  executed_indices_.clear();
   shader_interpreter_.SetExportSink(nullptr);
 
   i32 max_y_24p8 = gpu::FloatToD3D11Fixed16p8(max_y);
