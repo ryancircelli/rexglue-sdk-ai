@@ -391,9 +391,8 @@ rex::u32 WorkWithReadOffsetAtBufferEnd(rex::kernel::GuestAddressSpace* memory,
   init.input_buffer_read_offset = rex::kernel::XMAContext::kBitsPerPacket;
   init.output_buffer_ptr = out_phys;
   init.output_buffer_block_count = 3;
-  init.output_buffer_padding = 1;
   init.output_buffer_valid = 1;
-  init.subframe_decode_count = 1;
+  init.subframe_decode_count = 2;
   init.sample_rate = 3;
   init.is_stereo = 0;
   init.Store(memory->TranslateVirtual(ctx_addr));
@@ -478,8 +477,9 @@ REX_TEST_CASE("XMAContext::Work drains remaining subframes after input buffers b
   init.input_buffer_0_valid = 1;
   init.input_buffer_read_offset = rex::kernel::XMAContext::kBitsPerPacketHeader;
   init.output_buffer_ptr = out_phys;
-  init.output_buffer_block_count = 3;
-  init.output_buffer_padding = 1;
+  init.output_buffer_block_count = 4;
+  init.output_buffer_read_offset = 0;
+  init.output_buffer_write_offset = 2;
   init.output_buffer_valid = 1;
   init.subframe_decode_count = 1;
   init.sample_rate = 3;
@@ -490,20 +490,21 @@ REX_TEST_CASE("XMAContext::Work drains remaining subframes after input buffers b
   REQUIRE(ctx->Work());
 
   rex::kernel::XMA_CONTEXT_DATA pending(memory->TranslateVirtual(ctx_addr));
-  REQUIRE(pending.output_buffer_write_offset == 2);
-  REQUIRE(pending.output_buffer_valid == 1);
+  REQUIRE(pending.output_buffer_write_offset == 0);
+  REQUIRE(pending.output_buffer_valid == 0);
   REQUIRE(pending.input_buffer_0_valid == 1);
 
   pending.input_buffer_0_valid = 0;
   pending.input_buffer_1_valid = 0;
-  pending.output_buffer_read_offset = 2;
+  pending.output_buffer_read_offset = 0;
+  pending.output_buffer_valid = 1;
   pending.Store(memory->TranslateVirtual(ctx_addr));
 
   ctx->Enable();
   REQUIRE(ctx->Work());
 
   const rex::kernel::XMA_CONTEXT_DATA after(memory->TranslateVirtual(ctx_addr));
-  CHECK(after.output_buffer_write_offset == 1);
+  CHECK(after.output_buffer_write_offset == 2);
   CHECK(after.output_buffer_valid == 1);
 }
 
