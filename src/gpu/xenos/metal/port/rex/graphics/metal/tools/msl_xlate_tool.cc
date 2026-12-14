@@ -6,6 +6,9 @@
 //
 // --dxbc and --disasm-file also write the DXBC container and the microcode
 // disassembly (used by tools/shader_golden).
+// --msaa-2x 0|1 and --effects-footprint 0|1|auto (auto: modification bit 60, the
+// runtime default) match the runtime's translator config; --prebuild-info <out.json>
+// writes the entry point and the XXH3-64 of the MSL source (tools/prebuild_ios.py).
 //
 // Runs the DXBC translator first (bindings), then the MSL translator. Exit
 // code 0 = translated, 2 = fallback (reason on stdout), 1 = error.
@@ -22,12 +25,14 @@
 #include "rex/graphics/pipeline/shader/dxbc.h"
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 #include "rex/string/buffer.h"
+#include "fmt/format.h"
+#include "xxhash.h"
 
 using namespace rex::gpu::v10;
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <ucode.bin> <mod hex> <out.metal> [--scale N] [--gamma-unorm8 0|1] [--points 1|2|3|4] [--rects 1|2] (even: with point coordinates; 3|4: mesh) [--ds-cpu 1] [--snap-uv 1] [--dxbc out.dxbc] [--disasm-file out.txt] [--disasm]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <ucode.bin> <mod hex> <out.metal> [--scale N] [--gamma-unorm8 0|1] [--points 1|2|3|4] [--rects 1|2] (even: with point coordinates; 3|4: mesh) [--ds-cpu 1] [--snap-uv 1] [--dxbc out.dxbc] [--disasm-file out.txt] [--msaa-2x 0|1] [--effects-footprint 0|1|auto] [--prebuild-info out.json] [--disasm]\n", argv[0]);
     return 1;
   }
   uint32_t scale = 1;
@@ -35,6 +40,9 @@ int main(int argc, char** argv) {
   uint32_t points = 0, rects = 0, ds_cpu = 0, snap_uv = 0;
   const char* dxbc_path = nullptr;
   const char* disasm_path = nullptr;
+  bool msaa_2x = true;
+  const char* footprint = "0";
+  const char* prebuild_info_path = nullptr;
   for (int i = 4; i + 1 < argc; i += 2) {
     if (!std::strcmp(argv[i], "--scale")) scale = uint32_t(std::atoi(argv[i + 1]));
     if (!std::strcmp(argv[i], "--gamma-unorm8")) gamma_unorm8 = std::atoi(argv[i + 1]) != 0;
@@ -44,6 +52,9 @@ int main(int argc, char** argv) {
     if (!std::strcmp(argv[i], "--snap-uv")) snap_uv = uint32_t(std::atoi(argv[i + 1]));
     if (!std::strcmp(argv[i], "--dxbc")) dxbc_path = argv[i + 1];
     if (!std::strcmp(argv[i], "--disasm-file")) disasm_path = argv[i + 1];
+    if (!std::strcmp(argv[i], "--msaa-2x")) msaa_2x = std::atoi(argv[i + 1]) != 0;
+    if (!std::strcmp(argv[i], "--effects-footprint")) footprint = argv[i + 1];
+    if (!std::strcmp(argv[i], "--prebuild-info")) prebuild_info_path = argv[i + 1];
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> bytes((std::istreambuf_iterator<char>(f)), {});
@@ -68,7 +79,7 @@ int main(int argc, char** argv) {
     std::ofstream(disasm_path) << shader.ucode_disassembly();
   }
   DxbcShaderTranslator dxbc(ui::GraphicsProvider::GPUVendorID::kApple, true, false,
-                            gamma_unorm8, true, scale, scale, false);
+                            gamma_unorm8, msaa_2x, scale, scale, false);
   Shader::Translation* t = shader.GetOrCreateTranslation(modification);
   if (!dxbc.TranslateAnalyzedShader(*t)) {
     std::printf("dxbc translation failed\n");
@@ -83,6 +94,11 @@ int main(int argc, char** argv) {
   config.draw_resolution_scale_x = scale;
   config.draw_resolution_scale_y = scale;
   config.gamma_render_target_as_unorm8 = gamma_unorm8;
+  config.msaa_2x_supported = msaa_2x;
+  // auto: the runtime's default (EffectsFootprintMode and its variant mode on).
+  config.effects_footprint = !std::strcmp(footprint, "auto")
+                                 ? ((modification >> 60) & 1) != 0
+                                 : std::atoi(footprint) != 0;
   // --points 1|2: per-corner expansion; 3|4: mesh function (VS once per point);
   // even values: with point coordinates.
   config.expand_points = points == 1 || points == 2;
@@ -98,6 +114,11 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::ofstream(argv[3]) << result.source;
+  if (prebuild_info_path) {
+    std::ofstream(prebuild_info_path)
+        << "{\"entry\": \"" << result.entry_point << "\", \"source_xxh3\": \""
+        << fmt::format("{:016X}", XXH3_64bits(result.source.data(), result.source.size())) << "\"}\n";
+  }
   // Sidecar for the differential test (tools/shaderlab/xlate_diff.mm).
   {
     std::ofstream j(std::string(argv[3]) + ".json");

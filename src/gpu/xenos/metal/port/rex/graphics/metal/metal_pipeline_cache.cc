@@ -1664,6 +1664,24 @@ bool MetalPipelineCache::InitializeShaderTranslation(
 // Shader storage lifecycle
 // ---------------------------------------------------------------------------
 
+// meta/<rel_path> of the mounted .m360 (title.game_root and its layered sidecars), or nullopt.
+static std::optional<std::vector<uint8_t>> ReadGameMetaFile(const std::string& rel_path) {
+  auto* registry = REX_INTERFACE(rex::ISettingsRegistry);
+  auto* fs_factory = REX_INTERFACE(rex::filesystem::IFileSystemFactory);
+  if (!registry || !fs_factory) {
+    return std::nullopt;
+  }
+  auto game_root = registry->Find("title.game_root");
+  if (!game_root || !*game_root || (*game_root)->GetText().empty()) {
+    return std::nullopt;
+  }
+  auto bytes = fs_factory->ReadM360MetaFile(std::filesystem::path((*game_root)->GetText()), rel_path);
+  if (!bytes || bytes->empty()) {
+    return std::nullopt;
+  }
+  return std::move(*bytes);
+}
+
 std::filesystem::path MetalPipelineCache::ShaderStorageTitleRootFor(
     const std::filesystem::path& cache_root, uint32_t title_id) const {
   return GetShaderStorageLocalRoot(cache_root) / "metal" /
@@ -1712,7 +1730,8 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
   // binary archives), staged under the cache root keyed by the ABI tag so it
   // survives app updates and a new build never reads a stale prebuild.
   prebuild_ = std::make_unique<ShaderPrebuild>();
-  prebuild_->Initialize(device_, cache_root, GetShaderStorageAbiTag());
+  prebuild_->Initialize(device_, cache_root, GetShaderStorageAbiTag(), title_id,
+                        ReadGameMetaFile);
 
   artifact_store_path_ = shader_storage_title_root_ /
                          fmt::format("{:08X}.metal.artifacts", title_id);
@@ -1839,10 +1858,16 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
             const std::filesystem::path dst =
                 archive_prefixes[i].parent_path() /
                 fmt::format("{}{:06}.binarchive", seg_prefix, next++);
+            // Segments are never written in place: a hard link avoids a second
+            // copy of a shipped archive (hundreds of MB); copy across volumes.
             std::error_code copy_ec;
-            std::filesystem::copy_file(gpubin, dst,
-                                       std::filesystem::copy_options::none,
-                                       copy_ec);
+            std::filesystem::create_hard_link(gpubin, dst, copy_ec);
+            if (copy_ec) {
+              copy_ec.clear();
+              std::filesystem::copy_file(gpubin, dst,
+                                         std::filesystem::copy_options::none,
+                                         copy_ec);
+            }
             if (copy_ec) {
               REXLOG_WARN("[shader-prebuild] {} not installed: {}",
                           gpubin.filename().string(), copy_ec.message());
@@ -4132,6 +4157,12 @@ bool MetalPipelineCache::CompileNativeXlate(
     const char* v = MetalDebugEnv("MSL_SALT");
     return (v && v[0]) ? std::string("// salt ") + v + "\n" : std::string();
   }();
+  // [shader-prebuild] Title prebuild (iOS): this exact source, compiled offline.
+  if (msl_salt.empty() && prebuild_ &&
+      prebuild_->LookupSource(vertex, result.source, library_out, function_out)) {
+    *entry_out = (*function_out)->name()->utf8String();
+    return true;
+  }
   if (!msl_salt.empty()) {
     result.source.insert(0, msl_salt);
   }
