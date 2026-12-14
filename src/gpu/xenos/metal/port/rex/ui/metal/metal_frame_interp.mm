@@ -402,6 +402,7 @@ void PresentThread() {
       const double submitted = job.submitted;
       const uint64_t frame_id = job.frame_id;
       const uint64_t lock_frame = job.lock_frame;
+#if !TARGET_OS_SIMULATOR
       [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         const double presented = shown.presentedTime;
         OnScheduledPresented(target, taken, presented);
@@ -412,6 +413,13 @@ void PresentThread() {
           metal::frame_log::Presented(frame_id, presented);
         }
       }];
+#else
+      (void)generated;
+      (void)ready;
+      (void)submitted;
+      (void)frame_id;
+      (void)lock_frame;
+#endif
       const int idx = job.idx;
       [cb addCompletedHandler:^(id<MTLCommandBuffer>) { FreeTarget(idx); }];
       if (target > 0) {

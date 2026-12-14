@@ -369,6 +369,10 @@ bool App::RunFrame() {
 }
 
 Result<void> App::Init(const CLIArgList& args) {
+#if REX_PLATFORM_IOS
+  std::fprintf(stderr, "[ios] App::Init enter (%s)\n", state_->name.c_str());
+  std::fflush(stderr);
+#endif
   State& state = *state_;
   if (state.stage != State::Stage::kNone) {
     return Fail("Init", Error(ErrorCategory::kRuntime, "App::Init called twice"));
@@ -559,6 +563,10 @@ Result<void> App::Init(const CLIArgList& args) {
   state.on_init_done = true;
   REX_TRY_VOID(ReportUnknownSettings());
   state.init_done = true;
+#if REX_PLATFORM_IOS
+  std::fprintf(stderr, "[ios] App::Init OK (%s)\n", state.name.c_str());
+  std::fflush(stderr);
+#endif
   return Ok();
 }
 
@@ -588,6 +596,10 @@ Result<void> App::ReportUnknownSettings() {
 }
 
 void App::Run() {
+#if REX_PLATFORM_IOS
+  std::fprintf(stderr, "[ios] App::Run enter (init_done=%d)\n", state_->init_done ? 1 : 0);
+  std::fflush(stderr);
+#endif
   if (state_->init_done) {
     OnRun();
   }
@@ -620,6 +632,10 @@ rex::apu::IAudioSystem& App::GetAudio() {
 }
 
 int App::Shutdown() {
+#if REX_PLATFORM_IOS
+  std::fprintf(stderr, "[ios] App::Shutdown enter\n");
+  std::fflush(stderr);
+#endif
   State& state = *state_;
   if (state.stage == State::Stage::kShutdown) {
     return state.final_code;

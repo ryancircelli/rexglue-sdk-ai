@@ -11,6 +11,7 @@
 #ifndef XENIA_GPU_METAL_METAL_COMMAND_PROCESSOR_H_
 #define XENIA_GPU_METAL_METAL_COMMAND_PROCESSOR_H_
 
+#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
 #include <array>
 #include <atomic>
@@ -456,6 +457,11 @@ class MetalCommandProcessor final : public CommandProcessor {
   void ReleaseSamplerBindlessIndex(uint32_t index);
   IRDescriptorTableEntry* GetViewBindlessHeapEntry(uint32_t index);
   IRDescriptorTableEntry* GetSamplerBindlessHeapEntry(uint32_t index);
+  uint64_t GetBindlessTextureResourceID(MTL::Texture* texture);
+  void EncodeTextureDescriptor(IRDescriptorTableEntry* entry,
+                               MTL::Texture* texture,
+                               float min_lod_clamp = 0.0f,
+                               uint32_t metadata = 0);
 
  protected:
   bool SetupContext() override;
@@ -1593,6 +1599,12 @@ class MetalCommandProcessor final : public CommandProcessor {
   // Explicit-layout top-level bindings for shared memory / EDRAM use small
   // dedicated system tables rather than overlapping the bindless texture heap.
   MTL::Buffer* system_view_tables_ = nullptr;
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  // MTLSimDevice reports Tier 1 argument buffers where MTLTexture.gpuResourceID
+  // returns 0; encode texture handles through a 1-slot MTLArgumentEncoder.
+  MTL::ArgumentEncoder* sim_tex_arg_encoder_ = nullptr;
+  MTL::Buffer* sim_tex_arg_scratch_ = nullptr;
+#endif
   static constexpr uint32_t kSystemViewTableSRVSharedMemory = 0;
   static constexpr uint32_t kSystemViewTableSRVNull = 1;
   static constexpr uint32_t kSystemViewTableUAVNullStart = 2;

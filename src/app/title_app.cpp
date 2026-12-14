@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <mutex>
 #include <optional>
 #include <rex/ui/ui_system.h>
@@ -117,6 +118,10 @@ void TitleApp::OnRun() {
 }
 
 Result<void> TitleApp::LaunchTitle() {
+#if REX_PLATFORM_IOS
+  std::fprintf(stderr, "[ios] TitleApp::LaunchTitle enter\n");
+  std::fflush(stderr);
+#endif
   if (IsShutdownRequested() || state_->unloading || state_->stopped) {
     return Ok();
   }
@@ -155,6 +160,10 @@ Result<void> TitleApp::LaunchTitle() {
     return Ok();
   }();
   SetPhase(launched ? AppPhase::kTitleRunning : AppPhase::kRunning);
+#if REX_PLATFORM_IOS
+  std::fprintf(stderr, "[ios] TitleApp::LaunchTitle done (ok=%d)\n", launched ? 1 : 0);
+  std::fflush(stderr);
+#endif
   return launched;
 }
 

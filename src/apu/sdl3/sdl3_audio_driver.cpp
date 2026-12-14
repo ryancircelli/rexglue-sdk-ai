@@ -5,7 +5,12 @@
 #include <array>
 #include <format>
 
+#include <rex/platform.h>
 #include <SDL3/SDL.h>
+#if REX_PLATFORM_IOS
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+#endif
 
 #include <rex/apu/audio_driver.h>
 #include <rex/logging/log_category.h>
@@ -39,6 +44,9 @@ Result<void> SDL3AudioDriver::Initialize(IDriverContext& context) {
   context_ = &context;
   Result<void> result = Ok();
   const Result<void> ran = context.RunOnUIThread([&result] {
+#if REX_PLATFORM_IOS
+    SDL_SetMainReady();
+#endif
     SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
       result = Err(ErrorCategory::kPlatform,

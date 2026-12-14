@@ -1,9 +1,13 @@
 #include "ui/sdl3/sdl3_ui_driver.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -33,6 +37,7 @@
 #if REX_PLATFORM_IOS
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
+#include <rex/ui/ios_host_surface_c.h>
 #endif
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -212,6 +217,15 @@ struct SDL3UIDriver::State {
   void* headless_layer = nullptr;
   u32 headless_width = 0;
   u32 headless_height = 0;
+#endif
+#if REX_PLATFORM_IOS
+  // Embedded iOS host (SwiftUI MetalHostLayerView) owns UIWindow + CAMetalLayer on the main thread.
+  bool ios_host_surface = false;
+  u64 ios_host_revision = 0;
+  f32 ios_host_scale = 1.0f;
+  std::mutex host_wake_mutex;
+  std::condition_variable host_wake_cv;
+  bool host_woken = false;
 #endif
 
   f32 GetPixelDensity() const {
@@ -491,8 +505,34 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
   std::string driver = video_driver.Get();
 #if REX_PLATFORM_IOS
-  // Embedded iOS hosts (SwiftUI/UIKit) own UIApplicationMain; mark SDL ready before video init.
+  // Embedded iOS hosts (SwiftUI/UIKit) own UIApplicationMain; mark SDL ready before any SDL calls.
   SDL_SetMainReady();
+  // When the SwiftUI host view provides a CAMetalLayer on the main thread, bind directly to it and
+  // skip SDL_INIT_VIDEO / SDL_CreateWindow completely so this background title thread never touches
+  // UIKit off the main thread and never spawns a competing UIWindow over the SwiftUI touch overlay.
+  RexIOSHostSurfaceSnapshot host_surface{};
+  if (!rex_ios_get_host_metal_layer(&host_surface) || host_surface.ca_metal_layer == nullptr) {
+    // Allow SwiftUI's fullScreenCover presentation a brief moment to mount MetalHostLayerView.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if (rex_ios_get_host_metal_layer(&host_surface) && host_surface.ca_metal_layer != nullptr) {
+        break;
+      }
+    }
+  }
+  if (host_surface.ca_metal_layer != nullptr) {
+    s.ios_host_surface = true;
+    s.ios_host_revision = host_surface.revision;
+    s.ios_host_scale = host_surface.backing_scale > 0.0f ? host_surface.backing_scale : 1.0f;
+    std::fprintf(stderr,
+                 "[ios-host] SDL3UIDriver bound SwiftUI CAMetalLayer (%dx%d px, scale=%.2f); skipping SDL_INIT_VIDEO\n",
+                 host_surface.pixel_width, host_surface.pixel_height, s.ios_host_scale);
+    std::fflush(stderr);
+    REXUI_INFO("[ios-host] using SwiftUI CAMetalLayer ({}x{} px, scale={:.2f}); skipping SDL_INIT_VIDEO",
+               host_surface.pixel_width, host_surface.pixel_height, s.ios_host_scale);
+    return Ok();
+  }
   if (driver.empty()) {
     driver = "uikit";
   }
@@ -583,6 +623,11 @@ void SDL3UIDriver::Shutdown() {
 
 bool SDL3UIDriver::HasDisplay() const {
   const State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    return true;
+  }
+#endif
   if (!s.video_started) {
     return false;
   }
@@ -591,6 +636,11 @@ bool SDL3UIDriver::HasDisplay() const {
 }
 
 bool SDL3UIDriver::HasInteractiveWindow() const {
+#if REX_PLATFORM_IOS
+  if (state_->ios_host_surface) {
+    return state_->headless_layer != nullptr;
+  }
+#endif
   return state_->window != nullptr;
 }
 
@@ -609,6 +659,33 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
     mode = WindowMode::kHidden;
   }
   s.window_mode = mode;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    RexIOSHostSurfaceSnapshot host_surface{};
+    if (!rex_ios_get_host_metal_layer(&host_surface) || host_surface.ca_metal_layer == nullptr) {
+      return Err(ErrorCategory::kPlatform, "ios-host: host CAMetalLayer is no longer registered");
+    }
+    using MsgFn = id (*)(id, SEL);
+    id layer = static_cast<id>(host_surface.ca_metal_layer);
+    reinterpret_cast<MsgFn>(objc_msgSend)(layer, sel_registerName("retain"));
+    s.headless_layer = layer;
+    s.headless_width =
+        host_surface.pixel_width > 0 ? static_cast<u32>(host_surface.pixel_width) : config.width;
+    s.headless_height =
+        host_surface.pixel_height > 0 ? static_cast<u32>(host_surface.pixel_height) : config.height;
+    s.ios_host_scale = host_surface.backing_scale > 0.0f ? host_surface.backing_scale : 1.0f;
+    s.ios_host_revision = host_surface.revision;
+    s.window_id = kHeadlessWindowId;
+    s.has_focus = true;
+    std::fprintf(stderr,
+                 "[ios-host] OpenWindow attached live CAMetalLayer %ux%u px (scale=%.2f)\n",
+                 s.headless_width, s.headless_height, s.ios_host_scale);
+    std::fflush(stderr);
+    REXUI_INFO("[ios-host] live SwiftUI CAMetalLayer attached ({}x{} px, scale={:.2f})",
+               s.headless_width, s.headless_height, s.ios_host_scale);
+    return Ok();
+  }
+#endif
 #if REX_PLATFORM_MAC
   if (mode == WindowMode::kOffscreen) {
 #if !REX_PLATFORM_IOS
@@ -800,6 +877,11 @@ void SDL3UIDriver::RaiseWindow() {
 
 void SDL3UIDriver::SetCursorShape(bool visible, CursorShape shape) {
   State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    return;
+  }
+#endif
   const size_t index = static_cast<size_t>(shape);
   if (index < s.cursors.size()) {
     if (!s.cursors[index]) {
@@ -818,6 +900,12 @@ void SDL3UIDriver::SetCursorShape(bool visible, CursorShape shape) {
 
 void SDL3UIDriver::SetPointerMode(PointerMode mode) {
   State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    s.pointer_mode = mode;
+    return;
+  }
+#endif
   if (s.pointer_mode == PointerMode::kLocked) {
     if (s.window && s.relative) {
       SDL_SetWindowRelativeMouseMode(s.window, false);
@@ -843,11 +931,21 @@ void SDL3UIDriver::SetPointerMode(PointerMode mode) {
 }
 
 void SDL3UIDriver::CaptureMouse(bool captured) {
+#if REX_PLATFORM_IOS
+  if (state_->ios_host_surface) {
+    return;
+  }
+#endif
   SDL_CaptureMouse(captured);
 }
 
 f32 SDL3UIDriver::GetContentScale() const {
   const State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    return s.ios_host_scale > 0.0f ? s.ios_host_scale : 1.0f;
+  }
+#endif
   const f32 density = s.GetPixelDensity();
   f32 scale = s.window ? SDL_GetWindowDisplayScale(s.window)
                        : SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
@@ -864,6 +962,15 @@ f32 SDL3UIDriver::GetContentScale() const {
 
 WindowSize SDL3UIDriver::GetWindowSize() const {
   const State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    RexIOSHostSurfaceSnapshot snap{};
+    if (rex_ios_get_host_metal_layer(&snap) && snap.pixel_width > 0 && snap.pixel_height > 0) {
+      return {static_cast<u32>(snap.pixel_width), static_cast<u32>(snap.pixel_height)};
+    }
+    return {s.headless_width, s.headless_height};
+  }
+#endif
 #if REX_PLATFORM_MAC
   if (s.headless_layer) {
     return {s.headless_width, s.headless_height};
@@ -971,6 +1078,38 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
 
 bool SDL3UIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
   State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    s.listener = &listener;
+    if (timeout_ms > 0) {
+      std::unique_lock lock(s.host_wake_mutex);
+      s.host_wake_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                              [&] { return s.host_woken; });
+      s.host_woken = false;
+    }
+    const u64 rev = rex_ios_host_metal_layer_revision();
+    if (rev != s.ios_host_revision) {
+      RexIOSHostSurfaceSnapshot snap{};
+      rex_ios_get_host_metal_layer(&snap);
+      s.ios_host_revision = rev;
+      if (snap.backing_scale > 0.0f && snap.backing_scale != s.ios_host_scale) {
+        s.ios_host_scale = snap.backing_scale;
+        UISetupEvent dpi(UIEvent::Type::kDPIChanged);
+        s.Deliver(dpi);
+      }
+      if (snap.pixel_width > 0 && snap.pixel_height > 0 &&
+          (static_cast<u32>(snap.pixel_width) != s.headless_width ||
+           static_cast<u32>(snap.pixel_height) != s.headless_height)) {
+        s.headless_width = static_cast<u32>(snap.pixel_width);
+        s.headless_height = static_cast<u32>(snap.pixel_height);
+        UISetupEvent resized(UIEvent::Type::kResize);
+        s.Deliver(resized);
+      }
+    }
+    s.listener = nullptr;
+    return !s.quit_requested;
+  }
+#endif
   s.listener = &listener;
   SDL_Event event;
   const bool got = timeout_ms > 0 ? SDL_WaitEventTimeout(&event, static_cast<Sint32>(timeout_ms))
@@ -986,7 +1125,17 @@ bool SDL3UIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
 }
 
 void SDL3UIDriver::WakeUp() {
-  const State& s = *state_;
+  State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    {
+      std::lock_guard lock(s.host_wake_mutex);
+      s.host_woken = true;
+    }
+    s.host_wake_cv.notify_all();
+    return;
+  }
+#endif
   if (s.wakeup_event == 0) {
     return;
   }
@@ -999,6 +1148,12 @@ Result<u32> SDL3UIDriver::ShowMessageBox(MessageType type, std::string_view titl
                                          std::string_view body,
                                          std::span<const std::string> buttons) {
   State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    REXUI_WARN("[ios-host] message box suppressed off main thread: {} - {}", title, body);
+    return Ok(0u);
+  }
+#endif
   VideoScope video;
   if (!video.IsOk()) {
     REXUI_WARN("no usable message box driver, {}", video.GetError());
@@ -1012,11 +1167,30 @@ Result<u32> SDL3UIDriver::ShowMessageBox(MessageType type, std::string_view titl
 Result<std::vector<std::filesystem::path>> SDL3UIDriver::ShowFileDialog(
     const FileDialogConfig& config) {
   State& s = *state_;
+#if REX_PLATFORM_IOS
+  if (s.ios_host_surface) {
+    return Err<std::vector<std::filesystem::path>>(
+        ErrorCategory::kPlatform, "native file dialogs are managed by the iOS SwiftUI host");
+  }
+#endif
   const bool on_main = std::this_thread::get_id() == s.main_thread;
   return ShowSDLFileDialog(config, on_main ? s.window : nullptr);
 }
 
 std::vector<Monitor> SDL3UIDriver::GetDisplays() {
+#if REX_PLATFORM_IOS
+  const State& s = *state_;
+  if (s.ios_host_surface) {
+    Monitor info{};
+    info.index = 1;
+    info.name = "iOS Display";
+    info.width = s.headless_width;
+    info.height = s.headless_height;
+    info.refresh_rate = 60.0f;
+    info.content_scale = s.ios_host_scale > 0.0f ? s.ios_host_scale : 1.0f;
+    return {std::move(info)};
+  }
+#endif
   return GetSDLDisplays();
 }
 
@@ -1025,6 +1199,11 @@ std::vector<HostLocale> SDL3UIDriver::GetPreferredLocales() {
 }
 
 std::string SDL3UIDriver::GetClipboardText() {
+#if REX_PLATFORM_IOS
+  if (state_->ios_host_surface) {
+    return {};
+  }
+#endif
   char* text = SDL_GetClipboardText();
   std::string result = text ? text : "";
   SDL_free(text);
@@ -1032,6 +1211,11 @@ std::string SDL3UIDriver::GetClipboardText() {
 }
 
 void SDL3UIDriver::SetClipboardText(std::string_view text) {
+#if REX_PLATFORM_IOS
+  if (state_->ios_host_surface) {
+    return;
+  }
+#endif
   SDL_SetClipboardText(std::string(text).c_str());
 }
 

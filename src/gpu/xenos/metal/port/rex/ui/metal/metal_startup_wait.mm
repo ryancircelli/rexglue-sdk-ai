@@ -7,6 +7,8 @@
 #endif
 #import <QuartzCore/QuartzCore.h>
 #include <SDL3/SDL_events.h>
+#include <chrono>
+#include <thread>
 
 #include "rex/ui/metal/metal_startup_wait.h"
 
@@ -39,6 +41,15 @@ UIWindow* ActiveIOSWindow() {
 
 MetalStartupWaitResult WaitForMetalStartup(const std::function<bool()>& complete) {
   MetalStartupWaitResult result;
+  if (![NSThread isMainThread]) {
+    // Embedded iOS host: SwiftUI owns the main thread and UIWindow. Never touch UIKit or pump
+    // SDL events off the main thread; just yield until startup completes.
+    while (!complete()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      ++result.iterations;
+    }
+    return result;
+  }
   @autoreleasepool {
     UIWindow* window = ActiveIOSWindow();
     constexpr NSTimeInterval kOverlayGraceSeconds = 0.5;
@@ -118,6 +129,15 @@ void HideAppForBackgroundWork() {
 #else
 MetalStartupWaitResult WaitForMetalStartup(const std::function<bool()>& complete) {
   MetalStartupWaitResult result;
+  if (![NSThread isMainThread]) {
+    // Embedded iOS host: SwiftUI owns the main thread and UIWindow. Never touch UIKit or pump
+    // SDL events off the main thread; just yield until startup completes.
+    while (!complete()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      ++result.iterations;
+    }
+    return result;
+  }
   @autoreleasepool {
     NSWindow* window = NSApp.mainWindow ?: NSApp.keyWindow;
     if (!window) {

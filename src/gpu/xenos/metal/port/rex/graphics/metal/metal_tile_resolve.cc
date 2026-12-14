@@ -449,6 +449,10 @@ struct MetalRenderTargetCache::TileResolvePipelines {
 };
 
 bool MetalRenderTargetCache::TileResolveEnabled() {
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  // MTLSimDevice does not support tile render pipelines; fall back cleanly to compute resolve.
+  return false;
+#endif
   // Default on since 2026-10-13 (docs/tile-resolve-20261013.md, follow-up);
   // metal_tile_resolve=false is the kill switch.
   static const bool on = [] {

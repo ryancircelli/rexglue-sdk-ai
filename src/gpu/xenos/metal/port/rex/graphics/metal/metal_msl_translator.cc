@@ -11,6 +11,9 @@
  * fdiv for rcp/div, fma() for DXBC mad, no contraction elsewhere).
  */
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include "rex/graphics/metal/metal_msl_translator.h"
 
 #include <cfloat>
@@ -359,6 +362,23 @@ void MslShaderTranslator::StartTranslation() {
   if (shader.uses_register_dynamic_addressing()) {
     Fail("dynamic register addressing");
   }
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  // iOS Simulator does not support nested argument buffer pointers; bind the 6 descriptor tables directly.
+  constexpr const char* kSimHeapEntryParams =
+      ", constant XeTex2DA* xe_t2d [[buffer(0)]], constant XeSmp* xe_smp [[buffer(1)]], "
+      "constant XeTex3D* xe_t3d [[buffer(10)]], constant XeTexCube* xe_tcube [[buffer(11)]], "
+      "constant XeBuf* xe_srv0 [[buffer(12)]], constant XeBuf* xe_uav0 [[buffer(13)]]";
+  constexpr const char* kSimHeapHelperParams =
+      ", constant XeTex2DA* xe_t2d, constant XeSmp* xe_smp, "
+      "constant XeTex3D* xe_t3d, constant XeTexCube* xe_tcube, "
+      "constant XeBuf* xe_srv0, constant XeBuf* xe_uav0";
+  constexpr const char* kSimHeapHelperArgs =
+      ", xe_t2d, xe_smp, xe_t3d, xe_tcube, xe_srv0, xe_uav0";
+#else
+  constexpr const char* kSimHeapEntryParams = "";
+  constexpr const char* kSimHeapHelperParams = "";
+  constexpr const char* kSimHeapHelperArgs = "";
+#endif
   if (is_vertex_shader()) {
     StartVertexShader();
     return;
@@ -920,16 +940,26 @@ void MslShaderTranslator::ProcessVertexFetchInstruction(
                    U(DxbcShaderTranslator::kSysFlag_SharedMemoryIsUAV)));
   for (uint32_t i = 0; i < 4; ++i) {
     if (needed_words & (1u << i)) {
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      Line("{}.{} = xe_shared_load(xe_srv0, uint(xe_vfetch_address + {}));",
+           w, kComp[i], (base_words + int32_t(i)) * 4);
+#else
       Line("{}.{} = xe_shared_load(xe_tl.srv0, uint(xe_vfetch_address + {}));",
            w, kComp[i], (base_words + int32_t(i)) * 4);
+#endif
     }
   }
   Close();
   Open("else");
   for (uint32_t i = 0; i < 4; ++i) {
     if (needed_words & (1u << i)) {
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      Line("{}.{} = xe_shared_load(xe_uav0, uint(xe_vfetch_address + {}));",
+           w, kComp[i], (base_words + int32_t(i)) * 4);
+#else
       Line("{}.{} = xe_shared_load(xe_tl.uav0, uint(xe_vfetch_address + {}));",
            w, kComp[i], (base_words + int32_t(i)) * 4);
+#endif
     }
   }
   Close();
@@ -1390,6 +1420,18 @@ void MslShaderTranslator::ExportToMemory(uint8_t export_eM) {
     Open("if (xe_msize <= 1u)");
     Line("uint w = 8u << xe_msize;");
     Line("uint sh = (xe_maddr{} & 3u) << 3u;", e);
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+    Line("xe_shared_and(xe_uav0, xe_maddr{} & ~3u, ~(((w == 32u) ? 0xFFFFFFFFu : "
+         "((1u << w) - 1u)) << sh));", e);
+    Line("xe_shared_or(xe_uav0, xe_maddr{} & ~3u, (xe_mu{}.x & ((1u << w) - 1u)) << sh);",
+         e, e);
+    Close();
+    Open("else");
+    Line("uint n = 1u << (xe_msize - 2u);");
+    Line("for (uint k = 0u; k < n; ++k) {{ xe_shared_store(xe_uav0, xe_maddr{} + k * "
+         "4u, xe_mu{}[k]); }}",
+         e, e);
+#else
     Line("xe_shared_and(xe_tl.uav0, xe_maddr{} & ~3u, ~(((w == 32u) ? 0xFFFFFFFFu : "
          "((1u << w) - 1u)) << sh));", e);
     Line("xe_shared_or(xe_tl.uav0, xe_maddr{} & ~3u, (xe_mu{}.x & ((1u << w) - 1u)) << sh);",
@@ -1400,6 +1442,7 @@ void MslShaderTranslator::ExportToMemory(uint8_t export_eM) {
     Line("for (uint k = 0u; k < n; ++k) {{ xe_shared_store(xe_tl.uav0, xe_maddr{} + k * "
          "4u, xe_mu{}[k]); }}",
          e, e);
+#endif
     Close();
     Close();
   });
@@ -2500,10 +2543,17 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
           ctf, instr.attributes.mag_filter, instr.attributes.min_filter,
           xenos::TextureFilter::kLinear, xenos::AnisoFilter::kDisabled);
       std::string csv = NewTemp("smp");
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      Line("sampler {} = xe_smp[xe_desc[{}]].s;", csv, csmp);
+      uint32_t ctex = FindTextureBinding(ctf, instr.dimension, false);
+      Line("{}.x = xe_t2d[xe_desc[{}]].t.calculate_unclamped_lod({}, {});",
+           res, ctex, csv, cxy);
+#else
       Line("sampler {} = xe_tl.smp[xe_desc[{}]].s;", csv, csmp);
       uint32_t ctex = FindTextureBinding(ctf, instr.dimension, false);
       Line("{}.x = xe_tl.t2d[xe_desc[{}]].t.calculate_unclamped_lod({}, {});",
            res, ctex, csv, cxy);
+#endif
     }
     StoreResult(instr.result, res);
     return;
@@ -2909,7 +2959,11 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         use_computed_lod ? instr.attributes.aniso_filter
                          : xenos::AnisoFilter::kDisabled);
     std::string smp_v = NewTemp("smp");
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+    Line("sampler {} = xe_smp[xe_desc[{}]].s;", smp_v, smp);
+#else
     Line("sampler {} = xe_tl.smp[xe_desc[{}]].s;", smp_v, smp);
+#endif
 
     std::string is_signed = NewTemp("isg");
     Line("bool4 {} = {} == uint4({}u);", is_signed, signs,
@@ -2938,7 +2992,11 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
                          const std::string& smp_name) -> std::string {
       if (instr.dimension == xenos::FetchOpDimension::kCube) {
         std::string t =
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+            fmt::format("xe_tcube[xe_desc[{}]].t", desc_index);
+#else
             fmt::format("xe_tl.tcube[xe_desc[{}]].t", desc_index);
+#endif
         if (have_grad) {
           return fmt::format("{}.sample({}, {}.xyz, gradientcube({}.xyz, {}.xyz))",
                              t, smp_v, coord, gh, gv);
@@ -2950,7 +3008,11 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         return fmt::format("{}.sample({}, {}.xyz, level({}))", t, smp_v, coord,
                            lod_src);
       }
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      std::string t = fmt::format("xe_t2d[xe_desc[{}]].t", desc_index);
+#else
       std::string t = fmt::format("xe_tl.t2d[xe_desc[{}]].t", desc_index);
+#endif
       if (have_grad) {
         return fmt::format(
             "{}.sample({}, {}, 0u, gradient2d({}.xy, {}.xy))", t, smp_name,
@@ -3208,7 +3270,11 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       // 3D texture.
       Open(fmt::format("if ({})", is_3d));
       emit_view(res, tex_u, tex_s, [&](uint32_t desc) {
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        std::string t = fmt::format("xe_t3d[xe_desc[{}]].t", desc);
+#else
         std::string t = fmt::format("xe_tl.t3d[xe_desc[{}]].t", desc);
+#endif
         if (have_grad) {
           return fmt::format("{}.sample({}, {}.xyz, gradient3d({}.xyz, {}.xyz))",
                              t, smp_v, coord, gh, gv);
@@ -3227,7 +3293,11 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       // was subtracted above.
       Line("{}.z = fast::floor({}.z);", coord, coord);
       auto stacked_sample = [&](uint32_t desc) {
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        std::string t = fmt::format("xe_t2d[xe_desc[{}]].t", desc);
+#else
         std::string t = fmt::format("xe_tl.t2d[xe_desc[{}]].t", desc);
+#endif
         // Out-of-range layers clamp to the array, as in Direct3D.
         std::string layer = fmt::format(
             "uint(clamp({}.z, 0.0f, float({}.get_array_size() - 1u)))", coord,
@@ -3682,16 +3752,32 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
   for (uint32_t i = 0; i < kSlotCount; ++i) {
     switch (i) {
       case kSlotSRVSpace1:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        s += "  uint64_t unused_t2d;\n";
+#else
         s += "  constant XeTex2DA* t2d;\n";
+#endif
         break;
       case kSlotSRVSpace2:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        s += "  uint64_t unused_t3d;\n";
+#else
         s += "  constant XeTex3D* t3d;\n";
+#endif
         break;
       case kSlotSRVSpace3:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        s += "  uint64_t unused_tcube;\n";
+#else
         s += "  constant XeTexCube* tcube;\n";
+#endif
         break;
       case kSlotSampler:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        s += "  uint64_t unused_smp;\n";
+#else
         s += "  constant XeSmp* smp;\n";
+#endif
         break;
       case kSlotCBVSystem:
         s += "  constant uint* sys;\n";
@@ -3709,10 +3795,18 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
         s += "  constant uint* ps_desc;\n";
         break;
       case kSlotSRVSpace0:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        s += "  uint64_t unused_srv0;\n";
+#else
         s += "  constant XeBuf* srv0;\n";
+#endif
         break;
       case kSlotUAVSpace0:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        s += "  uint64_t unused_uav0;\n";
+#else
         s += "  constant XeBuf* uav0;\n";
+#endif
         break;
       case kSlotCBVVertexFloat:
         s += "  constant float4* vs_float;\n";
@@ -3758,6 +3852,23 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
        "v) { uint i = byte_address >> 2u; if (i < (uint(b[0].size) >> 2u)) "
        "atomic_fetch_or_explicit((device atomic_uint*)(b[0].va + i), v, "
        "memory_order_relaxed); }\n";
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  // iOS Simulator does not support nested argument buffer pointers; bind the 6 descriptor tables directly.
+  constexpr const char* kSimHeapEntryParams =
+      ", constant XeTex2DA* xe_t2d [[buffer(0)]], constant XeSmp* xe_smp [[buffer(1)]], "
+      "constant XeTex3D* xe_t3d [[buffer(10)]], constant XeTexCube* xe_tcube [[buffer(11)]], "
+      "constant XeBuf* xe_srv0 [[buffer(12)]], constant XeBuf* xe_uav0 [[buffer(13)]]";
+  constexpr const char* kSimHeapHelperParams =
+      ", constant XeTex2DA* xe_t2d, constant XeSmp* xe_smp, "
+      "constant XeTex3D* xe_t3d, constant XeTexCube* xe_tcube, "
+      "constant XeBuf* xe_srv0, constant XeBuf* xe_uav0";
+  constexpr const char* kSimHeapHelperArgs =
+      ", xe_t2d, xe_smp, xe_t3d, xe_tcube, xe_srv0, xe_uav0";
+#else
+  constexpr const char* kSimHeapEntryParams = "";
+  constexpr const char* kSimHeapHelperParams = "";
+  constexpr const char* kSimHeapHelperArgs = "";
+#endif
   if (is_vertex_shader()) {
     uint32_t count = rex::bit_count(m.vertex.interpolator_mask);
     s += "struct XeVOut {\n";
@@ -3799,10 +3910,12 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
         // Vertex id = (patch << 20) | domain point in the uv arena at
         // buffer(4); the patch adds to the instance (runs of patches drawn
         // instanced use patch 0 and the instance).
-        s += "vertex XeVOut xe_native_ds_cpu(uint xe_vid [[vertex_id]], uint "
+        s += fmt::format(
+             "vertex XeVOut xe_native_ds_cpu(uint xe_vid [[vertex_id]], uint "
              "xe_inst [[instance_id]], constant XeTop& xe_tl [[buffer(2)]], "
              "constant XeTessDraw& xe_td [[buffer(3)]], device const float2* "
-             "xe_tv [[buffer(4)]]) {\n";
+             "xe_tv [[buffer(4)]]{}) {{\n",
+             kSimHeapEntryParams);
         s += "  float2 xe_uv = xe_tv[xe_vid & 0xFFFFFu];\n";
         s += "  uint xe_patch_id = xe_inst + (xe_vid >> 20u);\n";
       } else {
@@ -3810,9 +3923,9 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
         s += fmt::format(
             "[[patch({})]] vertex XeVOut xe_native_ds(uint xe_patch_id "
             "[[patch_id]], {} {}{} [[position_in_patch]], constant XeTop& "
-            "xe_tl [[buffer(2)]], constant XeTessDraw& xe_td [[buffer(3)]]) "
+            "xe_tl [[buffer(2)]], constant XeTessDraw& xe_td [[buffer(3)]]{}) "
             "{{\n",
-            domain_patch, domain_vec, domain_var, hw);
+            domain_patch, domain_vec, domain_var, hw, kSimHeapEntryParams);
         if (config_.snap_domain_uv) {
           s += fmt::format(
               "  {0} {1} = rint({1}_hw * 65536.0f) * 0.0000152587890625f;\n",
@@ -3850,9 +3963,11 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
     } else if (config_.expand_points) {
       s += "struct XePointDraw { device const uchar* index; uint format; uint "
            "pad; };\n";
-      s += "vertex XeVOut xe_native_vs_points(uint xe_corner [[vertex_id]], "
+      s += fmt::format(
+           "vertex XeVOut xe_native_vs_points(uint xe_corner [[vertex_id]], "
            "uint xe_point [[instance_id]], constant XeTop& xe_tl [[buffer(2)]], "
-           "constant XePointDraw& xe_pd [[buffer(3)]]) {\n";
+           "constant XePointDraw& xe_pd [[buffer(3)]]{}) {{\n",
+           kSimHeapEntryParams);
       // The guest vertex index: the point, or the index buffer's entry for it
       // (the prologue swaps and offsets it as for any draw).
       s += "  uint xe_vertex_id = xe_point;\n  uint xe_base_vertex = 0u;\n";
@@ -3861,15 +3976,21 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
       s += "  else if (xe_pd.format == 2u) { xe_vertex_id = ((device const "
            "uint*)xe_pd.index)[xe_point]; }\n";
     } else if (config_.expand_rects) {
-      s += "static XeVOut xe_vs_body(uint xe_vertex_id, uint xe_base_vertex, "
-           "constant XeTop& xe_tl) {\n";
+      s += fmt::format(
+           "static XeVOut xe_vs_body(uint xe_vertex_id, uint xe_base_vertex, "
+           "constant XeTop& xe_tl{}) {{\n",
+           kSimHeapHelperParams);
     } else if (config_.points_mesh) {
-      s += "static XeVOut xe_vs_body(uint xe_vertex_id, uint xe_base_vertex, "
+      s += fmt::format(
+           "static XeVOut xe_vs_body(uint xe_vertex_id, uint xe_base_vertex, "
            "constant XeTop& xe_tl, thread float2& xe_pm_rad, thread bool& "
-           "xe_pm_kill) {\n";
+           "xe_pm_kill{}) {{\n",
+           kSimHeapHelperParams);
     } else {
-      s += "vertex XeVOut xe_native_vs(uint xe_vertex_id [[vertex_id]], uint "
-           "xe_base_vertex [[base_vertex]], constant XeTop& xe_tl [[buffer(2)]]) {\n";
+      s += fmt::format(
+           "vertex XeVOut xe_native_vs(uint xe_vertex_id [[vertex_id]], uint "
+           "xe_base_vertex [[base_vertex]], constant XeTop& xe_tl [[buffer(2)]]{}) {{\n",
+           kSimHeapEntryParams);
     }
     s += "  constant uint* xe_sys = xe_tl.sys;\n";
     s += "  constant uint* xe_bool_loop = xe_tl.bool_loop;\n";
@@ -3902,10 +4023,12 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
       s += "};\n";
       s += "using XePmMesh = metal::mesh<XePmVert, void, 256, 128, "
            "metal::topology::triangle>;\n";
-      s += "[[mesh]] void xe_native_ms_points(XePmMesh xe_m, uint xe_t "
+      s += fmt::format(
+           "[[mesh]] void xe_native_ms_points(XePmMesh xe_m, uint xe_t "
            "[[thread_index_in_threadgroup]], uint xe_g "
            "[[threadgroup_position_in_grid]], constant XeTop& xe_tl "
-           "[[buffer(2)]], constant XePointDraw& xe_pd [[buffer(3)]]) {\n";
+           "[[buffer(2)]], constant XePointDraw& xe_pd [[buffer(3)]]{}) {{\n",
+           kSimHeapEntryParams);
       s += "  if (xe_t == 0u) { xe_m.set_primitive_count(128u); }\n";
       s += "  uint xe_point = xe_g * 64u + xe_t;\n";
       s += "  XeVOut xe_v;\n  float2 xe_rad = float2(0.0f);\n  bool xe_kill = "
@@ -3916,7 +4039,8 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
            "ushort*)xe_pd.index)[xe_point]); }\n";
       s += "    else if (xe_pd.format == 2u) { xe_id = ((device const "
            "uint*)xe_pd.index)[xe_point]; }\n";
-      s += "    xe_v = xe_vs_body(xe_id, 0u, xe_tl, xe_rad, xe_kill);\n  }\n";
+      s += fmt::format("    xe_v = xe_vs_body(xe_id, 0u, xe_tl, xe_rad, xe_kill{});\n  }}\n",
+                       kSimHeapHelperArgs);
       s += "  for (uint c = 0u; c < 4u; ++c) {\n";
       s += "    XePmVert xe_o;\n";
       for (uint32_t i = 0; i < count; ++i) {
@@ -3942,9 +4066,11 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
       // dxbc_geometry_shader.cc, kRectangleList, in the same operation order.
       s += "struct XePointDraw { device const uchar* index; uint format; uint "
            "pad; };\n";
-      s += "vertex XeVOut xe_native_vs_rects(uint xe_corner [[vertex_id]], uint "
+      s += fmt::format(
+           "vertex XeVOut xe_native_vs_rects(uint xe_corner [[vertex_id]], uint "
            "xe_rect [[instance_id]], constant XeTop& xe_tl [[buffer(2)]], "
-           "constant XePointDraw& xe_pd [[buffer(3)]]) {\n";
+           "constant XePointDraw& xe_pd [[buffer(3)]]{}) {{\n",
+           kSimHeapEntryParams);
       s += "  XeVOut xe_v[3];\n";
       s += "  for (uint k = 0u; k < 3u; ++k) {\n";
       s += "    uint xe_i = xe_rect * 3u + k;\n    uint xe_id = xe_i;\n";
@@ -3952,7 +4078,8 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
            "ushort*)xe_pd.index)[xe_i]); }\n";
       s += "    else if (xe_pd.format == 2u) { xe_id = ((device const "
            "uint*)xe_pd.index)[xe_i]; }\n";
-      s += "    xe_v[k] = xe_vs_body(xe_id, 0u, xe_tl);\n  }\n";
+      s += fmt::format("    xe_v[k] = xe_vs_body(xe_id, 0u, xe_tl{});\n  }}\n",
+                       kSimHeapHelperArgs);
       s += "  bool xe_kill = any(xe_v[0].pos != xe_v[0].pos) || any(xe_v[1].pos "
            "!= xe_v[1].pos) || any(xe_v[2].pos != xe_v[2].pos);\n";
       // Squared edge lengths (dp2) of 12, 20, 01.
@@ -4034,7 +4161,8 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
   if (uses_front_face_) {
     s += ", bool xe_front_face [[front_facing]]";
   }
-  s += ", constant XeTop& xe_tl [[buffer(2)]]) {\n";
+  s += fmt::format(", constant XeTop& xe_tl [[buffer(2)]]{}) {{\n",
+                   kSimHeapEntryParams);
   s += "  constant uint* xe_sys = xe_tl.sys;\n";
   s += "  constant uint* xe_bool_loop = xe_tl.bool_loop;\n";
   s += "  constant float4* xe_float = xe_tl.ps_float;\n";

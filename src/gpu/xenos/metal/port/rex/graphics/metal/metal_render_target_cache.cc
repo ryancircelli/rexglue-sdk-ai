@@ -756,6 +756,12 @@ bool MetalRenderTargetCache::WriteEdramUintPow2BindlessDescriptor(
       (uint64_t(edram_buffer_->gpuAddress()) % 16u) / bytes_per_element);
   buffer_view.typedBuffer = true;
   IRDescriptorTableSetBufferView(entry, &buffer_view);
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  if (entry->textureViewID == 0 && texture_view) {
+    entry->textureViewID =
+        command_processor_.GetBindlessTextureResourceID(texture_view);
+  }
+#endif
   return true;
 }
 

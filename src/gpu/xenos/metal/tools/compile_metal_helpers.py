@@ -16,9 +16,12 @@ xenios_root=Path(sys.argv[1]).resolve()
 root=Path(sys.argv[2]).resolve()
 max_jobs=int(sys.argv[3]) if len(sys.argv)>3 else 4
 target_platform=sys.argv[4] if len(sys.argv)>4 else 'macos'
-metal_target_flags=(['-std=ios-metal2.3','-mios-version-min=17.0']
-                    if target_platform=='ios'
-                    else ['-std=macos-metal2.3','-mmacosx-version-min=15.0'])
+if target_platform=='ios-sim':
+  metal_target_flags=['-target','air64-apple-ios17.0-simulator','-std=ios-metal2.3']
+elif target_platform=='ios':
+  metal_target_flags=['-std=ios-metal2.3','-mios-version-min=17.0']
+else:
+  metal_target_flags=['-std=macos-metal2.3','-mmacosx-version-min=15.0']
 # Xcode 27's default wrapper may ignore the installed asset toolchain.
 component=json.loads(subprocess.check_output(['xcodebuild','-showComponent','MetalToolchain','-json'],text=True))
 metal_bin=Path(component['toolchainSearchPath'])/'Metal.xctoolchain/usr/bin'

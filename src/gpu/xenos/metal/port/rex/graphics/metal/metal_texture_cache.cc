@@ -3590,7 +3590,7 @@ bool MetalTextureCache::Initialize() {
   }
   if (auto* e = command_processor_->GetViewBindlessHeapEntry(
           null_texture_2d_bindless_index_)) {
-    IRDescriptorTableSetTexture(e, null_texture_2d_, 0.0f, 0);
+    command_processor_->EncodeTextureDescriptor(e, null_texture_2d_, 0.0f, 0);
   }
   null_texture_3d_bindless_index_ =
       command_processor_->AllocateViewBindlessIndex();
@@ -3600,7 +3600,7 @@ bool MetalTextureCache::Initialize() {
   }
   if (auto* e = command_processor_->GetViewBindlessHeapEntry(
           null_texture_3d_bindless_index_)) {
-    IRDescriptorTableSetTexture(e, null_texture_3d_, 0.0f, 0);
+    command_processor_->EncodeTextureDescriptor(e, null_texture_3d_, 0.0f, 0);
   }
   null_texture_cube_bindless_index_ =
       command_processor_->AllocateViewBindlessIndex();
@@ -3610,7 +3610,7 @@ bool MetalTextureCache::Initialize() {
   }
   if (auto* e = command_processor_->GetViewBindlessHeapEntry(
           null_texture_cube_bindless_index_)) {
-    IRDescriptorTableSetTexture(e, null_texture_cube_, 0.0f, 0);
+    command_processor_->EncodeTextureDescriptor(e, null_texture_cube_, 0.0f, 0);
   }
 
   // Allocate a persistent bindless slot for the null sampler.
@@ -6459,7 +6459,8 @@ MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexForResolvedView(
         bindless_srv_index);
     return UINT32_MAX;
   }
-  IRDescriptorTableSetTexture(entry, view, 0.0f, 0);
+  texture_cache_.command_processor_->EncodeTextureDescriptor(entry, view, 0.0f,
+                                                             0);
   swizzled_view_bindless_srv_indices_.emplace(view_key, bindless_srv_index);
   return bindless_srv_index;
 }
@@ -6579,8 +6580,8 @@ uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndView(
         resolved_texture->bindless_srv_index_ = UINT32_MAX;
         return UINT32_MAX;
       }
-      IRDescriptorTableSetTexture(entry, resolved_texture->metal_texture_, 0.0f,
-                                  0);
+      texture_cache_.command_processor_->EncodeTextureDescriptor(
+          entry, resolved_texture->metal_texture_, 0.0f, 0);
     }
     srv_index = resolved_texture->bindless_srv_index_;
   } else {

@@ -47,6 +47,7 @@
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
+#include <rex/ui/ios_host_surface_c.h>
 #else
 #import <Cocoa/Cocoa.h>
 #endif
@@ -1229,9 +1230,11 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
     metal::vsync_lock::OnPaint(frame, new_frame, vsync_lock_paint_start + vsync_lock_drawable_wait,
                                          vsync_lock_drawable_wait);
     if (new_frame) {
+#if !TARGET_OS_SIMULATOR
       [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         metal::vsync_lock::OnPresented(frame, shown.presentedTime);
       }];
+#endif
       if (metal::vsync_lock::TraceEnabled()) {
         [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
           const double start = done.GPUStartTime, end = done.GPUEndTime;
@@ -1245,9 +1248,11 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
   if (draw_guest_output && measured_frame_id && metal::frame_log::Enabled()) {
     const uint64_t frame_id = measured_frame_id;
     metal::frame_log::Record("present_submit", frame_id);
+#if !TARGET_OS_SIMULATOR
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
       metal::frame_log::Presented(frame_id, shown.presentedTime);
     }];
+#endif
   }
   // Trace-only: the presenter command buffer's GPU time (MetalFX + the output pass + ImGui), as
   // gpu_present rows in the frame CSV (`f2diag gpu` present_ms). Same queue as the guest work.
@@ -1304,8 +1309,10 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
     return SurfacePaintConnectResult::kFailure;
   }
 
+#if !TARGET_OS_IPHONE
   metal_layer.device = (__bridge id<MTLDevice>)device_;
   metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+#endif
   if (surface_scale <= 0.0) {
     surface_scale = 1.0;
   }
@@ -1325,50 +1332,75 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
 #if TARGET_OS_IPHONE
   retina = REXCVAR_GET(metal_retina);
   {
-    id delegate = metal_layer.delegate;
-    UIView* ui_view = [delegate isKindOfClass:[UIView class]] ? (UIView*)delegate : nil;
-    UIWindow* ui_window = ui_view ? ui_view.window : nil;
-    auto current_screen = ^UIScreen*(UIWindow* win) {
-      if (win && win.windowScene && win.windowScene.screen) {
-        return win.windowScene.screen;
-      }
-      if (win && win.screen) {
-        return win.screen;
-      }
+    RexIOSHostSurfaceSnapshot host_snap{};
+    const bool has_host_snap = rex_ios_get_host_metal_layer(&host_snap) != 0;
+    __block CGFloat queried_scale =
+        (has_host_snap && host_snap.backing_scale > 0.0f) ? CGFloat(host_snap.backing_scale) : 0.0;
+    __block uint32_t queried_w = new_surface_width;
+    __block uint32_t queried_h = new_surface_height;
+    __block double queried_hz = 60.0;
+
+    auto query_uikit_on_main = ^{
+      id delegate = metal_layer.delegate;
+      UIView* ui_view = [delegate isKindOfClass:[UIView class]] ? (UIView*)delegate : nil;
+      UIWindow* ui_window = ui_view ? ui_view.window : nil;
+      auto current_screen = ^UIScreen*(UIWindow* win) {
+        if (win && win.windowScene && win.windowScene.screen) {
+          return win.windowScene.screen;
+        }
+        if (win && win.screen) {
+          return win.screen;
+        }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      return [UIScreen mainScreen];
+        return [UIScreen mainScreen];
 #pragma clang diagnostic pop
-    };
-    UIScreen* screen = current_screen(ui_window);
-    backing_scale = screen ? screen.nativeScale : 1.0;
-    if (!(backing_scale > 0.0)) {
-      backing_scale = 1.0;
-    }
-    if ((!new_surface_width || !new_surface_height) && ui_view &&
-        ui_view.bounds.size.width > 0.0 && ui_view.bounds.size.height > 0.0) {
-      new_surface_width = static_cast<uint32_t>(ui_view.bounds.size.width * backing_scale + 0.5);
-      new_surface_height = static_cast<uint32_t>(ui_view.bounds.size.height * backing_scale + 0.5);
-    }
-    if (metal::vsync_lock::Enabled()) {
-      auto update_refresh = [ui_view, current_screen] {
-        UIWindow* win = ui_view ? ui_view.window : nil;
-        UIScreen* s = current_screen(win);
-        metal::vsync_lock::SetDisplayRefreshHz(s ? double(s.maximumFramesPerSecond) : 60.0);
       };
-      update_refresh();
-      static bool vsync_lock_observing = false;
-      if (!vsync_lock_observing) {
-        vsync_lock_observing = true;
-        NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+      UIScreen* screen = current_screen(ui_window);
+      if (!(queried_scale > 0.0)) {
+        queried_scale = screen ? screen.nativeScale : 1.0;
+      }
+      if (!(queried_scale > 0.0)) {
+        queried_scale = 1.0;
+      }
+      if ((!queried_w || !queried_h) && ui_view &&
+          ui_view.bounds.size.width > 0.0 && ui_view.bounds.size.height > 0.0) {
+        queried_w = static_cast<uint32_t>(ui_view.bounds.size.width * queried_scale + 0.5);
+        queried_h = static_cast<uint32_t>(ui_view.bounds.size.height * queried_scale + 0.5);
+      }
+      queried_hz = screen ? double(screen.maximumFramesPerSecond) : 60.0;
+      if (metal::vsync_lock::Enabled()) {
+        static bool vsync_lock_observing = false;
+        if (!vsync_lock_observing) {
+          vsync_lock_observing = true;
+          NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [center addObserverForName:UIScreenModeDidChangeNotification
-                            object:nil
-                             queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification*) { update_refresh(); }];
+          [center addObserverForName:UIScreenModeDidChangeNotification
+                              object:nil
+                               queue:[NSOperationQueue mainQueue]
+                          usingBlock:^(NSNotification*) {
+                            UIWindow* win = ui_view ? ui_view.window : nil;
+                            UIScreen* s = current_screen(win);
+                            metal::vsync_lock::SetDisplayRefreshHz(
+                                s ? double(s.maximumFramesPerSecond) : 60.0);
+                          }];
 #pragma clang diagnostic pop
+        }
       }
+    };
+
+    if ([NSThread isMainThread]) {
+      query_uikit_on_main();
+    } else {
+      dispatch_sync(dispatch_get_main_queue(), query_uikit_on_main);
+    }
+
+    backing_scale = queried_scale > 0.0 ? queried_scale : 1.0;
+    new_surface_width = queried_w;
+    new_surface_height = queried_h;
+    if (metal::vsync_lock::Enabled()) {
+      metal::vsync_lock::SetDisplayRefreshHz(queried_hz > 0.0 ? queried_hz : 60.0);
     }
   }
   surface_width_in_points_ = new_surface_width;
@@ -1417,6 +1449,36 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   }
 #endif
   layer_contents_scale_ = retina ? static_cast<float>(backing_scale) : 1.0f;
+#if TARGET_OS_IPHONE
+  {
+    const float apply_contents_scale = layer_contents_scale_;
+    CGSize apply_drawable_size =
+        CGSizeMake(new_surface_width * surface_scale, new_surface_height * surface_scale);
+    if (uint32_t test_width = 0, test_height = 0; TestDrawableOverride(test_width, test_height)) {
+      apply_drawable_size = CGSizeMake(test_width, test_height);
+    }
+    const NSUInteger apply_max_drawables = PresentDrawableCount();
+    id<MTLDevice> apply_device = (__bridge id<MTLDevice>)device_;
+    auto apply_layer_props = ^{
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      metal_layer.device = apply_device;
+      metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+      metal_layer.contentsScale = apply_contents_scale;
+      metal_layer.drawableSize = apply_drawable_size;
+      metal_layer.minificationFilter = kCAFilterNearest;
+      metal_layer.magnificationFilter = kCAFilterNearest;
+      metal_layer.maximumDrawableCount = apply_max_drawables;
+      [CATransaction commit];
+    };
+    if ([NSThread isMainThread]) {
+      apply_layer_props();
+    } else {
+      dispatch_sync(dispatch_get_main_queue(), apply_layer_props);
+    }
+    is_vsync_implicit_out = true;
+  }
+#else
   metal_layer.contentsScale = layer_contents_scale_;
   metal_layer.drawableSize =
       CGSizeMake(new_surface_width * surface_scale, new_surface_height * surface_scale);
@@ -1426,14 +1488,11 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   metal_layer.minificationFilter = kCAFilterNearest;
   metal_layer.magnificationFilter = kCAFilterNearest;
 
-#if TARGET_OS_IPHONE
-  is_vsync_implicit_out = true;
-#else
   const bool tearing_allowed = REXCVAR_GET(metal_allow_tearing);
   metal_layer.displaySyncEnabled = tearing_allowed ? NO : YES;
   is_vsync_implicit_out = !tearing_allowed;
-#endif
   metal_layer.maximumDrawableCount = PresentDrawableCount();
+#endif
 
   metal_layer_ = metal_layer;
 
@@ -1646,6 +1705,95 @@ bool MetalPresenter::UpdateGammaRamp(const void* table_data, size_t table_bytes,
   }
 
   size_t total_bytes = table_bytes + pwl_bytes;
+#if TARGET_OS_SIMULATOR
+  // iOS Simulator MTLSimBuffer asserts that linear textures can only be created on Private buffers.
+  const NSUInteger align = std::max<NSUInteger>(
+      256,
+      std::max([mtl_device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGB10A2Unorm],
+               [mtl_device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRG16Uint]));
+  const size_t pwl_offset = (table_bytes + align - 1) & ~(align - 1);
+  total_bytes = pwl_offset + pwl_bytes;
+  if (!gamma_ramp_buffer_ || gamma_ramp_buffer_size_ < total_bytes) {
+    if (gamma_ramp_table_texture_) {
+      [gamma_ramp_table_texture_ release];
+      gamma_ramp_table_texture_ = nullptr;
+    }
+    if (gamma_ramp_pwl_texture_) {
+      [gamma_ramp_pwl_texture_ release];
+      gamma_ramp_pwl_texture_ = nullptr;
+    }
+    if (gamma_ramp_buffer_) {
+      [gamma_ramp_buffer_ release];
+      gamma_ramp_buffer_ = nullptr;
+    }
+    gamma_ramp_buffer_ = [mtl_device newBufferWithLength:total_bytes
+                                                 options:MTLResourceStorageModePrivate];
+    if (!gamma_ramp_buffer_) {
+      REXLOG_ERROR("MetalPresenter::UpdateGammaRamp: failed to allocate private buffer");
+      gamma_ramp_buffer_size_ = 0;
+      gamma_ramp_table_valid_ = false;
+      gamma_ramp_pwl_valid_ = false;
+      return false;
+    }
+    gamma_ramp_buffer_size_ = static_cast<uint32_t>(total_bytes);
+    gamma_ramp_table_texture_ = nullptr;
+    gamma_ramp_pwl_texture_ = nullptr;
+  }
+
+  id<MTLBuffer> staging = [mtl_device newBufferWithLength:total_bytes
+                                                  options:MTLResourceStorageModeShared];
+  if (!staging || ![staging contents]) {
+    [staging release];
+    gamma_ramp_table_valid_ = false;
+    gamma_ramp_pwl_valid_ = false;
+    return false;
+  }
+  std::memcpy([staging contents], table_data, table_bytes);
+  std::memcpy(reinterpret_cast<uint8_t*>([staging contents]) + pwl_offset, pwl_data, pwl_bytes);
+  id<MTLCommandQueue> mtl_queue = (__bridge id<MTLCommandQueue>)command_queue_;
+  id<MTLCommandBuffer> blit_cb = mtl_queue ? [mtl_queue commandBuffer] : nil;
+  if (blit_cb) {
+    id<MTLBlitCommandEncoder> blit = [blit_cb blitCommandEncoder];
+    [blit copyFromBuffer:staging sourceOffset:0 toBuffer:gamma_ramp_buffer_ destinationOffset:0 size:total_bytes];
+    [blit endEncoding];
+    [blit_cb commit];
+    [blit_cb waitUntilCompleted];
+  }
+  [staging release];
+
+  if (!gamma_ramp_table_texture_) {
+    constexpr uint32_t kGammaRampTableWidth = 256;
+    const NSUInteger table_bpr = ((kGammaRampTableWidth * sizeof(uint32_t)) + align - 1) & ~(align - 1);
+    MTLTextureDescriptor* table_desc =
+        [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGB10A2Unorm
+                                                               width:kGammaRampTableWidth
+                                                     resourceOptions:MTLResourceStorageModePrivate
+                                                               usage:MTLTextureUsageShaderRead];
+    gamma_ramp_table_texture_ =
+        [gamma_ramp_buffer_ newTextureWithDescriptor:table_desc
+                                              offset:0
+                                         bytesPerRow:table_bpr];
+    if (!gamma_ramp_table_texture_) {
+      REXLOG_ERROR("MetalPresenter::UpdateGammaRamp: failed to create table texture");
+    }
+  }
+  if (!gamma_ramp_pwl_texture_) {
+    constexpr uint32_t kGammaRampPwlWidth = 384;
+    const NSUInteger pwl_bpr = ((kGammaRampPwlWidth * sizeof(uint32_t)) + align - 1) & ~(align - 1);
+    MTLTextureDescriptor* pwl_desc =
+        [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRG16Uint
+                                                               width:kGammaRampPwlWidth
+                                                     resourceOptions:MTLResourceStorageModePrivate
+                                                               usage:MTLTextureUsageShaderRead];
+    gamma_ramp_pwl_texture_ =
+        [gamma_ramp_buffer_ newTextureWithDescriptor:pwl_desc
+                                              offset:pwl_offset
+                                         bytesPerRow:pwl_bpr];
+    if (!gamma_ramp_pwl_texture_) {
+      REXLOG_ERROR("MetalPresenter::UpdateGammaRamp: failed to create PWL texture");
+    }
+  }
+#else
   if (!gamma_ramp_buffer_ || gamma_ramp_buffer_size_ < total_bytes) {
     if (gamma_ramp_table_texture_) {
       [gamma_ramp_table_texture_ release];
@@ -1717,6 +1865,7 @@ bool MetalPresenter::UpdateGammaRamp(const void* table_data, size_t table_bytes,
       REXLOG_ERROR("MetalPresenter::UpdateGammaRamp: failed to create PWL texture");
     }
   }
+#endif
 
   gamma_ramp_table_valid_ = gamma_ramp_table_texture_ != nullptr;
   gamma_ramp_pwl_valid_ = gamma_ramp_pwl_texture_ != nullptr;

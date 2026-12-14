@@ -44,6 +44,11 @@
 
 #if REX_PLATFORM_MAC
 #include <sys/mman.h>
+#if REX_PLATFORM_IOS
+#include <cstdio>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#endif
 #endif
 
 namespace rex::kernel {
@@ -224,6 +229,9 @@ GuestAddressSpace::~GuestAddressSpace() {
     rex::memory::CloseFileMappingHandle(mapping_, file_name_);
     mapping_base_ = nullptr;
     mapping_ = rex::memory::kFileMappingHandleInvalid;
+  } else if (mapping_base_ != nullptr) {
+    UnmapViews();
+    mapping_base_ = nullptr;
   }
 
   virtual_membase_ = nullptr;
@@ -242,6 +250,16 @@ bool GuestAddressSpace::Initialize(bool no_phys_alias) {
   rex::memory::RemoveStaleFileMappings(kFileMappingPrefix);
   file_name_ = rex::memory::CreateFileMappingName(kFileMappingPrefix);
 
+#if REX_PLATFORM_IOS
+  // iOS App Sandbox denies shm_open (EPERM). MapViewsMac() on iOS uses pure anonymous mmap +
+  // Mach vm_remap for aliased XEX/physical views, avoiding shm_open and flash-backed sparse files.
+  mapping_ = rex::memory::kFileMappingHandleInvalid;
+  if (MapViewsMac()) {
+    REXSYS_ERROR("Unable to map guest address space on iOS.");
+    return false;
+  }
+  mapping_base_ = views_.all_views[0];
+#else
   const size_t mapping_size =
       rex::RoundUpNonZero(static_cast<size_t>(0x120000000ull) + system_allocation_granularity_,
                           static_cast<size_t>(system_allocation_granularity_));
@@ -280,6 +298,7 @@ bool GuestAddressSpace::Initialize(bool no_phys_alias) {
     REX_ASSERT_ALWAYS();
     return false;
   }
+#endif
 #endif
   virtual_membase_ = mapping_base_;
   physical_membase_ = mapping_base_ + 0x100000000ull;
@@ -439,6 +458,88 @@ int GuestAddressSpace::MapViewsMac() {
   u8* mapping_base = reinterpret_cast<u8*>(reserved_base);
   u64 page_mask = ~static_cast<u64>(system_page_size_ - 1);
 
+#if REX_PLATFORM_IOS
+  // iOS pure anonymous mapping + Mach vm_remap for aliased views (XEX 0x80000000==0x90000000 and
+  // physical 0x100000000==0x7F000000/0xA0000000/0xC0000000/0xE0000000).
+  const auto map_anon = [&](size_t idx) -> bool {
+    const size_t view_size = static_cast<size_t>(kViewRanges[idx].virtual_address_end -
+                                                 kViewRanges[idx].virtual_address_start + 1);
+    void* target_address = mapping_base + kViewRanges[idx].virtual_address_start;
+    void* result = mmap(target_address, view_size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (result == MAP_FAILED || result != target_address) {
+      const int err = errno;
+      REXSYS_ERROR("MapViewsMac(iOS): anon map failed view {} addr 0x{:016X} size 0x{:X} err {} ({})",
+                   idx, reinterpret_cast<uintptr_t>(target_address), view_size, err,
+                   std::strerror(err));
+      return false;
+    }
+    views_.all_views[idx] = reinterpret_cast<u8*>(result);
+    return true;
+  };
+  const auto alias_view = [&](size_t dst_idx, size_t src_idx, size_t src_offset) -> bool {
+    const size_t view_size = static_cast<size_t>(kViewRanges[dst_idx].virtual_address_end -
+                                                 kViewRanges[dst_idx].virtual_address_start + 1);
+    vm_address_t target =
+        reinterpret_cast<vm_address_t>(mapping_base + kViewRanges[dst_idx].virtual_address_start);
+    const vm_address_t source = reinterpret_cast<vm_address_t>(views_.all_views[src_idx] + src_offset);
+    vm_prot_t cur_prot = VM_PROT_NONE;
+    vm_prot_t max_prot = VM_PROT_NONE;
+    const kern_return_t kr = vm_remap(mach_task_self(), &target, view_size, 0,
+                                      VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), source,
+                                      FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS ||
+        target != reinterpret_cast<vm_address_t>(mapping_base +
+                                                 kViewRanges[dst_idx].virtual_address_start)) {
+      REXSYS_ERROR("MapViewsMac(iOS): vm_remap failed view {} <- {} addr 0x{:016X} size 0x{:X} kr={}",
+                   dst_idx, src_idx,
+                   reinterpret_cast<uintptr_t>(mapping_base +
+                                               kViewRanges[dst_idx].virtual_address_start),
+                   view_size, static_cast<int>(kr));
+      return false;
+    }
+    views_.all_views[dst_idx] = reinterpret_cast<u8*>(target);
+    return true;
+  };
+
+  // Primary backing views: virtual 0x00000000 (0), virtual 0x40000000 (1), XEX 0x80000000 (3),
+  // physical raw 0x100000000 (8).
+  const size_t e0_offset = static_cast<size_t>((kViewRanges[7].target_address & page_mask) -
+                                               kViewRanges[8].target_address);
+  const bool mapped_ok = map_anon(0) && map_anon(1) && map_anon(3) && map_anon(8) &&
+                         alias_view(4, 3, 0) && alias_view(2, 8, 0) && alias_view(5, 8, 0) &&
+                         alias_view(6, 8, 0) && alias_view(7, 8, e0_offset);
+  if (!mapped_ok) {
+    munmap(reserved_base, total_size);
+    for (auto& view : views_.all_views) {
+      view = nullptr;
+    }
+    return 1;
+  }
+
+  // Self-verify physical alias coherence across 0xA0000000, 0xC0000000, and 0x100000000.
+  auto* p_phys = reinterpret_cast<volatile u32*>(views_.all_views[8]);
+  auto* p_a0 = reinterpret_cast<volatile u32*>(views_.all_views[5]);
+  auto* p_c0 = reinterpret_cast<volatile u32*>(views_.all_views[6]);
+  *p_a0 = 0x360C0DE1u;
+  const u32 got_phys = *p_phys;
+  const u32 got_c0 = *p_c0;
+  *p_a0 = 0;
+  if (got_phys != 0x360C0DE1u || got_c0 != 0x360C0DE1u) {
+    REXSYS_ERROR("MapViewsMac(iOS): vm_remap alias coherence check failed (phys={:#x}, c0={:#x})",
+                 got_phys, got_c0);
+    munmap(reserved_base, total_size);
+    for (auto& view : views_.all_views) {
+      view = nullptr;
+    }
+    return 1;
+  }
+  std::fprintf(stderr,
+               "[ios-mem] GuestAddressSpace mapped 4.5 GiB via anon+vm_remap at 0x%016llx (alias coherence OK)\n",
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mapping_base)));
+  std::fflush(stderr);
+  return 0;
+#else
   for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
     size_t view_size = static_cast<size_t>(kViewRanges[n].virtual_address_end -
                                            kViewRanges[n].virtual_address_start + 1);
@@ -462,6 +563,7 @@ int GuestAddressSpace::MapViewsMac() {
   }
 
   return 0;
+#endif
 }
 #endif  // REX_PLATFORM_MAC
 

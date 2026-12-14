@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <charconv>
@@ -389,12 +390,35 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
   oflag |= O_CREAT | O_EXCL;
   auto full_path = BuildSHMName(path);
   int ret = shm_open(full_path.c_str(), oflag, 0777);
+#if REX_PLATFORM_IOS
+  bool unlinked_tmp = false;
+  if (ret < 0) {
+    // iOS App Sandbox denies shm_open (EPERM); fall back to an unlinked sparse file in TMPDIR.
+    const char* tmpdir = std::getenv("TMPDIR");
+    std::string tmp_path = (tmpdir && *tmpdir) ? std::string(tmpdir) : std::string("/tmp");
+    if (!tmp_path.empty() && tmp_path.back() != '/') {
+      tmp_path.push_back('/');
+    }
+    tmp_path += path.filename().string();
+    ret = open(tmp_path.c_str(), oflag, 0600);
+    if (ret >= 0) {
+      unlink(tmp_path.c_str());
+      unlinked_tmp = true;
+    }
+  }
+#endif
   if (ret < 0) {
     return kFileMappingHandleInvalid;
   }
   if (ftruncate(ret, static_cast<off_t>(length)) != 0) {
     close(ret);
+#if REX_PLATFORM_IOS
+    if (!unlinked_tmp) {
+      shm_unlink(full_path.c_str());
+    }
+#else
     shm_unlink(full_path.c_str());
+#endif
     return kFileMappingHandleInvalid;
   }
   return ret;

@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: 0BSD
+/**
+ * @file        ui/ios_host_surface_c.h
+ * @brief       Pure C ABI for registering a SwiftUI/UIKit-hosted CAMetalLayer with rexbase on iOS.
+ */
+
+#ifndef REX_UI_IOS_HOST_SURFACE_C_H_
+#define REX_UI_IOS_HOST_SURFACE_C_H_
+
+#include <stdint.h>
+
+#if defined(_WIN32)
+#if defined(REX_BUILDING_BASE)
+#define REX_IOS_HOST_SURFACE_C_API __declspec(dllexport)
+#else
+#define REX_IOS_HOST_SURFACE_C_API __declspec(dllimport)
+#endif
+#else
+#define REX_IOS_HOST_SURFACE_C_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Snapshot of the iOS host CAMetalLayer registered by the SwiftUI/UIKit host view.
+ */
+typedef struct RexIOSHostSurfaceSnapshot {
+  void* ca_metal_layer;
+  int32_t pixel_width;
+  int32_t pixel_height;
+  float backing_scale;
+  uint64_t revision;
+} RexIOSHostSurfaceSnapshot;
+
+/**
+ * Registers the host-owned CAMetalLayer* and its drawable dimensions in physical pixels.
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_host_metal_layer(void* ca_metal_layer,
+                                                             int32_t pixel_width,
+                                                             int32_t pixel_height);
+
+/**
+ * Updates the backing content scale (e.g. 2.0 or 3.0 on Retina displays) for the host layer.
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_host_metal_layer_scale(float backing_scale);
+
+/**
+ * Updates the physical pixel dimensions of the registered host CAMetalLayer.
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_resize_host_metal_layer(int32_t pixel_width,
+                                                                int32_t pixel_height);
+
+/**
+ * Clears the registered host CAMetalLayer (call when the host view disappears).
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_clear_host_metal_layer(void);
+
+/**
+ * Reads the current host surface snapshot. Returns 1 if a non-null CAMetalLayer is registered.
+ */
+REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_get_host_metal_layer(RexIOSHostSurfaceSnapshot* out);
+
+/**
+ * Returns the monotonic revision counter incremented whenever the host surface changes.
+ */
+REX_IOS_HOST_SURFACE_C_API uint64_t rex_ios_host_metal_layer_revision(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // REX_UI_IOS_HOST_SURFACE_C_H_
