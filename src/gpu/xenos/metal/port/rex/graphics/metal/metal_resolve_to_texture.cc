@@ -1125,6 +1125,7 @@ void MetalTextureCache::RttCollect(const draw_util::ResolveInfo& resolve_info,
         if (supported) {
           c.cls = kRttClassMipLevel;
           t->miplod_candidate_ = true;
+          has_miplod_candidates_ = true;
           c.full = true;
           c.level = level;
           c.level_start = ls;
@@ -1436,7 +1437,10 @@ void MetalTextureCache::MipLodNoteSample(const void* texture,
 void MetalTextureCache::MipLodMarkCandidate(const void* texture) {
   auto* t = static_cast<MetalTexture*>(
       static_cast<Texture*>(const_cast<void*>(texture)));
-  if (t) t->miplod_candidate_ = true;
+  if (t) {
+    t->miplod_candidate_ = true;
+    t->MarkCacheHasMipLodCandidates();
+  }
 }
 
 bool MetalTextureCache::MipLodIsCandidate(const void* texture) {

@@ -404,13 +404,13 @@ class MetalSharedMemory : public SharedMemory {
   std::unique_ptr<MetalUploadBufferPool> upload_buffer_pool_;
   std::vector<uint64_t> page_last_main_gpu_access_submission_;
   // MarkGpuAccess dedupe: draws in one submission mark the same vertex and
-  // index ranges again and again (four times per frame in split screen), and
-  // each call walks every page of the range. A range already marked for the
-  // current submission is skipped; the result is identical because the page
-  // values only ever take the max.
+  // index page ranges again and again (four times per frame in split screen),
+  // and each call walks every page of the range. Keying by (page_first,
+  // page_last) collapses draws that share pages at different byte offsets; the
+  // result is identical because the page values only ever take the max.
   struct MarkedGpuAccessRange {
-    uint32_t start = 0;
-    uint32_t length = 0;
+    uint32_t page_first = UINT32_MAX;
+    uint32_t page_last = 0;
     uint64_t submission = 0;
   };
   static constexpr uint32_t kMarkedGpuAccessCacheSize = 1024;
@@ -422,6 +422,14 @@ class MetalSharedMemory : public SharedMemory {
   std::vector<uint64_t> page_last_precommit_copy_submission_;
   std::mutex standalone_gpu_access_mutex_;
   std::vector<uint32_t> page_standalone_gpu_access_counts_;
+  struct UploadRun {
+    uint32_t start;
+    uint32_t end;
+    bool direct_safe;
+    uint8_t route;
+    uint64_t wait;
+  };
+  std::vector<UploadRun> upload_runs_scratch_;
   MTL::Buffer* buffer_ = nullptr;
 };
 

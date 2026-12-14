@@ -537,24 +537,35 @@ void MetalSharedMemory::MarkGpuAccess(uint32_t start, uint32_t length,
   if (end <= start) {
     return;
   }
-  MarkedGpuAccessRange& marked =
-      marked_gpu_access_cache_[((start >> 8) ^ (length * 0x9E3779B1u)) &
-                               (kMarkedGpuAccessCacheSize - 1)];
-  if (dedupe_gpu_access_ && marked.start == start && marked.length == length &&
-      marked.submission >= submission_index) {
+  const uint32_t max_page =
+      static_cast<uint32_t>(page_last_main_gpu_access_submission_.size() - 1);
+  const uint32_t page_first = start >> page_size_log2();
+  if (page_first > max_page) {
     return;
   }
-  marked.start = start;
-  marked.length = length;
+  const uint32_t page_last = std::min<uint32_t>(
+      static_cast<uint32_t>((end - 1) >> page_size_log2()), max_page);
+  uint64_t* pages = page_last_main_gpu_access_submission_.data();
+  if (page_first == page_last) {
+    if (pages[page_first] < submission_index) {
+      pages[page_first] = submission_index;
+    }
+    return;
+  }
+  MarkedGpuAccessRange& marked =
+      marked_gpu_access_cache_[(page_first ^ (page_last * 0x9E3779B1u)) &
+                               (kMarkedGpuAccessCacheSize - 1)];
+  if (dedupe_gpu_access_ && marked.page_first == page_first &&
+      marked.page_last == page_last && marked.submission >= submission_index) {
+    return;
+  }
+  marked.page_first = page_first;
+  marked.page_last = page_last;
   marked.submission = submission_index;
-  uint32_t page_first = start >> page_size_log2();
-  uint32_t page_last = static_cast<uint32_t>((end - 1) >> page_size_log2());
-  page_last = std::min<uint32_t>(
-      page_last,
-      static_cast<uint32_t>(page_last_main_gpu_access_submission_.size() - 1));
   for (uint32_t page = page_first; page <= page_last; ++page) {
-    page_last_main_gpu_access_submission_[page] =
-        std::max(page_last_main_gpu_access_submission_[page], submission_index);
+    if (pages[page] < submission_index) {
+      pages[page] = submission_index;
+    }
   }
 }
 
@@ -727,8 +738,10 @@ MetalSharedMemory::UploadRouteInfo MetalSharedMemory::GetUploadRouteInfo(
                                     buffer_ && buffer_->contents() != nullptr;
   const bool precommit_allowed =
       command_processor_.SharedMemoryPrecommitAllowed();
+  uint64_t* valid_flags = active_valid_flags_acquire();
 
-  std::lock_guard<std::mutex> standalone_lock(standalone_gpu_access_mutex_);
+  std::unique_lock<std::mutex> standalone_lock(standalone_gpu_access_mutex_,
+                                               std::defer_lock);
   for (uint32_t i = 0; i < range_count; ++i) {
     const SharedMemory::Range& range = ranges[i];
     if (!range.length || range.start >= kBufferSize) {
@@ -739,42 +752,66 @@ MetalSharedMemory::UploadRouteInfo MetalSharedMemory::GetUploadRouteInfo(
     if (end <= range.start) {
       continue;
     }
-    uint32_t page_first = range.start >> page_size_log2();
-    uint32_t page_last = static_cast<uint32_t>((end - 1) >> page_size_log2());
-    for (uint32_t page = page_first; page <= page_last; ++page) {
-      uint64_t page_start = uint64_t(page) << page_size_log2();
-      uint32_t page_length = static_cast<uint32_t>(
-          std::min<uint64_t>(page_size, uint64_t(kBufferSize) - page_start));
-      if (!page_length ||
-          IsRangeValid(static_cast<uint32_t>(page_start), page_length)) {
+    const uint32_t page_first = range.start >> page_size_log2();
+    const uint32_t page_last = static_cast<uint32_t>((end - 1) >> page_size_log2());
+    const uint32_t block_first = page_first >> 6;
+    const uint32_t block_last = page_last >> 6;
+    for (uint32_t block = block_first; block <= block_last; ++block) {
+      uint64_t range_bits = UINT64_MAX;
+      if (block == block_first) {
+        range_bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
+      }
+      if (block == block_last && (page_last & 63) != 63) {
+        range_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+      }
+      const uint64_t valid_bits =
+          valid_flags ? std::atomic_ref<uint64_t>(valid_flags[block])
+                            .load(std::memory_order_relaxed)
+                      : 0;
+      uint64_t invalid_bits = ~valid_bits & range_bits;
+      if (!invalid_bits) {
         continue;
       }
-
-      info.upload_bytes += page_length;
-      const PageAccess access = ClassifyPageAccessLocked(
-          page, completed_submission, committed_submission, nullptr);
-      switch (access) {
-        case PageAccess::kCompleted:
-          ++info.pages_completed;
-          break;
-        case PageAccess::kInflight:
-          ++info.pages_inflight;
-          break;
-        case PageAccess::kCurrent:
-          ++info.pages_current;
-          break;
-        case PageAccess::kStandalone:
-          ++info.pages_standalone;
-          break;
+      if (!standalone_lock.owns_lock()) {
+        standalone_lock.lock();
       }
-      if (direct_write_enabled && access == PageAccess::kCompleted) {
-        info.direct_bytes += page_length;
-      } else {
-        info.staged_bytes += page_length;
-        if (precommit_allowed && access == PageAccess::kInflight) {
-          info.precommit_bytes += page_length;
+      while (invalid_bits) {
+        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(invalid_bits));
+        invalid_bits &= invalid_bits - 1;
+        const uint32_t page = (block << 6) + bit;
+        uint64_t page_start = uint64_t(page) << page_size_log2();
+        uint32_t page_length = static_cast<uint32_t>(
+            std::min<uint64_t>(page_size, uint64_t(kBufferSize) - page_start));
+        if (!page_length) {
+          continue;
+        }
+
+        info.upload_bytes += page_length;
+        const PageAccess access = ClassifyPageAccessLocked(
+            page, completed_submission, committed_submission, nullptr);
+        switch (access) {
+          case PageAccess::kCompleted:
+            ++info.pages_completed;
+            break;
+          case PageAccess::kInflight:
+            ++info.pages_inflight;
+            break;
+          case PageAccess::kCurrent:
+            ++info.pages_current;
+            break;
+          case PageAccess::kStandalone:
+            ++info.pages_standalone;
+            break;
+        }
+        if (direct_write_enabled && access == PageAccess::kCompleted) {
+          info.direct_bytes += page_length;
         } else {
-          info.inpass_staged_bytes += page_length;
+          info.staged_bytes += page_length;
+          if (precommit_allowed && access == PageAccess::kInflight) {
+            info.precommit_bytes += page_length;
+          } else {
+            info.inpass_staged_bytes += page_length;
+          }
         }
       }
     }
@@ -934,13 +971,6 @@ bool MetalSharedMemory::UploadRanges(
   // current command buffer, or staged blit in a pre-commit command buffer
   // that first waits for main command buffer `wait` (its pages' last reader).
   enum : uint8_t { kRouteStaged = 0, kRouteDirect = 1, kRoutePrecommit = 2 };
-  struct UploadRun {
-    uint32_t start;
-    uint32_t end;
-    bool direct_safe;
-    uint8_t route;
-    uint64_t wait;
-  };
 
   auto append_upload_run = [](std::vector<UploadRun>& runs, uint32_t start,
                               uint32_t end, bool direct_safe,
@@ -1219,9 +1249,9 @@ bool MetalSharedMemory::UploadRanges(
     if (end <= start) {
       return true;
     }
-    std::vector<UploadRun> upload_runs;
-    build_upload_runs(start, end, upload_runs);
-    for (const UploadRun& run : upload_runs) {
+    upload_runs_scratch_.clear();
+    build_upload_runs(start, end, upload_runs_scratch_);
+    for (const UploadRun& run : upload_runs_scratch_) {
       if (run.route == kRoutePrecommit) {
         if (!precommit_upload_run(run)) {
           return false;

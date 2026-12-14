@@ -1770,6 +1770,7 @@ void MetalRenderTargetCache::MarkRenderPassDescriptorDirty() {
 }
 
 void MetalRenderTargetCache::ClearCache() {
+  InvalidateFastUpdateCache();
   ClearPendingDrawPassTransfers();
   queued_stencil_alias_ = QueuedStencilAlias();
   // [deferred-clears] the targets are destroyed with their contents.
@@ -1792,6 +1793,7 @@ void MetalRenderTargetCache::ClearCache() {
 }
 
 void MetalRenderTargetCache::BeginFrame() {
+  InvalidateFastUpdateCache();
   ++current_frame_;
   (void)FlushPendingDrawPassTransfers(/*requeue_clears=*/true);
   (void)FlushQueuedStencilAlias();
@@ -1820,6 +1822,96 @@ MTL::ComputePipelineState* MetalRenderTargetCache::GetResolvePipeline(
 bool MetalRenderTargetCache::Update(
     bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask, const Shader& vertex_shader) {
+  const RegisterFile& regs = register_file();
+  const bool depth_used = is_rasterization_done &&
+                          (normalized_depth_control.z_enable ||
+                           normalized_depth_control.stencil_enable);
+  uint8_t color_used_mask = 0;
+  if (is_rasterization_done && normalized_color_mask) {
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (normalized_color_mask & (uint32_t(0b1111) << (4 * i))) {
+        color_used_mask |= uint8_t(1u << i);
+      }
+    }
+  }
+  const bool any_rt_used = depth_used || color_used_mask != 0;
+  const uint32_t rb_surface_info_raw = regs[XE_GPU_REG_RB_SURFACE_INFO];
+  const bool clip_disabled =
+      any_rt_used ? (regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable != 0)
+                  : false;
+
+  // Compute the exact 5-bit flag word and extent registers read by
+  // DrawExtentEstimator::EstimateMaxY on the clipped draw path (cull mode and
+  // other unrelated PA_SU_SC_MODE_CNTL bits intentionally excluded).
+  auto build_extent_flags = [&]() -> uint32_t {
+    const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+    return (uint32_t(regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>()
+                         .window_offset_disable != 0)
+            << 0) |
+           (uint32_t(regs.Get<reg::PA_SU_SC_MODE_CNTL>()
+                         .vtx_window_offset_enable != 0)
+            << 1) |
+           (uint32_t(regs.Get<reg::PA_SU_VTX_CNTL>().pix_center ==
+                     xenos::PixelCenter::kD3DZero)
+            << 2) |
+           (uint32_t(vte.vport_y_offset_ena != 0) << 3) |
+           (uint32_t(vte.vport_y_scale_ena != 0) << 4);
+  };
+
+  // Clean-pass fast path: if EDRAM/RT registers, clipped extent registers, and
+  // ownership generation are unchanged since the previous clean update in this
+  // frame, no transfers, ownership changes, texture growth, or binding changes
+  // can occur.
+  if (fast_update_cache_.valid && any_rt_used && !clip_disabled &&
+      fast_update_cache_.ownership_generation == ownership_generation() &&
+      !HasPendingDrawPassTransfers() && deferred_clears_.empty() &&
+      !queued_stencil_alias_.render_target && rt_shrink_pending_.empty() &&
+      !texspace_draw_hint_ &&
+      fast_update_cache_.is_rasterization_done == is_rasterization_done &&
+      fast_update_cache_.depth_used == depth_used &&
+      fast_update_cache_.color_used_mask == color_used_mask &&
+      fast_update_cache_.rb_surface_info == rb_surface_info_raw &&
+      (!depth_used ||
+       fast_update_cache_.rb_depth_info == regs[XE_GPU_REG_RB_DEPTH_INFO]) &&
+      !EffectsNativeTraceEnabled() && !ShadowTraceActive() &&
+      !RtShrinkTrace() && !RtShrinkVerify()) {
+    bool match = true;
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if ((color_used_mask & (1u << i)) &&
+          fast_update_cache_.rb_color_info[i] !=
+              regs[reg::RB_COLOR_INFO::rt_register_indices[i]]) {
+        match = false;
+        break;
+      }
+    }
+    if (match &&
+        fast_update_cache_.window_offset_reg ==
+            regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET] &&
+        fast_update_cache_.window_scissor_br_reg ==
+            regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR] &&
+        fast_update_cache_.screen_scissor_br_reg ==
+            regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR]) {
+      const uint32_t extent_flags = build_extent_flags();
+      if (fast_update_cache_.extent_flags == extent_flags &&
+          (!(extent_flags & (1u << 3)) ||
+           fast_update_cache_.vport_yoffset_reg ==
+               regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET]) &&
+          (!(extent_flags & (1u << 4)) ||
+           fast_update_cache_.vport_yscale_reg ==
+               regs[XE_GPU_REG_PA_CL_VPORT_YSCALE])) {
+        if (current_depth_target_) {
+          UploadTraceCounters& u = UploadTrace();
+          ++u.draw_ds;
+          readiness::NoteDraw();  // [ready] world-drawing signal
+          if (normalized_depth_control.stencil_enable) ++u.draw_stencil;
+          if (fast_update_cache_.increment_sh_draw) ++u.sh_draw;
+        }
+        return true;
+      }
+    }
+  }
+  fast_update_cache_.valid = false;
+
   // Pending draw-pass transfers are ownership-visible already. If control
   // reaches another RT update before the command processor encoded them,
   // preserve correctness by falling back to the standalone transfer path first.
@@ -1885,11 +1977,15 @@ bool MetalRenderTargetCache::Update(
 
   // Queue or perform the ownership transfers collected by the base update.
   const std::vector<Transfer>* update_transfers = last_update_transfers();
+  bool any_update_transfers = false;
   // [native-scale] before the K1 / draw-pass routing looks at host depth.
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
-    DropMixedScaleHostDepth(
-        accumulated_targets[i],
-        const_cast<std::vector<Transfer>&>(update_transfers[i]));
+    if (!update_transfers[i].empty()) {
+      any_update_transfers = true;
+      DropMixedScaleHostDepth(
+          accumulated_targets[i],
+          const_cast<std::vector<Transfer>&>(update_transfers[i]));
+    }
   }
   // [ssm-merge] a queued stencil-only alias clear joins this draw pass when
   // the pass binds its variant as depth and has no transfers of its own into
@@ -1921,6 +2017,9 @@ bool MetalRenderTargetCache::Update(
     if (ok) {
       const_cast<std::vector<Transfer>&>(update_transfers[0]) =
           queued_stencil_alias_.transfers;
+      if (!update_transfers[0].empty()) {
+        any_update_transfers = true;
+      }
       ssm_inject = true;
     } else if (!FlushQueuedStencilAlias()) {
       return false;
@@ -2025,138 +2124,141 @@ bool MetalRenderTargetCache::Update(
     }
   }
   if (REXCVAR_GET(metal_transfer_in_draw_pass)) {
-    std::array<std::vector<Transfer>, 1 + xenos::kMaxColorRenderTargets>
-        fallback_transfers;
-    bool fallback_transfer_work = false;
-    for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
-      const std::vector<Transfer>& transfers = update_transfers[i];
-      if (transfers.empty()) {
-        continue;
-      }
-      queue_reject_line_ = 0;
-      bool self_host_depth = false;
-      bool queued = CanQueueDrawPassTransfers(i, accumulated_targets, transfers,
-                                              &self_host_depth);
-      if (queued && self_host_depth) {
-        // [tile-edram] K1: store the destination's host depth now, before the
-        // draw pass that will receive the transfer quads opens. Same compute
-        // and same data as the standalone path, which runs it right before
-        // its own transfer pass.
-        std::vector<TransferRectanglePlan> self_rectangles;
-        MTL::CommandBuffer* self_cmd = nullptr;
-        if (BuildTransferRectanglePlans(accumulated_targets[i]->key(),
-                                        transfers, nullptr, true,
-                                        self_rectangles)) {
-          self_cmd = command_processor_.RequestTransferCommandBuffer(
-              MetalCommandProcessor::TransferRequestSource::
-                  kRenderTargetTransfer);
+    if (any_update_transfers || ssm_inject || clear_dst_keep_mask ||
+        HasPendingDrawPassTransfers()) {
+      std::array<std::vector<Transfer>, 1 + xenos::kMaxColorRenderTargets>
+          fallback_transfers;
+      bool fallback_transfer_work = false;
+      for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+        const std::vector<Transfer>& transfers = update_transfers[i];
+        if (transfers.empty()) {
+          continue;
         }
-        if (self_cmd &&
-            EncodeSelfHostDepthStore(self_cmd, accumulated_targets[i],
-                                     transfers, self_rectangles)) {
-          pending_draw_pass_self_host_depth_stored_ = true;
-          ++UploadTrace().tile_selfdepth;
+        queue_reject_line_ = 0;
+        bool self_host_depth = false;
+        bool queued = CanQueueDrawPassTransfers(
+            i, accumulated_targets, transfers, &self_host_depth);
+        if (queued && self_host_depth) {
+          // [tile-edram] K1: store the destination's host depth now, before the
+          // draw pass that will receive the transfer quads opens. Same compute
+          // and same data as the standalone path, which runs it right before
+          // its own transfer pass.
+          std::vector<TransferRectanglePlan> self_rectangles;
+          MTL::CommandBuffer* self_cmd = nullptr;
+          if (BuildTransferRectanglePlans(accumulated_targets[i]->key(),
+                                          transfers, nullptr, true,
+                                          self_rectangles)) {
+            self_cmd = command_processor_.RequestTransferCommandBuffer(
+                MetalCommandProcessor::TransferRequestSource::
+                    kRenderTargetTransfer);
+          }
+          if (self_cmd &&
+              EncodeSelfHostDepthStore(self_cmd, accumulated_targets[i],
+                                       transfers, self_rectangles)) {
+            pending_draw_pass_self_host_depth_stored_ = true;
+            ++UploadTrace().tile_selfdepth;
+          } else {
+            queued = QueueReject(__LINE__);
+          }
+        }
+        NoteDrawPassTransferRoute(queued);
+        if (queued) {
+          pending_draw_pass_render_targets_[i] = accumulated_targets[i];
+          pending_draw_pass_transfers_[i] = transfers;
+          pending_draw_pass_transfer_mask_ |= uint32_t(1) << i;
+          pending_draw_pass_load_dontcare_mask_ = 0;
+          if (PendingDrawPassTransfersFullyOverwriteTarget(
+                  i, accumulated_targets[i], transfers)) {
+            pending_draw_pass_full_overwrite_mask_ |= uint32_t(1) << i;
+            MarkRenderPassDescriptorDirty();
+          }
+          auto* dest_metal_rt =
+              static_cast<MetalRenderTarget*>(accumulated_targets[i]);
+          if (dest_metal_rt->needs_initial_clear()) {
+            dest_metal_rt->SetNeedsInitialClear(false);
+            MarkRenderPassDescriptorDirty();
+          }
         } else {
-          queued = QueueReject(__LINE__);
+          if (pending_draw_pass_clear_mask_ & (uint32_t(1) << i)) {
+            // [pass-merge] the destination's clear must precede its
+            // transfers, which now take a separate pass.
+            FlushDeferredClearsFor(accumulated_targets[i],
+                                   DeferredClearFlushReason::kTransfer);
+          }
+          fallback_transfers[i] = transfers;
+          fallback_transfer_work = true;
         }
       }
-      NoteDrawPassTransferRoute(queued);
-      if (queued) {
-        pending_draw_pass_render_targets_[i] = accumulated_targets[i];
-        pending_draw_pass_transfers_[i] = transfers;
-        pending_draw_pass_transfer_mask_ |= uint32_t(1) << i;
-        pending_draw_pass_load_dontcare_mask_ = 0;
-        if (PendingDrawPassTransfersFullyOverwriteTarget(
-                i, accumulated_targets[i], transfers)) {
-          pending_draw_pass_full_overwrite_mask_ |= uint32_t(1) << i;
-          MarkRenderPassDescriptorDirty();
-        }
-        auto* dest_metal_rt =
-            static_cast<MetalRenderTarget*>(accumulated_targets[i]);
-        if (dest_metal_rt->needs_initial_clear()) {
-          dest_metal_rt->SetNeedsInitialClear(false);
-          MarkRenderPassDescriptorDirty();
-        }
-      } else {
-        if (pending_draw_pass_clear_mask_ & (uint32_t(1) << i)) {
-          // [pass-merge] the destination's clear must precede its
-          // transfers, which now take a separate pass.
-          FlushDeferredClearsFor(accumulated_targets[i],
-                                 DeferredClearFlushReason::kTransfer);
-        }
-        fallback_transfers[i] = transfers;
-        fallback_transfer_work = true;
+      if (clear_dst_keep_mask) {
+        uint32_t merged = clear_dst_keep_mask & pending_draw_pass_clear_mask_ &
+                          pending_draw_pass_transfer_mask_;
+        UploadTrace().dc_dst_merged += uint32_t(__builtin_popcount(merged));
       }
-    }
-    if (clear_dst_keep_mask) {
-      uint32_t merged = clear_dst_keep_mask & pending_draw_pass_clear_mask_ &
-                        pending_draw_pass_transfer_mask_;
-      UploadTrace().dc_dst_merged += uint32_t(__builtin_popcount(merged));
-    }
-    if (fallback_transfer_work) {
-      PerformTransfersAndResolveClears(
-          1 + xenos::kMaxColorRenderTargets, accumulated_targets,
-          fallback_transfers.data(), nullptr, nullptr, nullptr);
-    }
-    if (ssm_inject) {
-      // [ssm-merge] the stencil-only clear after the transfers.
-      QueuedStencilAlias q = std::move(queued_stencil_alias_);
-      queued_stencil_alias_ = QueuedStencilAlias();
-      DeferredClear pc;
-      pc.render_target = q.render_target;
-      pc.clear_value = q.stencil_value;
-      pc.rectangle = q.rectangle;
-      if (pending_draw_pass_transfer_mask_ & 1u) {
-        pending_draw_pass_post_clear_ = true;
-        pending_draw_pass_post_clear_value_ = pc;
-        // Carried clear (drawn first in the pass) + transfer quads cover the
-        // whole target: no load.
-        const bool carried_in_pass =
-            !q.has_carried || ((pending_draw_pass_clear_mask_ & 1u) &&
-                               pending_draw_pass_clear_targets_[0] ==
-                                   q.render_target);
-        static uint32_t logged_c = 0;
-        if (AliasClearTraceEnabled() && logged_c++ < 4) {
-          REXLOG_INFO("[ssm-merge] has_carried {} carried_in_pass {} "
-                      "clear_mask {:X}",
-                      q.has_carried, carried_in_pass,
-                      pending_draw_pass_clear_mask_);
-        }
-        if (carried_in_pass && StencilAliasCoversTarget(q)) {
-          pending_draw_pass_full_overwrite_mask_ |= 1u;
-          MarkRenderPassDescriptorDirty();
-          ++UploadTrace().ssm_dontcare;
-        }
-      } else {
-        // The transfers took a pass of their own above (after the carried
-        // clear): the stencil clear is an ordinary deferred clear now.
-        ++UploadTrace().ssm_flushed;
-        deferred_clears_.push_back(pc);
-        TransferAttachmentFormats clear_formats;
-        if (!(pending_draw_pass_clear_mask_ & 1u) &&
-            GetCurrentTransferAttachmentFormats(clear_formats) &&
-            CanDrawDeferredClearInPass(0, q.render_target, clear_formats)) {
-          pending_draw_pass_clear_targets_[0] = q.render_target;
-          pending_draw_pass_clear_values_[0] = pc.clear_value;
-          pending_draw_pass_clear_rects_[0] = pc.rectangle;
-          pending_draw_pass_clear_mask_ |= 1u;
-          deferred_clears_.pop_back();
+      if (fallback_transfer_work) {
+        PerformTransfersAndResolveClears(
+            1 + xenos::kMaxColorRenderTargets, accumulated_targets,
+            fallback_transfers.data(), nullptr, nullptr, nullptr);
+      }
+      if (ssm_inject) {
+        // [ssm-merge] the stencil-only clear after the transfers.
+        QueuedStencilAlias q = std::move(queued_stencil_alias_);
+        queued_stencil_alias_ = QueuedStencilAlias();
+        DeferredClear pc;
+        pc.render_target = q.render_target;
+        pc.clear_value = q.stencil_value;
+        pc.rectangle = q.rectangle;
+        if (pending_draw_pass_transfer_mask_ & 1u) {
+          pending_draw_pass_post_clear_ = true;
+          pending_draw_pass_post_clear_value_ = pc;
+          // Carried clear (drawn first in the pass) + transfer quads cover the
+          // whole target: no load.
+          const bool carried_in_pass =
+              !q.has_carried || ((pending_draw_pass_clear_mask_ & 1u) &&
+                                 pending_draw_pass_clear_targets_[0] ==
+                                     q.render_target);
+          static uint32_t logged_c = 0;
+          if (AliasClearTraceEnabled() && logged_c++ < 4) {
+            REXLOG_INFO("[ssm-merge] has_carried {} carried_in_pass {} "
+                        "clear_mask {:X}",
+                        q.has_carried, carried_in_pass,
+                        pending_draw_pass_clear_mask_);
+          }
+          if (carried_in_pass && StencilAliasCoversTarget(q)) {
+            pending_draw_pass_full_overwrite_mask_ |= 1u;
+            MarkRenderPassDescriptorDirty();
+            ++UploadTrace().ssm_dontcare;
+          }
         } else {
-          FlushDeferredClearsFor(q.render_target,
-                                 DeferredClearFlushReason::kPreflight);
+          // The transfers took a pass of their own above (after the carried
+          // clear): the stencil clear is an ordinary deferred clear now.
+          ++UploadTrace().ssm_flushed;
+          deferred_clears_.push_back(pc);
+          TransferAttachmentFormats clear_formats;
+          if (!(pending_draw_pass_clear_mask_ & 1u) &&
+              GetCurrentTransferAttachmentFormats(clear_formats) &&
+              CanDrawDeferredClearInPass(0, q.render_target, clear_formats)) {
+            pending_draw_pass_clear_targets_[0] = q.render_target;
+            pending_draw_pass_clear_values_[0] = pc.clear_value;
+            pending_draw_pass_clear_rects_[0] = pc.rectangle;
+            pending_draw_pass_clear_mask_ |= 1u;
+            deferred_clears_.pop_back();
+          } else {
+            FlushDeferredClearsFor(q.render_target,
+                                   DeferredClearFlushReason::kPreflight);
+          }
+        }
+      }
+      if (HasPendingDrawPassTransfers()) {
+        TransferAttachmentFormats attachment_formats;
+        if (!GetCurrentTransferAttachmentFormats(attachment_formats) ||
+            !PreflightPendingDrawPassTransfers(attachment_formats)) {
+          if (!FlushPendingDrawPassTransfers()) {
+            return false;
+          }
         }
       }
     }
-    if (HasPendingDrawPassTransfers()) {
-      TransferAttachmentFormats attachment_formats;
-      if (!GetCurrentTransferAttachmentFormats(attachment_formats) ||
-          !PreflightPendingDrawPassTransfers(attachment_formats)) {
-        if (!FlushPendingDrawPassTransfers()) {
-          return false;
-        }
-      }
-    }
-  } else {
+  } else if (any_update_transfers) {
     PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                      accumulated_targets, update_transfers,
                                      nullptr, nullptr, nullptr);
@@ -2170,6 +2272,50 @@ bool MetalRenderTargetCache::Update(
   if (!HasPendingDrawPassTransfers()) {
     stencil_const_sources_.clear();
     clear_const_sources_.clear();
+  }
+
+  // Populate clean-pass fast cache when no pending transfers/clears/growth
+  // remain and the draw uses a clipped viewport/scissor extent.
+  if (any_rt_used && !clip_disabled && !any_update_transfers &&
+      !HasPendingDrawPassTransfers() && deferred_clears_.empty() &&
+      !queued_stencil_alias_.render_target && rt_shrink_pending_.empty() &&
+      !texspace_draw_hint_ && are_accumulated_render_targets_valid() &&
+      regs.Get<reg::RB_SURFACE_INFO>().surface_pitch != 0 &&
+      !EffectsNativeTraceEnabled() && !ShadowTraceActive() &&
+      !RtShrinkTrace() && !RtShrinkVerify()) {
+    fast_update_cache_.is_rasterization_done = is_rasterization_done;
+    fast_update_cache_.depth_used = depth_used;
+    fast_update_cache_.color_used_mask = color_used_mask;
+    fast_update_cache_.rb_surface_info = rb_surface_info_raw;
+    fast_update_cache_.rb_depth_info =
+        depth_used ? regs[XE_GPU_REG_RB_DEPTH_INFO] : 0;
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      fast_update_cache_.rb_color_info[i] =
+          (color_used_mask & (1u << i))
+              ? regs[reg::RB_COLOR_INFO::rt_register_indices[i]]
+              : 0;
+    }
+    fast_update_cache_.window_offset_reg =
+        regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET];
+    fast_update_cache_.window_scissor_br_reg =
+        regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
+    fast_update_cache_.screen_scissor_br_reg =
+        regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR];
+    fast_update_cache_.extent_flags = build_extent_flags();
+    fast_update_cache_.vport_yoffset_reg =
+        (fast_update_cache_.extent_flags & (1u << 3))
+            ? regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET]
+            : 0;
+    fast_update_cache_.vport_yscale_reg =
+        (fast_update_cache_.extent_flags & (1u << 4))
+            ? regs[XE_GPU_REG_PA_CL_VPORT_YSCALE]
+            : 0;
+    fast_update_cache_.increment_sh_draw =
+        IsDrawResolutionScaled() && depth_used && color_used_mask == 0 &&
+        current_depth_target_ &&
+        current_depth_target_->key().native_scale != 0;
+    fast_update_cache_.ownership_generation = ownership_generation();
+    fast_update_cache_.valid = true;
   }
 
   return true;
@@ -3197,6 +3343,7 @@ bool MetalRenderTargetCache::CanReuseRenderTarget(
 
 void MetalRenderTargetCache::RenderTargetReused(RenderTarget& render_target,
                                                 RenderTargetKey old_key) {
+  InvalidateFastUpdateCache();
   auto& metal_rt = static_cast<MetalRenderTarget&>(render_target);
   const RenderTargetKey new_key = metal_rt.key();
   auto it = render_target_map_.find(old_key.key);
@@ -3415,7 +3562,7 @@ void MetalRenderTargetCache::RtShrinkNoteRows(MetalRenderTarget* rt,
     rt->set_rows_needed(rows);
   }
   if (RtShrinkMode() == 1 && rt->texture() &&
-      rows > uint32_t(rt->texture()->height()) && !rt->rts_pending()) {
+      rows > rt->texture_height() && !rt->rts_pending()) {
     rt->set_rts_pending(true);
     rt_shrink_pending_.push_back(rt);
   }
@@ -3442,7 +3589,7 @@ void MetalRenderTargetCache::RtShrinkNoteDraw(
     tile_h = std::max(tile_h, RtShrinkTileRowHeight(rt->key()));
     need = std::max(need, rt->rows_needed());
     if (mode == 1 && rt->texture()) {
-      max_height = std::max(max_height, uint32_t(rt->texture()->height()));
+      max_height = std::max(max_height, rt->texture_height());
     }
   }
   if (!tile_h) {
@@ -3499,6 +3646,7 @@ bool MetalRenderTargetCache::RtShrinkApplyGrowth() {
 bool MetalRenderTargetCache::RtShrinkGrow(MetalRenderTarget* rt,
                                           uint32_t new_height,
                                           bool discard_contents) {
+  InvalidateFastUpdateCache();
   hitch::Scope hitch_scope(hitch::kRtGrow);
   MTL::Texture* old_texture = rt->texture();
   const RenderTargetKey key = rt->key();
@@ -5460,7 +5608,7 @@ bool MetalRenderTargetCache::IsCurrentPassNativeScale() const {
 
 void MetalRenderTargetCache::DropMixedScaleHostDepth(
     RenderTarget* dest, std::vector<Transfer>& transfers) {
-  if (!dest || !IsDrawResolutionScaled()) {
+  if (transfers.empty() || !dest || !IsDrawResolutionScaled()) {
     return;
   }
   const RenderTargetKey dest_key = dest->key();
@@ -6481,6 +6629,7 @@ bool MetalRenderTargetCache::TryDepthWordAliasClear(
 }
 
 bool MetalRenderTargetCache::TryAliasClear(const AliasClearRequest& req) {
+  InvalidateFastUpdateCache();
   UploadTraceCounters& u = UploadTrace();
   // [ssm-merge] an earlier stencil-only clear's queued work comes first.
   if (!FlushQueuedStencilAlias()) return false;
@@ -7046,6 +7195,7 @@ bool MetalRenderTargetCache::Resolve(rex::memory::Memory& memory, uint32_t& writ
                                      uint32_t& written_length,
                                      MTL::CommandBuffer* command_buffer,
                                      const ResolvePlan* prepared_resolve_plan) {
+  InvalidateFastUpdateCache();
   written_address = 0;
   written_length = 0;
   // [ssm-merge] (TileResolvePrecheck refuses while work is queued, so no
@@ -7687,9 +7837,11 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
   }
   // [native-scale] every caller passes its own mutable transfer lists.
   for (uint32_t i = 0; i < render_target_count; ++i) {
-    DropMixedScaleHostDepth(
-        render_targets[i],
-        const_cast<std::vector<Transfer>&>(render_target_transfers[i]));
+    if (!render_target_transfers[i].empty()) {
+      DropMixedScaleHostDepth(
+          render_targets[i],
+          const_cast<std::vector<Transfer>&>(render_target_transfers[i]));
+    }
   }
 
   bool resolve_clear_needed =

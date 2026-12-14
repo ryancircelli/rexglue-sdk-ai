@@ -125,7 +125,21 @@ TextureCache::TextureCache(const RegisterFile& register_file,
   assert_true(draw_resolution_scale_y >= 1);
   assert_true(draw_resolution_scale_y <= kMaxDrawResolutionScaleAlongAxis);
 
+  tex_key_memo_enabled_ = TexKeyMemoEnabled();
+  tex_key_memo_verify_enabled_ = [] {
+    const char* v = MetalDebugEnv("TEX_KEY_MEMO_VERIFY");
+    return v && v[0] == '1';
+  }();
+  texture_find_memo_enabled_ = TextureFindMemoEnabled();
+  if (texture_find_memo_enabled_) {
+    texture_find_memo_.reset(
+        new TextureFindMemoEntry[size_t(1) << kTextureFindMemoSizeLog2]);
+  }
   if (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) {
+    if (tex_key_memo_enabled_) {
+      host_key_memo_.reset(
+          new HostKeyMemoEntry[size_t(1) << kHostKeyMemoSizeLog2]);
+    }
     constexpr uint32_t kScaledResolvePageDwordCount =
         SharedMemory::kBufferSize / 4096 / 32;
     scaled_resolve_pages_ =
@@ -552,7 +566,7 @@ bool TextureCache::MayRequestTexturesLoadData(
   };
   auto key_may_need_load = [this, &is_texture_outdated](TextureKey key) {
     key = GetHostTextureKey(key);
-    if (TextureFindMemoEnabled()) {
+    if (texture_find_memo_enabled_) {
       // [draw-prep-lite2]
       const Texture* texture = FindTextureMemo(key);
       return !texture || is_texture_outdated(texture);
@@ -981,12 +995,7 @@ bool TexKeyMemoVerifyEnabled() {
 
 namespace {
 // [tex-key-memo] one log line every 2^20 memo lookups (hit rates, verify).
-void TexKeyMemoMaybeLog(const TextureCache::TexKeyMemoStats& st) {
-  const uint64_t n =
-      st.host_hits + st.host_misses + st.fetch_hits + st.fetch_misses;
-  if (n & ((UINT64_C(1) << 20) - 1)) {
-    return;
-  }
+[[gnu::noinline]] void TexKeyMemoLog(const TextureCache::TexKeyMemoStats& st) {
   REXLOG_INFO(
       "[tex-key-memo] host {} hits / {} misses, fetch {} hits / {} misses, "
       "find {} hits / {} misses, verify mismatches host {} fetch {} find {}",
@@ -1012,23 +1021,62 @@ bool TextureCache::TexKeyMemoEnabled() {
 void TextureCache::BindingInfoFromFetchConstantMemo(
     uint32_t fetch_constant_index, const xenos::xe_gpu_texture_fetch_t& fetch,
     TextureKey& key_out, uint8_t* swizzled_signs_out) const {
-  static_assert(sizeof(fetch) == sizeof(uint32_t) * 6);
-  if (!TexKeyMemoEnabled()) {
+  static_assert(sizeof(fetch) == sizeof(uint64_t) * 3);
+  if (!tex_key_memo_enabled_) {
     BindingInfoFromFetchConstant(fetch, key_out, swizzled_signs_out);
     return;
   }
-  uint32_t dwords[6];
-  std::memcpy(dwords, &fetch, sizeof(dwords));
-  uint64_t h = 0;
-  for (uint32_t d : dwords) {
-    h = (h ^ d) * UINT64_C(0x9E3779B97F4A7C15);
+  uint64_t words[3];
+  std::memcpy(words, &fetch, sizeof(words));
+
+  // L1-hot per-slot fast path: consecutive decodes of the same slot within a
+  // draw (MayRequestTexturesLoadData -> RequestTextures ->
+  // PrepareTextureMaterialization) hit with zero hashing.
+  FetchDecodeMemoEntry* slot_entry =
+      fetch_constant_index < slot_fetch_decode_cache_.size()
+          ? &slot_fetch_decode_cache_[fetch_constant_index]
+          : nullptr;
+  if (slot_entry && slot_entry->valid &&
+      ((slot_entry->words[0] ^ words[0]) | (slot_entry->words[1] ^ words[1]) |
+       (slot_entry->words[2] ^ words[2])) == 0) {
+    ++tex_key_memo_stats_.fetch_hits;
+    if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
+        [[unlikely]] {
+      TexKeyMemoLog(tex_key_memo_stats_);
+    }
+    if (tex_key_memo_verify_enabled_) [[unlikely]] {
+      TextureKey ref_key;
+      uint8_t ref_signs = kSwizzledSignsUnsigned;
+      BindingInfoFromFetchConstant(fetch, ref_key, &ref_signs);
+      if (ref_key != slot_entry->key ||
+          ref_signs != slot_entry->swizzled_signs) {
+        if (++tex_key_memo_stats_.fetch_verify_mismatches <= 16) {
+          REXLOG_WARN("[tex-key-memo] verify: fetch decode mismatch, slot {}",
+                      fetch_constant_index);
+        }
+      }
+    }
+    key_out = slot_entry->key;
+    if (swizzled_signs_out) {
+      *swizzled_signs_out = slot_entry->swizzled_signs;
+    }
+    return;
   }
+
+  uint64_t h = words[0] * UINT64_C(0x9E3779B97F4A7C15);
+  h = (h ^ words[1]) * UINT64_C(0xBF58476D1CE4E5B9);
+  h = (h ^ words[2]) * UINT64_C(0x94D049BB133111EB);
   FetchDecodeMemoEntry& entry =
       fetch_decode_memo_[h >> (64 - kFetchDecodeMemoSizeLog2)];
-  if (entry.valid && !std::memcmp(entry.dwords, dwords, sizeof(dwords))) {
+  if (entry.valid &&
+      ((entry.words[0] ^ words[0]) | (entry.words[1] ^ words[1]) |
+       (entry.words[2] ^ words[2])) == 0) {
     ++tex_key_memo_stats_.fetch_hits;
-    TexKeyMemoMaybeLog(tex_key_memo_stats_);
-    if (TexKeyMemoVerifyEnabled()) {
+    if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
+        [[unlikely]] {
+      TexKeyMemoLog(tex_key_memo_stats_);
+    }
+    if (tex_key_memo_verify_enabled_) [[unlikely]] {
       TextureKey ref_key;
       uint8_t ref_signs = kSwizzledSignsUnsigned;
       BindingInfoFromFetchConstant(fetch, ref_key, &ref_signs);
@@ -1039,6 +1087,9 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
         }
       }
     }
+    if (slot_entry) {
+      *slot_entry = entry;
+    }
     key_out = entry.key;
     if (swizzled_signs_out) {
       *swizzled_signs_out = entry.swizzled_signs;
@@ -1046,7 +1097,10 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
     return;
   }
   ++tex_key_memo_stats_.fetch_misses;
-  TexKeyMemoMaybeLog(tex_key_memo_stats_);
+  if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
+      [[unlikely]] {
+    TexKeyMemoLog(tex_key_memo_stats_);
+  }
   uint8_t signs = kSwizzledSignsUnsigned;
   BindingInfoFromFetchConstant(fetch, key_out, &signs);
   if (swizzled_signs_out) {
@@ -1055,9 +1109,14 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
   // Only valid results: the invalid paths log, and must keep doing so.
   entry.valid = key_out.is_valid != 0;
   if (entry.valid) {
-    std::memcpy(entry.dwords, &fetch, sizeof(entry.dwords));
+    entry.words[0] = words[0];
+    entry.words[1] = words[1];
+    entry.words[2] = words[2];
     entry.key = key_out;
     entry.swizzled_signs = signs;
+    if (slot_entry) {
+      *slot_entry = entry;
+    }
   }
 }
 
@@ -1073,10 +1132,6 @@ bool TextureCache::TextureFindMemoEnabled() {
 
 TextureCache::Texture* TextureCache::FindTextureMemo(
     const TextureKey& key) const {
-  if (!texture_find_memo_) {
-    texture_find_memo_.reset(
-        new TextureFindMemoEntry[size_t(1) << kTextureFindMemoSizeLog2]);
-  }
   static_assert(sizeof(TextureKey) == 16);
   uint64_t words[2];
   std::memcpy(words, &key, sizeof(words));
@@ -1087,7 +1142,7 @@ TextureCache::Texture* TextureCache::FindTextureMemo(
       texture_find_memo_[h >> (64 - kTextureFindMemoSizeLog2)];
   if (entry.generation == textures_generation_ && entry.key == key) {
     ++tex_key_memo_stats_.find_hits;
-    if (TexKeyMemoVerifyEnabled()) {
+    if (tex_key_memo_verify_enabled_) [[unlikely]] {
       auto it = textures_.find(key);
       Texture* ref = it != textures_.end() ? it->second.get() : nullptr;
       if (ref != entry.texture &&
@@ -1109,12 +1164,10 @@ TextureCache::Texture* TextureCache::FindTextureMemo(
   return entry.texture;
 }
 
-TextureCache::TextureKey TextureCache::GetHostTextureKey(TextureKey key) const {
-  if (!IsDrawResolutionScaled() || !key.tiled || !TexKeyMemoEnabled()) {
+TextureCache::TextureKey TextureCache::GetHostTextureKeyScaled(
+    TextureKey key) const {
+  if (!tex_key_memo_enabled_) {
     return GetHostTextureKeyUncached(key);
-  }
-  if (!host_key_memo_) {
-    host_key_memo_.reset(new HostKeyMemoEntry[size_t(1) << kHostKeyMemoSizeLog2]);
   }
   // Read before the lookup: a hit is exact as of this moment (writers bump it
   // after changing the bits, under the global lock).
@@ -1129,8 +1182,11 @@ TextureCache::TextureKey TextureCache::GetHostTextureKey(TextureKey key) const {
   HostKeyMemoEntry& entry = host_key_memo_[h >> (64 - kHostKeyMemoSizeLog2)];
   if (entry.generation == generation && entry.guest_key == key) {
     ++tex_key_memo_stats_.host_hits;
-    TexKeyMemoMaybeLog(tex_key_memo_stats_);
-    if (TexKeyMemoVerifyEnabled()) {
+    if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
+        [[unlikely]] {
+      TexKeyMemoLog(tex_key_memo_stats_);
+    }
+    if (tex_key_memo_verify_enabled_) [[unlikely]] {
       const TextureKey ref = GetHostTextureKeyUncached(key);
       // A writer between the generation read and the reference check is a
       // legitimate difference; only count it when the generation is unchanged.
@@ -1152,7 +1208,10 @@ TextureCache::TextureKey TextureCache::GetHostTextureKey(TextureKey key) const {
     return GetHostTextureKeyUncached(key);
   }
   ++tex_key_memo_stats_.host_misses;
-  TexKeyMemoMaybeLog(tex_key_memo_stats_);
+  if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
+      [[unlikely]] {
+    TexKeyMemoLog(tex_key_memo_stats_);
+  }
   const TextureKey host_key = GetHostTextureKeyUncached(key);
   entry.guest_key = key;
   entry.host_key = host_key;
@@ -1184,6 +1243,20 @@ TextureCache::TextureKey TextureCache::GetHostTextureKeyUncached(
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   key = GetHostTextureKey(key);
 
+  // Fast path: an existing texture in textures_ has already passed host
+  // dimension limits, so probe the cache before making virtual limit queries.
+  if (texture_find_memo_enabled_) {
+    // [draw-prep-lite2]
+    if (Texture* found = FindTextureMemo(key)) {
+      return found;
+    }
+  } else {
+    auto found_texture_it = textures_.find(key);
+    if (found_texture_it != textures_.end()) {
+      return found_texture_it->second.get();
+    }
+  }
+
   uint32_t host_width = key.GetWidth();
   uint32_t host_height = key.GetHeight();
   if (key.scaled_resolve) {
@@ -1201,21 +1274,6 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
       host_height > max_host_width_height ||
       key.GetDepthOrArraySize() > max_host_depth_or_array_size) {
     return nullptr;
-  }
-
-  // Try to find an existing texture.
-  // TODO(Triang3l): Reuse a texture with mip_page unchanged, but base_page
-  // previously 0, now not 0, to save memory - common case in streaming.
-  if (TextureFindMemoEnabled()) {
-    // [draw-prep-lite2]
-    if (Texture* found = FindTextureMemo(key)) {
-      return found;
-    }
-  } else {
-    auto found_texture_it = textures_.find(key);
-    if (found_texture_it != textures_.end()) {
-      return found_texture_it->second.get();
-    }
   }
 
   // Create the texture and add it to the map.
@@ -1576,6 +1634,9 @@ void TextureCache::ResetTextureBindings(bool from_destructor) {
   }
   texture_bindings_in_sync_ &= ~bindings_reset;
   texture_bindings_outdated_check_ &= ~bindings_reset;
+  for (auto& slot : slot_fetch_decode_cache_) {
+    slot.valid = false;
+  }
   BumpLoadCheckEpoch();  // [draw-prep-lite2]
   if (!from_destructor && bindings_reset) {
     UpdateTextureBindingsImpl(bindings_reset);

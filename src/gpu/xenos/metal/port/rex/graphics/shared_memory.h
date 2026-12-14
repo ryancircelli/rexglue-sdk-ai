@@ -206,6 +206,10 @@ class SharedMemory {
     (void)ranges;
   }
 
+  uint64_t* active_valid_flags_acquire() const {
+    return active_valid_flags_.load(std::memory_order_acquire);
+  }
+
  private:
   rex::memory::Memory& memory_;
 

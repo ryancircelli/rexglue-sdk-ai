@@ -293,6 +293,7 @@ MTL::Texture* MetalTextureCache::MetalTexture::RenameBacking(
     if (index != UINT32_MAX) cp->RetireViewBindlessIndex(index);
   }
   swizzled_view_bindless_srv_indices_.clear();
+  InvalidateLastBindlessSRVCache();
   metal_texture_ = new_texture;
   RefreshMtlProps();  // [draw-prep-lite2] same descriptor; refreshed anyway
   return old;
@@ -301,6 +302,7 @@ MTL::Texture* MetalTextureCache::MetalTexture::RenameBacking(
 void MetalTextureCache::MetalTexture::SwapBackingForVerify(
     MTL::Texture*& texture, MTL::Texture*& direct_view) {
   std::swap(metal_texture_, texture);
+  InvalidateLastBindlessSRVCache();
   RefreshMtlProps();  // [draw-prep-lite2]
   std::swap(direct_write_view_, direct_view);
   // The swapped-in direct view (if any) is rebuilt on demand.

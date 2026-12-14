@@ -150,6 +150,8 @@ class MetalTextureCache : public TextureCache {
   // open pass that samples it reads only levels below `level`; 0 otherwise.
   int MipLodPassSafeForLevel(const void* texture, uint32_t level) const;
   uint64_t miplod_epoch() const { return miplod_epoch_; }
+  bool HasMipLodCandidates() const { return has_miplod_candidates_; }
+  void MarkHasMipLodCandidates() { has_miplod_candidates_ = true; }
 
   MTL::Texture* RequestSwapTexture(uint32_t& width_scaled_out,
                                    uint32_t& height_scaled_out,
@@ -769,7 +771,18 @@ class MetalTextureCache : public TextureCache {
     uint64_t miplod_epoch_ = 0;
     int32_t miplod_max_read_ = -1;
     bool miplod_unbounded_ = false;
+    void MarkCacheHasMipLodCandidates() {
+      texture_cache_.MarkHasMipLodCandidates();
+    }
    private:
+    void InvalidateLastBindlessSRVCache() {
+      last_bindless_srv_raw_key_ = UINT64_MAX;
+      last_bindless_srv_index_ = UINT32_MAX;
+      last_bindless_srv_view_ = nullptr;
+    }
+    uint64_t last_bindless_srv_raw_key_ = UINT64_MAX;
+    uint32_t last_bindless_srv_index_ = UINT32_MAX;
+    MTL::Texture* last_bindless_srv_view_ = nullptr;
     std::unordered_map<uint64_t, MTL::Texture*> swizzled_view_cache_;
     std::unordered_map<uint64_t, uint32_t> swizzled_view_bindless_srv_indices_;
   };
@@ -853,6 +866,15 @@ class MetalTextureCache : public TextureCache {
   std::unordered_map<uint32_t, MTL::SamplerState*> sampler_cache_;
   // Maps sampler parameter key -> persistent bindless heap index.
   std::unordered_map<uint32_t, uint32_t> sampler_bindless_indices_;
+  struct SamplerBindlessFastEntry {
+    uint32_t params_value = 0;
+    uint32_t bindless_index = UINT32_MAX;
+    bool valid = false;
+  };
+  static constexpr size_t kSamplerBindlessFastCacheSize = 256;
+  std::array<SamplerBindlessFastEntry, kSamplerBindlessFastCacheSize>
+      sampler_bindless_fast_cache_{};
+  bool has_miplod_candidates_ = false;
 
   class UploadBufferPool;
   struct DeferredUploadCopy {

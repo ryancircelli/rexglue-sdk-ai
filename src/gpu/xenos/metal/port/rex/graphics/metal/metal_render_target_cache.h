@@ -79,8 +79,10 @@ class MetalRenderTargetCache final : public RenderTargetCache {
           stencil_view_ = nullptr;
         }
         texture_ = texture;
+        texture_height_ = texture ? uint32_t(texture->height()) : 0;
       }
     }
+    uint32_t texture_height() const { return texture_height_; }
     void SetMsaaTexture(MTL::Texture* texture) { msaa_texture_ = texture; }
     void SetDrawTexture(MTL::Texture* texture) { draw_texture_ = texture; }
     void SetTransferTexture(MTL::Texture* texture) {
@@ -132,6 +134,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
         texture_->release();
         texture_ = nullptr;
       }
+      texture_height_ = 0;
     }
 
     // Public constructor for creating render targets
@@ -148,6 +151,7 @@ class MetalRenderTargetCache final : public RenderTargetCache {
     uint32_t temporary_sort_index_ = UINT32_MAX;
     bool needs_initial_clear_ = true;
     uint32_t full_height_ = 0;
+    uint32_t texture_height_ = 0;
     uint32_t rows_needed_ = 0;
     uint32_t grow_count_ = 0;
     bool rts_pending_ = false;
@@ -214,6 +218,9 @@ class MetalRenderTargetCache final : public RenderTargetCache {
               reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask,
               const Shader& vertex_shader) override;
+  // Invalidates the clean-pass MetalRenderTargetCache::Update fast path
+  // (called on external register restore / savepoint rewind and state resets).
+  void InvalidateFastUpdateCache() { fast_update_cache_.valid = false; }
 
   // Metal-specific methods
   uint64_t RenderPassDescriptorGen() const {
@@ -1199,6 +1206,25 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   // ownership transfers; returns whether the resolve is native-scale.
   bool UnifyResolveSourceScale(const draw_util::ResolveInfo& resolve_info,
                                bool& unified_out);
+  struct FastUpdateCache {
+    bool valid = false;
+    bool is_rasterization_done = false;
+    bool depth_used = false;
+    bool increment_sh_draw = false;
+    uint8_t color_used_mask = 0;
+    uint32_t rb_surface_info = 0;
+    uint32_t rb_depth_info = 0;
+    uint32_t rb_color_info[xenos::kMaxColorRenderTargets] = {};
+    uint32_t window_offset_reg = 0;
+    uint32_t window_scissor_br_reg = 0;
+    uint32_t screen_scissor_br_reg = 0;
+    uint32_t vport_yoffset_reg = 0;
+    uint32_t vport_yscale_reg = 0;
+    uint32_t extent_flags = 0;
+    uint64_t ownership_generation = 0;
+  };
+  FastUpdateCache fast_update_cache_;
+
   mutable int queue_reject_line_ = 0;
   std::unordered_map<int, uint32_t> xfer_reject_lines_;
   std::unordered_map<uint64_t, uint32_t> xfer_pairs_;

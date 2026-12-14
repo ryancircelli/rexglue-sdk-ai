@@ -732,7 +732,13 @@ class TextureCache {
 
  private:
   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
-  TextureKey GetHostTextureKey(TextureKey key) const;
+  TextureKey GetHostTextureKey(TextureKey key) const {
+    if (!IsDrawResolutionScaled() || !key.tiled) {
+      return key;
+    }
+    return GetHostTextureKeyScaled(key);
+  }
+  TextureKey GetHostTextureKeyScaled(TextureKey key) const;
 
   // Shared memory callback for texture data invalidation.
   static void WatchCallback(const global_unique_lock_type& global_lock,
@@ -811,17 +817,22 @@ class TextureCache {
     TextureKey host_key;
     uint64_t generation = 0;
   };
-  static constexpr uint32_t kHostKeyMemoSizeLog2 = 10;
+  static constexpr uint32_t kHostKeyMemoSizeLog2 = 11;
   mutable std::unique_ptr<HostKeyMemoEntry[]> host_key_memo_;
   struct FetchDecodeMemoEntry {
-    uint32_t dwords[6] = {};
+    uint64_t words[3] = {};
     TextureKey key;
     uint8_t swizzled_signs = 0;
     bool valid = false;
   };
+  // Per-slot 1-entry L1-hot fast cache checked before the shared table so
+  // repeated decodes of the same slot within a draw (MayRequestTexturesLoadData
+  // -> RequestTextures -> PrepareTextureMaterialization) hit without hashing.
+  mutable std::array<FetchDecodeMemoEntry, xenos::kTextureFetchConstantCount>
+      slot_fetch_decode_cache_;
   // Direct-mapped by a hash of the six dwords (shared by all slots: materials
   // move between slots and come back).
-  static constexpr uint32_t kFetchDecodeMemoSizeLog2 = 9;
+  static constexpr uint32_t kFetchDecodeMemoSizeLog2 = 11;
   mutable std::array<FetchDecodeMemoEntry, size_t(1) << kFetchDecodeMemoSizeLog2>
       fetch_decode_memo_;
   TextureKey GetHostTextureKeyUncached(TextureKey key) const;
@@ -834,9 +845,13 @@ class TextureCache {
     Texture* texture = nullptr;
     uint64_t generation = 0;
   };
-  static constexpr uint32_t kTextureFindMemoSizeLog2 = 10;
+  static constexpr uint32_t kTextureFindMemoSizeLog2 = 12;
   mutable std::unique_ptr<TextureFindMemoEntry[]> texture_find_memo_;
   uint64_t textures_generation_ = 1;
+  bool tex_key_memo_enabled_ = true;
+  bool tex_key_memo_verify_enabled_ = false;
+  bool texture_find_memo_enabled_ = true;
+  mutable uint32_t tex_key_memo_log_counter_ = 0;
   Texture* FindTextureMemo(const TextureKey& key) const;
   static bool TextureFindMemoEnabled();
   // [draw-prep-lite2] bumped after anything that can change what

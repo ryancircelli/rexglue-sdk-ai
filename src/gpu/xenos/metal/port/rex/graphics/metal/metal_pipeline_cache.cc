@@ -1368,7 +1368,7 @@ MetalPipelineCache::~MetalPipelineCache() {
     }
   }
   pipeline_cache_.clear();
-  last_fast_handle_ = nullptr;
+  ClearFastPipelineLookup();
 
   bindless_sampler_layout_map_.clear();
   bindless_sampler_layouts_.clear();
@@ -5163,28 +5163,41 @@ MetalPipelineCache::GetOrCreatePipelineState(
   // (shader hash + modification are immutable per translation), the attachment
   // formats and the rendering key, so an identical input tuple maps to the same
   // cached handle: skip the description build, XXH3 and map lookup.  Handles
-  // are never erased except by the full clear that resets last_fast_handle_.
+  // are never erased except by the full clear that resets fast_pipeline_lookup_.
   const bool fastpath = draw_fastpath_all_;
-  if (fastpath && last_fast_handle_ &&
-      last_fast_vertex_translation_ == vertex_translation &&
-      last_fast_pixel_translation_ == pixel_translation &&
-      last_fast_rendering_key_.normalized_color_mask ==
-          rendering_key.normalized_color_mask &&
-      last_fast_rendering_key_.alpha_to_mask_enable ==
-          rendering_key.alpha_to_mask_enable &&
-      std::memcmp(last_fast_rendering_key_.blendcontrol,
-                  rendering_key.blendcontrol,
-                  sizeof(rendering_key.blendcontrol)) == 0 &&
-      std::memcmp(last_fast_formats_.color_formats,
-                  attachment_formats.color_formats,
-                  sizeof(attachment_formats.color_formats)) == 0 &&
-      last_fast_formats_.depth_format == attachment_formats.depth_format &&
-      last_fast_formats_.stencil_format == attachment_formats.stencil_format &&
-      last_fast_formats_.sample_count == attachment_formats.sample_count) {
-    if (last_fast_handle_->ns_pixel_translation) {
-      last_fast_handle_->ns_pixel_translation->NoteUse();
+  FastPipelineLookupEntry* fast_entry = nullptr;
+  if (fastpath) {
+    const uint64_t h =
+        (uint64_t(reinterpret_cast<uintptr_t>(vertex_translation)) >> 4) ^
+        ((uint64_t(reinterpret_cast<uintptr_t>(pixel_translation)) >> 4) *
+         UINT64_C(0x9E3779B97F4A7C15)) ^
+        (uint64_t(rendering_key.normalized_color_mask) << 8) ^
+        (uint64_t(attachment_formats.depth_format) << 16) ^
+        uint64_t(attachment_formats.color_formats[0]);
+    fast_entry =
+        &fast_pipeline_lookup_[(h ^ (h >> 8)) & (kFastPipelineLookupSize - 1)];
+    if (fast_entry->handle &&
+        fast_entry->vertex_translation == vertex_translation &&
+        fast_entry->pixel_translation == pixel_translation &&
+        fast_entry->rendering_key.normalized_color_mask ==
+            rendering_key.normalized_color_mask &&
+        fast_entry->rendering_key.alpha_to_mask_enable ==
+            rendering_key.alpha_to_mask_enable &&
+        std::memcmp(fast_entry->rendering_key.blendcontrol,
+                    rendering_key.blendcontrol,
+                    sizeof(rendering_key.blendcontrol)) == 0 &&
+        std::memcmp(fast_entry->formats.color_formats,
+                    attachment_formats.color_formats,
+                    sizeof(attachment_formats.color_formats)) == 0 &&
+        fast_entry->formats.depth_format == attachment_formats.depth_format &&
+        fast_entry->formats.stencil_format ==
+            attachment_formats.stencil_format &&
+        fast_entry->formats.sample_count == attachment_formats.sample_count) {
+      if (fast_entry->handle->ns_pixel_translation) {
+        fast_entry->handle->ns_pixel_translation->NoteUse();
+      }
+      return fast_entry->handle;
     }
-    return last_fast_handle_;
   }
   MetalPipelineDescription description = BuildStandardPipelineDescription(
       vertex_translation, pixel_translation, attachment_formats, rendering_key);
@@ -5202,12 +5215,12 @@ MetalPipelineCache::GetOrCreatePipelineState(
         !existing->creation_complete.load(std::memory_order_acquire)) {
       RaisePipelinePriority(existing, 1);
     }
-    if (fastpath && !seeded) {
-      last_fast_handle_ = existing;
-      last_fast_vertex_translation_ = vertex_translation;
-      last_fast_pixel_translation_ = pixel_translation;
-      last_fast_formats_ = attachment_formats;
-      last_fast_rendering_key_ = rendering_key;
+    if (fast_entry && !seeded) {
+      fast_entry->handle = existing;
+      fast_entry->vertex_translation = vertex_translation;
+      fast_entry->pixel_translation = pixel_translation;
+      fast_entry->formats = attachment_formats;
+      fast_entry->rendering_key = rendering_key;
     }
     return existing;
   }

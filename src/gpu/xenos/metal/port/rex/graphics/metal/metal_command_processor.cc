@@ -1418,6 +1418,14 @@ MetalCommandProcessor::~MetalCommandProcessor() {
     null_buffer_->release();
     null_buffer_ = nullptr;
   }
+  cached_null_buffer_gpu_address_ = 0;
+  cached_view_heap_gpu_address_ = 0;
+  cached_sampler_heap_gpu_address_ = 0;
+  cached_system_view_gpu_address_ = 0;
+  cached_rpd_vis_gen_ = 0;
+  cached_rpd_vis_buffer_ = nullptr;
+  cached_rt_size_rpd_ = nullptr;
+  cached_rt_size_rpd_gen_ = 0;
   if (null_texture_) {
     null_texture_->release();
     null_texture_ = nullptr;
@@ -1880,6 +1888,9 @@ void MetalCommandProcessor::ShutdownResidencySet() {
   }
   residency_set_attached_ = false;
   residency_set_enabled_ = false;
+  residency_set_null_texture_covered_ = false;
+  residency_set_has_other_textures_ = false;
+  ++residency_set_generation_;
   residency_set_resources_.clear();
   residency_set_heaps_.clear();
   if (residency_set_) {
@@ -1891,6 +1902,15 @@ void MetalCommandProcessor::ShutdownResidencySet() {
 }
 
 bool MetalCommandProcessor::AddResidencySetResource(MTL::Resource* resource) {
+  return AddResidencySetResourceImpl(resource, false);
+}
+
+bool MetalCommandProcessor::AddResidencySetResource(MTL::Buffer* buffer) {
+  return AddResidencySetResourceImpl(buffer, true);
+}
+
+bool MetalCommandProcessor::AddResidencySetResourceImpl(MTL::Resource* resource,
+                                                        bool is_buffer) {
   if (!residency_set_enabled_ || !residency_set_ || !resource) {
     return false;
   }
@@ -1899,6 +1919,12 @@ bool MetalCommandProcessor::AddResidencySetResource(MTL::Resource* resource) {
     ++backend_telemetry_.residency_set_allocation_duplicates;
     return true;
   }
+  if (resource == null_texture_) {
+    residency_set_null_texture_covered_ = true;
+  } else if (!is_buffer) {
+    residency_set_has_other_textures_ = true;
+  }
+  ++residency_set_generation_;
   residency_set_->addAllocation(resource);
   residency_set_->commit();
   ++backend_telemetry_.residency_set_allocations_added;
@@ -2090,6 +2116,7 @@ bool MetalCommandProcessor::SetupContext() {
   view_bindless_heap_->setLabel(
       NS::String::string("XeniaViewBindlessHeap", NS::UTF8StringEncoding));
   memset(view_bindless_heap_->contents(), 0, view_bindless_heap_->length());
+  cached_view_heap_gpu_address_ = view_bindless_heap_->gpuAddress();
 
   sampler_bindless_heap_ = device_->newBuffer(
       kSamplerBindlessHeapSize * sizeof(IRDescriptorTableEntry),
@@ -2102,6 +2129,7 @@ bool MetalCommandProcessor::SetupContext() {
       NS::String::string("XeniaSamplerBindlessHeap", NS::UTF8StringEncoding));
   memset(sampler_bindless_heap_->contents(), 0,
          sampler_bindless_heap_->length());
+  cached_sampler_heap_gpu_address_ = sampler_bindless_heap_->gpuAddress();
 
   // The bindless heaps are dedicated to dynamically indexed textures and
   // samplers only. System descriptors such as shared memory / EDRAM use small
@@ -2215,6 +2243,7 @@ bool MetalCommandProcessor::SetupContext() {
   null_buffer_->setLabel(
       NS::String::string("NullBuffer", NS::UTF8StringEncoding));
   std::memset(null_buffer_->contents(), 0, kNullBufferSize);
+  cached_null_buffer_gpu_address_ = null_buffer_->gpuAddress();
 
   // Create a 1x1x1 placeholder 2D array texture for unbound texture slots
   // Xbox 360 textures are typically 2D arrays (for texture atlases, cubemaps)
@@ -2276,6 +2305,7 @@ bool MetalCommandProcessor::SetupContext() {
       NS::String::string("XeniaSystemViewTables", NS::UTF8StringEncoding));
   std::memset(system_view_tables_->contents(), 0,
               system_view_tables_->length());
+  cached_system_view_gpu_address_ = system_view_tables_->gpuAddress();
   {
     auto* system_entries = reinterpret_cast<IRDescriptorTableEntry*>(
         system_view_tables_->contents());
@@ -6820,8 +6850,8 @@ bool MetalCommandProcessor::PrepareDrawConstants(
   // when available so system constants match the current render target.
   uint32_t vp_width = 1;
   uint32_t vp_height = 1;
-  GetActiveRenderTargetSize(render_pass_descriptor, render_target_cache_.get(),
-                            1280, 720, vp_width, vp_height);
+  GetActiveRenderTargetSizeCached(render_pass_descriptor, 1280, 720, vp_width,
+                                  vp_height);
   draw_util::ViewportInfo viewport_info;
   auto depth_control = draw_util::GetNormalizedDepthControl(regs);
   constexpr uint32_t kViewportBoundsMax = 32767;
@@ -7061,7 +7091,9 @@ bool MetalCommandProcessor::PrepareDrawConstants(
 
   // [mip-lod] bound the mip levels this draw's fetches can read
   // (metal_miplod_proof.h); sets the pixel-stage view levels used below.
-  {
+  // Skip input construction and scan when no texture in the cache is a mip-lod
+  // candidate (miplod_view_levels_ stays zeroed).
+  if (texture_cache_ && texture_cache_->HasMipLodCandidates()) {
     MetalTextureCache::MipLodDrawInputs mi;
     const DxbcShaderTranslator::Modification pixel_shader_modification(
         miplod_ps_mod_);
@@ -7331,21 +7363,23 @@ bool MetalCommandProcessor::PrepareDrawConstants(
     }
     current_samplers_vertex_.resize(
         std::max(current_samplers_vertex_.size(), sampler_count_vertex));
-    // [draw-fastpath] no fetch dword changed, same bindings: the parameters
-    // computed last time are still this draw's parameters.
-    const SamplerFastKey sampler_key_vertex = {
-        true, fetch_value_epoch_, sampler_bindings_vertex.data(),
-        sampler_count_vertex, sampler_layout_uid_vertex,
-        int32_t(REXCVAR_GET(anisotropic_override))};
+    // [draw-fastpath] none of this stage's sampler fetch slots changed, same
+    // bindings: the parameters computed last time are still valid.
+    const int32_t aniso_override_vertex =
+        int32_t(REXCVAR_GET(anisotropic_override));
     const bool sampler_fast_hit_vertex =
         draw_fastpath && sampler_fast_vertex_.valid &&
-        sampler_fast_vertex_.fetch_epoch == sampler_key_vertex.fetch_epoch &&
-        sampler_fast_vertex_.bindings == sampler_key_vertex.bindings &&
-        sampler_fast_vertex_.count == sampler_key_vertex.count &&
-        sampler_fast_vertex_.layout_uid == sampler_key_vertex.layout_uid &&
-        sampler_fast_vertex_.aniso_override == sampler_key_vertex.aniso_override;
+        (sampler_fast_dirty_fetch_mask_vertex_ &
+         sampler_fast_vertex_.used_fetch_mask) == 0 &&
+        sampler_fast_vertex_.bindings == sampler_bindings_vertex.data() &&
+        sampler_fast_vertex_.count == sampler_count_vertex &&
+        sampler_fast_vertex_.layout_uid == sampler_layout_uid_vertex &&
+        sampler_fast_vertex_.aniso_override == aniso_override_vertex;
     if (!sampler_fast_hit_vertex) {
+      uint32_t used_fetch_mask = 0;
       for (size_t i = 0; i < sampler_count_vertex; ++i) {
+        used_fetch_mask |=
+            UINT32_C(1) << (sampler_bindings_vertex[i].fetch_constant & 31u);
         auto parameters =
             texture_cache_->GetSamplerParameters(sampler_bindings_vertex[i]);
         if (current_samplers_vertex_[i] != parameters) {
@@ -7354,7 +7388,11 @@ bool MetalCommandProcessor::PrepareDrawConstants(
         }
       }
       if (draw_fastpath) {
-        sampler_fast_vertex_ = sampler_key_vertex;
+        sampler_fast_vertex_ = {
+            true, used_fetch_mask, sampler_bindings_vertex.data(),
+            sampler_count_vertex, sampler_layout_uid_vertex,
+            aniso_override_vertex};
+        sampler_fast_dirty_fetch_mask_vertex_ = 0;
       }
     }
   } else if (current_sampler_layout_uid_vertex_ != sampler_layout_uid_vertex) {
@@ -7435,19 +7473,21 @@ bool MetalCommandProcessor::PrepareDrawConstants(
       current_samplers_pixel_.resize(
           std::max(current_samplers_pixel_.size(), sampler_count_pixel));
       // [draw-fastpath] see the vertex stage above.
-      const SamplerFastKey sampler_key_pixel = {
-          true, fetch_value_epoch_, sampler_bindings_pixel.data(),
-          sampler_count_pixel, sampler_layout_uid_pixel,
-          int32_t(REXCVAR_GET(anisotropic_override))};
+      const int32_t aniso_override_pixel =
+          int32_t(REXCVAR_GET(anisotropic_override));
       const bool sampler_fast_hit_pixel =
           draw_fastpath && sampler_fast_pixel_.valid &&
-          sampler_fast_pixel_.fetch_epoch == sampler_key_pixel.fetch_epoch &&
-          sampler_fast_pixel_.bindings == sampler_key_pixel.bindings &&
-          sampler_fast_pixel_.count == sampler_key_pixel.count &&
-          sampler_fast_pixel_.layout_uid == sampler_key_pixel.layout_uid &&
-          sampler_fast_pixel_.aniso_override == sampler_key_pixel.aniso_override;
+          (sampler_fast_dirty_fetch_mask_pixel_ &
+           sampler_fast_pixel_.used_fetch_mask) == 0 &&
+          sampler_fast_pixel_.bindings == sampler_bindings_pixel.data() &&
+          sampler_fast_pixel_.count == sampler_count_pixel &&
+          sampler_fast_pixel_.layout_uid == sampler_layout_uid_pixel &&
+          sampler_fast_pixel_.aniso_override == aniso_override_pixel;
       if (!sampler_fast_hit_pixel) {
+        uint32_t used_fetch_mask = 0;
         for (size_t i = 0; i < sampler_count_pixel; ++i) {
+          used_fetch_mask |=
+              UINT32_C(1) << (sampler_bindings_pixel[i].fetch_constant & 31u);
           auto parameters =
               texture_cache_->GetSamplerParameters(sampler_bindings_pixel[i]);
           if (current_samplers_pixel_[i] != parameters) {
@@ -7456,7 +7496,11 @@ bool MetalCommandProcessor::PrepareDrawConstants(
           }
         }
         if (draw_fastpath) {
-          sampler_fast_pixel_ = sampler_key_pixel;
+          sampler_fast_pixel_ = {
+              true, used_fetch_mask, sampler_bindings_pixel.data(),
+              sampler_count_pixel, sampler_layout_uid_pixel,
+              aniso_override_pixel};
+          sampler_fast_dirty_fetch_mask_pixel_ = 0;
         }
       }
     } else if (current_sampler_layout_uid_pixel_ != sampler_layout_uid_pixel) {
@@ -8041,9 +8085,15 @@ MetalCommandProcessor::BuildGraphicsRootArgumentEntries(
     bool use_tessellation_emulation) const {
   StageRootArgumentEntries entries = {};
   constexpr uint64_t kDescriptorEntrySize = sizeof(IRDescriptorTableEntry);
-  uint64_t view_heap_gpu = view_bindless_heap_->gpuAddress();
-  uint64_t sampler_heap_gpu = sampler_bindless_heap_->gpuAddress();
-  uint64_t system_view_gpu = system_view_tables_->gpuAddress();
+  uint64_t view_heap_gpu = cached_view_heap_gpu_address_
+                               ? cached_view_heap_gpu_address_
+                               : view_bindless_heap_->gpuAddress();
+  uint64_t sampler_heap_gpu = cached_sampler_heap_gpu_address_
+                                  ? cached_sampler_heap_gpu_address_
+                                  : sampler_bindless_heap_->gpuAddress();
+  uint64_t system_view_gpu = cached_system_view_gpu_address_
+                                 ? cached_system_view_gpu_address_
+                                 : system_view_tables_->gpuAddress();
   uint64_t srv_space0_gpu =
       system_view_gpu + (shared_memory_is_uav
                              ? kSystemViewTableSRVNull
@@ -8056,7 +8106,9 @@ MetalCommandProcessor::BuildGraphicsRootArgumentEntries(
                             kDescriptorEntrySize;
   uint64_t null_uav_gpu =
       system_view_gpu + kSystemViewTableUAVNullStart * kDescriptorEntrySize;
-  const uint64_t null_gpu = null_buffer_->gpuAddress();
+  const uint64_t null_gpu = cached_null_buffer_gpu_address_
+                                ? cached_null_buffer_gpu_address_
+                                : null_buffer_->gpuAddress();
 
   entries[kGraphicsRootABSlotSRVSpace0] = srv_space0_gpu;
   entries[kGraphicsRootABSlotSRVSpace1] = view_heap_gpu;
@@ -8262,9 +8314,62 @@ bool MetalCommandProcessor::PopulateBindlessTables(
       current_bindless_stage_root_entries_valid_[kGraphicsRootStage];
   const bool root_rebuild_detail_telemetry =
       REXCVAR_GET(metal_root_rebuild_detail_telemetry);
-  const uint64_t null_gpu = root_rebuild_detail_telemetry && null_buffer_
-                                ? null_buffer_->gpuAddress()
-                                : 0;
+  const uint64_t cached_null_gpu =
+      cached_null_buffer_gpu_address_
+          ? cached_null_buffer_gpu_address_
+          : (null_buffer_ ? null_buffer_->gpuAddress() : 0);
+  const uint64_t null_gpu =
+      root_rebuild_detail_telemetry ? cached_null_gpu : 0;
+  size_t slots_patched = 0;
+  bool descriptor_indices_pointer_mismatch = false;
+  bool other_cbv_pointer_mismatch = false;
+  bool root_resource_identity_changed = false;
+  bool root_resource_identity_same = false;
+  if (!root_rebuild_detail_telemetry) {
+    const auto& prev_entries =
+        current_bindless_stage_root_entries_[kGraphicsRootStage];
+    if (!entries_were_valid) {
+      for (size_t slot = 0; slot < entries.size(); ++slot) {
+        if (entries[slot] != 0) {
+          ++slots_patched;
+          if (slot < backend_telemetry_.bindless_root_arg_slot_patches.size()) {
+            ++backend_telemetry_.bindless_root_arg_slot_patches[slot];
+          }
+        }
+      }
+    } else if (std::memcmp(prev_entries.data(), entries.data(),
+                           sizeof(entries)) != 0) {
+      constexpr uint32_t kDescriptorSlotMask =
+          (UINT32_C(1) << kGraphicsRootABSlotCBVVertexDescriptorIndices) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVHullDescriptorIndices) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVDomainDescriptorIndices) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVPixelDescriptorIndices);
+      constexpr uint32_t kOtherCbvSlotMask =
+          (UINT32_C(1) << kGraphicsRootABSlotCBVSystem) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVVertexFloat) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVBoolLoop) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVVertexFetch) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVHullFloat) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVHullFetch) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVDomainFloat) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVDomainFetch) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVPixelFloat) |
+          (UINT32_C(1) << kGraphicsRootABSlotCBVPixelFetch);
+      uint32_t changed_mask = 0;
+      for (size_t slot = 0; slot < entries.size(); ++slot) {
+        if (prev_entries[slot] != entries[slot]) {
+          ++slots_patched;
+          changed_mask |= (UINT32_C(1) << slot);
+          if (slot < backend_telemetry_.bindless_root_arg_slot_patches.size()) {
+            ++backend_telemetry_.bindless_root_arg_slot_patches[slot];
+          }
+        }
+      }
+      descriptor_indices_pointer_mismatch =
+          (changed_mask & kDescriptorSlotMask) != 0;
+      other_cbv_pointer_mismatch = (changed_mask & kOtherCbvSlotMask) != 0;
+    }
+  } else {
   struct RootCbvIdentity {
     bool active = false;
     MTL::Buffer* buffer = nullptr;
@@ -8346,11 +8451,6 @@ bool MetalCommandProcessor::PopulateBindlessTables(
     }
     return current_cbv_identity(kStagePixel, cbv);
   };
-  size_t slots_patched = 0;
-  bool descriptor_indices_pointer_mismatch = false;
-  bool other_cbv_pointer_mismatch = false;
-  bool root_resource_identity_changed = false;
-  bool root_resource_identity_same = false;
   for (size_t slot = 0; slot < entries.size(); ++slot) {
     const bool slot_changed =
         entries_were_valid
@@ -8429,6 +8529,7 @@ bool MetalCommandProcessor::PopulateBindlessTables(
           break;
       }
     }
+  }
   }
 
   const bool root_valid =
@@ -8510,21 +8611,19 @@ bool MetalCommandProcessor::PopulateBindlessTables(
   }
 
   for (size_t stage = 0; stage < kStageCount; ++stage) {
+    const uint32_t active_mask = uniforms.active_cbv_masks[stage];
     for (size_t cbv = 0; cbv < kCbvSlotCount; ++cbv) {
       const UniformBufferInfo::Cbv& uniform_cbv = uniforms.cbvs[stage][cbv];
-      const bool cbv_active =
-          uniforms.active_cbv_masks[stage] & (uint32_t(1) << cbv);
+      const bool cbv_active = (active_mask & (uint32_t(1) << cbv)) != 0;
       current_bindless_cbv_gpu_addresses_[stage][cbv] =
-          cbv_active ? (uniform_cbv.gpu_address ? uniform_cbv.gpu_address
-                                                : null_buffer_->gpuAddress())
-                     : null_buffer_->gpuAddress();
+          (cbv_active && uniform_cbv.gpu_address) ? uniform_cbv.gpu_address
+                                                  : cached_null_gpu;
       current_bindless_cbv_buffers_[stage][cbv] =
           cbv_active ? uniform_cbv.buffer : nullptr;
       current_bindless_cbv_offsets_[stage][cbv] =
           cbv_active ? uniform_cbv.offset : 0;
     }
-    current_bindless_active_cbv_masks_[stage] =
-        uniforms.active_cbv_masks[stage];
+    current_bindless_active_cbv_masks_[stage] = active_mask;
   }
   current_bindless_stage_root_valid_[kStagePixel] = false;
   current_bindless_stage_root_frame_open_rebuild_pending_[kStagePixel] = false;
@@ -9258,7 +9357,6 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
   prepared_draw_queue_render_target_key_valid_ = false;
   prepared_draw_queue_render_target_key_ = {};
 
-  std::vector<SharedMemory::Range> ranges;
   size_t range_count = 0;
   uint64_t byte_count = 0;
   bool has_invalid_shared_memory = false;
@@ -9275,13 +9373,8 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
       byte_count += range.length;
     }
   }
-  ranges.reserve(range_count);
-  for (const PreparedDrawPtr& draw : draws) {
-    ranges.insert(ranges.end(), draw->materialization_ranges.begin(),
-                  draw->materialization_ranges.end());
-  }
   backend_telemetry_.prepared_draw_queue_draws_flushed += draws.size();
-  backend_telemetry_.prepared_draw_queue_ranges_flushed += ranges.size();
+  backend_telemetry_.prepared_draw_queue_ranges_flushed += range_count;
   backend_telemetry_.prepared_draw_queue_bytes_flushed += byte_count;
   if (has_invalid_shared_memory) {
     ++backend_telemetry_.prepared_draw_queue_invalid_flushes;
@@ -9290,14 +9383,29 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
   const bool previous_flushing = flushing_prepared_draw_queue_;
   flushing_prepared_draw_queue_ = true;
 
-  if (has_invalid_shared_memory && shared_memory_ && !ranges.empty()) {
-    PrepareSharedMemoryUploadBeforeDrawPass(
-        ranges.data(), static_cast<uint32_t>(ranges.size()));
-    if (!RequestSharedMemoryRanges(
-            SharedMemoryRequestReason::kDrawMaterialization, ranges.data(),
-            static_cast<uint32_t>(ranges.size()))) {
+  if (has_invalid_shared_memory && shared_memory_ && range_count) {
+    flush_shared_memory_ranges_.clear();
+    if (flush_shared_memory_ranges_.capacity() < range_count) {
+      flush_shared_memory_ranges_.reserve(range_count);
+    }
+    for (const PreparedDrawPtr& draw : draws) {
+      for (const SharedMemory::Range& range : draw->materialization_ranges) {
+        if (range.length) {
+          flush_shared_memory_ranges_.push_back(range);
+        }
+      }
+    }
+    CoalesceSharedMemoryRangesInPlace(flush_shared_memory_ranges_);
+    const uint32_t coalesced_count =
+        static_cast<uint32_t>(flush_shared_memory_ranges_.size());
+    PrepareSharedMemoryUploadBeforeDrawPass(flush_shared_memory_ranges_.data(),
+                                            coalesced_count);
+    if (!RequestSharedMemoryRangesPreCoalesced(
+            SharedMemoryRequestReason::kDrawMaterialization,
+            static_cast<uint32_t>(range_count),
+            flush_shared_memory_ranges_.data(), coalesced_count)) {
       REXLOG_ERROR("Failed to request {} prepared-draw shared-memory ranges",
-             ranges.size());
+                   range_count);
       flushing_prepared_draw_queue_ = previous_flushing;
       return false;
     }
@@ -9308,15 +9416,15 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
   if (has_texture_materialization && texture_cache_) {
     bool texture_precommit = false;
     {
-      std::vector<const MetalTextureCache::TextureMaterializationPlan*> plans;
-      plans.reserve(draws.size());
+      flush_texture_plans_.clear();
       for (const PreparedDrawPtr& draw : draws) {
         if (draw->texture_materialization_plan.NeedsTextureUpload()) {
-          plans.push_back(&draw->texture_materialization_plan);
+          flush_texture_plans_.push_back(&draw->texture_materialization_plan);
         }
       }
       texture_precommit =
-          ClassifyTextureMaterialization(plans.data(), plans.size()) &&
+          ClassifyTextureMaterialization(flush_texture_plans_.data(),
+                                         flush_texture_plans_.size()) &&
           BeginTexturePrecommit();
     }
     const bool texture_break = current_render_encoder_ != nullptr;
@@ -9364,11 +9472,12 @@ bool MetalCommandProcessor::FlushPreparedDrawQueue(
     }
     if (MetalTextureCache::TexRenameEnabled() &&
         texture_cache_->TexRenameHasOrphans()) {
-      std::vector<const MetalTextureCache::TextureMaterializationPlan*> plans;
+      flush_texture_plans_.clear();
       for (const PreparedDrawPtr& draw : draws) {
-        plans.push_back(&draw->texture_materialization_plan);
+        flush_texture_plans_.push_back(&draw->texture_materialization_plan);
       }
-      TexRenameAfterLoads(plans.data(), plans.size());
+      TexRenameAfterLoads(flush_texture_plans_.data(),
+                          flush_texture_plans_.size());
     }
     if (!texture_materialization_succeeded) {
       flushing_prepared_draw_queue_ = previous_flushing;
@@ -9587,6 +9696,7 @@ MetalCommandProcessor::AcquireResourceSetScratch(RenderResourceSet& fallback) {
   resource_set_scratch_.resources.clear();
   resource_set_scratch_.serial = 0;
   resource_set_scratch_.source_serial = 0;
+  resource_set_scratch_.residency_generation = 0;
   return resource_set_scratch_;
 }
 
@@ -9625,15 +9735,32 @@ bool MetalCommandProcessor::SubmitPreparedDraw(
 
   if (draw.has_invalid_shared_memory && shared_memory_ &&
       !draw.materialization_ranges.empty()) {
-    PrepareSharedMemoryUploadBeforeDrawPass(
-        draw.materialization_ranges.data(),
-        static_cast<uint32_t>(draw.materialization_ranges.size()));
-    if (!RequestSharedMemoryRanges(
-            SharedMemoryRequestReason::kDrawMaterialization,
-            draw.materialization_ranges.data(),
-            static_cast<uint32_t>(draw.materialization_ranges.size()))) {
+    const uint32_t raw_range_count =
+        static_cast<uint32_t>(draw.materialization_ranges.size());
+    const SharedMemory::Range* upload_ranges = draw.materialization_ranges.data();
+    uint32_t upload_range_count = raw_range_count;
+    if (raw_range_count == 1) {
+      if (!upload_ranges[0].length) {
+        upload_range_count = 0;
+      }
+    } else {
+      flush_shared_memory_ranges_.clear();
+      for (const SharedMemory::Range& range : draw.materialization_ranges) {
+        if (range.length) {
+          flush_shared_memory_ranges_.push_back(range);
+        }
+      }
+      CoalesceSharedMemoryRangesInPlace(flush_shared_memory_ranges_);
+      upload_ranges = flush_shared_memory_ranges_.data();
+      upload_range_count =
+          static_cast<uint32_t>(flush_shared_memory_ranges_.size());
+    }
+    PrepareSharedMemoryUploadBeforeDrawPass(upload_ranges, upload_range_count);
+    if (!RequestSharedMemoryRangesPreCoalesced(
+            SharedMemoryRequestReason::kDrawMaterialization, raw_range_count,
+            upload_ranges, upload_range_count)) {
       REXLOG_ERROR("Failed to request {} current-draw shared-memory ranges",
-             draw.materialization_ranges.size());
+                   draw.materialization_ranges.size());
       return false;
     }
     EndSharedMemoryUploadBlitEncoder(
@@ -11440,54 +11567,42 @@ void MetalCommandProcessor::WriteFetchConstantsFromMem(uint32_t start_index,
   const uint32_t dword_start =
       start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
   const uint32_t dword_end = dword_start + num_registers;
-  {
-    // [draw-fastpath] epoch of fetch-register value changes (any path).
-    const uint32_t* old_epoch_values = &register_file_->values[start_index];
-    for (uint32_t i = 0; i < num_registers; ++i) {
-      if (rex::memory::load_and_swap<uint32_t>(base + i) !=
-          old_epoch_values[i]) {
-        ++fetch_value_epoch_;
-        break;
+  const bool fetch_shared = REXCVAR_GET(metal_fetch_constants_shared);
+  const bool lite = texture_cache_ && DrawPrepLiteEnabled();
+  uint32_t* dst = &register_file_->values[start_index];
+  bool any_changed = false;
+  uint32_t changed_slots = 0;
+  // Single pass: byte-swap, diff against current registers, write changed
+  // dwords, and record dirty dword + texture-fetch-slot masks.
+  for (uint32_t i = 0; i < num_registers; ++i) {
+    const uint32_t value = rex::memory::load_and_swap<uint32_t>(base + i);
+    if (value != dst[i]) {
+      dst[i] = value;
+      any_changed = true;
+      const uint32_t dword = dword_start + i;
+      if (fetch_shared) {
+        MarkFetchConstantDword(written_fetch_dword_mask, dword);
       }
+      changed_slots |= UINT32_C(1) << (dword / 6);
     }
   }
-  if (REXCVAR_GET(metal_fetch_constants_shared)) {
-    // [fetch-shared] only dwords whose value changes dirty the snapshots.
-    const uint32_t* old_values = &register_file_->values[start_index];
-    bool any_changed = false;
-    for (uint32_t i = 0; i < num_registers; ++i) {
-      if (rex::memory::load_and_swap<uint32_t>(base + i) != old_values[i]) {
-        MarkFetchConstantDword(written_fetch_dword_mask, dword_start + i);
-        any_changed = true;
-      }
-    }
-    if (any_changed) {
+  if (any_changed) {
+    ++fetch_value_epoch_;
+    sampler_fast_dirty_fetch_mask_vertex_ |= changed_slots;
+    sampler_fast_dirty_fetch_mask_pixel_ |= changed_slots;
+    if (fetch_shared) {
       ++fetch_constants_generation_;
     }
-  } else {
+  }
+  if (!fetch_shared) {
     for (uint32_t dword = dword_start; dword < dword_end; ++dword) {
       MarkFetchConstantDword(written_fetch_dword_mask, dword);
     }
   }
 
-  // [draw-prep-lite] texture fetch constant slots whose dwords actually change:
-  // a slot rewritten with the same values keeps its texture binding in sync (a
-  // re-parse would produce the same key, signedness and swizzle).
-  const bool lite = texture_cache_ && DrawPrepLiteEnabled();
-  uint32_t changed_slots = 0;
-  if (lite) {
-    const uint32_t* old_values = &register_file_->values[start_index];
-    for (uint32_t i = 0; i < num_registers; ++i) {
-      if (rex::memory::load_and_swap<uint32_t>(base + i) != old_values[i]) {
-        changed_slots |= UINT32_C(1) << ((dword_start + i) / 6);
-      }
-    }
+  if (any_changed || !fetch_shared) {
+    DirtyFetchConstantDwords(written_fetch_dword_mask);
   }
-
-  rex::memory::copy_and_swap_32_unaligned(&register_file_->values[start_index], base,
-                                 num_registers);
-
-  DirtyFetchConstantDwords(written_fetch_dword_mask);
   if (texture_cache_) {
     if (lite) {
       uint32_t slot;
@@ -11623,6 +11738,9 @@ void MetalCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     }
     if (value_changed) {
       ++fetch_value_epoch_;
+      const uint32_t slot_bit = UINT32_C(1) << (fetch_dword / 6);
+      sampler_fast_dirty_fetch_mask_vertex_ |= slot_bit;
+      sampler_fast_dirty_fetch_mask_pixel_ |= slot_bit;
     }
     if (!fetch_shared || value_changed) {
       DxbcShader::FetchConstantDwordMask changed_fetch_dword_mask = {};
@@ -12452,9 +12570,42 @@ bool MetalCommandProcessor::RequestSharedMemoryRangeBeforeDrawPass(
   return RequestSharedMemoryRanges(reason, &range, 1);
 }
 
-bool MetalCommandProcessor::RequestSharedMemoryRanges(
-    SharedMemoryRequestReason reason, const SharedMemory::Range* ranges,
-    uint32_t range_count) {
+void MetalCommandProcessor::CoalesceSharedMemoryRangesInPlace(
+    std::vector<SharedMemory::Range>& ranges) {
+  if (ranges.size() <= 1) {
+    return;
+  }
+  std::sort(ranges.begin(), ranges.end(),
+            [](const SharedMemory::Range& a, const SharedMemory::Range& b) {
+              return a.start < b.start;
+            });
+  size_t coalesced_count = 0;
+  for (SharedMemory::Range range : ranges) {
+    uint64_t range_end = uint64_t(range.start) + range.length;
+    if (range_end > SharedMemory::kBufferSize) {
+      ranges[coalesced_count++] = range;
+      continue;
+    }
+    if (!coalesced_count) {
+      ranges[coalesced_count++] = range;
+      continue;
+    }
+    SharedMemory::Range& previous = ranges[coalesced_count - 1];
+    uint64_t previous_end = uint64_t(previous.start) + previous.length;
+    if (range.start <= previous_end) {
+      uint64_t merged_end = std::max(previous_end, range_end);
+      previous.length = static_cast<uint32_t>(merged_end - previous.start);
+    } else {
+      ranges[coalesced_count++] = range;
+    }
+  }
+  ranges.resize(coalesced_count);
+}
+
+bool MetalCommandProcessor::RequestSharedMemoryRangesPreCoalesced(
+    SharedMemoryRequestReason reason, uint32_t raw_range_count,
+    const SharedMemory::Range* coalesced_ranges,
+    uint32_t coalesced_range_count) {
   const bool was_active = current_render_encoder_ != nullptr;
   const size_t reason_index = static_cast<size_t>(reason);
   const bool reason_valid = reason_index < kSharedMemoryRequestReasonCount;
@@ -12466,7 +12617,7 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
     }
     return false;
   }
-  if (range_count && !ranges) {
+  if (coalesced_range_count && !coalesced_ranges) {
     if (reason_valid) {
       ++backend_telemetry_.shared_memory_request_failures[reason_index];
     }
@@ -12475,62 +12626,11 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
     return false;
   }
 
-  const SharedMemory::Range* request_ranges = ranges;
-  uint32_t request_range_count = range_count;
-  if (ranges && range_count) {
-    if (range_count == 1) {
-      if (!ranges[0].length) {
-        request_range_count = 0;
-      }
-    } else {
-      shared_memory_coalesced_ranges_.clear();
-      shared_memory_coalesced_ranges_.reserve(range_count);
-      for (uint32_t i = 0; i < range_count; ++i) {
-        const SharedMemory::Range& range = ranges[i];
-        if (!range.length) {
-          continue;
-        }
-        shared_memory_coalesced_ranges_.push_back(range);
-      }
-      if (!shared_memory_coalesced_ranges_.empty()) {
-        std::sort(shared_memory_coalesced_ranges_.begin(),
-                  shared_memory_coalesced_ranges_.end(),
-                  [](const SharedMemory::Range& a, const SharedMemory::Range& b) {
-                    return a.start < b.start;
-                  });
-        size_t coalesced_count = 0;
-        for (SharedMemory::Range range : shared_memory_coalesced_ranges_) {
-          uint64_t range_end = uint64_t(range.start) + range.length;
-          if (range_end > SharedMemory::kBufferSize) {
-            shared_memory_coalesced_ranges_[coalesced_count++] = range;
-            continue;
-          }
-          if (!coalesced_count) {
-            shared_memory_coalesced_ranges_[coalesced_count++] = range;
-            continue;
-          }
-          SharedMemory::Range& previous =
-              shared_memory_coalesced_ranges_[coalesced_count - 1];
-          uint64_t previous_end = uint64_t(previous.start) + previous.length;
-          if (range.start <= previous_end) {
-            uint64_t merged_end = std::max(previous_end, range_end);
-            previous.length = static_cast<uint32_t>(merged_end - previous.start);
-          } else {
-            shared_memory_coalesced_ranges_[coalesced_count++] = range;
-          }
-        }
-        shared_memory_coalesced_ranges_.resize(coalesced_count);
-      }
-      request_ranges = shared_memory_coalesced_ranges_.data();
-      request_range_count =
-          static_cast<uint32_t>(shared_memory_coalesced_ranges_.size());
-    }
-    if (request_range_count) {
-      ++backend_telemetry_.shared_memory_upload_batches;
-      backend_telemetry_.shared_memory_upload_batch_input_ranges += range_count;
-      backend_telemetry_.shared_memory_upload_batch_coalesced_ranges +=
-          request_range_count;
-    }
+  if (coalesced_range_count) {
+    ++backend_telemetry_.shared_memory_upload_batches;
+    backend_telemetry_.shared_memory_upload_batch_input_ranges += raw_range_count;
+    backend_telemetry_.shared_memory_upload_batch_coalesced_ranges +=
+        coalesced_range_count;
   }
 
   SharedMemory::RequestRangeStats stats;
@@ -12538,7 +12638,7 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
       current_shared_memory_upload_reason_;
   current_shared_memory_upload_reason_ = reason;
   const bool success = shared_memory_->RequestRanges(
-      request_ranges, request_range_count, &stats);
+      coalesced_ranges, coalesced_range_count, &stats);
   current_shared_memory_upload_reason_ = previous_upload_reason;
   backend_telemetry_.shared_memory_upload_batch_bytes += stats.upload_bytes;
   if (reason_valid) {
@@ -12564,6 +12664,41 @@ bool MetalCommandProcessor::RequestSharedMemoryRanges(
   }
 
   return success;
+}
+
+bool MetalCommandProcessor::RequestSharedMemoryRanges(
+    SharedMemoryRequestReason reason, const SharedMemory::Range* ranges,
+    uint32_t range_count) {
+  if (range_count && !ranges) {
+    return RequestSharedMemoryRangesPreCoalesced(reason, range_count, ranges,
+                                                 range_count);
+  }
+  const SharedMemory::Range* request_ranges = ranges;
+  uint32_t request_range_count = range_count;
+  if (ranges && range_count) {
+    if (range_count == 1) {
+      if (!ranges[0].length) {
+        request_range_count = 0;
+      }
+    } else {
+      shared_memory_coalesced_ranges_.clear();
+      shared_memory_coalesced_ranges_.reserve(range_count);
+      for (uint32_t i = 0; i < range_count; ++i) {
+        const SharedMemory::Range& range = ranges[i];
+        if (!range.length) {
+          continue;
+        }
+        shared_memory_coalesced_ranges_.push_back(range);
+      }
+      CoalesceSharedMemoryRangesInPlace(shared_memory_coalesced_ranges_);
+      request_ranges = shared_memory_coalesced_ranges_.data();
+      request_range_count =
+          static_cast<uint32_t>(shared_memory_coalesced_ranges_.size());
+    }
+  }
+  return RequestSharedMemoryRangesPreCoalesced(reason, range_count,
+                                               request_ranges,
+                                               request_range_count);
 }
 
 void MetalCommandProcessor::RecordSharedMemoryRequestOutcome(
@@ -12831,11 +12966,12 @@ void MetalCommandProcessor::CommitStandaloneAndWait(MTL::CommandBuffer* cmd) {
 }
 
 void MetalCommandProcessor::ResetRenderEncoderResourceUsage() {
-  for (EncoderResourceUsageTableEntry& entry :
-       render_encoder_resource_usage_table_) {
-    entry = {};
+  if (render_encoder_resource_usage_count_) {
+    std::memset(render_encoder_resource_usage_table_.data(), 0,
+                render_encoder_resource_usage_table_.size() *
+                    sizeof(EncoderResourceUsageTableEntry));
+    render_encoder_resource_usage_count_ = 0;
   }
-  render_encoder_resource_usage_count_ = 0;
   render_encoder_heap_usage_.clear();
   render_encoder_bindless_fixed_resources_serial_ = 0;
   render_encoder_bindless_texture_resources_serial_ = 0;
@@ -12903,6 +13039,9 @@ void MetalCommandProcessor::RestoreRenderResourceSet(
   }
   if (same) {
     current.source_serial = snapshot.source_serial;
+    if (snapshot.residency_generation == residency_set_generation_) {
+      current.residency_generation = snapshot.residency_generation;
+    }
     return;
   }
 
@@ -12916,6 +13055,7 @@ void MetalCommandProcessor::RestoreRenderResourceSet(
   current.resources = snapshot.resources;
   current.serial = next_serial;
   current.source_serial = snapshot.source_serial;
+  current.residency_generation = snapshot.residency_generation;
 }
 
 void MetalCommandProcessor::PublishRenderResourceSet(RenderResourceSet& current,
@@ -12940,6 +13080,7 @@ void MetalCommandProcessor::PublishRenderResourceSet(RenderResourceSet& current,
   }
   if (same) {
     current.source_serial = next.source_serial;
+    current.residency_generation = next.residency_generation;
     return;
   }
   uint64_t next_serial = current.serial + 1;
@@ -12951,6 +13092,7 @@ void MetalCommandProcessor::PublishRenderResourceSet(RenderResourceSet& current,
   current.resources.swap(next.resources);
   current.serial = next_serial;
   current.source_serial = next.source_serial;
+  current.residency_generation = next.residency_generation;
 }
 
 uint64_t MetalCommandProcessor::GetBindlessFixedResourceSourceSerial(
@@ -13019,6 +13161,7 @@ void MetalCommandProcessor::PublishBindlessFixedResourceSet(
   RenderResourceSet next_storage;
   RenderResourceSet& next = AcquireResourceSetScratch(next_storage);
   next.source_serial = source_serial;
+  next.residency_generation = residency_set_generation_;
   const MTL::RenderStages stages = MetalAllGraphicsRenderStages();
   AddRenderResourceRef(next,
                        shared_memory_ ? shared_memory_->GetBuffer() : nullptr,
@@ -13064,12 +13207,37 @@ void MetalCommandProcessor::PublishBindlessTextureResourceSet() {
   RenderResourceSet next_storage;
   RenderResourceSet& next = AcquireResourceSetScratch(next_storage);
   next.source_serial = source_serial;
+  next.residency_generation = residency_set_generation_;
   const MTL::RenderStages stages = MetalAllGraphicsRenderStages();
+  // Only null_texture_ is registered in residency_set_resources_ among
+  // MTL::Texture objects unless another non-buffer resource is explicitly
+  // added; skip the hash-table residency lookup for ordinary bindless textures.
+  const bool check_residency_slow =
+      residency_set_enabled_ && residency_set_has_other_textures_;
+  const bool check_null_tex =
+      residency_set_enabled_ && residency_set_null_texture_covered_;
+  auto add_texture_ref = [&](MTL::Texture* texture) {
+    if (!texture) {
+      return;
+    }
+    if ((check_null_tex && texture == null_texture_) ||
+        (check_residency_slow && IsResidencySetResourceCovered(texture))) {
+      ++backend_telemetry_.residency_set_resource_refs_covered;
+      return;
+    }
+    ++backend_telemetry_.residency_set_resource_refs_fallback;
+    for (const RenderResourceRef& existing : next.resources) {
+      if (existing.resource == texture) {
+        return;
+      }
+    }
+    next.resources.push_back({texture, MTL::ResourceUsageRead, stages});
+  };
   for (MTL::Texture* texture : current_texture_bindless_resources_vertex_) {
-    AddRenderResourceRef(next, texture, MTL::ResourceUsageRead, stages);
+    add_texture_ref(texture);
   }
   for (MTL::Texture* texture : current_texture_bindless_resources_pixel_) {
-    AddRenderResourceRef(next, texture, MTL::ResourceUsageRead, stages);
+    add_texture_ref(texture);
   }
   PublishRenderResourceSet(current_bindless_texture_resource_set_,
                            std::move(next));
@@ -13091,6 +13259,7 @@ void MetalCommandProcessor::PublishBindlessRootResourceSet(
   RenderResourceSet next_storage;
   RenderResourceSet& next = AcquireResourceSetScratch(next_storage);
   next.source_serial = root_source_serial;
+  next.residency_generation = residency_set_generation_;
   const MTL::RenderStages stages = MetalAllGraphicsRenderStages();
   constexpr size_t kGraphicsRootStage = kStageVertex;
   const StageRootArgumentAllocation& allocation =
@@ -13234,6 +13403,9 @@ void MetalCommandProcessor::ApplyRenderEncoderResourceSet(
   if (kind == RenderResourceSetKind::kTexture) {
     NoteTexturesSampledByCurrentCommandBuffer(set);
   }
+  const bool skip_residency_check =
+      set.residency_generation != 0 &&
+      set.residency_generation == residency_set_generation_;
   constexpr size_t kResourceBatchSize = 128;
   std::array<const MTL::Resource*, kResourceBatchSize> batch;
   uint32_t batch_count = 0;
@@ -13244,7 +13416,7 @@ void MetalCommandProcessor::ApplyRenderEncoderResourceSet(
       return;
     }
     UseRenderEncoderResources(batch.data(), batch_count, batch_usage,
-                              batch_stages);
+                              batch_stages, skip_residency_check);
     batch_count = 0;
   };
   for (const RenderResourceRef& ref : set.resources) {
@@ -13284,6 +13456,7 @@ void MetalCommandProcessor::GrowRenderEncoderResourceUsageTable(
   std::vector<EncoderResourceUsageTableEntry> old_entries =
       std::move(render_encoder_resource_usage_table_);
   render_encoder_resource_usage_table_.assign(capacity, {});
+  render_encoder_resource_usage_mask_ = capacity - 1;
   render_encoder_resource_usage_count_ = 0;
   for (const EncoderResourceUsageTableEntry& old_entry : old_entries) {
     if (!old_entry.resource) {
@@ -13312,13 +13485,14 @@ MetalCommandProcessor::FindOrInsertRenderEncoderResourceUsage(
         std::max<size_t>(render_encoder_resource_usage_table_.size() * 2, 256));
   }
 
-  const size_t mask = render_encoder_resource_usage_table_.size() - 1;
+  const size_t mask = render_encoder_resource_usage_mask_;
+  EncoderResourceUsageTableEntry* table =
+      render_encoder_resource_usage_table_.data();
   size_t index =
       ((reinterpret_cast<uintptr_t>(resource) >> 4) * 11400714819323198485ull) &
       mask;
   for (;;) {
-    EncoderResourceUsageTableEntry& entry =
-        render_encoder_resource_usage_table_[index];
+    EncoderResourceUsageTableEntry& entry = table[index];
     if (!entry.resource) {
       entry.resource = resource;
       entry.state = {};
@@ -13560,7 +13734,8 @@ void MetalCommandProcessor::UseRenderEncoderResources(
 
 void MetalCommandProcessor::UseRenderEncoderResources(
     const MTL::Resource* const resources[], uint32_t count,
-    MTL::ResourceUsage usage, MTL::RenderStages stages) {
+    MTL::ResourceUsage usage, MTL::RenderStages stages,
+    bool skip_residency_check) {
   if (!current_render_encoder_ || !resources || !count) {
     return;
   }
@@ -13598,6 +13773,22 @@ void MetalCommandProcessor::UseRenderEncoderResources(
     }
   };
 
+  // Pre-ensure table capacity once for the whole batch so the inner probe loop
+  // never checks load factor or reloads the table pointer/mask.
+  if (render_encoder_resource_usage_table_.empty() ||
+      (render_encoder_resource_usage_count_ + count) * 4 >=
+          render_encoder_resource_usage_table_.size() * 3) {
+    const size_t min_cap =
+        std::max<size_t>(render_encoder_resource_usage_table_.size() * 2,
+                         ((render_encoder_resource_usage_count_ + count) * 4) /
+                                 3 +
+                             1);
+    GrowRenderEncoderResourceUsageTable(std::max<size_t>(min_cap, 256));
+  }
+  EncoderResourceUsageTableEntry* table =
+      render_encoder_resource_usage_table_.data();
+  const size_t mask = render_encoder_resource_usage_mask_;
+
   constexpr size_t kResourceBatchSize = 128;
   std::array<const MTL::Resource*, kResourceBatchSize> resource_batch;
   uint32_t resource_batch_count = 0;
@@ -13616,17 +13807,33 @@ void MetalCommandProcessor::UseRenderEncoderResources(
       continue;
     }
     MTL::Resource* resource = const_cast<MTL::Resource*>(const_resource);
-    if (IsResidencySetResourceCovered(resource)) {
+    if (!skip_residency_check && IsResidencySetResourceCovered(resource)) {
       ++backend_telemetry_.residency_set_use_resources_covered;
       continue;
     }
     ++backend_telemetry_.residency_set_use_resources_fallback;
     ++backend_telemetry_.render_encoder_use_resources_requested;
+    size_t index =
+        ((reinterpret_cast<uintptr_t>(resource) >> 4) *
+         11400714819323198485ull) &
+        mask;
+    EncoderResourceUsageState* state = nullptr;
     bool inserted = false;
-    EncoderResourceUsageState* state =
-        FindOrInsertRenderEncoderResourceUsage(resource, inserted);
-    if (!state) {
-      continue;
+    for (;;) {
+      EncoderResourceUsageTableEntry& entry = table[index];
+      if (!entry.resource) {
+        entry.resource = resource;
+        entry.state = {};
+        ++render_encoder_resource_usage_count_;
+        inserted = true;
+        state = &entry.state;
+        break;
+      }
+      if (entry.resource == resource) {
+        state = &entry.state;
+        break;
+      }
+      index = (index + 1) & mask;
     }
     if (!inserted) {
       if (usage_state_covers(*state)) {
@@ -13890,18 +14097,52 @@ uint32_t MetalCommandProcessor::PassExtentChoose(
   return want;
 }
 
+void MetalCommandProcessor::GetActiveRenderTargetSizeCached(
+    MTL::RenderPassDescriptor* pass_descriptor, uint32_t fallback_width,
+    uint32_t fallback_height, uint32_t& width_out, uint32_t& height_out) {
+  if (pass_descriptor && render_target_cache_) {
+    const uint64_t rpd_gen = render_target_cache_->RenderPassDescriptorGen();
+    if (rpd_gen != 0 && pass_descriptor == cached_rt_size_rpd_ &&
+        rpd_gen == cached_rt_size_rpd_gen_) {
+      width_out = cached_rt_size_width_;
+      height_out = cached_rt_size_height_;
+      return;
+    }
+    GetActiveRenderTargetSize(pass_descriptor, render_target_cache_.get(),
+                              fallback_width, fallback_height, width_out,
+                              height_out);
+    cached_rt_size_rpd_ = pass_descriptor;
+    cached_rt_size_rpd_gen_ = rpd_gen;
+    cached_rt_size_width_ = width_out;
+    cached_rt_size_height_ = height_out;
+    return;
+  }
+  GetActiveRenderTargetSize(pass_descriptor, render_target_cache_.get(),
+                            fallback_width, fallback_height, width_out,
+                            height_out);
+}
+
 MTL::RenderPassDescriptor* MetalCommandProcessor::GetDrawRenderPassDescriptor(
     bool fallback_depth_attachment_required) {
   if (render_target_cache_) {
     if (MTL::RenderPassDescriptor* cache_desc =
             render_target_cache_->GetRenderPassDescriptor(
                 1, fallback_depth_attachment_required)) {
-      if (zpd_real_ && zpd_pool_) {
-        cache_desc->setVisibilityResultBuffer(zpd_pool_->visibility_buffer());
-        cache_desc->setVisibilityResultType(
-            MTL::VisibilityResultTypeAccumulate);
-      } else {
-        cache_desc->setVisibilityResultBuffer(nullptr);
+      const uint64_t rpd_gen =
+          render_target_cache_->RenderPassDescriptorGen();
+      MTL::Buffer* want_vis =
+          (zpd_real_ && zpd_pool_) ? zpd_pool_->visibility_buffer() : nullptr;
+      if (rpd_gen == 0 || rpd_gen != cached_rpd_vis_gen_ ||
+          want_vis != cached_rpd_vis_buffer_) {
+        if (want_vis) {
+          cache_desc->setVisibilityResultBuffer(want_vis);
+          cache_desc->setVisibilityResultType(
+              MTL::VisibilityResultTypeAccumulate);
+        } else {
+          cache_desc->setVisibilityResultBuffer(nullptr);
+        }
+        cached_rpd_vis_gen_ = rpd_gen;
+        cached_rpd_vis_buffer_ = want_vis;
       }
       return cache_desc;
     }
@@ -14077,8 +14318,8 @@ bool MetalCommandProcessor::BeginRenderEncoderForDraw(
     // not against the cache's logical RT0 binding.
     uint32_t rt_width = 1;
     uint32_t rt_height = 1;
-    GetActiveRenderTargetSize(pass_descriptor, render_target_cache_.get(), 1280,
-                              720, rt_width, rt_height);
+    GetActiveRenderTargetSizeCached(pass_descriptor, 1280, 720, rt_width,
+                                    rt_height);
     if (pass_extent_h_) {
       rt_height = std::min(rt_height, pass_extent_h_);
     }
@@ -14634,12 +14875,23 @@ void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally(
   ++draw_consts_input_epoch_;
   ++fetch_value_epoch_;
   ++fetch_constants_generation_;
+  sampler_fast_vertex_.valid = false;
+  sampler_fast_pixel_.valid = false;
+  sampler_fast_dirty_fetch_mask_vertex_ = UINT32_MAX;
+  sampler_fast_dirty_fetch_mask_pixel_ = UINT32_MAX;
+  cached_rpd_vis_gen_ = 0;
+  cached_rpd_vis_buffer_ = nullptr;
+  cached_rt_size_rpd_ = nullptr;
+  cached_rt_size_rpd_gen_ = 0;
   DxbcShader::FetchConstantDwordMask all;
   all.fill(UINT32_MAX);
   DirtyFetchConstantDwords(all);
   if (texture_cache_) {
     texture_cache_->TextureFetchConstantsWritten(0, 31);
     texture_cache_->MarkTextureBindingsOutdatedCheck();
+  }
+  if (render_target_cache_) {
+    render_target_cache_->InvalidateFastUpdateCache();
   }
   bindless_cache_key_.valid = false;
   attachment_formats_gen_ = 0;

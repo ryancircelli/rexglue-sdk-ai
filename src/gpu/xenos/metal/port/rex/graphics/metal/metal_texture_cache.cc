@@ -39,6 +39,7 @@ void TexTrace(const char* name) {
 #include "rex/graphics/metal/metal_heap_pool.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cstdint>
@@ -49,6 +50,7 @@ void TexTrace(const char* name) {
 #include <limits>
 #include <map>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -397,18 +399,46 @@ class MetalTextureCache::UploadBufferPool
     {
       std::lock_guard<std::mutex> lock(mutex_);
       ++usage_tick_;
-      auto available_it = available_entries_by_size_.lower_bound(size);
-      while (available_it != available_entries_by_size_.end()) {
-        const size_t entry_index = available_it->second;
-        Entry& entry = entries_[entry_index];
-        if (entry.buffer && !entry.in_use && entry.size >= size) {
-          available_entries_by_size_.erase(available_it);
-          entry.in_use = true;
-          entry.last_used_tick = usage_tick_;
-          return entry.buffer;
+      const uint32_t start_bucket = BucketForSize(size);
+      auto take_from_bucket = [&](uint32_t bucket_index,
+                                  bool search_lower_bound) -> MTL::Buffer* {
+        auto& bucket = available_buckets_[bucket_index];
+        auto it = search_lower_bound
+                      ? std::lower_bound(
+                            bucket.begin(), bucket.end(), size,
+                            [](const std::pair<size_t, size_t>& elem,
+                               size_t target) { return elem.first < target; })
+                      : bucket.begin();
+        while (it != bucket.end()) {
+          const size_t entry_index = it->second;
+          Entry& entry = entries_[entry_index];
+          it = bucket.erase(it);
+          if (bucket.empty()) {
+            non_empty_bucket_mask_ &= ~(UINT32_C(1) << bucket_index);
+          }
+          if (entry.buffer && !entry.in_use && entry.size >= size) {
+            entry.in_use = true;
+            entry.last_used_tick = usage_tick_;
+            return entry.buffer;
+          }
         }
-        // Defensive cleanup if an old entry was left in the size index.
-        available_it = available_entries_by_size_.erase(available_it);
+        return nullptr;
+      };
+      if (non_empty_bucket_mask_ & (UINT32_C(1) << start_bucket)) {
+        if (MTL::Buffer* found = take_from_bucket(start_bucket, true)) {
+          return found;
+        }
+      }
+      uint32_t higher_mask =
+          start_bucket + 1 < kBucketCount
+              ? (non_empty_bucket_mask_ & (~UINT32_C(0) << (start_bucket + 1)))
+              : 0;
+      while (higher_mask) {
+        const uint32_t hb = static_cast<uint32_t>(__builtin_ctz(higher_mask));
+        higher_mask &= higher_mask - 1;
+        if (MTL::Buffer* found = take_from_bucket(hb, false)) {
+          return found;
+        }
       }
       can_pool = pooled_bytes_ + size <= max_pooled_bytes_;
     }
@@ -462,7 +492,7 @@ class MetalTextureCache::UploadBufferPool
             if (entry.in_use) {
               entry.in_use = false;
               entry.last_used_tick = release_tick;
-              available_entries_by_size_.emplace(entry.size, entry_it->second);
+              InsertAvailableLocked(entry.size, entry_it->second);
             }
             release_transient = false;
           }
@@ -478,7 +508,7 @@ class MetalTextureCache::UploadBufferPool
             if (entry.in_use) {
               entry.in_use = false;
               entry.last_used_tick = release_tick;
-              available_entries_by_size_.emplace(entry.size, i);
+              InsertAvailableLocked(entry.size, i);
             }
             release_transient = false;
             break;
@@ -498,16 +528,40 @@ class MetalTextureCache::UploadBufferPool
     if (!buffer) {
       return;
     }
+    MTL::Buffer* buffers[] = {buffer};
+    ReleaseAfterBatch(cmd, buffers, 1);
+  }
+
+  void ReleaseAfterBatch(MTL::CommandBuffer* cmd, MTL::Buffer* const* buffers,
+                         size_t count) {
+    if (!buffers || !count) {
+      return;
+    }
     if (!cmd) {
-      ReleaseImmediate(buffer);
+      ReleaseImmediateBatch(buffers, count);
+      return;
+    }
+    bool any = false;
+    for (size_t i = 0; i < count; ++i) {
+      if (buffers[i]) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) {
       return;
     }
     bool add_handler = false;
     {
+      auto self = shared_from_this();
       std::lock_guard<std::mutex> lock(PendingReleasesMutex());
       auto& pending = PendingReleasesMap()[cmd];
       add_handler = pending.empty();
-      pending.push_back({shared_from_this(), buffer});
+      for (size_t i = 0; i < count; ++i) {
+        if (buffers[i]) {
+          pending.push_back({self, buffers[i]});
+        }
+      }
     }
     if (add_handler) {
       pass_trace::EncodeBarrier(cmd);
@@ -527,7 +581,10 @@ class MetalTextureCache::UploadBufferPool
     }
     pooled_bytes_ = 0;
     entries_.clear();
-    available_entries_by_size_.clear();
+    for (auto& bucket : available_buckets_) {
+      bucket.clear();
+    }
+    non_empty_bucket_mask_ = 0;
     entry_indices_by_buffer_.clear();
   }
 
@@ -574,9 +631,32 @@ class MetalTextureCache::UploadBufferPool
 
   static void HandleCommandBufferCompleted(MTL::CommandBuffer* cmd);
 
+  static constexpr uint32_t kBucketCount = 32;
+  static uint32_t BucketForSize(size_t size) {
+    if (size <= 256) {
+      return 0;
+    }
+    const uint32_t msb =
+        static_cast<uint32_t>(63 - __builtin_clzll(static_cast<uint64_t>(size - 1)));
+    return std::min<uint32_t>(kBucketCount - 1, msb - 7);
+  }
+  void InsertAvailableLocked(size_t entry_size, size_t entry_index) {
+    const uint32_t bucket_index = BucketForSize(entry_size);
+    auto& bucket = available_buckets_[bucket_index];
+    auto pos = std::lower_bound(
+        bucket.begin(), bucket.end(), entry_size,
+        [](const std::pair<size_t, size_t>& elem, size_t target) {
+          return elem.first < target;
+        });
+    bucket.emplace(pos, entry_size, entry_index);
+    non_empty_bucket_mask_ |= (UINT32_C(1) << bucket_index);
+  }
+
   mutable std::mutex mutex_;
   std::vector<Entry> entries_;
-  std::multimap<size_t, size_t> available_entries_by_size_;
+  std::array<std::vector<std::pair<size_t, size_t>>, kBucketCount>
+      available_buckets_;
+  uint32_t non_empty_bucket_mask_ = 0;
   std::unordered_map<MTL::Buffer*, size_t> entry_indices_by_buffer_;
   MTL::Device* device_ = nullptr;
   uint64_t max_pooled_bytes_ = 0;
@@ -1708,8 +1788,20 @@ bool MetalTextureCache::ExecuteTextureMaterialization(
   uint64_t load_calls_before = loaded_texture_data_count_;
   bool success = true;
 
-  std::vector<Texture*> fallback_textures;
-  fallback_textures.reserve(plan.texture_loads_.size());
+  Texture* fallback_inline[64];
+  uint32_t fallback_inline_count = 0;
+  std::vector<Texture*> fallback_overflow;
+  auto push_fallback = [&](Texture* texture) {
+    if (fallback_inline_count < rex::countof(fallback_inline)) {
+      fallback_inline[fallback_inline_count++] = texture;
+    } else {
+      if (fallback_overflow.empty()) {
+        fallback_overflow.assign(fallback_inline,
+                                 fallback_inline + fallback_inline_count);
+      }
+      fallback_overflow.push_back(texture);
+    }
+  };
   {
     UploadBatchScope upload_batch(*this);
     for (const TextureMaterializationPlan::TextureLoad& load :
@@ -1718,7 +1810,7 @@ bool MetalTextureCache::ExecuteTextureMaterialization(
         continue;
       }
       if (!load.use_cpu_source) {
-        fallback_textures.push_back(load.texture);
+        push_fallback(load.texture);
         continue;
       }
       if (!LoadTextureDataFromCpuGuestMemory(*load.texture, load.load_base,
@@ -1728,13 +1820,15 @@ bool MetalTextureCache::ExecuteTextureMaterialization(
               MetalCommandProcessor::TextureUploadSourceFallbackReason::
                   kCpuSourceLoadFailed);
         }
-        fallback_textures.push_back(load.texture);
+        push_fallback(load.texture);
       }
     }
 
-    if (!fallback_textures.empty()) {
-      LoadTexturesData(fallback_textures.data(),
-                       static_cast<uint32_t>(fallback_textures.size()));
+    if (!fallback_overflow.empty()) {
+      LoadTexturesData(fallback_overflow.data(),
+                       static_cast<uint32_t>(fallback_overflow.size()));
+    } else if (fallback_inline_count) {
+      LoadTexturesData(fallback_inline, fallback_inline_count);
     }
     success = upload_batch.End();
   }
@@ -2151,8 +2245,8 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     loop_level_last = level_stored_last;
   }
 
-  std::vector<StoredLevelHostLayout> stored_levels;
-  stored_levels.reserve(loop_level_last - loop_level_first + 1);
+  StoredLevelHostLayout stored_levels_storage[16];
+  size_t stored_level_count = 0;
   uint64_t dest_buffer_size = 0;
 
   for (uint32_t loop_level = loop_level_first; loop_level <= loop_level_last;
@@ -2202,11 +2296,14 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     host_layout.depth_slices = level_depth;
     host_layout.width_texels = level_width_unscaled;
     host_layout.height_texels = level_height_unscaled;
-    stored_levels.push_back(host_layout);
+    assert_true(stored_level_count < rex::countof(stored_levels_storage));
+    stored_levels_storage[stored_level_count++] = host_layout;
 
     dest_buffer_size += uint64_t(slice_size_bytes) * uint64_t(array_size);
   }
 
+  std::span<const StoredLevelHostLayout> stored_levels(stored_levels_storage,
+                                                       stored_level_count);
   if (stored_levels.empty()) {
     return false;
   }
@@ -2712,7 +2809,6 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     const uint32_t blit_alignment = 256;
 
     direct_uploads.reserve((level_last - level_first + 1) * array_size);
-    repack_uploads.reserve((level_last - level_first + 1) * array_size);
 
     auto fits_u32 = [](size_t value) {
       return value <= size_t(std::numeric_limits<uint32_t>::max());
@@ -3382,10 +3478,17 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     }
 
     release_repack_staging_after();
-    release_buffer_after(cmd, transient_source_buffer, transient_source_size);
-    transient_source_buffer = nullptr;
-    release_buffer_after(cmd, constants_buffer, constants_buffer_size);
-    release_buffer_after(cmd, dest_buffer, size_t(dest_buffer_size));
+    if (buffer_pool) {
+      MTL::Buffer* buffers_to_release[3] = {transient_source_buffer,
+                                            constants_buffer, dest_buffer};
+      buffer_pool->ReleaseAfterBatch(cmd, buffers_to_release, 3);
+      transient_source_buffer = nullptr;
+    } else {
+      release_buffer_after(cmd, transient_source_buffer, transient_source_size);
+      transient_source_buffer = nullptr;
+      release_buffer_after(cmd, constants_buffer, constants_buffer_size);
+      release_buffer_after(cmd, dest_buffer, size_t(dest_buffer_size));
+    }
     if (is_upload_batch()) {
       if (!use_cpu_guest_source && shared_memory_range_count) {
         for (uint32_t i = 0; i < shared_memory_range_count; ++i) {
@@ -4180,6 +4283,9 @@ void MetalTextureCache::ClearCache() {
     command_processor_->ReleaseSamplerBindlessIndex(sampler_index);
   }
   sampler_bindless_indices_.clear();
+  sampler_bindless_fast_cache_.fill({});
+  has_miplod_candidates_ = false;
+  std::memset(miplod_view_levels_, 0, sizeof(miplod_view_levels_));
 
   for (auto& sampler_pair : sampler_cache_) {
     ReleaseOrRetireSamplerState(sampler_pair.second);
@@ -4831,14 +4937,27 @@ uint32_t MetalTextureCache::GetBindlessSamplerIndexForBinding(
 
 uint32_t MetalTextureCache::GetBindlessSamplerIndexForParameters(
     SamplerParameters parameters) {
+  const uint32_t key = parameters.value;
+  SamplerBindlessFastEntry& fast =
+      sampler_bindless_fast_cache_[((key ^ (key >> 8) ^ (key >> 16))) &
+                                   (kSamplerBindlessFastCacheSize - 1)];
+  if (fast.valid && fast.params_value == key) {
+    return fast.bindless_index;
+  }
+  auto it = sampler_bindless_indices_.find(key);
+  if (it != sampler_bindless_indices_.end()) {
+    fast = {key, it->second, true};
+    return it->second;
+  }
   // GetOrCreateSampler will create the sampler and allocate a persistent
   // bindless slot if it doesn't exist yet.
   MTL::SamplerState* sampler_state = GetOrCreateSampler(parameters);
   if (!sampler_state) {
     return null_sampler_bindless_index_;
   }
-  auto it = sampler_bindless_indices_.find(parameters.value);
+  it = sampler_bindless_indices_.find(key);
   if (it != sampler_bindless_indices_.end()) {
+    fast = {key, it->second, true};
     return it->second;
   }
   return null_sampler_bindless_index_;
@@ -5969,6 +6088,15 @@ bool MetalTextureCache::LoadTextureDataFromCpuGuestMemory(Texture& texture,
     return false;
   }
 
+  // Lockless pre-check: skip the global lock when an earlier draw in the same
+  // materialization batch already loaded this texture and no deferred CPU write
+  // watch invalidations are pending.
+  if (!rex::memory::MetalDeferredPending().load(std::memory_order_acquire) &&
+      !(load_base && texture.base_outdated_lockless()) &&
+      !(load_mips && texture.mips_outdated_lockless())) {
+    return true;
+  }
+
   bool base_outdated = false;
   bool mips_outdated = false;
   {
@@ -6534,6 +6662,18 @@ uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndView(
   if (!metal_texture_) {
     return UINT32_MAX;
   }
+  const uint64_t raw_key =
+      (uint64_t(host_swizzle) & 0xFFFFu) |
+      ((uint64_t(dimension) & 0xFFu) << 16) |
+      ((uint64_t(is_signed ? 1u : 0u)) << 24) |
+      ((uint64_t(view_levels) & 0xFFu) << 32);
+  if (raw_key == last_bindless_srv_raw_key_ &&
+      last_bindless_srv_index_ != UINT32_MAX) {
+    if (view_out) {
+      *view_out = last_bindless_srv_view_;
+    }
+    return last_bindless_srv_index_;
+  }
   if (view_levels >= MtlLevelCount() ||
       is_3d_as_2d_wrapper_ || key().dimension == xenos::DataDimension::k3D) {
     view_levels = 0;
@@ -6600,6 +6740,9 @@ uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndView(
   if (srv_index == UINT32_MAX) {
     return UINT32_MAX;
   }
+  last_bindless_srv_raw_key_ = raw_key;
+  last_bindless_srv_index_ = srv_index;
+  last_bindless_srv_view_ = view;
   if (view_out) {
     *view_out = view;
   }
