@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: 0BSD
+#include <array>
 #include <limits>
 #include <vector>
 
@@ -149,4 +150,74 @@ TEST_CASE("C ABI rex_touch_input_set and rex_touch_input_clear drive TouchInputB
   rex_touch_input_set(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0);
   CHECK_FALSE(global.IsConnected());
   CHECK(global.GetPadState().buttons == 0);
+}
+
+#include <atomic>
+#include <thread>
+
+#include <rex/hid/touch_input_c.h>
+
+namespace {
+struct RumbleLog {
+  std::vector<std::array<uint32_t, 3>> calls;
+  static void Cb(uint32_t user, uint16_t l, uint16_t r, void* ud) {
+    static_cast<RumbleLog*>(ud)->calls.push_back({user, l, r});
+  }
+};
+}  // namespace
+
+TEST_CASE("rumble callback delivers, dedupes, and clears", "[hid][touch][rumble]") {
+  rex_touch_input_clear();
+  RumbleLog log;
+  rex_touch_input_set_rumble_callback(&RumbleLog::Cb, &log);
+
+  rex_touch_input_notify_rumble(0, 0, 0);  // idle -> dropped
+  rex_touch_input_notify_rumble(0, 100, 200);
+  rex_touch_input_notify_rumble(0, 100, 200);  // duplicate -> dropped
+  rex_touch_input_notify_rumble(1, 100, 200);  // other user -> delivered
+  rex_touch_input_notify_rumble(0, 100, 201);
+  rex_touch_input_notify_rumble(9, 1, 1);  // out-of-range user -> dropped
+  REQUIRE(log.calls.size() == 3);
+  CHECK(log.calls[0] == std::array<uint32_t, 3>{0, 100, 200});
+  CHECK(log.calls[1] == std::array<uint32_t, 3>{1, 100, 200});
+
+  // clear() sends a final stop for non-idle users, then detaches the callback.
+  rex_touch_input_clear();
+  REQUIRE(log.calls.size() == 5);
+  CHECK(log.calls[3] == std::array<uint32_t, 3>{0, 0, 0});
+  CHECK(log.calls[4] == std::array<uint32_t, 3>{1, 0, 0});
+  rex_touch_input_notify_rumble(0, 5, 5);
+  CHECK(log.calls.size() == 5);
+}
+
+TEST_CASE("rumble set_vibration routes to callback; null clears", "[hid][touch][rumble]") {
+  rex_touch_input_clear();
+  RumbleLog log;
+  rex_touch_input_set_rumble_callback(&RumbleLog::Cb, &log);
+  rex_touch_input_set_vibration(10, 20);
+  rex_touch_input_set_rumble_callback(nullptr, nullptr);
+  rex_touch_input_set_vibration(30, 40);
+  REQUIRE(log.calls.size() == 1);
+  CHECK(log.calls[0] == std::array<uint32_t, 3>{0, 10, 20});
+  rex_touch_input_clear();
+}
+
+TEST_CASE("rumble callback is thread safe", "[hid][touch][rumble]") {
+  rex_touch_input_clear();
+  std::atomic<int> count{0};
+  rex_touch_input_set_rumble_callback(
+      [](uint32_t, uint16_t, uint16_t, void* ud) { ++*static_cast<std::atomic<int>*>(ud); },
+      &count);
+  std::vector<std::thread> threads;
+  for (uint16_t t = 0; t < 4; ++t) {
+    threads.emplace_back([t] {
+      for (uint16_t i = 1; i <= 500; ++i) {
+        rex_touch_input_notify_rumble(t, i, t);
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  CHECK(count.load() == 4 * 500);  // each user's sequence is strictly changing
+  rex_touch_input_set_rumble_callback(nullptr, nullptr);
+  rex_touch_input_clear();
 }

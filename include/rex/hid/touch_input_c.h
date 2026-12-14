@@ -82,6 +82,27 @@ REX_TOUCH_C_API void rex_touch_input_set_vibration(uint16_t left_motor, uint16_t
  */
 REX_TOUCH_C_API void rex_touch_input_get_vibration(uint16_t* left_motor, uint16_t* right_motor);
 
+/**
+ * Rumble delivery callback (e.g. SwiftUI mapping to CoreHaptics / UIImpactFeedbackGenerator).
+ * Invoked while an internal lock is held: it must not call rex_touch_input_set_rumble_callback,
+ * rex_touch_input_notify_rumble or rex_touch_input_clear.
+ */
+typedef void (*RexTouchRumbleCallback)(uint32_t user_index, uint16_t left_motor,
+                                       uint16_t right_motor, void* userdata);
+
+/**
+ * Registers (or with NULL, clears) the rumble callback. Once this returns, the previous callback
+ * is never invoked again. rex_touch_input_clear() also clears it.
+ */
+REX_TOUCH_C_API void rex_touch_input_set_rumble_callback(RexTouchRumbleCallback cb, void* userdata);
+
+/**
+ * Delivers a rumble request to the registered callback. Repeats of the last delivered
+ * (left, right) pair for a user index (0-3) are dropped.
+ */
+REX_TOUCH_C_API void rex_touch_input_notify_rumble(uint32_t user_index, uint16_t left_motor,
+                                                   uint16_t right_motor);
+
 #ifdef __cplusplus
 }
 #endif

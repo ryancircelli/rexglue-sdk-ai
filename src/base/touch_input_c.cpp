@@ -6,6 +6,7 @@
 
 #include <rex/hid/touch_input_c.h>
 
+#include <array>
 #include <atomic>
 #include <mutex>
 
@@ -19,6 +20,37 @@ struct GlobalTouchStore {
   std::atomic<uint8_t> active{0};
   std::atomic<uint64_t> revision{1};
 };
+
+constexpr uint32_t kRumbleUsers = 4;
+
+// Held across the callback so clearing it guarantees no in-flight call keeps stale userdata.
+struct RumbleSink {
+  std::mutex mutex;
+  RexTouchRumbleCallback cb = nullptr;
+  void* userdata = nullptr;
+  std::array<uint32_t, kRumbleUsers> last{};  // (left << 16) | right; 0 matches the idle state
+};
+
+RumbleSink& Sink() {
+  static RumbleSink sink;
+  return sink;
+}
+
+void NotifyRumble(uint32_t user, uint16_t left, uint16_t right) {
+  if (user >= kRumbleUsers) {
+    return;
+  }
+  auto& sink = Sink();
+  std::lock_guard lock(sink.mutex);
+  const uint32_t packed = (static_cast<uint32_t>(left) << 16) | right;
+  if (sink.last[user] == packed) {
+    return;
+  }
+  sink.last[user] = packed;
+  if (sink.cb) {
+    sink.cb(user, left, right, sink.userdata);
+  }
+}
 
 GlobalTouchStore& Store() {
   static GlobalTouchStore store;
@@ -55,6 +87,21 @@ REX_TOUCH_C_API void rex_touch_input_set(float lx, float ly, float rx, float ry,
 }
 
 REX_TOUCH_C_API void rex_touch_input_clear(void) {
+  {
+    // Final stop so a haptic never outlives the title, then drop the callback (title switch).
+    auto& sink = Sink();
+    std::lock_guard lock(sink.mutex);
+    if (sink.cb) {
+      for (uint32_t i = 0; i < kRumbleUsers; ++i) {
+        if (sink.last[i] != 0) {
+          sink.cb(i, 0, 0, sink.userdata);
+        }
+      }
+    }
+    sink.last.fill(0);
+    sink.cb = nullptr;
+    sink.userdata = nullptr;
+  }
   auto& store = Store();
   std::lock_guard lock(store.mutex);
   store.snapshot = {};
@@ -105,6 +152,7 @@ REX_TOUCH_C_API void rex_touch_input_set_vibration(uint16_t left_motor, uint16_t
   std::lock_guard lock(store.mutex);
   store.left_motor = left_motor;
   store.right_motor = right_motor;
+  NotifyRumble(0, left_motor, right_motor);  // the virtual pad is always user 0
 }
 
 REX_TOUCH_C_API void rex_touch_input_get_vibration(uint16_t* left_motor, uint16_t* right_motor) {
@@ -116,6 +164,19 @@ REX_TOUCH_C_API void rex_touch_input_get_vibration(uint16_t* left_motor, uint16_
   if (right_motor) {
     *right_motor = store.right_motor;
   }
+}
+
+REX_TOUCH_C_API void rex_touch_input_set_rumble_callback(RexTouchRumbleCallback cb,
+                                                         void* userdata) {
+  auto& sink = Sink();
+  std::lock_guard lock(sink.mutex);
+  sink.cb = cb;
+  sink.userdata = cb ? userdata : nullptr;
+}
+
+REX_TOUCH_C_API void rex_touch_input_notify_rumble(uint32_t user_index, uint16_t left_motor,
+                                                   uint16_t right_motor) {
+  NotifyRumble(user_index, left_motor, right_motor);
 }
 
 }  // extern "C"

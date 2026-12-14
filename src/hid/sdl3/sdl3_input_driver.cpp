@@ -361,6 +361,7 @@ void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
     REXHID_WARN("SDL GamepadRemoved: ignored, instance {} not in use.", event.gdevice.which);
     return;
   }
+  SDL_RumbleGamepad(controller->sdl, 0, 0, 0);
   SDL_CloseGamepad(controller->sdl);
   controllers.erase(controllers.begin() + (controller - controllers.data()));
 }
@@ -565,10 +566,12 @@ void SDL3InputDriver::Shutdown() {
     {
       std::lock_guard<std::mutex> guard(state->mutex);
       for (State::Controller& controller : state->controllers) {
+        SDL_RumbleGamepad(controller.sdl, 0, 0, 0);  // never leave a pad stuck vibrating
         SDL_CloseGamepad(controller.sdl);
       }
       state->controllers.clear();
     }
+    rex_touch_input_notify_rumble(0, 0, 0);  // stop the Taptic Engine too
     if (state->gamepad_up) {
       SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
       state->gamepad_up = false;
