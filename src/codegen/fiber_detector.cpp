@@ -294,10 +294,13 @@ FiberFeatures AnalyzeFunctionFeatures(const FunctionNode& node) {
 }
 
 bool IsSwitchToFiber(const FiberFeatures& f) {
-  return f.loads_kthread && f.reads_fiber_ptr && f.writes_fiber_ptr && f.writes_pcr_stack_base &&
-         f.writes_pcr_stack_end && std::popcount(f.saved_nv_gprs) >= 16 &&
-         std::popcount(f.restored_nv_gprs) >= 16 && f.saves_sp_to_mem && f.restores_sp_from_mem &&
-         f.has_mflr && f.has_mtlr;
+  // The stack switch itself is not required: a routine may write the PCR stack bounds and reload
+  // r1 directly, or (as the XDK library does) load the new stack pointer into r3 and tail-branch to
+  // the kernel's stack-pointer setter. Swapping KTHREAD.fiber_ptr while spilling and reloading the
+  // full nonvolatile GPR set is the signature.
+  return f.loads_kthread && f.reads_fiber_ptr && f.writes_fiber_ptr &&
+         std::popcount(f.saved_nv_gprs) >= 16 && std::popcount(f.restored_nv_gprs) >= 16 &&
+         f.saves_sp_to_mem && f.has_mflr && f.has_mtlr;
 }
 
 bool IsConvertThreadToFiber(const FiberFeatures& f) {

@@ -359,6 +359,35 @@ class ScopedAutoreleasePool {
   NS::AutoreleasePool* pool_ = nullptr;
 };
 
+// Metal.framework can throw C++ exceptions (std::bad_alloc from operator
+// new[] under memory pressure) out of archive loads and saves; uncaught, they
+// abort the app. These return failure instead, with the message in `what`.
+MTL::BinaryArchive* NewBinaryArchiveNoThrow(MTL::Device* device,
+                                            MTL::BinaryArchiveDescriptor* desc,
+                                            NS::Error** error,
+                                            std::string& what) {
+  try {
+    return device->newBinaryArchive(desc, error);
+  } catch (const std::exception& e) {
+    what = e.what();
+  } catch (...) {
+    what = "unknown C++ exception";
+  }
+  return nullptr;
+}
+
+bool SerializeBinaryArchiveNoThrow(MTL::BinaryArchive* archive, NS::URL* url,
+                                   NS::Error** error, std::string& what) {
+  try {
+    return archive->serializeToURL(url, error);
+  } catch (const std::exception& e) {
+    what = e.what();
+  } catch (...) {
+    what = "unknown C++ exception";
+  }
+  return false;
+}
+
 void EnsureDepthFormatForDepthWritingFragment(const char* pipeline_name,
                                               bool fragment_writes_depth,
                                               MTL::PixelFormat* depth_format) {
@@ -1919,6 +1948,9 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
 }
 
 void MetalPipelineCache::ShutdownShaderStorage() {
+  // Drain the archives and pipelines autoreleased while shutting down here,
+  // before a relaunched executable initializes its own.
+  ScopedAutoreleasePool autorelease_pool;
   rex_shader_progress_reset();
   prebuild_.reset();
   {
@@ -2179,6 +2211,7 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
   struct Segment {
     ArchiveSegmentName name;
     std::filesystem::path path;
+    bool prebuilt;
   };
   std::vector<Segment> segments;
   std::error_code ec;
@@ -2201,7 +2234,7 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
       std::filesystem::remove(entry.path(), remove_ec);
       continue;
     }
-    segments.push_back({*name, entry.path()});
+    segments.push_back({*name, entry.path(), prebuilt});
   }
   std::sort(segments.begin(), segments.end(),
             [](const Segment& a, const Segment& b) {
@@ -2229,8 +2262,24 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
         segments[i].path.string().c_str(), NS::UTF8StringEncoding);
     desc->setUrl(NS::URL::fileURLWithPath(path_string));
     NS::Error* error = nullptr;
-    MTL::BinaryArchive* segment = device_->newBinaryArchive(desc, &error);
+    std::string exception_what;
+    MTL::BinaryArchive* segment =
+        NewBinaryArchiveNoThrow(device_, desc, &error, exception_what);
     desc->release();
+    if (!segment && !exception_what.empty()) {
+      // Metal threw while loading. A runtime segment is removed so the next
+      // launch does not crash-loop on it; a shipped one is only skipped this
+      // run (its pipelines come from the metallib or compile normally).
+      REXLOG_WARN("Metal binary archive: loading {} threw: {}{}",
+                  segments[i].path.string(), exception_what,
+                  segments[i].prebuilt ? " (shipped segment kept, skipped)"
+                                       : " (removed)");
+      if (!segments[i].prebuilt) {
+        std::error_code remove_ec;
+        std::filesystem::remove(segments[i].path, remove_ec);
+      }
+      continue;
+    }
     if (!segment) {
       // Unreadable (corrupt or from another OS/GPU): drop it; its pipelines
       // are compiled normally and saved again.
@@ -2250,13 +2299,16 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
   MTL::BinaryArchiveDescriptor* desc =
       MTL::BinaryArchiveDescriptor::alloc()->init();
   NS::Error* error = nullptr;
-  set.archive = device_->newBinaryArchive(desc, &error);
+  std::string exception_what;
+  set.archive = NewBinaryArchiveNoThrow(device_, desc, &error, exception_what);
   set.adds = 0;
   desc->release();
   if (!set.archive) {
     REXLOG_WARN("Metal binary archive init failed: {}",
-                error ? error->localizedDescription()->utf8String()
-                      : "unknown error");
+                !exception_what.empty()
+                    ? exception_what
+                    : (error ? error->localizedDescription()->utf8String()
+                             : "unknown error"));
   }
   std::filesystem::path session_path = archive_prefix;
   session_path += fmt::format(".seg{:06}{}.binarchive", next_index,
@@ -2323,8 +2375,13 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
     MTL::BinaryArchiveDescriptor* fresh_desc =
         MTL::BinaryArchiveDescriptor::alloc()->init();
     NS::Error* fresh_error = nullptr;
+    std::string fresh_what;
     MTL::BinaryArchive* fresh =
-        device_->newBinaryArchive(fresh_desc, &fresh_error);
+        NewBinaryArchiveNoThrow(device_, fresh_desc, &fresh_error, fresh_what);
+    if (!fresh_what.empty()) {
+      REXLOG_WARN("Metal binary archive: opening a fresh segment threw: {}",
+                  fresh_what);
+    }
     fresh_desc->release();
     std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
     if (fresh && set.archive == archive) {
@@ -2352,6 +2409,7 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
       NS::String::string(temporary.string().c_str(), NS::UTF8StringEncoding);
   NS::URL* url = NS::URL::fileURLWithPath(path_string);
   NS::Error* error = nullptr;
+  std::string exception_what;
   bool ok;
   if (ArchiveTestFailSave()) {
     void* expected = nullptr;
@@ -2361,7 +2419,7 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
     ok = false;  // simulated poisoned archive (trace-only test)
     REXLOG_INFO("[archive-safe-save] test: simulated save failure of the poisoned archive");
   } else {
-    ok = archive->serializeToURL(url, &error);
+    ok = SerializeBinaryArchiveNoThrow(archive, url, &error, exception_what);
   }
   std::error_code ec;
   bool oversized = false;
@@ -2383,8 +2441,10 @@ void MetalPipelineCache::SerializeArchiveSet(size_t set_index) {
     if (!oversized) {
       REXLOG_WARN("Metal binary archive save to {} failed: {}", path.string(),
                   ec ? ec.message()
-                     : (error ? error->localizedDescription()->utf8String()
-                              : "unknown error"));
+                     : !exception_what.empty()
+                           ? exception_what
+                           : (error ? error->localizedDescription()->utf8String()
+                                    : "unknown error"));
     }
     std::error_code remove_ec;
     std::filesystem::remove(temporary, remove_ec);

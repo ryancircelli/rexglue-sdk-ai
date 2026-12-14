@@ -434,14 +434,24 @@ std::string ShaderPrebuild::LoadTitlePrebuild(uint32_t title_id, const MetaReade
   desc->setUrl(NS::URL::fileURLWithPath(
       NS::String::string(staged.string().c_str(), NS::UTF8StringEncoding)));
   NS::Error* archive_error = nullptr;
-  MTL::BinaryArchive* archive = device_->newBinaryArchive(desc, &archive_error);
+  MTL::BinaryArchive* archive = nullptr;
+  std::string exception_what;
+  try {  // Metal can throw std::bad_alloc here under memory pressure
+    archive = device_->newBinaryArchive(desc, &archive_error);
+  } catch (const std::exception& e) {
+    exception_what = e.what();
+  } catch (...) {
+    exception_what = "unknown C++ exception";
+  }
   desc->release();
   if (!archive) {
     REXLOG_WARN("[shader-prebuild] embedded iOS binary archive {} rejected ({}): Level 1 "
                 "metallib only",
                 archive_name,
-                archive_error ? archive_error->localizedDescription()->utf8String()
-                              : "unknown error");
+                !exception_what.empty()
+                    ? exception_what
+                    : (archive_error ? archive_error->localizedDescription()->utf8String()
+                                     : "unknown error"));
     return content_id;
   }
   archive->release();

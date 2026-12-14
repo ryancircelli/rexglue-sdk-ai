@@ -248,11 +248,55 @@ void DiscoverFunction(CodegenContext& ctx, u32 func_addr,
   }
 }
 
+/**
+ * Registers branch thunks that only a data pointer reaches: a word in a data section points at a
+ * lone unconditional `b` to a known function entry, and the word before the stub is padding or an
+ * unconditional terminator, so nothing falls into it. No direct branch names such a stub, so
+ * without an entry an indirect call through the pointer has no function to land on.
+ *
+ * @return The number of stubs registered.
+ */
+size_t RegisterDataReferencedThunks(CodegenContext& ctx) {
+  using rex::codegen::detail::Opcode;
+  auto& graph = ctx.graph;
+  const auto& binary = ctx.GetBinary();
+  const auto& decoded = ctx.GetDecoded();
+
+  size_t registered = 0;
+  for (const auto& section : binary.GetSections()) {
+    if (section.executable || !section.data)
+      continue;
+    for (u32 offset = 0; offset + 4 <= section.size; offset += 4) {
+      const u32 stub = memory::load<be_u32>(section.data + offset);
+      if ((stub & 3) != 0 || !binary.IsExecutable(stub) || graph.IsEntryPoint(stub) ||
+          binary.IsInImportExportRange(stub))
+        continue;
+      const auto* insn = decoded.FindInsn(stub);
+      if (!insn || insn->opcode != Opcode::b || !insn->branch_target ||
+          *insn->branch_target == stub || !graph.IsEntryPoint(*insn->branch_target))
+        continue;
+      const auto* prev = decoded.FindInsn(stub - 4);
+      if (prev && !IsInvalid(*prev) && !(prev->IsBranchAlways() && !prev->IsCall()) &&
+          !prev->IsTrapAlways())
+        continue;
+      REXCG_TRACE("Discover: registering data-referenced thunk 0x{:08X} -> 0x{:08X}", stub,
+                  *insn->branch_target);
+      graph.AddFunction(stub, 4, FunctionAuthority::kDiscovered, true);
+      ++registered;
+    }
+  }
+  return registered;
+}
+
 void DiscoverAllFunctions(CodegenContext& ctx) {
   REXCG_TRACE("Analyze: starting iterative discovery...");
 
   auto& graph = ctx.graph;
   auto& binary = ctx.GetBinary();
+
+  if (size_t thunks = RegisterDataReferencedThunks(ctx)) {
+    REXCG_DEBUG("Analyze: registered {} data-referenced branch thunks", thunks);
+  }
 
   size_t iteration = 0;
   size_t last_function_count = 0;

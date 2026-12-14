@@ -66,7 +66,10 @@ constexpr u32 Cmpw(u32 ra, u32 rb) {
   return (31u << 26) | (ra << 16) | (rb << 11);
 }
 
-void AppendSwitchToFiber(std::vector<u32>& words) {
+// kernel_setter_idx != 0: the XDK library shape, which hands the new stack to the kernel's
+// stack-pointer setter (r3 = new sp, r5..r7 = stack bounds) with a tail branch instead of writing
+// the PCR fields and r1 itself.
+void AppendSwitchToFiber(std::vector<u32>& words, u32 kernel_setter_idx = 0) {
   words.push_back(Lwz(11, 13, 0x100));   // lwz r11, 0x100(r13)  (KTHREAD*)
   words.push_back(Lwz(10, 11, 0x164));   // lwz r10, 0x164(r11)  (old fiber_ptr)
   words.push_back(Stw(3, 11, 0x164));    // stw r3,  0x164(r11)  (new fiber_ptr)
@@ -75,6 +78,19 @@ void AppendSwitchToFiber(std::vector<u32>& words) {
   words.push_back(Std(1, 10, 0x30));     // std r1,  0x30(r10)
   for (u32 r = 14; r <= 31; ++r) {
     words.push_back(Std(r, 10, static_cast<i16>(0x38 + (r - 14) * 8)));
+  }
+  if (kernel_setter_idx != 0) {
+    for (u32 r = 14; r <= 31; ++r) {
+      words.push_back(Ld(r, 3, static_cast<i16>(0x38 + (r - 14) * 8)));
+    }
+    words.push_back(Lwz(12, 3, 0x1C));   // lwz r12, 0x1C(r3)
+    words.push_back(kMtlrR12);           // mtlr r12
+    words.push_back(Lwz(5, 3, 0x04));    // stack_alloc_base
+    words.push_back(Lwz(6, 3, 0x08));    // stack_base
+    words.push_back(Lwz(7, 3, 0x0C));    // stack_limit
+    words.push_back(Ld(3, 3, 0x30));     // new stack pointer
+    words.push_back(Branch(static_cast<u32>(words.size()), kernel_setter_idx));
+    return;
   }
   words.push_back(Lwz(9, 3, 0x08));      // stack_base
   words.push_back(Lwz(8, 3, 0x0C));      // stack_limit
@@ -147,7 +163,7 @@ struct FiberImage {
   u32 get_current_fiber_idx = 0;
 };
 
-FiberImage BuildFullFiberImage(bool include_switch_to_fiber = true) {
+FiberImage BuildFullFiberImage(bool include_switch_to_fiber = true, bool kernel_handoff = false) {
   FiberImage img;
   // Index 0..5: xstart calling every fiber routine + leaf helper.
   img.words.resize(10, 0x60000000u);  // filled below once indices are known
@@ -184,7 +200,7 @@ FiberImage BuildFullFiberImage(bool include_switch_to_fiber = true) {
   img.words.push_back(kBlr);
   img.pdata.push_back({Address(img.get_current_fiber_idx), 3});
 
-  // Lone tail-branch thunk (in PDATA) branching to SwitchToFiber (NO PDATA, like Halo 3!).
+  // Lone tail-branch thunk (in PDATA) branching to SwitchToFiber, which has no PDATA entry of its own.
   img.switch_thunk_idx = static_cast<u32>(img.words.size());
   img.words.push_back(0);  // patched below
   img.pdata.push_back({Address(img.switch_thunk_idx), 1});
@@ -193,7 +209,7 @@ FiberImage BuildFullFiberImage(bool include_switch_to_fiber = true) {
   img.words.push_back(0);
   img.switch_impl_idx = static_cast<u32>(img.words.size());
   if (include_switch_to_fiber) {
-    AppendSwitchToFiber(img.words);
+    AppendSwitchToFiber(img.words, kernel_handoff ? img.helper_idx : 0);
   } else {
     // Plain non-fiber function (only saves r14..r31 without restoring or touching PCR stack).
     img.words.push_back(Lwz(11, 13, 0x100));
@@ -244,6 +260,20 @@ REX_TEST_CASE("All five XAPI fiber routines are auto-detected and shimmed withou
   CHECK(tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(img.switch_impl_idx))) ==
         std::string::npos);
   CHECK(tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(img.get_current_fiber_idx))) !=
+        std::string::npos);
+}
+
+REX_TEST_CASE("SwitchToFiber that hands the new stack to the kernel is auto-detected",
+              "[codegen][fiber]") {
+  const auto img = BuildFullFiberImage(true, true);
+  const auto tree = GenerateTree(img);
+
+  CHECK(tree.find("rexshim_SwitchToFiber(ctx, base);") != std::string::npos);
+  CHECK(tree.find("rexshim_ConvertThreadToFiber(ctx, base);") != std::string::npos);
+  CHECK(tree.find("rexshim_ConvertFiberToThread(ctx, base);") != std::string::npos);
+  CHECK(tree.find("rexshim_CreateFiber(ctx, base);") != std::string::npos);
+  CHECK(tree.find("rexshim_DeleteFiber(ctx, base);") != std::string::npos);
+  CHECK(tree.find(std::format("DEFINE_REX_FUNC(sub_{:08X})", Address(img.switch_impl_idx))) ==
         std::string::npos);
 }
 

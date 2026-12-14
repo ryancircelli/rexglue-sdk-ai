@@ -257,6 +257,7 @@ add_executable(
   codegen/barrier_test.cpp
   codegen/codegen_writer_test.cpp
   codegen/conditional_branch_test.cpp
+  codegen/data_thunk_test.cpp
   codegen/config_include_test.cpp
   codegen/config_keys_test.cpp
   codegen/disasm_test.cpp
