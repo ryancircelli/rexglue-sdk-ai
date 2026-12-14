@@ -168,7 +168,7 @@ REX_TEST_CASE_METHOD(Title, "a failed load leaves nothing behind", "[kernel][tit
 
   auto failed = title.Load();
   REQUIRE_FALSE(failed);
-  CHECK(failed.error().message.find("is not a folder") != std::string::npos);
+  CHECK(failed.error().message.find("does not exist") != std::string::npos);
   CHECK_FALSE(title.IsLoaded());
   CHECK(title.GetTitleID() == 0);
   CHECK(StateOf(title).GetAddressSpace() == nullptr);
