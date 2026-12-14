@@ -128,7 +128,9 @@ Result<void> TitleApp::LaunchTitle() {
   if (game_root.empty()) {
     return failure("--game_data_root was not provided");
   }
-  if (!std::filesystem::is_directory(game_root)) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(game_root, ec) &&
+      !std::filesystem::is_regular_file(game_root, ec)) {
     return failure(std::format("--game_data_root {} does not exist", game_root.string()));
   }
 

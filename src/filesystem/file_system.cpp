@@ -372,13 +372,20 @@ Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& ga
   Clear();
   std::error_code ec;
   const std::filesystem::path game_path = std::filesystem::absolute(game_root, ec);
-  if (game_root.empty() || !std::filesystem::is_directory(game_path, ec)) {
+  if (game_root.empty()) {
+    return Err(BuildError(FileSystemError::kNotFound, "game_data_root is empty"));
+  }
+  if (std::filesystem::is_directory(game_path, ec)) {
+    REX_TRY_VOID(Mount(
+        {std::string(kGamePartition), ProviderType::kHostDirectory, game_path, game_flags, {}}));
+  } else if (std::filesystem::is_regular_file(game_path, ec)) {
+    REX_TRY_VOID(Mount(
+        {std::string(kGamePartition), ProviderType::kDiscImage, game_path, MountFlags::kNone, {}}));
+  } else {
     return Err(BuildError(
         FileSystemError::kNotFound,
-        std::format("game_data_root '{}' is not a folder", string::PathToUTF8(game_root))));
+        std::format("game_data_root '{}' does not exist", string::PathToUTF8(game_root))));
   }
-  REX_TRY_VOID(Mount(
-      {std::string(kGamePartition), ProviderType::kHostDirectory, game_path, game_flags, {}}));
   REX_TRY_VOID(Link("game:", kGamePartition));
   REX_TRY_VOID(Link("d:", kGamePartition));
 
