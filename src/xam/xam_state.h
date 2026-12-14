@@ -16,6 +16,8 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +49,13 @@ struct XAMLoaderState {
   std::vector<u8> launch_data;
   u32 launch_flags = 0;
   std::string launch_path; /**< `game:\default.xex` when the title passed no path. */
+};
+
+/** Per-session state registered by NetDll_XNetQosListen for the active title. */
+struct QosListenEntry {
+  bool enabled = false;
+  u32 bits_per_sec = 0;
+  std::vector<u8> data;
 };
 
 class XAMState;
@@ -144,6 +153,16 @@ class XAMState : public rex::NonCopyable {
   /** Returns the XNetStartup parameter bytes, all 0 until the title sets them. */
   std::array<u8, 13>& GetNetStartupParams() { return net_startup_params_; }
 
+  /** Updates or inserts a QoS listener for key_id, returning false when the table is full. */
+  bool UpsertQosListen(u64 key_id, bool set_enabled, bool enabled, bool set_data,
+                       std::span<const u8> data, bool set_bps, u32 bits_per_sec);
+
+  /** Removes the QoS listener for key_id if registered. */
+  void RemoveQosListen(u64 key_id);
+
+  /** Returns a copy of the QoS listener for key_id, if registered. */
+  std::optional<QosListenEntry> FindQosListen(u64 key_id) const;
+
   void IncrementShownPrompts() { ++shown_prompts_; }
 
   void DecrementShownPrompts() { --shown_prompts_; }
@@ -196,6 +215,8 @@ class XAMState : public rex::NonCopyable {
   rex::kernel::XLanguage user_language_ = rex::kernel::XLanguage::kEnglish;
   XAMLoaderState loader_state_;
   std::array<u8, 13> net_startup_params_{};
+  mutable std::mutex qos_mutex_;
+  std::unordered_map<u64, QosListenEntry> qos_listeners_;
   std::atomic<int> shown_prompts_{0};
   std::atomic<int> input_state_calls_{0};
   ScopeGuard pad_watch_;

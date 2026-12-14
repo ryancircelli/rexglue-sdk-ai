@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: 0BSD
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 
@@ -14,6 +15,10 @@ namespace {
 // back from the host port, so each slot remembers the last guest port this process mapped to it
 // (the copies run the same title, so they use the same ports).
 std::atomic<uint16_t> privileged_slot_ports[kPortsPerInstance];
+
+bool IsPrivilegedPort(uint16_t port) {
+  return port > 0 && port < 1024;
+}
 
 }  // namespace
 
@@ -63,7 +68,8 @@ uint32_t PeerAddress(uint32_t address) {
 }
 
 bool IsMappedPort(uint16_t guest_port) {
-  return guest_port == kSystemLinkPort || (guest_port > 0 && guest_port < 1024);
+  return IsPrivilegedPort(guest_port) ||
+         std::ranges::find(kLinkPorts, guest_port) != kLinkPorts.end();
 }
 
 namespace {
@@ -101,10 +107,12 @@ std::optional<GuestEndpoint> GuestEndpointOfHostPort(uint16_t host_port) {
 }
 
 uint16_t HostPortAt(uint32_t offset, uint32_t instance, uint16_t guest_port) {
-  if (guest_port == kSystemLinkPort) {
-    return uint16_t(SystemLinkBase(offset) + kPortsPerInstance * instance);
+  const auto link_port = std::ranges::find(kLinkPorts, guest_port);
+  if (link_port != kLinkPorts.end()) {
+    return uint16_t(SystemLinkBase(offset) + kPortsPerInstance * instance +
+                    (link_port - kLinkPorts.begin()));
   }
-  if (IsMappedPort(guest_port)) {
+  if (IsPrivilegedPort(guest_port)) {
     const uint16_t slot = guest_port % kPortsPerInstance;
     privileged_slot_ports[slot].store(guest_port, std::memory_order_relaxed);
     return uint16_t(PrivilegedBase(offset) + kPortsPerInstance * instance + slot);
@@ -130,7 +138,7 @@ uint16_t SoloHostPort(uint16_t guest_port) {
     const long n = (v && *v) ? std::strtol(v, nullptr, 10) : 0;
     return (n >= 1024 && n <= 65535 - kPortsPerInstance) ? uint32_t(n) : 0u;
   }();
-  if (!offset || !IsMappedPort(guest_port)) {
+  if (!offset || (guest_port != kSystemLinkPort && !IsPrivilegedPort(guest_port))) {
     return guest_port;
   }
   // shortcut: the title's own broadcasts to 3074 do not reach its moved socket; only test runs set this.
@@ -139,9 +147,12 @@ uint16_t SoloHostPort(uint16_t guest_port) {
 
 std::optional<GuestEndpoint> GuestEndpointAt(uint32_t offset, uint16_t host_port) {
   const uint32_t link_base = SystemLinkBase(offset), privileged_base = PrivilegedBase(offset);
-  if (host_port >= link_base && host_port < link_base + kPortsPerInstance * kMaxInstances &&
-      (host_port - link_base) % kPortsPerInstance == 0) {
-    return GuestEndpoint{uint32_t(host_port - link_base) / kPortsPerInstance, kSystemLinkPort};
+  if (host_port >= link_base && host_port < link_base + kPortsPerInstance * kMaxInstances) {
+    const uint32_t index = host_port - link_base;
+    const uint32_t slot = index % kPortsPerInstance;
+    if (slot < kLinkPorts.size()) {
+      return GuestEndpoint{index / kPortsPerInstance, kLinkPorts[slot]};
+    }
   }
   if (host_port >= privileged_base &&
       host_port < privileged_base + kPortsPerInstance * kMaxInstances) {

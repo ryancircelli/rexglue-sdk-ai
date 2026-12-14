@@ -171,6 +171,43 @@ bool XAMState::FreeHeap(u32 address) {
   return true;
 }
 
+bool XAMState::UpsertQosListen(u64 key_id, bool set_enabled, bool enabled, bool set_data,
+                               std::span<const u8> data, bool set_bps, u32 bits_per_sec) {
+  constexpr size_t kMaxQosListeners = 64;
+  std::lock_guard lock(qos_mutex_);
+  auto it = qos_listeners_.find(key_id);
+  if (it == qos_listeners_.end()) {
+    if (qos_listeners_.size() >= kMaxQosListeners) {
+      return false;
+    }
+    it = qos_listeners_.emplace(key_id, QosListenEntry{}).first;
+  }
+  if (set_enabled) {
+    it->second.enabled = enabled;
+  }
+  if (set_data) {
+    it->second.data.assign(data.begin(), data.end());
+  }
+  if (set_bps) {
+    it->second.bits_per_sec = bits_per_sec;
+  }
+  return true;
+}
+
+void XAMState::RemoveQosListen(u64 key_id) {
+  std::lock_guard lock(qos_mutex_);
+  qos_listeners_.erase(key_id);
+}
+
+std::optional<QosListenEntry> XAMState::FindQosListen(u64 key_id) const {
+  std::lock_guard lock(qos_mutex_);
+  auto it = qos_listeners_.find(key_id);
+  if (it == qos_listeners_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
 void XAMState::AttachInput(rex::hid::IInputSystem* input) {
   kernel::INotificationBroadcaster& notifier = title_.notifier;
   input_ = input;

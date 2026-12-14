@@ -73,6 +73,8 @@ constexpr u32 kWSAEINTR = 0x2714;
 constexpr u32 kWSAEFAULT = 0x271E;
 constexpr u32 kWSAEINVAL = 0x2726;
 constexpr u32 kWSAENOTSOCK = 0x2736;
+constexpr u32 kWSAEMSGSIZE = 0x2738;
+constexpr u32 kWSAENOBUFS = 0x2747;
 constexpr u32 kWSAENOPROTOOPT = 0x277A;
 constexpr u32 kWSAEWOULDBLOCK = 0x2733;
 constexpr u32 kWSAECANCELLED = 0x2777;
@@ -189,12 +191,14 @@ struct XNQOSINFO {
   be_u32 up_bits_per_sec;
   be_u32 down_bits_per_sec;
 };
+static_assert(sizeof(XNQOSINFO) == 24);
 
+// Followed by count XNQOSINFO records (and any inline listen payloads) in guest memory.
 struct XNQOS {
   be_u32 count;
   be_u32 count_pending;
-  XNQOSINFO info[1];
 };
+static_assert(sizeof(XNQOS) == 8);
 
 struct Xsockaddr_t {
   be_u16 sa_family;
@@ -925,19 +929,27 @@ u32 NetDll_XNetGetConnectStatus_entry([[maybe_unused]] u32 caller, [[maybe_unuse
   return 2;
 }
 
+u32 NetDll_XNetUnregisterInAddr_entry([[maybe_unused]] u32 caller,
+                                      [[maybe_unused]] u32 address) {
+  // System Link's address translation has no registrations to release.
+  return 0;
+}
+
 u32 NetDll_XNetDnsLookup_entry([[maybe_unused]] u32 caller, [[maybe_unused]] MappedString host,
                                u32 event_handle, MappedU32 pdns) {
   if (pdns) {
     auto dns_guest = CurrentTitle().heap.SystemHeapAlloc(sizeof(XNDNS));
+    if (!dns_guest) {
+      *pdns = 0;
+      return kWSAENOBUFS;
+    }
     auto dns = CurrentTitle().membase.TranslateVirtual<XNDNS*>(dns_guest);
     // A non zero status is an error.
     dns->status = 1;
     *pdns = dns_guest;
   }
   if (event_handle) {
-    auto ev = CurrentTitle().objects.Get<kernel::IGuestEvent>(event_handle);
-    REX_ASSERT(static_cast<bool>(ev));
-    if (ev) {
+    if (auto ev = CurrentTitle().objects.Get<kernel::IGuestEvent>(event_handle)) {
       ev->Set();
     }
   }
@@ -950,19 +962,141 @@ u32 NetDll_XNetDnsRelease_entry([[maybe_unused]] u32 caller, GuestPtrT<XNDNS> dn
   return 0;
 }
 
+// Use the typed PPC thunk for the five trailing stack arguments: the Xbox 360
+// PPC ABI places 32-bit stack arguments in the low word of each 8-byte slot at
+// r1 + 0x54, 0x5c, 0x64, 0x6c, and 0x74.
+u32 NetDll_XNetQosLookup_entry(
+    [[maybe_unused]] u32 caller, u32 xnaddr_count, [[maybe_unused]] u32 xnaddrs, u32 key_ids,
+    [[maybe_unused]] u32 keys, u32 inaddr_count, [[maybe_unused]] u32 inaddrs,
+    [[maybe_unused]] u32 service_ids, u32 probes, [[maybe_unused]] u32 bits_per_second,
+    [[maybe_unused]] u32 flags, u32 event_handle, MappedU32 result) {
+  auto& title = CurrentTitle();
+  if (!result || !InGuestRange(title.heap, result.GetGuestAddress(), sizeof(u32))) {
+    return kWSAEFAULT;
+  }
+
+  // Synthesize an immediate reply for each System Link target, attaching listen
+  // data when a matching local XNetQosListen session is active in this title.
+  constexpr u32 kMaxTargets = 64;
+  constexpr u8 kComplete = 0x01;
+  constexpr u8 kTargetContacted = 0x02;
+  constexpr u8 kTargetDisabled = 0x04;
+  constexpr u8 kDataReceived = 0x08;
+  constexpr u32 kDefaultBitsPerSec = 100'000'000;
+
+  const u32 count = static_cast<u32>(std::min<u64>(u64{xnaddr_count} + inaddr_count, kMaxTargets));
+  const u32 xn_count = std::min(xnaddr_count, count);
+  const u16 probe_count =
+      static_cast<u16>(std::clamp<u32>(probes, 1, std::numeric_limits<u16>::max()));
+
+  struct ResolvedTarget {
+    bool has_listener = false;
+    bool enabled = true;
+    u32 bits_per_sec = kDefaultBitsPerSec;
+    std::vector<u8> data;
+  };
+  std::vector<ResolvedTarget> targets(count);
+  u32 payload_bytes = 0;
+
+  if (xn_count > 0 && key_ids != 0 &&
+      InGuestRange(title.heap, key_ids, xn_count * static_cast<u32>(sizeof(u32)))) {
+    auto& xam = CurrentXAM();
+    for (u32 i = 0; i < xn_count; ++i) {
+      const u32 id_guest = memory::load_and_swap<u32>(
+          title.membase.TranslateVirtual<const u8*>(key_ids + i * static_cast<u32>(sizeof(u32))));
+      if (id_guest == 0 || !InGuestRange(title.heap, id_guest, 8)) {
+        continue;
+      }
+      u64 kid = 0;
+      std::memcpy(&kid, title.membase.TranslateVirtual<const void*>(id_guest), sizeof(kid));
+      if (auto listen = xam.FindQosListen(kid)) {
+        targets[i].has_listener = true;
+        targets[i].enabled = listen->enabled;
+        if (listen->bits_per_sec != 0) {
+          targets[i].bits_per_sec = listen->bits_per_sec;
+        }
+        if (listen->enabled && !listen->data.empty()) {
+          targets[i].data = std::move(listen->data);
+          payload_bytes += static_cast<u32>((targets[i].data.size() + 3u) & ~3u);
+        }
+      }
+    }
+  }
+
+  const u32 info_count = std::max(count, 1u);
+  const u32 header_size = static_cast<u32>(sizeof(XNQOS) + info_count * sizeof(XNQOSINFO));
+  const u32 total_size = header_size + payload_bytes;
+  const u32 address = title.heap.SystemHeapAlloc(total_size);
+  if (!address) {
+    *result = 0;
+    return kWSAENOBUFS;
+  }
+
+  auto* qos = title.membase.TranslateVirtual<XNQOS*>(address);
+  qos->count = count;
+  qos->count_pending = 0;
+  if (count == 0) {
+    auto* info0 = title.membase.TranslateVirtual<XNQOSINFO*>(address + sizeof(XNQOS));
+    *info0 = {};
+  }
+  u32 payload_offset = header_size;
+  for (u32 i = 0; i < count; ++i) {
+    auto* info = title.membase.TranslateVirtual<XNQOSINFO*>(
+        address + sizeof(XNQOS) + i * sizeof(XNQOSINFO));
+    *info = {};
+    const auto& target = targets[i];
+    if (target.has_listener && !target.enabled) {
+      info->flags = kComplete | kTargetDisabled;
+      info->xmit_count = probe_count;
+      info->recv_count = 0;
+      continue;
+    }
+    info->flags = kComplete | kTargetContacted;
+    info->xmit_count = probe_count;
+    info->recv_count = probe_count;
+    info->rtt_min_in_msecs = 1;
+    info->rtt_med_in_msecs = 1;
+    info->up_bits_per_sec = target.bits_per_sec;
+    info->down_bits_per_sec = target.bits_per_sec;
+    if (!target.data.empty()) {
+      const u32 data_guest = address + payload_offset;
+      std::memcpy(title.membase.TranslateVirtual<u8*>(data_guest), target.data.data(),
+                  target.data.size());
+      info->flags = static_cast<u8>(info->flags | kDataReceived);
+      info->data_len = static_cast<u16>(target.data.size());
+      info->data_ptr = data_guest;
+      payload_offset += static_cast<u32>((target.data.size() + 3u) & ~3u);
+    }
+  }
+  *result = address;
+  if (event_handle) {
+    if (auto event = title.objects.Get<kernel::IGuestEvent>(event_handle)) {
+      event->Set();
+    }
+  }
+  return 0;
+}
+
 u32 NetDll_XNetQosServiceLookup_entry([[maybe_unused]] u32 caller, [[maybe_unused]] u32 flags,
                                       u32 event_handle, MappedU32 pqos) {
-  // Titles read pqos even after a failure, so always set it.
-  if (pqos) {
-    auto qos_guest = CurrentTitle().heap.SystemHeapAlloc(sizeof(XNQOS));
-    auto qos = CurrentTitle().membase.TranslateVirtual<XNQOS*>(qos_guest);
-    qos->count = qos->count_pending = 0;
-    *pqos = qos_guest;
+  auto& title = CurrentTitle();
+  if (!pqos || !InGuestRange(title.heap, pqos.GetGuestAddress(), sizeof(u32))) {
+    return kWSAEFAULT;
   }
+  // Titles read pqos even after a failure, so always populate a valid XNQOS block on success.
+  const u32 qos_guest = title.heap.SystemHeapAlloc(sizeof(XNQOS) + sizeof(XNQOSINFO));
+  if (!qos_guest) {
+    *pqos = 0;
+    return kWSAENOBUFS;
+  }
+  auto* qos = title.membase.TranslateVirtual<XNQOS*>(qos_guest);
+  qos->count = 0;
+  qos->count_pending = 0;
+  auto* info = title.membase.TranslateVirtual<XNQOSINFO*>(qos_guest + sizeof(XNQOS));
+  *info = {};
+  *pqos = qos_guest;
   if (event_handle) {
-    auto ev = CurrentTitle().objects.Get<kernel::IGuestEvent>(event_handle);
-    REX_ASSERT(static_cast<bool>(ev));
-    if (ev) {
+    if (auto ev = title.objects.Get<kernel::IGuestEvent>(event_handle)) {
       ev->Set();
     }
   }
@@ -976,10 +1110,56 @@ u32 NetDll_XNetQosRelease_entry([[maybe_unused]] u32 caller, GuestPtrT<XNQOS> qo
 }
 
 u32 NetDll_XNetQosListen_entry([[maybe_unused]] u32 caller, MappedVoid id, MappedVoid data,
-                               u32 data_size, u32 r7, u32 flags) {
-  // Offline there are no probes to answer; listening always succeeds.
+                               u32 data_size, u32 bits_per_sec, u32 flags) {
+  constexpr u32 kQosListenEnable = 0x00000001;
+  constexpr u32 kQosListenDisable = 0x00000002;
+  constexpr u32 kQosListenSetData = 0x00000004;
+  constexpr u32 kQosListenSetBitsPerSec = 0x00000008;
+  constexpr u32 kQosListenRelease = 0x00000010;
+  constexpr u32 kMaxQosListenDataSize = 1024;
+
+  auto& title = CurrentTitle();
+  if (!id) {
+    return kWSAEINVAL;
+  }
+  if (!InGuestRange(title.heap, id.GetGuestAddress(), 8)) {
+    return kWSAEFAULT;
+  }
+  const u64 key_id = KeyId(id);
+
   REXXAM_DEBUG("XNetQosListen(id={:08X}, data={:08X}, size={}, bps={}, flags={:08X})",
-               id.GetGuestAddress(), data.GetGuestAddress(), data_size, r7, flags);
+               id.GetGuestAddress(), data.GetGuestAddress(), data_size, bits_per_sec, flags);
+
+  if (flags & kQosListenRelease) {
+    CurrentXAM().RemoveQosListen(key_id);
+    return kernel::X_ERROR_SUCCESS;
+  }
+
+  const bool enable = (flags & kQosListenEnable) != 0;
+  const bool disable = (flags & kQosListenDisable) != 0;
+  if (enable && disable) {
+    return kWSAEINVAL;
+  }
+
+  const bool set_data = (flags & kQosListenSetData) != 0;
+  std::span<const u8> payload;
+  if (set_data) {
+    if (data_size > kMaxQosListenDataSize) {
+      return kWSAEMSGSIZE;
+    }
+    if (data_size > 0) {
+      if (!data || !InGuestRange(title.heap, data.GetGuestAddress(), data_size)) {
+        return kWSAEFAULT;
+      }
+      payload = {static_cast<const u8*>(data.GetHostPtr()), data_size};
+    }
+  }
+
+  const bool set_bps = (flags & kQosListenSetBitsPerSec) != 0;
+  if (!CurrentXAM().UpsertQosListen(key_id, enable || disable, enable, set_data, payload, set_bps,
+                                    bits_per_sec)) {
+    return kWSAENOBUFS;
+  }
   return kernel::X_ERROR_SUCCESS;
 }
 
@@ -1668,8 +1848,10 @@ REX_XAM_BODY(__imp__NetDll_XNetGetEthernetLinkStatus,
              rex::xam::NetDll_XNetGetEthernetLinkStatus_entry)
 REX_XAM_BODY(__imp__NetDll_XNetConnect, rex::xam::NetDll_XNetConnect_entry)
 REX_XAM_BODY(__imp__NetDll_XNetGetConnectStatus, rex::xam::NetDll_XNetGetConnectStatus_entry)
+REX_XAM_BODY(__imp__NetDll_XNetUnregisterInAddr, rex::xam::NetDll_XNetUnregisterInAddr_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsLookup, rex::xam::NetDll_XNetDnsLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetDnsRelease, rex::xam::NetDll_XNetDnsRelease_entry)
+REX_XAM_BODY(__imp__NetDll_XNetQosLookup, rex::xam::NetDll_XNetQosLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosServiceLookup, rex::xam::NetDll_XNetQosServiceLookup_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosRelease, rex::xam::NetDll_XNetQosRelease_entry)
 REX_XAM_BODY(__imp__NetDll_XNetQosListen, rex::xam::NetDll_XNetQosListen_entry)

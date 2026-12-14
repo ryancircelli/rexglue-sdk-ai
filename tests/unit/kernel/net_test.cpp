@@ -1488,6 +1488,8 @@ REX_TEST_CASE("net: WSASend/WSARecv and getpeername on a connected socket", "[ke
 REX_TEST_CASE("net: XNet keys, system-link port and offline lookups", "[kernel][net]") {
   KernelFixture fixture;
   fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.XAM("NetDll_XNetUnregisterInAddr", {7, 0x00000102}) == 0);
+
     const u32 id = c.Alloc(8);
     const u32 key = c.Alloc(16);
     REQUIRE(c.XAM("NetDll_XNetCreateKey", {0, id, key}) == 0);
@@ -1528,6 +1530,294 @@ REX_TEST_CASE("net: XNet keys, system-link port and offline lookups", "[kernel][
     c.Store32(out, 0xFFFFFFFF);
     CHECK(c.XAM("NetDll_XNetGetXnAddrPlatform", {0, 0, out}) == 0);
     CHECK(c.Load32(out) == 0);
+  });
+}
+
+REX_TEST_CASE("net: XNet QoS lookup completes all targets and signals its event",
+              "[kernel][net][qos]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 event = c.XAM("NetDll_WSACreateEvent");
+    REQUIRE(event != 0);
+    const u32 events = c.Alloc(4);
+    c.Store32(events, event);
+    CHECK(c.XAM("NetDll_WSAWaitForMultipleEvents", {1, events, 0, 0, 0}) == 258);
+
+    const u32 out = c.Alloc(4);
+    const u32 stack = c.Alloc(0x80);
+    const u32 args[] = {7, 0, 0, event, out};
+    for (u32 i = 0; i < 5; ++i) {
+      // Match PPC 32-bit stack-slot word stores and poison the adjacent high words.
+      c.Store32(stack + 0x50 + i * 8, 0xA5A5A5A5);
+      c.Store32(stack + 0x54 + i * 8, args[i]);
+    }
+
+    auto& context = c.GetContext();
+    const u64 saved_stack = context.r1.u64;
+    context.r1.u64 = stack;
+    const u32 status = c.XAM("NetDll_XNetQosLookup", {0, 2, 0, 0, 0, 1, 0, 0});
+    context.r1.u64 = saved_stack;
+    REQUIRE(status == 0);
+    REQUIRE(c.XAM("NetDll_WSAWaitForMultipleEvents", {1, events, 0, 0, 0}) == 0);
+
+    const u32 qos = c.Load32(out);
+    REQUIRE(qos != 0);
+    CHECK(c.Load32(qos) == 3);
+    CHECK(c.Load32(qos + 4) == 0);
+    for (u32 i = 0; i < 3; ++i) {
+      const u32 info = qos + 8 + i * 24;
+      CHECK(c.Load32(info) == 0x03000007);
+      CHECK(c.Load32(info + 4) == 0x00070000);
+      CHECK(c.Load32(info + 8) == 0);
+      CHECK(c.Load32(info + 12) == 0x00010001);
+      CHECK(c.Load32(info + 16) == 100'000'000);
+      CHECK(c.Load32(info + 20) == 100'000'000);
+    }
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+    CHECK(c.XAM("NetDll_WSACloseEvent", {event}) == 1);
+  });
+}
+
+REX_TEST_CASE("net: XNet QoS listen and local loopback probe for 2-copy and 4-copy sessions",
+              "[kernel][net][qos]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 kEnable = 0x01;
+    constexpr u32 kDisable = 0x02;
+    constexpr u32 kSetData = 0x04;
+    constexpr u32 kSetBps = 0x08;
+    constexpr u32 kRelease = 0x10;
+    constexpr u32 kWSAEFAULT = 0x271E;
+
+    const u32 kid_host = c.Alloc(8);
+    const u32 kid_disabled = c.Alloc(8);
+    const u32 kid_peer2 = c.Alloc(8);
+    const u32 kid_peer3 = c.Alloc(8);
+    c.Store64(kid_host, 0x0011223344556677ULL);
+    c.Store64(kid_disabled, 0x008899AABBCCDDEEULL);
+    c.Store64(kid_peer2, 0x0001020304050607ULL);
+    c.Store64(kid_peer3, 0x0008090A0B0C0D0EULL);
+
+    const std::vector<u8> payload{'S', 'Y', 'S', 'L', 'I', 'N', 'K', 1, 2, 3};
+    const u32 payload_guest = rex::test::CopyToGuest(c, payload);
+
+    // Validation edge cases on XNetQosListen.
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, 0, payload_guest, 4, 0, kEnable}) == kWSAEINVAL);
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, kid_host, 0, 0, 0, kEnable | kDisable}) == kWSAEINVAL);
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, kid_host, payload_guest, 1025, 0, kSetData}) ==
+          kWSAEMSGSIZE);
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, kid_host, 0, 16, 0, kSetData}) == kWSAEFAULT);
+
+    // 2-copy loopback probe: register 1 active host session with custom data & bandwidth.
+    REQUIRE(c.XAM("NetDll_XNetQosListen",
+                  {0, kid_host, payload_guest, static_cast<u32>(payload.size()), 50'000'000,
+                   kEnable | kSetData | kSetBps}) == 0);
+    const u32 key_list = c.Alloc(16);
+    c.Store32(key_list + 0, kid_host);
+    c.Store32(key_list + 4, kid_disabled);
+    c.Store32(key_list + 8, kid_peer2);
+    c.Store32(key_list + 12, kid_peer3);
+
+    const u32 out = c.Alloc(4);
+    REQUIRE(c.XAM("NetDll_XNetQosLookup",
+                  {0, 1, 0, key_list, 0, 0, 0, 0, 4, 0, 0, 0, out}) == 0);
+    u32 qos = c.Load32(out);
+    REQUIRE(qos != 0);
+    CHECK(c.Load32(qos) == 1);
+    CHECK(c.Load32(qos + 4) == 0);
+    const u32 info0 = qos + 8;
+    CHECK(c.Load32(info0) == 0x0B000004);  // COMPLETE | CONTACTED | DATA_RECEIVED, xmit=4
+    CHECK(c.Load32(info0 + 4) == (0x00040000u | static_cast<u32>(payload.size())));
+    const u32 data_ptr = c.Load32(info0 + 8);
+    REQUIRE(data_ptr != 0);
+    CHECK(rex::test::ReadBytes(c, data_ptr, static_cast<u32>(payload.size())) == payload);
+    CHECK(c.Load32(info0 + 12) == 0x00010001);
+    CHECK(c.Load32(info0 + 16) == 50'000'000);
+    CHECK(c.Load32(info0 + 20) == 50'000'000);
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+
+    // 4-copy probe: 1 enabled local listener, 1 disabled local listener, 2 remote System Link peers.
+    REQUIRE(c.XAM("NetDll_XNetQosListen",
+                  {0, kid_disabled, payload_guest, 4, 0, kDisable | kSetData}) == 0);
+    REQUIRE(c.XAM("NetDll_XNetQosLookup",
+                  {0, 4, 0, key_list, 0, 0, 0, 0, 3, 0, 0, 0, out}) == 0);
+    qos = c.Load32(out);
+    REQUIRE(qos != 0);
+    CHECK(c.Load32(qos) == 4);
+    CHECK(c.Load32(qos + 4) == 0);
+    // Target 0: enabled local listener with payload.
+    CHECK((c.Load32(qos + 8 + 0 * 24) >> 24) == 0x0B);
+    // Target 1: disabled local listener (COMPLETE | TARGET_DISABLED, recv=0, no data).
+    CHECK(c.Load32(qos + 8 + 1 * 24) == 0x05000003);
+    CHECK(c.Load32(qos + 8 + 1 * 24 + 4) == 0);
+    CHECK(c.Load32(qos + 8 + 1 * 24 + 8) == 0);
+    // Targets 2 & 3: remote System Link peers (COMPLETE | TARGET_CONTACTED, default 100 Mbps).
+    for (u32 i : {2u, 3u}) {
+      const u32 peer_info = qos + 8 + i * 24;
+      CHECK(c.Load32(peer_info) == 0x03000003);
+      CHECK(c.Load32(peer_info + 4) == 0x00030000);
+      CHECK(c.Load32(peer_info + 8) == 0);
+      CHECK(c.Load32(peer_info + 16) == 100'000'000);
+    }
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+
+    // Clearing listen data with cbData=0, pb=0 succeeds; RELEASE removes the listener cleanly.
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, kid_host, 0, 0, 0, kSetData}) == 0);
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, kid_host, 0, 0, 0, kRelease}) == 0);
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, kid_disabled, 0, 0, 0, kRelease}) == 0);
+
+    REQUIRE(c.XAM("NetDll_XNetQosLookup",
+                  {0, 1, 0, key_list, 0, 0, 0, 0, 2, 0, 0, 0, out}) == 0);
+    qos = c.Load32(out);
+    REQUIRE(qos != 0);
+    CHECK(c.Load32(qos + 8) == 0x03000002);  // no stale listen data after RELEASE
+    CHECK(c.Load32(qos + 8 + 8) == 0);
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: XNet QoS lookup bounds target counts and rejects null output",
+              "[kernel][net][qos]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 kWSAEFAULT = 0x271E;
+    CHECK(c.XAM("NetDll_XNetQosLookup", {0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0}) == kWSAEFAULT);
+
+    const u32 out = c.Alloc(4);
+    REQUIRE(c.XAM("NetDll_XNetQosLookup", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, out}) == 0);
+    u32 qos = c.Load32(out);
+    REQUIRE(qos != 0);
+    CHECK(c.Load32(qos) == 0);
+    CHECK(c.Load32(qos + 4) == 0);
+    CHECK(c.Load32(qos + 8) == 0);
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+
+    REQUIRE(c.XAM("NetDll_XNetQosLookup",
+                  {0, 0xFFFFFFFF, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, out}) == 0);
+    qos = c.Load32(out);
+    REQUIRE(qos != 0);
+    CHECK(c.Load32(qos) == 64);
+    CHECK(c.Load32(qos + 8 + 63 * 24) == 0x03000001);
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: XNet QoS service lookup handles normal, null, and OOM paths",
+              "[kernel][net][qos]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 kWSAEFAULT = 0x271E;
+    constexpr u32 kWSAENOBUFS = 0x2747;
+
+    // Null output pointer returns WSAEFAULT without crashing.
+    CHECK(c.XAM("NetDll_XNetQosServiceLookup", {0, 0, 0, 0}) == kWSAEFAULT);
+
+    const u32 event = c.XAM("NetDll_WSACreateEvent");
+    REQUIRE(event != 0);
+    const u32 events = c.Alloc(4);
+    c.Store32(events, event);
+
+    const u32 out = c.Alloc(4);
+    c.Store32(out, 0xDEADBEEF);
+    REQUIRE(c.XAM("NetDll_XNetQosServiceLookup", {0, 0, event, out}) == 0);
+    CHECK(c.XAM("NetDll_WSAWaitForMultipleEvents", {1, events, 0, 0, 0}) == 0);
+    const u32 qos = c.Load32(out);
+    REQUIRE(qos != 0);
+    CHECK(c.Load32(qos) == 0);
+    CHECK(c.Load32(qos + 4) == 0);
+    CHECK(c.Load32(qos + 8) == 0);
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+
+    // Pre-allocate the stack frame before exhausting the system heap (Caller::XAM allocates for >8 args).
+    const u32 stack = c.Alloc(0x80);
+    const u32 lookup_stack_args[] = {4, 0, 0, event, out};
+    for (u32 i = 0; i < 5; ++i) {
+      c.Store32(stack + 0x54 + i * 8, lookup_stack_args[i]);
+    }
+
+    // Exhaust the virtual 4KB system heap range with reserve-only blocks to force SystemHeapAlloc == 0.
+    auto* space = rex::kernel::StateOf(c.GetRuntime()).GetAddressSpace();
+    auto* sys_heap = space->LookupHeapByType(false, 4096);
+    REQUIRE(sys_heap != nullptr);
+    std::vector<u32> reserved;
+    for (u32 chunk = 0x08000000; chunk >= 0x1000; chunk >>= 1) {
+      u32 addr = 0;
+      while (sys_heap->AllocSystemHeap(
+          chunk, 4096, rex::kernel::kMemoryAllocationReserve,
+          rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite, false, &addr)) {
+        reserved.push_back(addr);
+      }
+    }
+    REQUIRE(space->SystemHeapAlloc(32) == 0);
+
+    CHECK(c.XAM("NetDll_WSAResetEvent", {event}) == 1);
+    c.Store32(out, 0xDEADBEEF);
+    CHECK(c.XAM("NetDll_XNetQosServiceLookup", {0, 0, event, out}) == kWSAENOBUFS);
+    CHECK(c.Load32(out) == 0);
+    CHECK(c.XAM("NetDll_WSAWaitForMultipleEvents", {1, events, 0, 0, 0}) == 258);
+
+    c.Store32(out, 0xDEADBEEF);
+    auto& context = c.GetContext();
+    const u64 saved_stack = context.r1.u64;
+    context.r1.u64 = stack;
+    const u32 oom_status = c.XAM("NetDll_XNetQosLookup", {0, 2, 0, 0, 0, 0, 0, 0});
+    context.r1.u64 = saved_stack;
+    CHECK(oom_status == kWSAENOBUFS);
+    CHECK(c.Load32(out) == 0);
+    CHECK(c.XAM("NetDll_WSAWaitForMultipleEvents", {1, events, 0, 0, 0}) == 258);
+
+    for (u32 addr : reserved) {
+      sys_heap->Release(addr);
+    }
+    CHECK(c.XAM("NetDll_WSACloseEvent", {event}) == 1);
+  });
+}
+
+REX_TEST_CASE("net: XNet QoS release frees guest memory without leaks and rejects null",
+              "[kernel][net][qos]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.XAM("NetDll_XNetQosRelease", {0, 0}) == 0xC000000D);
+
+    const u32 kid = c.Alloc(8);
+    c.Store64(kid, 0x00CAFEBABE123456ULL);
+    const std::vector<u8> payload(512, 0x5Au);
+    const u32 payload_guest = rex::test::CopyToGuest(c, payload);
+    REQUIRE(c.XAM("NetDll_XNetQosListen", {0, kid, payload_guest, 512, 0, 0x01 | 0x04}) == 0);
+    const u32 key_list = c.Alloc(4);
+    c.Store32(key_list, kid);
+    const u32 out = c.Alloc(4);
+
+    // Pre-allocate the stack frame once so Caller::XAM doesn't change the system heap baseline.
+    const u32 stack = c.Alloc(0x80);
+    const u32 stack_args[] = {4, 0, 0, 0, out};
+    for (u32 i = 0; i < 5; ++i) {
+      c.Store32(stack + 0x54 + i * 8, stack_args[i]);
+    }
+
+    auto* sys_heap =
+        rex::kernel::StateOf(c.GetRuntime()).GetAddressSpace()->LookupHeapByType(false, 4096);
+    REQUIRE(sys_heap != nullptr);
+    const u32 baseline_pages = sys_heap->GetReservedPageCount();
+
+    auto& context = c.GetContext();
+    const u64 saved_stack = context.r1.u64;
+    for (int iter = 0; iter < 16; ++iter) {
+      context.r1.u64 = stack;
+      REQUIRE(c.XAM("NetDll_XNetQosLookup", {0, 1, 0, key_list, 0, 0, 0, 0}) == 0);
+      context.r1.u64 = saved_stack;
+      const u32 qos = c.Load32(out);
+      REQUIRE(qos != 0);
+      REQUIRE(c.XAM("NetDll_XNetQosRelease", {0, qos}) == 0);
+
+      REQUIRE(c.XAM("NetDll_XNetQosServiceLookup", {0, 0, 0, out}) == 0);
+      const u32 svc = c.Load32(out);
+      REQUIRE(svc != 0);
+      REQUIRE(c.XAM("NetDll_XNetQosRelease", {0, svc}) == 0);
+    }
+
+    CHECK(sys_heap->GetReservedPageCount() == baseline_pages);
+    CHECK(c.XAM("NetDll_XNetQosListen", {0, kid, 0, 0, 0, 0x10}) == 0);
   });
 }
 

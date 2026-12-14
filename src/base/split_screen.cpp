@@ -39,9 +39,11 @@ namespace rex::split_screen {
 
 namespace {
 
-// System Link layout (xam/system_link.h): copy i's 3074 port is offset + 16 i, its block for guest ports below 1024
-// starts at offset + 256 + 16 i. A unit test checks these against system_link::HostPortAt.
+// System Link layout (xam/system_link.h): copy i's fixed System Link ports (3074, 14001, 7777) occupy slots
+// 0..kLinkPortSlots-1 at offset + 16 i, and its block for guest ports below 1024 starts at offset + 256 + 16 i.
+// A unit test checks these against system_link::HostPortAt.
 constexpr uint32_t kPortsPerCopy = 16;
+constexpr uint32_t kLinkPortSlots = 3;
 constexpr uint32_t kSystemLinkCopies = 16;
 constexpr uint32_t kPrivilegedBlockStart = kPortsPerCopy * kSystemLinkCopies;
 
@@ -128,7 +130,9 @@ std::vector<uint16_t> PortsFor(uint32_t offset, int copies) {
   if (offset < 1024 || offset + std::max(2 * kPrivilegedBlockStart, highest_probe + 1) > 65536) return {};
   std::set<uint16_t> ports;
   for (uint32_t copy = 0; copy < uint32_t(copies); ++copy) {
-    ports.insert(uint16_t(offset + kPortsPerCopy * copy));
+    for (uint32_t slot = 0; slot < kLinkPortSlots; ++slot) {
+      ports.insert(uint16_t(offset + kPortsPerCopy * copy + slot));
+    }
     for (uint32_t slot = 0; slot < kPortsPerCopy; ++slot) {
       ports.insert(uint16_t(offset + kPrivilegedBlockStart + kPortsPerCopy * copy + slot));
     }

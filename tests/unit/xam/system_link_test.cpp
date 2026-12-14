@@ -33,7 +33,33 @@ REX_TEST_CASE("Port 3074 maps to a port per copy and back", "[xam][system_link]"
   REQUIRE(source);
   CHECK(source->instance == 2u);
   CHECK(source->port == 3074);
-  CHECK_FALSE(sl::GuestEndpointOfHostPort(3075));
+  CHECK_FALSE(sl::GuestEndpointOfHostPort(3077));
+}
+
+REX_TEST_CASE("UE3 discovery and game ports map into each copy's System Link block",
+              "[xam][system_link]") {
+  for (const uint16_t offset : {0, 30000, 41000}) {
+    CHECK(sl::IsMappedPort(sl::kUE3DiscoveryPort));
+    CHECK(sl::IsMappedPort(sl::kUE3GamePort));
+    for (const uint32_t copy : {0u, 1u, 2u, 3u, 15u}) {
+      const auto link = sl::HostPortAt(offset, copy, sl::kSystemLinkPort);
+      const auto discovery = sl::HostPortAt(offset, copy, sl::kUE3DiscoveryPort);
+      const auto game = sl::HostPortAt(offset, copy, sl::kUE3GamePort);
+      CHECK(discovery != game);
+      CHECK(discovery != link);
+      CHECK(game != link);
+      CHECK(discovery != sl::HostPortAt(offset, (copy + 1) % 16, sl::kUE3DiscoveryPort));
+      CHECK(game != sl::HostPortAt(offset, (copy + 1) % 16, sl::kUE3GamePort));
+      const auto discovery_source = sl::GuestEndpointAt(offset, discovery);
+      const auto game_source = sl::GuestEndpointAt(offset, game);
+      REQUIRE(discovery_source);
+      REQUIRE(game_source);
+      CHECK(discovery_source->instance == copy);
+      CHECK(discovery_source->port == sl::kUE3DiscoveryPort);
+      CHECK(game_source->instance == copy);
+      CHECK(game_source->port == sl::kUE3GamePort);
+    }
+  }
 }
 
 REX_TEST_CASE("Privileged ports map into a block per copy and back", "[xam][system_link]") {
@@ -66,6 +92,9 @@ REX_TEST_CASE("A port offset moves a lone copy's System Link ports out of the wa
   setenv("REX_NET_SYSTEM_PORT_OFFSET", "60000", 1);
   CHECK(rex::xam::system_link::SoloHostPort(3074) == 60016);
   CHECK(rex::xam::system_link::SoloHostPort(1000) == 60008);
+  CHECK(rex::xam::system_link::SoloHostPort(1001) == 60009);
+  CHECK(rex::xam::system_link::SoloHostPort(7777) == 7777);   // solo offset moves 3074 and <1024 only
+  CHECK(rex::xam::system_link::SoloHostPort(14001) == 14001);
   CHECK(rex::xam::system_link::SoloHostPort(5000) == 5000);  // not a mapped port
   CHECK(rex::xam::system_link::SoloHostPort(0) == 0);        // any port stays any port
   unsetenv("REX_NET_SYSTEM_PORT_OFFSET");
