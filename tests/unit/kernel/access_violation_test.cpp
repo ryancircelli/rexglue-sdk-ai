@@ -219,6 +219,43 @@ REX_TEST_CASE("A read of a read watched physical page runs the handler first and
   memory.SystemHeapFree(address);
 }
 
+REX_TEST_CASE("DeliverPhysicalReadWatch delivers watched physical pages before host IO",
+              "[kernel][mmio]") {
+  auto& memory = rex::test::GetTestMemory();
+  const auto host_page = static_cast<rex::u32>(rex::memory::GetPageSize());
+  const rex::u32 address =
+      memory.SystemHeapAlloc(host_page, host_page, rex::kernel::kSystemHeapPhysical);
+  REQUIRE(address != 0);
+  const rex::u32 physical = memory.GetPhysicalAddress(address);
+  REQUIRE(physical != UINT32_MAX);
+  *memory.TranslatePhysical<rex::u32*>(physical) = 0x22222222;
+
+  ReadWatchServe serve;
+  serve.memory = &memory;
+  memory.SetPhysicalReadWatchCallback(ServeReadWatch, &serve);
+
+  // Unwatched: no callback.
+  memory.DeliverPhysicalReadWatch(address, 0x1000);
+  CHECK(serve.calls.load() == 0);
+
+  // Watched: explicit delivery runs callback, updates backing memory, and unwatches.
+  memory.WatchPhysicalReads(physical, 0x1000, true);
+  CHECK(memory.IsPhysicalReadWatched(physical, 4));
+  memory.DeliverPhysicalReadWatch(address, 0x1000);
+  CHECK(serve.calls.load() == 1);
+  CHECK(serve.start == physical);
+  CHECK(serve.length == 0x1000);
+  CHECK(*memory.TranslatePhysical<rex::u32*>(physical) == 0xCAFEF00Du);
+  CHECK_FALSE(memory.IsPhysicalReadWatched(physical, 4));
+
+  // Second call after unwatching is a no-op.
+  memory.DeliverPhysicalReadWatch(address, 0x1000);
+  CHECK(serve.calls.load() == 1);
+
+  memory.SetPhysicalReadWatchCallback(nullptr, nullptr);
+  memory.SystemHeapFree(address);
+}
+
 #if REX_PLATFORM_WIN32
 
 namespace {

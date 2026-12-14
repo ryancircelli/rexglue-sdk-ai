@@ -358,6 +358,16 @@ class MetalSharedMemory : public SharedMemory {
   void NoteMemexportReadback(uint32_t start, uint32_t length,
                              uint64_t submission, bool merge = true);
   void ApplyCompletedMemexportReadbacks(uint64_t completed_submission);
+  bool HasPendingMemexportReadbacks() const { return !pending_readbacks_.empty(); }
+  template <typename Fn>
+  void ForEachCompletedMemexportReadback(uint64_t completed_submission, Fn&& fn) const {
+    for (const PendingReadback& e : pending_readbacks_) {
+      if (e.submission > completed_submission) {
+        break;
+      }
+      fn(e.start, e.end);
+    }
+  }
   // [upload-precommit] trace-only check (REX_METAL_UPLOAD_VERIFY=1): once the
   // submission of a staged copy (in-pass or pre-commit) has completed, the
   // GPU buffer must hold the copied bytes wherever guest RAM still holds

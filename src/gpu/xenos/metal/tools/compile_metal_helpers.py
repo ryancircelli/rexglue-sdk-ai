@@ -24,7 +24,7 @@ component=json.loads(subprocess.check_output(['xcodebuild','-showComponent','Met
 metal_bin=Path(component['toolchainSearchPath'])/'Metal.xctoolchain/usr/bin'
 xenia=xenios_root/'src/xenia'
 
-def build_resolve_vfs_overlay():
+def build_vfs_overlay():
  src=xenia/'gpu/shaders/resolve.xesli'
  orig=src.read_text()
  a1='    uint dest_format;\n    float dest_exp_bias_factor;'
@@ -53,21 +53,84 @@ def build_resolve_vfs_overlay():
  ov_file=vfs_dir/'resolve.xesli'
  if not ov_file.exists() or ov_file.read_text()!=patched:
   ov_file.write_text(patched)
+
+ # Fix DXT3A_AS_1_1_1_1 component bit order (red in bit 0, alpha in bit 3) in
+ # pinned xenios pixel_formats.xesli (matches xenia-canary / rexglue c760562e6f).
+ pf_src=xenia/'gpu/shaders/pixel_formats.xesli'
+ pf_orig=pf_src.read_text()
+ bgra_old=(
+     '  uint4_xe row =\n'
+     '      (((halfblocks.xxyy >> uint2_xe(3u, 11u).xyxy) & 1u) << 8u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(7u, 15u).xyxy) & 1u) << 24u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(2u, 10u).xyxy) & 1u) << 4u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(6u, 14u).xyxy) & 1u) << 20u) |\n'
+     '      ((halfblocks.xxyy >> uint2_xe(1u, 9u).xyxy) & 1u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(5u, 13u).xyxy) & 1u) << 16u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(0u, 8u).xyxy) & 1u) << 12u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(4u, 12u).xyxy) & 1u) << 28u);'
+ )
+ bgra_new=(
+     '  uint4_xe row =\n'
+     '      (((halfblocks.xxyy >> uint2_xe(0u, 8u).xyxy) & 1u) << 8u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(4u, 12u).xyxy) & 1u) << 24u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(1u, 9u).xyxy) & 1u) << 4u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(5u, 13u).xyxy) & 1u) << 20u) |\n'
+     '      ((halfblocks.xxyy >> uint2_xe(2u, 10u).xyxy) & 1u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(6u, 14u).xyxy) & 1u) << 16u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(3u, 11u).xyxy) & 1u) << 12u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(7u, 15u).xyxy) & 1u) << 28u);'
+ )
+ argb_old=(
+     '  uint4_xe row =\n'
+     '      (((halfblocks.xxyy >> uint2_xe(3u, 11u).xyxy) & 1u) << 4u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(7u, 15u).xyxy) & 1u) << 20u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(2u, 10u).xyxy) & 1u) << 8u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(6u, 14u).xyxy) & 1u) << 24u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(1u, 9u).xyxy) & 1u) << 12u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(5u, 13u).xyxy) & 1u) << 28u) |\n'
+     '      ((halfblocks.xxyy >> uint2_xe(0u, 8u).xyxy) & 1u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(4u, 12u).xyxy) & 1u) << 16u);'
+ )
+ argb_new=(
+     '  uint4_xe row =\n'
+     '      (((halfblocks.xxyy >> uint2_xe(0u, 8u).xyxy) & 1u) << 4u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(4u, 12u).xyxy) & 1u) << 20u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(1u, 9u).xyxy) & 1u) << 8u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(5u, 13u).xyxy) & 1u) << 24u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(2u, 10u).xyxy) & 1u) << 12u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(6u, 14u).xyxy) & 1u) << 28u) |\n'
+     '      ((halfblocks.xxyy >> uint2_xe(3u, 11u).xyxy) & 1u) |\n'
+     '      (((halfblocks.xxyy >> uint2_xe(7u, 15u).xyxy) & 1u) << 16u);'
+ )
+ if bgra_old not in pf_orig or argb_old not in pf_orig:
+  raise RuntimeError(f'Unexpected pixel_formats.xesli DXT3A layout in {pf_src}')
+ pf_patched=pf_orig.replace(bgra_old,bgra_new,1).replace(argb_old,argb_new,1)
+ pf_ov_file=vfs_dir/'pixel_formats.xesli'
+ if not pf_ov_file.exists() or pf_ov_file.read_text()!=pf_patched:
+  pf_ov_file.write_text(pf_patched)
+
  ov_spec=json.dumps({
      'version':0,
      'case-sensitive':'false',
-     'roots':[{
-         'type':'file',
-         'name':str(src.resolve()),
-         'external-contents':str(ov_file.resolve()),
-     }],
+     'roots':[
+         {
+             'type':'file',
+             'name':str(src.resolve()),
+             'external-contents':str(ov_file.resolve()),
+         },
+         {
+             'type':'file',
+             'name':str(pf_src.resolve()),
+             'external-contents':str(pf_ov_file.resolve()),
+         },
+     ],
  })
  ov_yaml=vfs_dir/'overlay.yaml'
  if not ov_yaml.exists() or ov_yaml.read_text()!=ov_spec:
   ov_yaml.write_text(ov_spec)
- return ov_yaml,ov_file
+ return ov_yaml,[ov_file,pf_ov_file]
 
-vfs_overlay,vfs_resolve=build_resolve_vfs_overlay()
+vfs_overlay,vfs_files=build_vfs_overlay()
 jobs=[]
 for area in ['gpu','ui']:
  for p in (xenia/area/'shaders').glob('*.xesl'):
@@ -133,7 +196,7 @@ for full,bpp,uint in tile_variants:
     jobs.append(('gpu',tile_wrapper,name,defines,[xenia/'gpu/shaders'],tile_deps))
 shared_mtime=max(
     [p.stat().st_mtime for a in ('gpu','ui') for p in (xenia/a/'shaders').glob('*.xesli')]
-    +[Path(__file__).stat().st_mtime,vfs_resolve.stat().st_mtime]
+    +[Path(__file__).stat().st_mtime]+[f.stat().st_mtime for f in vfs_files]
 )
 def compile(job):
  area,source,name,defines=job[:4]

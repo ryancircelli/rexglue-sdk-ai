@@ -205,8 +205,10 @@ class CommandProcessor {
 
   virtual void MakeCoherent();
   virtual void PrepareForWait();
-  // Before the CP stores a value the guest may treat as "GPU work done" (fences).
+  // Before the CP exposes GPU progress to the guest (fences, scratch writeback, interrupts, swap).
   virtual void BeforeGuestFenceWrite() {}
+  // Commits an open command buffer if a guest thread is currently blocked waiting on a read watch.
+  virtual void KickPendingReadWatch() {}
   virtual void ReturnFromWait();
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);

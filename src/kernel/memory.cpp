@@ -745,6 +745,25 @@ bool GuestAddressSpace::IsPhysicalReadWatched(u32 physical_address, u32 length) 
   return false;
 }
 
+void GuestAddressSpace::DeliverPhysicalReadWatch(u32 virtual_address, u32 length) {
+  if (!length) {
+    return;
+  }
+  auto callback = read_watch_callback_.load(std::memory_order_acquire);
+  if (!callback) {
+    return;
+  }
+  BaseHeap* heap = LookupHeap(virtual_address);
+  if (!heap || heap->GetHeapType() != kernel::HeapType::kGuestPhysical) {
+    return;
+  }
+  const u32 physical_address = static_cast<PhysicalHeap*>(heap)->GetPhysicalAddress(virtual_address);
+  if (!IsPhysicalReadWatched(physical_address, length)) {
+    return;
+  }
+  callback(read_watch_context_.load(std::memory_order_acquire), physical_address, length);
+}
+
 u32 GuestAddressSpace::SystemHeapAlloc(u32 size, u32 alignment, u32 system_heap_flags) {
   bool is_physical = !!(system_heap_flags & kernel::kSystemHeapPhysical);
   auto heap = LookupHeapByType(is_physical, 4096);
