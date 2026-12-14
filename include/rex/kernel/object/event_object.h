@@ -75,6 +75,11 @@ struct EventObject : IGuestEvent {
   std::atomic<bool> signalled_from_audio{false};
   /** Host event that carries the signal state and wakes waiters. */
   PublishedPtr<rex::platform::Event> event;
+  /**
+   * Dispatch header in guest memory for an event the title initialised itself, else null. Set and
+   * Reset store its signal state, so a title that rewrites the header in place can clear a signal.
+   */
+  X_DISPATCH_HEADER* guest_header = nullptr;
 
   /**
    * Reads the type and the live state of an event.
@@ -94,6 +99,12 @@ struct EventObject : IGuestEvent {
   REX_KERNEL_API i32 Pulse();
 
   REX_KERNEL_API i32 Reset() override;
+
+  /**
+   * Drops a host signal the title cleared by writing zero to the signal state of its header, as a
+   * title does when it initialises an event in place without KeInitializeEvent.
+   */
+  REX_KERNEL_API void FollowGuestHeader();
 };
 
 }  // namespace rex::kernel

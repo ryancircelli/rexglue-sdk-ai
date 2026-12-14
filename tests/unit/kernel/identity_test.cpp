@@ -46,6 +46,24 @@ REX_TEST_CASE("identity: a guest initialised event keeps its object and takes no
   });
 }
 
+REX_TEST_CASE("identity: an event the title rewrites in place drops a stale signal",
+              "[kernel][identity]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 event = c.Alloc(0x10);
+    c.Kernel("KeInitializeEvent", {event, 1, 0});
+    CHECK(c.Kernel("KeSetEvent", {event, 0, 0}) == 1);
+    CHECK(c.Load32(event + 4) == 1);
+    // In-place initialisation of the header, as inlined title code does: signal state zero.
+    c.Store32(event + 4, 0);
+    CHECK(c.Kernel("KeWaitForSingleObject", {event, 0, 0, 0, Poll(c)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    // A signal the header still shows survives.
+    CHECK(c.Kernel("KeSetEvent", {event, 0, 0}) == 1);
+    CHECK(c.Kernel("KeWaitForSingleObject", {event, 0, 0, 0, Poll(c)}) == 0);
+  });
+}
+
 REX_TEST_CASE(
     "identity: ObReferenceObjectByHandle returns the same guest pointer for the same object",
     "[kernel][identity]") {

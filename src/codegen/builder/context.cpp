@@ -289,6 +289,10 @@ void BuilderContext::EmitCallToFunction(const FunctionNode& target_fn) {
   }
 
   if (target_fn.IsRegisterSharing()) {
+    // An MSVC funclet takes its owner's frame in r12 (addi r31,r12,-N), so a localized r12
+    // must reach ctx even when the owner sets it after the call site in emission order.
+    if (const std::string_view r12 = R(12); !r12.starts_with("ctx."))
+      Println("\tctx.r12 = {};", r12);
     Println("\t{}", kSyncToCtx);
     emit_ctx.Reference(name);
     Println("\t{}(ctx, base);", name);

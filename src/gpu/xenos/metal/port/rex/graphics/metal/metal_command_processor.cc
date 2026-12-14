@@ -4951,6 +4951,11 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
         }
       }
     }
+    // Open the frame first: its BeginFrame requeues pending draw-pass clears,
+    // which must not happen to the clears this draw's Update stages.
+    if (!frame_open_ && !EnsureCommandBuffer()) {
+      return false;
+    }
     render_target_cache_->SetTexSpaceDrawHint(texspace_hint);
     const bool rt_updated = render_target_cache_->Update(
         is_rasterization_done, normalized_depth_control, normalized_color_mask,

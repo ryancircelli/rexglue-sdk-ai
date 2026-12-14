@@ -62,6 +62,10 @@ i32 EventObject::Set() {
   if (rex::thread::OnAudioDispatchThread()) {
     signalled_from_audio.store(true, std::memory_order_relaxed);
   }
+  if (guest_header) {
+    // Stored before the host signal, so FollowGuestHeader never sees this signal with a zero.
+    guest_header->signal_state = 1;
+  }
   event->Set();
   return 1;
 }
@@ -75,8 +79,30 @@ i32 EventObject::Pulse() {
 }
 
 i32 EventObject::Reset() {
+  if (guest_header) {
+    guest_header->signal_state = 0;
+  }
   event->Reset();
   return 1;
+}
+
+void EventObject::FollowGuestHeader() {
+  if (!guest_header || guest_header->signal_state != 0) {
+    return;
+  }
+  rex::platform::Event* host = event.get();
+  if (rex::platform::Wait(host, false, std::chrono::milliseconds(0)) !=
+      rex::platform::WaitResult::kSuccess) {
+    return;
+  }
+  // The probe consumed an auto reset signal: give it back when a Set stored a one meanwhile.
+  if (guest_header->signal_state != 0) {
+    if (!manual_reset) {
+      host->Set();
+    }
+  } else if (manual_reset) {
+    host->Reset();
+  }
 }
 
 }  // namespace rex::kernel

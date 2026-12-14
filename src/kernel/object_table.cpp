@@ -58,8 +58,11 @@ std::unique_ptr<KernelObject> MakeGuestObject(u32 address, i32 as_type, X_DISPAT
                                               void* native_ptr) {
   switch (as_type) {
     case 0:
-    case 1:
-      return MakeObject<EventObject>(*header);
+    case 1: {
+      auto object = MakeObject<EventObject>(*header);
+      std::get<EventObject>(object->data).guest_header = header;
+      return object;
+    }
     case kDispatcherMutant: {
       const auto* mutant = reinterpret_cast<const X_KMUTANT*>(native_ptr);
       const bool owned_here = static_cast<i32>(static_cast<u32>(header->signal_state)) <= 0 &&
@@ -489,6 +492,9 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
   if (hit) {
     if (hit->owns_guest_block && hit->reinit_pending.exchange(false)) {
       RebuildHostState(*hit, address, as_type, header, native_ptr);
+    }
+    if (auto* event = std::get_if<EventObject>(&hit->data)) {
+      event->FollowGuestHeader();
     }
     return ObjectPin(hit, 0);
   }

@@ -30,6 +30,7 @@ constexpr u32 kCmpwiCR5R3 = 0x2E830000;
 constexpr u32 kStvx128V64 = 0x100B61CB;
 constexpr u32 kVorV14 = 0x11CE7484;
 constexpr u32 kVorV31 = 0x13FFFC84;
+constexpr u32 kAddiR12R1 = 0x39810090;  // addi r12,r1,144
 constexpr u32 kOwnerWords = 9;
 constexpr u32 kFuncletIndex = kOwnerWords;
 
@@ -88,4 +89,26 @@ REX_TEST_CASE("An owner that keeps registers in ctx copies nothing around a func
   const auto body = GenerateOwner("");
   CHECK(body.find("ctx.r31 = r31;") == std::string::npos);
   CHECK(body.find("r31 = ctx.r31;") == std::string::npos);
+}
+
+REX_TEST_CASE("An owner passes its frame in r12 to a funclet", "[codegen][funclet]") {
+  // __finally after a loop: the owner sets r12 to its frame right before the bl, and the funclet
+  // reads it as addi r31,r12,-N. r12 is localized by default, so it must be copied into ctx.
+  const std::vector<u32> words = {kAddiR12R1, BranchLink(1, 3), kBlr, kLiR3One, kBlr};
+  const rex::test::PDataEntry pdata[] = {{Address(0), 3}};
+  rex::test::TempFolder folder;
+  const auto result = rex::test::GenerateFromImage(
+      folder, rex::test::BuildCodeImage(words, pdata),
+      std::format("[entrypoint.functions]\n0x{:08X} = {{ share_registers = true }}\n", Address(3)));
+  INFO((result ? std::string() : result.error().message));
+  REQUIRE(result);
+  const auto body = Body(rex::test::ReadGeneratedTree(folder.path / "generated" / "entry"), "xstart");
+  const auto call = body.find(std::format("sub_{:08X}(ctx, base);", Address(3)));
+  REQUIRE(call != std::string::npos);
+  const auto set = body.find("r12.s64 = ctx.r1.s64 + 144;");
+  const auto flush = body.find("ctx.r12 = r12;");
+  REQUIRE(set != std::string::npos);
+  REQUIRE(flush != std::string::npos);
+  CHECK(set < flush);
+  CHECK(flush < call);
 }
