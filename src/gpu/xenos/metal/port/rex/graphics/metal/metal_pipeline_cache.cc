@@ -21,6 +21,9 @@
 #include "rex/graphics/metal/metal_shader_bank.h"
 
 #include <dispatch/dispatch.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <sys/sysctl.h>
 #include <pthread/qos.h>
 #include <time.h>
@@ -1361,10 +1364,14 @@ MetalPipelineCache::~MetalPipelineCache() {
     bank_prep_thread_.join();  // [bank-prep] stops at the next item (native_geom_prewarm_stop_)
   }
 
-  // Shut down async pipeline creation threads.
+  // Shut down async pipeline creation threads immediately (discarding any
+  // unstarted background/seeded work so in-app game switching never stalls).
   {
     std::lock_guard<std::mutex> lock(creation_request_lock_);
     creation_threads_shutdown_ = true;
+    while (!creation_queue_.empty()) {
+      creation_queue_.pop();
+    }
   }
   creation_request_cond_.notify_all();
   for (auto& thread : creation_threads_) {
@@ -2112,6 +2119,19 @@ bool MetalPipelineCache::InitializePipelineBinaryArchive(
   if (!device_) {
     return false;
   }
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  // iOS Simulator's MTLDevice has a nil target architecture, causing
+  // -[MTLBinaryArchive serializeToURL:error:] to abort inside
+  // +[MTLLoader sliceIDForDevice:...] during saves / in-app shutdown.
+  // Shader/pipeline storage (.xsh/.xpso) and embedded .m360 shader seeds
+  // continue to run normally without binary archives.
+  if (set_index == 0) {
+    REXLOG_INFO(
+        "Metal binary archive: disabled on iOS Simulator (nil target device architecture)");
+  }
+  (void)archive_prefix;
+  return false;
+#endif
   ArchiveSafeSaveEnabled();  // logs the switch state once
   ScopedAutoreleasePool autorelease_pool;
   std::lock_guard<std::mutex> lock(pipeline_binary_archive_mutex_);
@@ -6185,10 +6205,20 @@ void MetalPipelineCache::CreationThread(size_t thread_index) {
       // Seed pipelines nobody has drawn with yet (priority 0) use at most
       // metal_shader_seed_threads threads, so a pipeline the game needs now
       // never waits for a thread (or the OS shader compiler) behind the seed.
-      // Before gameplay (menus, lobby, loading) the seed uses every thread.
-      const int seed_cap = seed_live_.load(std::memory_order_relaxed)
-                               ? REXCVAR_GET(metal_shader_seed_threads)
-                               : 0;
+      // On desktop, before gameplay (menus, lobby, loading) the seed uses every
+      // thread; on iOS, keep background warming throttled from launch unless
+      // blocking precompile was requested, so startup draws and transfer PSOs
+      // never starve in MTLCompilerService behind thousands of seeded shaders.
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+      const bool ios_throttle_seed =
+          !REXCVAR_GET(metal_shader_seed_precompile_blocking);
+#else
+      const bool ios_throttle_seed = false;
+#endif
+      const int seed_cap =
+          (seed_live_.load(std::memory_order_relaxed) || ios_throttle_seed)
+              ? REXCVAR_GET(metal_shader_seed_threads)
+              : 0;
       auto seed_gated = [&] {
         if (seed_cap <= 0 || creation_queue_.empty()) return false;
         const PipelineHandle* top = creation_queue_.top().handle;
@@ -6204,7 +6234,7 @@ void MetalPipelineCache::CreationThread(size_t thread_index) {
              !creation_threads_shutdown_) {
         creation_request_cond_.wait(lock);
       }
-      if (creation_threads_shutdown_ && creation_queue_.empty()) {
+      if (creation_threads_shutdown_) {
         break;
       }
       request = creation_queue_.top();
@@ -6227,11 +6257,19 @@ void MetalPipelineCache::CreationThread(size_t thread_index) {
     PipelineHandle* handle = request.handle;
     bool optimized = false;
     bool vertex_native = false;
-    // Once gameplay is live, seed work runs at background QoS (Metal passes
-    // the QoS on to its compiler service), so precreating pipelines nobody
-    // needs yet takes as little CPU time from the game as possible.
+    // Once gameplay is live (or on iOS unless blocking precompile is active),
+    // seed work runs at background QoS (Metal passes the QoS on to its
+    // compiler service), so precreating pipelines nobody needs yet takes as
+    // little CPU time from the game as possible.
+#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    const bool ios_seed_bg =
+        !REXCVAR_GET(metal_shader_seed_precompile_blocking);
+#else
+    const bool ios_seed_bg = false;
+#endif
     const bool seed_background =
-        seed_job && seed_live_.load(std::memory_order_relaxed) &&
+        seed_job &&
+        (seed_live_.load(std::memory_order_relaxed) || ios_seed_bg) &&
         REXCVAR_GET(metal_shader_seed_background);
     qos_class_t saved_qos = QOS_CLASS_UNSPECIFIED;
     if (seed_background) {
