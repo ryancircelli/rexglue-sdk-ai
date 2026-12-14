@@ -200,6 +200,10 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   // Whether 2x MSAA is supported on this device.
   bool msaa_2x_supported() const { return msaa_2x_supported_; }
 
+  // Minimum maxTotalThreadsPerThreadgroup() across initialized EDRAM dump
+  // compute pipelines (0 if none are built).
+  uint32_t GetMinEdramDumpMaxThreadsPerThreadgroup() const;
+
   // Whether gamma render targets use UNORM16 storage (separate from sRGB).
   // When true, gamma correction is done in shaders rather than via sRGB format.
   bool gamma_render_target_as_unorm16() const {

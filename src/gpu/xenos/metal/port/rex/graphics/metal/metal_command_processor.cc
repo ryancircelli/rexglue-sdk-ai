@@ -25,6 +25,7 @@
 #include "rex/graphics/metal/metal_neon_swap.h"
 #include "rex/graphics/metal/metal_ref_tessellator.h"
 #include "rex/graphics/shaders/bytecode/metal/resolve_downscale_cs.h"
+#include <cstdio>
 #include <fstream>
 
 // Optional native-resolution morph texture readback.
@@ -2212,6 +2213,36 @@ bool MetalCommandProcessor::SetupContext() {
     REXLOG_ERROR("Failed to initialize Metal render target cache");
     return false;
   }
+#if REX_PLATFORM_IOS
+  {
+    const char* device_name =
+        (device_ && device_->name()) ? device_->name()->utf8String() : "unknown";
+    const bool bc_support =
+        device_ ? device_->supportsBCTextureCompression() : false;
+    const bool tile_resolve = MetalRenderTargetCache::TileResolveEnabled();
+    const bool rtt_1x = MetalTextureCache::Rtt1xEnabled();
+    const uint64_t device_max_tpg =
+        device_ ? static_cast<uint64_t>(device_->maxThreadsPerThreadgroup().width)
+                : 0ull;
+    const uint32_t dump_max_tpg =
+        render_target_cache_->GetMinEdramDumpMaxThreadsPerThreadgroup();
+    const uint64_t effective_max_tpg =
+        dump_max_tpg > 0 ? static_cast<uint64_t>(dump_max_tpg) : device_max_tpg;
+    std::fprintf(
+        stderr,
+        "[ios-gpu] init device=%s bc_support=%d tile_resolve=%d rtt_1x=%d "
+        "max_tpg=%llu (device_max_tpg=%llu dump_max_tpg=%u)\n",
+        device_name, bc_support ? 1 : 0, tile_resolve ? 1 : 0, rtt_1x ? 1 : 0,
+        static_cast<unsigned long long>(effective_max_tpg),
+        static_cast<unsigned long long>(device_max_tpg), dump_max_tpg);
+    std::fflush(stderr);
+    REXLOG_INFO(
+        "[ios-gpu] init device={} bc_support={} tile_resolve={} rtt_1x={} "
+        "max_tpg={} (device_max_tpg={} dump_max_tpg={})",
+        device_name, bc_support ? 1 : 0, tile_resolve ? 1 : 0, rtt_1x ? 1 : 0,
+        effective_max_tpg, device_max_tpg, dump_max_tpg);
+  }
+#endif
   REXLOG_INFO(
       "[startup-par] setup: texture cache {:.0f} ms, render-target cache {:.0f} "
       "ms",

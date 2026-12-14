@@ -186,8 +186,9 @@ DEFINE_bool(metal_resolve_to_texture, true,
             "Resolve render targets straight into textures instead of through "
             "guest memory where possible.",
             "Metal");
-DEFINE_bool(metal_tile_resolve, true,
-            "Run colour resolves as tile functions inside the draw pass.",
+DEFINE_bool(metal_tile_resolve, !REX_PLATFORM_IOS,
+            "Run colour resolves as tile functions inside the draw pass "
+            "(defaults off on iOS; opt in with REX_CVAR_METAL_TILE_RESOLVE=true).",
             "Metal");
 DEFINE_bool(metal_ssm_merge, false,
             "Merge stencil-only alias clear transfers into the next draw pass. "

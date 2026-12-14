@@ -12,6 +12,7 @@
 #include "rex/graphics/metal/metal_xfer_keys_default.h"
 #include "rex/graphics/metal/metal_startup_parallel.h"
 #include "rex/graphics/metal/metal_render_target_cache.h"
+#include "rex/graphics/metal/metal_edram_dump_dispatch.h"
 #include "rex/graphics/metal/metal_pass_trace.h"
 #include "rex/graphics/metal/metal_encoder_trim.h"
 #include "rex/graphics/metal/metal_pass_merge.h"
@@ -4917,8 +4918,28 @@ void MetalRenderTargetCache::DumpRenderTargets(
       }
       uint32_t groups_y = dispatch.height_tiles * scale_y;
 
-      MTL::Size threads_per_group = MTL::Size::Make(40, 16, 1);
-      MTL::Size threadgroups = MTL::Size::Make(groups_x, groups_y, 1);
+      const uint32_t max_tpg = static_cast<uint32_t>(
+          dump_pipeline->maxTotalThreadsPerThreadgroup());
+      const EdramDumpDispatchGeometry dispatch_geom =
+          ComputeEdramDumpDispatchGeometry(groups_x, groups_y, max_tpg);
+      if (dispatch_geom.threads_per_group_x != kEdramDumpDefaultThreadsX ||
+          dispatch_geom.threads_per_group_y != kEdramDumpDefaultThreadsY) {
+        static std::atomic<bool> logged_clamp{false};
+        if (!logged_clamp.exchange(true, std::memory_order_relaxed)) {
+          REXLOG_WARN(
+              "[edram-dump] clamping threadgroup from {}x{} to {}x{} "
+              "(pipeline maxTotalThreadsPerThreadgroup={})",
+              kEdramDumpDefaultThreadsX, kEdramDumpDefaultThreadsY,
+              dispatch_geom.threads_per_group_x,
+              dispatch_geom.threads_per_group_y, max_tpg);
+        }
+      }
+
+      MTL::Size threads_per_group = MTL::Size::Make(
+          dispatch_geom.threads_per_group_x, dispatch_geom.threads_per_group_y,
+          1);
+      MTL::Size threadgroups =
+          MTL::Size::Make(dispatch_geom.groups_x, dispatch_geom.groups_y, 1);
       encoder->dispatchThreadgroups(threadgroups, threads_per_group);
     }
   }
@@ -4930,6 +4951,32 @@ void MetalRenderTargetCache::DumpRenderTargets(
   if (standalone) {
     command_processor_.CommitStandaloneAndWait(cmd);
   }
+}
+
+uint32_t MetalRenderTargetCache::GetMinEdramDumpMaxThreadsPerThreadgroup()
+    const {
+  uint32_t min_tpg = 0;
+  auto consider = [&](MTL::ComputePipelineState* pipeline) {
+    if (!pipeline) {
+      return;
+    }
+    const uint32_t tpg =
+        static_cast<uint32_t>(pipeline->maxTotalThreadsPerThreadgroup());
+    if (tpg > 0 && (min_tpg == 0 || tpg < min_tpg)) {
+      min_tpg = tpg;
+    }
+  };
+  for (const auto& by_bpp : edram_dump_color_pipelines_) {
+    for (const auto& by_src : by_bpp) {
+      for (MTL::ComputePipelineState* pipeline : by_src) {
+        consider(pipeline);
+      }
+    }
+  }
+  for (MTL::ComputePipelineState* pipeline : edram_dump_depth_pipelines_) {
+    consider(pipeline);
+  }
+  return min_tpg;
 }
 
 MTL::Library* MetalRenderTargetCache::GetOrCreateEdramLoadLibrary(bool msaa) {

@@ -540,6 +540,57 @@ int GuestAddressSpace::MapViewsMac() {
   std::fprintf(stderr,
                "[ios-mem] GuestAddressSpace mapped 4.5 GiB via anon+vm_remap at 0x%016llx (alias coherence OK)\n",
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mapping_base)));
+
+  // Post-mprotect vm_remap coherence self-test: verify PROT_READ -> PROT_READ|PROT_WRITE
+  // transitions (used by GPU write-watch) do not trigger copy-on-write splits across
+  // 0xA0000000, 0xC0000000, and 0x100000000.
+  {
+    const size_t scratch_offset = system_page_size_;
+    u8* page_phys = views_.all_views[8] + scratch_offset;
+    u8* page_a0 = views_.all_views[5] + scratch_offset;
+    u8* page_c0 = views_.all_views[6] + scratch_offset;
+    auto* s_phys = reinterpret_cast<volatile u32*>(page_phys);
+    auto* s_a0 = reinterpret_cast<volatile u32*>(page_a0);
+    auto* s_c0 = reinterpret_cast<volatile u32*>(page_c0);
+
+    *s_a0 = 0x360C0DE2u;
+    const int ro_a0 = mprotect(page_a0, system_page_size_, PROT_READ);
+    const int ro_c0 = mprotect(page_c0, system_page_size_, PROT_READ);
+    const int rw_a0 = mprotect(page_a0, system_page_size_, PROT_READ | PROT_WRITE);
+    const int rw_c0 = mprotect(page_c0, system_page_size_, PROT_READ | PROT_WRITE);
+
+    *s_a0 = 0x360C0DE3u;
+    const u32 a0_to_phys = *s_phys;
+    const u32 a0_to_c0 = *s_c0;
+
+    *s_c0 = 0x360C0DE4u;
+    const u32 c0_to_phys = *s_phys;
+    const u32 c0_to_a0 = *s_a0;
+
+    *s_phys = 0;
+    *s_a0 = 0;
+    *s_c0 = 0;
+
+    const bool post_mprotect_ok = (ro_a0 == 0) && (ro_c0 == 0) && (rw_a0 == 0) && (rw_c0 == 0) &&
+                                  (a0_to_phys == 0x360C0DE3u) && (a0_to_c0 == 0x360C0DE3u) &&
+                                  (c0_to_phys == 0x360C0DE4u) && (c0_to_a0 == 0x360C0DE4u);
+    std::fprintf(stderr,
+                 "[ios-mem] post-mprotect vm_remap coherence: %s "
+                 "(ro=%d/%d rw=%d/%d a0->phys=0x%08x a0->c0=0x%08x c0->phys=0x%08x c0->a0=0x%08x)\n",
+                 post_mprotect_ok ? "PASS" : "FAIL", ro_a0, ro_c0, rw_a0, rw_c0, a0_to_phys,
+                 a0_to_c0, c0_to_phys, c0_to_a0);
+    if (post_mprotect_ok) {
+      REXSYS_INFO(
+          "[ios-mem] post-mprotect vm_remap coherence: PASS "
+          "(a0->phys={:#x} a0->c0={:#x} c0->phys={:#x} c0->a0={:#x})",
+          a0_to_phys, a0_to_c0, c0_to_phys, c0_to_a0);
+    } else {
+      REXSYS_ERROR(
+          "[ios-mem] post-mprotect vm_remap coherence: FAIL "
+          "(ro={}/{} rw={}/{} a0->phys={:#x} a0->c0={:#x} c0->phys={:#x} c0->a0={:#x})",
+          ro_a0, ro_c0, rw_a0, rw_c0, a0_to_phys, a0_to_c0, c0_to_phys, c0_to_a0);
+    }
+  }
   std::fflush(stderr);
   return 0;
 #else
