@@ -44,7 +44,8 @@ constexpr u32 kBneBackTwo = 0x4082FFF8;
 constexpr std::string_view kDisable = "DisableFlushMode();";
 constexpr std::string_view kSet = "ctx.fpscr.SetFlushMode(ctx.vscr.nj);";
 
-std::string EmitFunction(std::string_view name, std::initializer_list<u32> words) {
+std::string EmitFunction(std::string_view name, std::initializer_list<u32> words,
+                         bool fpcr_sticky_ftz = false) {
   const rex::test::TempFolder folder(std::string("rexglue_flush_mode_") + std::string(name) + "_");
   const fs::path& root = folder.path;
   const std::vector<u8> data = Encode(words);
@@ -54,6 +55,7 @@ std::string EmitFunction(std::string_view name, std::initializer_list<u32> words
   RecompilerConfig config;
   config.project_name = "testproj";
   config.out_directory_path = "generated";
+  config.fpcr_sticky_ftz = fpcr_sticky_ftz;
   CodegenContext ctx = CodegenContext::Create(BinaryView::FromModule(module), std::move(config));
   ctx.SetConfigDir(root);
   ctx.GetAnalysisState().format = "xex";
@@ -146,4 +148,23 @@ REX_TEST_CASE("a label reached by a back edge in another mode is not assumed to 
               "[codegen][flush]") {
   const std::string code = EmitFunction("join_loop", {kFadd, kFadd, kVaddfp, kBneBackTwo, kBlr});
   CHECK(Count(code, kDisable) == 2);
+}
+
+REX_TEST_CASE("sticky FTZ keeps FPCR uniform across VMX and scalar FPU loops",
+              "[codegen][flush]") {
+  // Mixed VMX + scalar FPU loop: sticky FTZ emits one SetFlushMode and zero DisableFlushMode.
+  const std::string seq = EmitFunction("sticky_seq", {kVaddfp, kFadd, kVsubfp, kBlr}, true);
+  CHECK(Count(seq, kSet) == 1);
+  CHECK(Count(seq, "DisableFlushMode") == 0);
+
+  const std::string loop =
+      EmitFunction("sticky_loop", {kVaddfp, kFadd, kVsubfp, kBneBackTwo, kBlr}, true);
+  CHECK(Count(loop, kSet) == 1);
+  CHECK(Count(loop, "DisableFlushMode") == 0);
+}
+
+REX_TEST_CASE("sticky FTZ still updates host flush mode on mtvscr", "[codegen][flush]") {
+  const std::string code = EmitFunction("sticky_mtvscr", {kFadd, kMtvscr, kFadd, kBlr}, true);
+  CHECK(Count(code, kSet) == 1);
+  CHECK(Count(code, "DisableFlushMode") == 0);
 }

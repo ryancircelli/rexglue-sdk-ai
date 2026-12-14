@@ -439,6 +439,11 @@ void BuilderContext::EmitConditionalBranch(bool negate, std::string_view cond) {
 }
 
 void BuilderContext::EmitSetFlushMode(bool enable) {
+  if (GetConfig().fpcr_sticky_ftz && !enable) {
+    // Keep host FPCR.FZ sticky with VSCR NJ across scalar FPU ops so mixed VMX/FPU loops do not
+    // serialize the ARM64 pipeline with back-to-back `msr fpcr` writes.
+    return;
+  }
   auto new_state = enable ? CSRState::kVMX : CSRState::kFPU;
   if (csr_state != new_state) {
     if (enable) {

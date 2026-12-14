@@ -185,6 +185,16 @@ bool RecompileTests(std::string_view bin_dir, std::string_view asm_dir, std::str
         codegen::VectorMath::kExact, codegen::VectorMath::kExact, codegen::VectorMath::kExact,
         codegen::VectorMath::kExact, codegen::VectorMath::kExact, codegen::VectorMath::kExact,
         codegen::VectorMath::kExact, codegen::VectorMath::kExact, codegen::VectorMath::kExact};
+    // PPC ISA tests inspect every register in PPCContext and verify exact scalar IEEE subnormals.
+    config.ctr_as_local_variable = false;
+    config.xer_as_local_variable = false;
+    config.reserved_register_as_local_variable = false;
+    config.skip_msr = false;
+    config.cr_registers_as_local_variables = false;
+    config.non_argument_registers_as_local_variables = false;
+    config.non_volatile_registers_as_local_variables = false;
+    config.no_phys_alias = false;
+    config.fpcr_sticky_ftz = false;
     config.forward_stack_stores = true;
     auto ctx =
         codegen::CodegenContext::Create(codegen::BinaryView::FromModule(module), std::move(config));

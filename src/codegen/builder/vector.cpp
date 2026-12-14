@@ -795,8 +795,11 @@ bool Build<PPC_INST_VCMPGTSW>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_MTVSCR>(BuilderContext& ctx) {
   ctx.Println("\tctx.vscr.Write({}.u32[0]);", ctx.V(ctx.insn.operands[0]));
-  if (ctx.csr_state == CSRState::kVMX) {
+  if (ctx.csr_state == CSRState::kVMX || ctx.GetConfig().fpcr_sticky_ftz) {
     ctx.Println("\tctx.fpscr.SetFlushMode(ctx.vscr.nj);");
+    if (ctx.GetConfig().fpcr_sticky_ftz) {
+      ctx.csr_state = CSRState::kVMX;
+    }
   }
   return true;
 }

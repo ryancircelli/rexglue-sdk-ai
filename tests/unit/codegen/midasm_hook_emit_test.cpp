@@ -50,14 +50,16 @@ constexpr u32 Branch(u32 from_index, u32 to_index) {
          ((static_cast<i32>(to_index) - static_cast<i32>(from_index)) * 4 & 0x03FFFFFC);
 }
 
-std::string GenerateWithHook(std::string_view hook_fields, std::vector<u32> words = {}) {
+std::string GenerateWithHook(std::string_view hook_fields, std::vector<u32> words = {},
+                             std::string_view extra_manifest = {}) {
   if (words.empty()) {
     words = {kLiR3, kLiR4, Branch(kBranchIndex, kTargetIndex), kLiR5, kBlr};
   }
   const rex::test::PDataEntry pdata[] = {{Address(0), static_cast<u32>(words.size())}};
   rex::test::TempFolder folder;
-  const std::string manifest = std::format("[[entrypoint.midasm_hook]]\naddress = 0x{:X}\n{}\n",
-                                           Address(kHookIndex), hook_fields);
+  const std::string manifest =
+      std::format("{}[[entrypoint.midasm_hook]]\naddress = 0x{:X}\n{}\n", extra_manifest,
+                  Address(kHookIndex), hook_fields);
   const auto result =
       rex::test::GenerateFromImage(folder, rex::test::BuildCodeImage(words, pdata), manifest);
   INFO((result ? std::string() : result.error().message));
@@ -137,7 +139,8 @@ REX_TEST_CASE("A mid function hook with a condition restores r1 on both exits",
 
 REX_TEST_CASE("The FP mode is set again after a hook that runs before the instruction",
               "[codegen][midasm][csr]") {
-  const auto body = GenerateWithHook("name = \"ModeHook\"", {kFAdd, kFAdd, kBlr});
+  const auto body =
+      GenerateWithHook("name = \"ModeHook\"", {kFAdd, kFAdd, kBlr}, "fpcr_sticky_ftz = false\n");
   const auto call = body.find("ModeHook(");
   REQUIRE(call != std::string::npos);
   CHECK(body.find("DisableFlushMode", call) != std::string::npos);
@@ -146,7 +149,7 @@ REX_TEST_CASE("The FP mode is set again after a hook that runs before the instru
 REX_TEST_CASE("The FP mode is set again after a hook that runs after the instruction",
               "[codegen][midasm][csr]") {
   const auto body = GenerateWithHook("name = \"ModeHook\"\nafter_instruction = true",
-                                     {kLiR3, kFAdd, kFAdd, kBlr});
+                                     {kLiR3, kFAdd, kFAdd, kBlr}, "fpcr_sticky_ftz = false\n");
   const auto call = body.find("ModeHook(");
   REQUIRE(call != std::string::npos);
   CHECK(body.find("DisableFlushMode", call) != std::string::npos);

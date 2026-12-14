@@ -101,6 +101,7 @@ REX_TEST_CASE("A table that uses only known keys has no warnings", "[codegen][co
       "setjmp_address = 0x82000004\nskip_lr = true\nskip_msr = true\nctr_as_local = true\n"
       "xer_as_local = true\nreserved_as_local = true\ncr_as_local = true\n"
       "non_argument_as_local = true\nnon_volatile_as_local = true\nforward_stack_stores = true\n"
+      "fpcr_sticky_ftz = false\nno_phys_alias = false\n"
       "generate_exception_handlers = true\nauto_detect_fiber_shims = false\nis_dll = false\n"
       "[analysis]\n"
       "exception_handler_funcs = [0x82000020]\n"
@@ -156,4 +157,41 @@ REX_TEST_CASE("A vector math key for an instruction without a fast form warns",
               "[codegen][config][keys]") {
   const auto loaded = LoadBody("[vector_math]\nvlogefp = \"fast\"\n");
   CHECK(Mentions(loaded.config.load_warnings, "vector_math.vlogefp"));
+}
+
+REX_TEST_CASE("Wave 1 codegen optimizations default on and can be opted out in TOML",
+              "[codegen][config][keys]") {
+  const auto defaults = LoadBody("");
+  CHECK(defaults.ok);
+  CHECK(defaults.config.cr_registers_as_local_variables);
+  CHECK(defaults.config.ctr_as_local_variable);
+  CHECK(defaults.config.xer_as_local_variable);
+  CHECK(defaults.config.reserved_register_as_local_variable);
+  CHECK(defaults.config.non_argument_registers_as_local_variables);
+  CHECK(defaults.config.skip_msr);
+  CHECK(defaults.config.forward_stack_stores);
+  CHECK(defaults.config.fpcr_sticky_ftz);
+  CHECK_FALSE(defaults.config.skip_lr);
+  CHECK_FALSE(defaults.config.non_volatile_registers_as_local_variables);
+#if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
+  CHECK(defaults.config.no_phys_alias);
+#else
+  CHECK_FALSE(defaults.config.no_phys_alias);
+#endif
+
+  const auto opt_out = LoadBody(
+      "cr_as_local = false\nctr_as_local = false\nxer_as_local = false\n"
+      "reserved_as_local = false\nnon_argument_as_local = false\nskip_msr = false\n"
+      "forward_stack_stores = false\nfpcr_sticky_ftz = false\nno_phys_alias = false\n");
+  CHECK(opt_out.ok);
+  CHECK(opt_out.config.load_warnings.empty());
+  CHECK_FALSE(opt_out.config.cr_registers_as_local_variables);
+  CHECK_FALSE(opt_out.config.ctr_as_local_variable);
+  CHECK_FALSE(opt_out.config.xer_as_local_variable);
+  CHECK_FALSE(opt_out.config.reserved_register_as_local_variable);
+  CHECK_FALSE(opt_out.config.non_argument_registers_as_local_variables);
+  CHECK_FALSE(opt_out.config.skip_msr);
+  CHECK_FALSE(opt_out.config.forward_stack_stores);
+  CHECK_FALSE(opt_out.config.fpcr_sticky_ftz);
+  CHECK_FALSE(opt_out.config.no_phys_alias);
 }

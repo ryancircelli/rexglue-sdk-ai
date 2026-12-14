@@ -61,14 +61,17 @@
 #if defined(__APPLE__)
 // Darwin has no overridable alias (see codegen/pch_h.inja), so use a weak
 // musttail thunk so `name` stays overridable by hooks and lowers to a `jmp`.
-#define DEFINE_REX_FUNC(name)                                            \
-  extern "C" void __imp__##name(PPCContext& __restrict, u8*);            \
-  REX_RECOMPILED_CODE_SECTION                                            \
-  __attribute__((weak, noinline)) extern "C" void name(                  \
-      PPCContext& __restrict ctx, u8* base) {                            \
-    REX_MUSTTAIL return __imp__##name(ctx, base);                        \
-  }                                                                      \
-  REX_RECOMPILED_CODE_SECTION extern "C" void __imp__##name([[maybe_unused]] PPCContext& __restrict ctx, u8* base)
+#define DEFINE_REX_FUNC(name)                                                       \
+  extern "C" __attribute__((visibility("hidden"))) void __imp__##name(              \
+      PPCContext& REX_RESTRICT, u8* REX_RESTRICT);                                  \
+  REX_RECOMPILED_CODE_SECTION                                                       \
+  __attribute__((weak, visibility("hidden"))) extern "C" void name(                 \
+      PPCContext& REX_RESTRICT ctx, u8* REX_RESTRICT base) {                        \
+    REX_MUSTTAIL return __imp__##name(ctx, base);                                   \
+  }                                                                                 \
+  REX_RECOMPILED_CODE_SECTION __attribute__((visibility("hidden")))                 \
+  extern "C" void __imp__##name([[maybe_unused]] PPCContext& REX_RESTRICT ctx,      \
+                                [[maybe_unused]] u8* REX_RESTRICT base)
 #else
 #define DEFINE_REX_FUNC(name)                                       \
   __attribute__((alias("__imp__" #name)))                           \

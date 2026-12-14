@@ -463,7 +463,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         if (op == PPC_OP_B || op == PPC_OP_BC) {
           const size_t target = addr + (op == PPC_OP_B ? PPC_BI(instruction) : PPC_BD(instruction));
           labels.emplace(target);
-          if (target <= addr) {
+          if (target <= addr && !ctx.config.fpcr_sticky_ftz) {
             unknown_labels.insert(static_cast<u32>(target));
           }
         }

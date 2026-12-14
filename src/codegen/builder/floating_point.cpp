@@ -18,7 +18,6 @@ namespace rex::codegen {
 
 template <>
 bool Build<PPC_INST_FABS>(BuilderContext& ctx) {
-  ctx.EmitSetFlushMode(false);
   ctx.Println("\t{}.u64 = {}.u64 & ~0x8000000000000000;", ctx.F(ctx.insn.operands[0]),
               ctx.F(ctx.insn.operands[1]));
   return true;
@@ -26,7 +25,6 @@ bool Build<PPC_INST_FABS>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_FNABS>(BuilderContext& ctx) {
-  ctx.EmitSetFlushMode(false);
   ctx.Println("\t{}.u64 = {}.u64 | 0x8000000000000000;", ctx.F(ctx.insn.operands[0]),
               ctx.F(ctx.insn.operands[1]));
   return true;
@@ -34,7 +32,6 @@ bool Build<PPC_INST_FNABS>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_FNEG>(BuilderContext& ctx) {
-  ctx.EmitSetFlushMode(false);
   ctx.Println("\t{}.u64 = {}.u64 ^ 0x8000000000000000;", ctx.F(ctx.insn.operands[0]),
               ctx.F(ctx.insn.operands[1]));
   return true;
@@ -42,7 +39,6 @@ bool Build<PPC_INST_FNEG>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_FMR>(BuilderContext& ctx) {
-  ctx.EmitSetFlushMode(false);
   ctx.Println("\t{}.f64 = {}.f64;", ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
   return true;
 }

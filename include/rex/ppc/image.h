@@ -62,6 +62,8 @@ struct PPCCodegenFlags {
   bool non_volatile_as_local = false;
   /** 4K physical pages at 0xC0000000; the 0xE0000000 view is no-access. Config key `no_phys_alias`. */
   bool no_phys_alias = false;
+  /** Keeps host flush-to-zero sticky with VSCR NJ across scalar FPU ops. Config key `fpcr_sticky_ftz`. */
+  bool fpcr_sticky_ftz = false;
 };
 
 /** The argument registers a recompiled function reads at its entry. */
