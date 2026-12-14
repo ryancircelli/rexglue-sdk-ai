@@ -168,6 +168,11 @@ DEFINE_bool(metal_shader_seed_background, true,
             "Once gameplay is live, create shader seed pipelines at background "
             "QoS so they take as little CPU time from the game as possible.",
             "Metal");
+DEFINE_bool(metal_shader_seed_precompile_blocking, false,
+            "Wait for all queued shader seed pipelines to finish compiling "
+            "during shader storage initialization and persist the Metal "
+            "binary archive immediately before the first gameplay frame.",
+            "Metal");
 DEFINE_int32(metal_pipeline_wait_budget_ms, 10,
              "Per-frame time a draw may wait for a pipeline still being "
              "created when its shaders are already translated (instead of "

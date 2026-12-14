@@ -71,6 +71,7 @@ DECLARE_string(metal_shader_prebuild_out);
 DECLARE_int32(metal_pipeline_wait_budget_ms);
 DECLARE_int32(metal_shader_seed_threads);
 DECLARE_bool(metal_shader_seed_background);
+DECLARE_bool(metal_shader_seed_precompile_blocking);
 DECLARE_int32(metal_shader_seed_live_draws);
 DECLARE_bool(metal_ssm_merge);
 DECLARE_bool(metal_tile_resolve);

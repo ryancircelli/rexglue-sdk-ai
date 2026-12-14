@@ -94,6 +94,16 @@ REX_DECLARE_INTERFACE(IFileSystemFactory, 2)
    */
   [[nodiscard]] virtual Result<XContentPackageHeader> ReadPackageHeader(
       const std::filesystem::path& path) = 0;
+
+  /**
+   * Reads a file from the `meta` mount of an `.m360` archive (and any lexicographically layered
+   * sibling sidecars, with later sidecars overriding earlier ones). Case-insensitive path match.
+   *
+   * @return The file bytes, or kNotFound when `m360_path` is not an `.m360` archive or the entry
+   *         does not exist.
+   */
+  [[nodiscard]] virtual Result<std::vector<u8>> ReadM360MetaFile(
+      const std::filesystem::path& m360_path, std::string_view rel_path) = 0;
 };
 
 }  // namespace rex::filesystem

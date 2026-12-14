@@ -765,4 +765,54 @@ Result<size_t> M360Archive::ReadSlice(const M360Entry& entry, u64 rel_offset,
   return ReadAt(entry.offset + rel_offset, buffer.first(to_read));
 }
 
+Result<std::vector<u8>> M360Archive::ReadEntry(const M360Entry& entry) const {
+  if (entry.size > std::numeric_limits<size_t>::max()) {
+    return Err<std::vector<u8>>(
+        BuildError(FileSystemError::kCorrupt, "M360 entry size exceeds addressable memory"));
+  }
+  std::vector<u8> data(static_cast<size_t>(entry.size));
+  if (data.empty()) {
+    return data;
+  }
+  REX_TRY(size_t got, ReadSlice(entry, 0, data));
+  if (got != data.size()) {
+    return Err<std::vector<u8>>(BuildError(
+        FileSystemError::kIO,
+        std::format("short read from M360 entry '{}:{}' (expected {}, got {})", entry.mount,
+                    entry.path, data.size(), got)));
+  }
+  return data;
+}
+
+Result<std::vector<u8>> M360Archive::ReadLayeredMetaFile(const std::filesystem::path& base_path,
+                                                         std::string_view rel_path) {
+  if (rel_path.empty() || !IsM360File(base_path)) {
+    return Err<std::vector<u8>>(
+        BuildError(FileSystemError::kNotFound, "not an M360 archive or empty meta path"));
+  }
+  std::vector<std::shared_ptr<M360Archive>> archives;
+  REX_TRY(std::shared_ptr<M360Archive> base, Open(base_path));
+  archives.push_back(std::move(base));
+  for (const std::filesystem::path& sidecar : FindSidecarLayers(base_path)) {
+    auto layer = Open(sidecar);
+    if (!layer) {
+      REXFS_WARN("skipping invalid sidecar M360 '{}' while reading meta/{}: {}",
+                 string::PathToUTF8(sidecar), rel_path, layer.error().message);
+      continue;
+    }
+    archives.push_back(std::move(*layer));
+  }
+  // Search from last layer backwards so later sidecars override earlier layers.
+  for (auto it = archives.rbegin(); it != archives.rend(); ++it) {
+    const M360Archive& archive = **it;
+    for (const M360Entry* entry : archive.EntriesForMount("meta")) {
+      if (string::utf8_equal_case(entry->path, rel_path)) {
+        return archive.ReadEntry(*entry);
+      }
+    }
+  }
+  return Err<std::vector<u8>>(
+      BuildError(FileSystemError::kNotFound, std::format("meta/{} not found in M360", rel_path)));
+}
+
 }  // namespace rex::filesystem
