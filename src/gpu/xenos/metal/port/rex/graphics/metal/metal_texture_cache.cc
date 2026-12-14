@@ -1440,7 +1440,7 @@ bool MetalTextureCache::PrepareTextureMaterialization(
       continue;
     }
 
-    if (IsSignedVersionSeparateForFormat(key)) {
+    if (IsSignedVersionSeparateForFormatFast(key)) {
       if (texture_util::IsAnySignNotSigned(swizzled_signs)) {
         append_texture(key);
       }
@@ -3672,6 +3672,7 @@ bool MetalTextureCache::Initialize() {
   }
 
   InitializeNorm16Selection(device);
+  CacheSignedSeparateFormatMask();
 
   // Create null textures following existing factory pattern
   null_texture_2d_ = CreateNullTexture2D();
@@ -4904,7 +4905,7 @@ uint32_t MetalTextureCache::GetBindlessSRVIndexForBinding(
   Texture* texture = nullptr;
   if (is_signed) {
     if (texture_util::IsAnySignSigned(binding->swizzled_signs)) {
-      texture = IsSignedVersionSeparateForFormat(binding->key)
+      texture = IsSignedVersionSeparateForFormatFast(binding->key)
                     ? binding->texture_signed
                     : binding->texture;
     }
@@ -4942,6 +4943,106 @@ uint32_t MetalTextureCache::GetBindlessSRVIndexForBinding(
                                         : get_null_texture_for_dimension();
   }
   return srv_index;
+}
+
+void MetalTextureCache::ResolveBindlessSRVsAndKeys(
+    const DxbcShader::TextureBinding* bindings, size_t binding_count,
+    const uint8_t* view_levels, uint32_t* descriptor_indices_out,
+    size_t descriptor_word_count,
+    std::vector<MTL::Texture*>& textures_for_encoder_out,
+    std::vector<MTL::Texture*>& roots_for_encoder_out,
+    TextureSRVKey* srv_keys_out) {
+  auto get_null_for_dimension =
+      [this](xenos::FetchOpDimension dimension, MTL::Texture*& tex_out,
+             uint32_t& idx_out) {
+        switch (dimension) {
+          case xenos::FetchOpDimension::k3DOrStacked:
+            tex_out = null_texture_3d_;
+            idx_out = null_texture_3d_bindless_index_;
+            return;
+          case xenos::FetchOpDimension::kCube:
+            tex_out = null_texture_cube_;
+            idx_out = null_texture_cube_bindless_index_;
+            return;
+          case xenos::FetchOpDimension::k1D:
+          case xenos::FetchOpDimension::k2D:
+          default:
+            tex_out = null_texture_2d_;
+            idx_out = null_texture_2d_bindless_index_;
+            return;
+        }
+      };
+
+  textures_for_encoder_out.clear();
+  roots_for_encoder_out.clear();
+  textures_for_encoder_out.reserve(binding_count);
+  roots_for_encoder_out.reserve(binding_count);
+
+  for (size_t i = 0; i < binding_count; ++i) {
+    const DxbcShader::TextureBinding& b = bindings[i];
+    const uint32_t vl = view_levels ? view_levels[b.fetch_constant & 31u] : 0;
+    const TextureBinding* tb = GetValidTextureBinding(b.fetch_constant);
+
+    if (srv_keys_out) {
+      TextureSRVKey& sk = srv_keys_out[i];
+      sk.view_levels = uint8_t(vl);
+      if (!tb) {
+        sk.key.MakeInvalid();
+        sk.host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_0000;
+        sk.swizzled_signs = kSwizzledSignsUnsigned;
+      } else {
+        sk.key = tb->key;
+        sk.host_swizzle = tb->host_swizzle;
+        sk.swizzled_signs = tb->swizzled_signs;
+      }
+    }
+
+    MTL::Texture* texture_for_encoder = nullptr;
+    MTL::Texture* root_for_encoder = nullptr;
+    uint32_t srv_index = UINT32_MAX;
+
+    if (tb && AreDimensionsCompatible(b.dimension, tb->key.dimension)) {
+      Texture* texture = nullptr;
+      if (b.is_signed) {
+        if (texture_util::IsAnySignSigned(tb->swizzled_signs)) {
+          texture = IsSignedVersionSeparateForFormatFast(tb->key)
+                        ? tb->texture_signed
+                        : tb->texture;
+        }
+      } else if (texture_util::IsAnySignNotSigned(tb->swizzled_signs)) {
+        texture = tb->texture;
+      }
+      if (texture) {
+        texture->MarkAsUsedFast();
+        auto* metal_texture = static_cast<MetalTexture*>(texture);
+        metal_texture->tres_bind_serial_ = ++tres_bind_serial_counter_;
+        srv_index = metal_texture->GetOrCreateBindlessSRVIndexAndView(
+            tb->host_swizzle, b.dimension, b.is_signed, &texture_for_encoder,
+            vl, &root_for_encoder);
+      }
+    }
+
+    if (srv_index == UINT32_MAX) {
+      MTL::Texture* null_tex = nullptr;
+      get_null_for_dimension(b.dimension, null_tex, srv_index);
+      texture_for_encoder = null_tex;
+      root_for_encoder = null_tex;
+    } else if (!texture_for_encoder || !root_for_encoder) {
+      MTL::Texture* null_tex = nullptr;
+      uint32_t unused_idx = 0;
+      get_null_for_dimension(b.dimension, null_tex, unused_idx);
+      if (!texture_for_encoder) texture_for_encoder = null_tex;
+      if (!root_for_encoder) root_for_encoder = null_tex;
+    }
+
+    textures_for_encoder_out.push_back(texture_for_encoder);
+    roots_for_encoder_out.push_back(root_for_encoder);
+    const uint32_t d = b.bindless_descriptor_index;
+    assert_true(d < descriptor_word_count);
+    if (d < descriptor_word_count) {
+      descriptor_indices_out[d] = srv_index;
+    }
+  }
 }
 
 uint32_t MetalTextureCache::GetBindlessSamplerIndexForBinding(

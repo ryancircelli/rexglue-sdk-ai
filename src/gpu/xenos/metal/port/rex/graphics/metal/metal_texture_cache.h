@@ -105,6 +105,16 @@ class MetalTextureCache : public TextureCache {
       const DxbcShader::TextureBinding* host_shader_bindings,
       size_t host_shader_binding_count,
       const uint8_t* view_levels = nullptr) const;
+  // Batch-resolves all texture bindings for a shader stage in one pass,
+  // scattering SRV indices into descriptor_indices_out, appending encoder
+  // textures/roots, and optionally populating srv_keys_out simultaneously.
+  void ResolveBindlessSRVsAndKeys(
+      const DxbcShader::TextureBinding* bindings, size_t binding_count,
+      const uint8_t* view_levels, uint32_t* descriptor_indices_out,
+      size_t descriptor_word_count,
+      std::vector<MTL::Texture*>& textures_for_encoder_out,
+      std::vector<MTL::Texture*>& roots_for_encoder_out,
+      TextureSRVKey* srv_keys_out);
 
   // [mip-lod] (metal_miplod_proof.h) the draw's state the proof needs.
   struct MipLodDrawInputs {

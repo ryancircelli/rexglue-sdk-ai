@@ -644,6 +644,27 @@ class TextureCache {
   virtual bool IsSignedVersionSeparateForFormat(TextureKey key) const {
     return false;
   }
+  bool IsSignedVersionSeparateForFormatFast(TextureKey key) const {
+    if (has_signed_separate_format_mask_) [[likely]] {
+      return ((signed_separate_format_mask_ >> uint32_t(key.format)) & 1u) !=
+             0;
+    }
+    return IsSignedVersionSeparateForFormat(key);
+  }
+  // Populates the 64-bit format bitmask from IsSignedVersionSeparateForFormat
+  // once backend format selections are fixed during Initialize().
+  void CacheSignedSeparateFormatMask() {
+    uint64_t mask = 0;
+    for (uint32_t fmt = 0; fmt < 64u; ++fmt) {
+      TextureKey probe;
+      probe.format = static_cast<xenos::TextureFormat>(fmt);
+      if (IsSignedVersionSeparateForFormat(probe)) {
+        mask |= UINT64_C(1) << fmt;
+      }
+    }
+    signed_separate_format_mask_ = mask;
+    has_signed_separate_format_mask_ = true;
+  }
   // Parameters like whether the texture is tiled and its dimensions are checked
   // externally, the implementation should take only format-related parameters
   // such as the format itself and the signedness into account.
@@ -844,6 +865,7 @@ class TextureCache {
   mutable std::unique_ptr<HostKeyMemoEntry[]> host_key_memo_;
   struct FetchDecodeMemoEntry {
     uint64_t words[3] = {};
+    uint64_t slot_gen = 0;
     TextureKey key;
     uint8_t swizzled_signs = 0;
     bool valid = false;
@@ -853,6 +875,23 @@ class TextureCache {
   // -> RequestTextures -> PrepareTextureMaterialization) hit without hashing.
   mutable std::array<FetchDecodeMemoEntry, xenos::kTextureFetchConstantCount>
       slot_fetch_decode_cache_;
+  // Per-slot pre-resolved binding populated by MayRequestTexturesLoadData and
+  // consumed directly by RequestTextures in the same draw when slot_gen,
+  // textures_generation_, and scaled_resolve_generation_ are unchanged.
+  struct PreResolvedSlot {
+    uint64_t slot_gen = 0;
+    uint64_t textures_gen = 0;
+    uint64_t scaled_resolve_gen = 0;
+    TextureKey key;
+    Texture* texture = nullptr;
+    Texture* texture_signed = nullptr;
+    uint8_t swizzled_signs = 0;
+    bool separate_signed = false;
+  };
+  mutable std::array<PreResolvedSlot, xenos::kTextureFetchConstantCount>
+      pre_resolved_slots_{};
+  uint64_t signed_separate_format_mask_ = 0;
+  bool has_signed_separate_format_mask_ = false;
   // Direct-mapped by a hash of the six dwords (shared by all slots: materials
   // move between slots and come back).
   static constexpr uint32_t kFetchDecodeMemoSizeLog2 = 11;

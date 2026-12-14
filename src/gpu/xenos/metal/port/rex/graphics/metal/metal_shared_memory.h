@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "rex/graphics/metal/metal_page_mark_tracker.h"
 #include "rex/graphics/metal/metal_upload_buffer_pool.h"
 #include "rex/graphics/shared_memory.h"
 #include "rex/ui/metal/metal_api.h"
@@ -413,19 +414,10 @@ class MetalSharedMemory : public SharedMemory {
   MetalCommandProcessor& command_processor_;
   std::unique_ptr<MetalUploadBufferPool> upload_buffer_pool_;
   std::vector<uint64_t> page_last_main_gpu_access_submission_;
-  // MarkGpuAccess dedupe: draws in one submission mark the same vertex and
-  // index page ranges again and again (four times per frame in split screen),
-  // and each call walks every page of the range. Keying by (page_first,
-  // page_last) collapses draws that share pages at different byte offsets; the
-  // result is identical because the page values only ever take the max.
-  struct MarkedGpuAccessRange {
-    uint32_t page_first = UINT32_MAX;
-    uint32_t page_last = 0;
-    uint64_t submission = 0;
-  };
-  static constexpr uint32_t kMarkedGpuAccessCacheSize = 1024;
-  std::array<MarkedGpuAccessRange, kMarkedGpuAccessCacheSize>
-      marked_gpu_access_cache_{};
+  // L1-resident 1-bit-per-page tracker for MarkGpuAccess: collapses overlapping
+  // and repeated vertex/index page ranges within a submission without touching
+  // the 256 KB per-page submission table on hits.
+  PageSubmissionMarkTracker gpu_access_mark_tracker_;
   bool dedupe_gpu_access_ = true;
   std::vector<uint64_t> page_last_gpu_write_submission_;
   std::vector<uint64_t> page_last_staged_copy_submission_;

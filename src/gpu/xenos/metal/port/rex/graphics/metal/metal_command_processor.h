@@ -42,6 +42,7 @@
 #include "rex/graphics/metal/metal_ptr_set.h"
 #include "rex/graphics/metal/metal_render_target_cache.h"
 #include "rex/graphics/metal/metal_shader.h"
+#include "rex/graphics/metal/metal_shader_addr_cache.h"
 #include "rex/graphics/metal/metal_shader_converter.h"
 #include "rex/graphics/metal/metal_shared_memory.h"
 #include "rex/graphics/metal/metal_texture_cache.h"
@@ -506,6 +507,10 @@ class MetalCommandProcessor final : public CommandProcessor {
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                      const uint32_t* host_address,
                      uint32_t dword_count) override;
+  Shader* LoadShaderFromPhysicalMemory(xenos::ShaderType shader_type,
+                                       uint32_t guest_address,
+                                       const uint32_t* host_address,
+                                       uint32_t dword_count) override;
 
   bool IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                  IndexBufferInfo* index_buffer_info,
@@ -1562,6 +1567,12 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   // Shared memory for Xbox 360 memory access
   std::unique_ptr<MetalSharedMemory> shared_memory_;
+  static void PhysicalShaderCacheWatchThunk(
+      const global_unique_lock_type& global_lock, void* context,
+      uint32_t address_first, uint32_t address_last, bool invalidated_by_gpu);
+  void InvalidatePhysicalShaderCache();
+  PhysicalShaderCache physical_shader_cache_;
+  SharedMemory::GlobalWatchHandle physical_shader_cache_watch_handle_ = nullptr;
   std::unique_ptr<MetalPrimitiveProcessor> primitive_processor_;
   bool frame_open_ = false;
 

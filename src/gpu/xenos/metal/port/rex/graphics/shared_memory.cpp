@@ -506,28 +506,8 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
 
 bool SharedMemory::AreAllPagesValidUnlocked(uint32_t start,
                                             uint32_t length) const {
-  uint32_t page_first = start >> page_size_log2_;
-  uint32_t page_last = (start + length - 1) >> page_size_log2_;
-  uint32_t block_first = page_first >> 6;
-  uint32_t block_last = page_last >> 6;
-
-  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_acquire);
-  if (!valid_flags) {
-    return false;
-  }
-  for (uint32_t i = block_first; i <= block_last; ++i) {
-    uint64_t range_bits = UINT64_MAX;
-    if (i == block_first) {
-      range_bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
-    }
-    if (i == block_last && (page_last & 63) != 63) {
-      range_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
-    }
-    if ((LoadValidBits(valid_flags[i]) & range_bits) != range_bits) {
-      return false;
-    }
-  }
-  return true;
+  return IsRangeValidSnapshot(
+      active_valid_flags_.load(std::memory_order_acquire), start, length);
 }
 
 bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) const {
@@ -605,6 +585,8 @@ bool SharedMemory::RequestRanges(const Range* ranges, uint32_t range_count,
   // to be drained by global_critical_region_.Acquire().
   bool all_valid =
       !rex::memory::MetalDeferredPending().load(std::memory_order_acquire);
+  uint64_t* valid_flags_snapshot =
+      all_valid ? LoadActiveValidFlagsSnapshot() : nullptr;
   for (uint32_t i = 0; i < range_count; ++i) {
     const Range& range = ranges[i];
     if (!range.length) {
@@ -618,7 +600,8 @@ bool SharedMemory::RequestRanges(const Range* ranges, uint32_t range_count,
       return false;
     }
     if (all_valid) {
-      all_valid = AreAllPagesValidUnlocked(range.start, range.length);
+      all_valid =
+          IsRangeValidSnapshot(valid_flags_snapshot, range.start, range.length);
     }
   }
   if (all_valid) {

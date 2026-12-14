@@ -399,14 +399,18 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
   uint32_t bindings_changed = 0;
   uint32_t pending_load_slots = 0;
   uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
-  uint32_t index = 0;
+  const uint64_t scaled_resolve_gen =
+      IsDrawResolutionScaled()
+          ? scaled_resolve_generation_.load(std::memory_order_acquire)
+          : 0;
 
   Texture* textures_to_load[64];  // max bits = 32, can be unsigned + signed
                                   // means max array size = 64
   uint32_t num_textures_to_load = 0;
-  while (rex::bit_scan_forward(textures_remaining, &index)) {
+  while (textures_remaining) {
+    const uint32_t index = uint32_t(__builtin_ctz(textures_remaining));
     uint32_t index_bit = UINT32_C(1) << index;
-    textures_remaining = rex::clear_lowest_bit(textures_remaining);
+    textures_remaining &= textures_remaining - 1;
     TextureBinding& binding = texture_bindings_[index];
     xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(index);
     TextureKey old_key = binding.key;
@@ -415,8 +419,19 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
     Texture* old_texture_signed = binding.texture_signed;
     const bool binding_was_outdated =
         (outdated_check & index_bit) && IsBindingOutdatedForUse(binding);
-    BindingInfoFromFetchConstantMemo(index, fetch, binding.key,
-                                     &binding.swizzled_signs);
+    const PreResolvedSlot& pre = pre_resolved_slots_[index];
+    const bool pre_hit =
+        pre.slot_gen == fetch_slot_generation_[index] &&
+        pre.textures_gen == textures_generation_ &&
+        (!IsDrawResolutionScaled() ||
+         pre.scaled_resolve_gen == scaled_resolve_gen);
+    if (pre_hit) {
+      binding.key = pre.key;
+      binding.swizzled_signs = pre.swizzled_signs;
+    } else {
+      BindingInfoFromFetchConstantMemo(index, fetch, binding.key,
+                                       &binding.swizzled_signs);
+    }
     texture_bindings_in_sync_ |= index_bit;
     if (!binding.key.is_valid) {
       if (old_key.is_valid) {
@@ -448,7 +463,10 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
     }
     const bool find_textures = key_changed || binding_was_outdated;
     bool load_unsigned_data = false, load_signed_data = false;
-    if (IsSignedVersionSeparateForFormat(binding.key)) {
+    const bool separate_signed =
+        pre_hit ? pre.separate_signed
+                : IsSignedVersionSeparateForFormatFast(binding.key);
+    if (separate_signed) {
       // Can reuse previously loaded unsigned/signed versions if the key is the
       // same and the texture was previously bound as unsigned/signed
       // respectively (checking the previous values of signedness rather than
@@ -457,7 +475,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
       // load).
       if (any_sign_is_not_signed) {
         if (find_textures || !any_sign_was_not_signed) {
-          binding.texture = FindOrCreateTexture(binding.key);
+          binding.texture = (pre_hit && pre.texture)
+                                ? pre.texture
+                                : FindOrCreateTexture(binding.key);
           load_unsigned_data = true;
         }
       } else {
@@ -465,9 +485,13 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
       }
       if (any_sign_is_signed) {
         if (find_textures || !any_sign_was_signed) {
-          TextureKey signed_key = binding.key;
-          signed_key.signed_separate = 1;
-          binding.texture_signed = FindOrCreateTexture(signed_key);
+          if (pre_hit && pre.texture_signed) {
+            binding.texture_signed = pre.texture_signed;
+          } else {
+            TextureKey signed_key = binding.key;
+            signed_key.signed_separate = 1;
+            binding.texture_signed = FindOrCreateTexture(signed_key);
+          }
           load_signed_data = true;
         }
       } else {
@@ -477,7 +501,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
       // Same resource for both unsigned and signed, but descriptor formats may
       // be different.
       if (find_textures) {
-        binding.texture = FindOrCreateTexture(binding.key);
+        binding.texture = (pre_hit && pre.texture)
+                              ? pre.texture
+                              : FindOrCreateTexture(binding.key);
         load_unsigned_data = true;
       }
       binding.texture_signed = nullptr;
@@ -565,29 +591,29 @@ bool TextureCache::MayRequestTexturesLoadData(
   }
 
   const auto& regs = register_file();
+  const uint64_t scaled_resolve_gen =
+      IsDrawResolutionScaled()
+          ? scaled_resolve_generation_.load(std::memory_order_acquire)
+          : 0;
   auto is_texture_outdated = [](const Texture* texture) {
     return texture && (texture->base_outdated_lockless() ||
                        texture->mips_outdated_lockless());
   };
-  auto key_may_need_load = [this, &is_texture_outdated](TextureKey key) {
+  auto find_host_texture = [this](TextureKey key) -> Texture* {
     key = GetHostTextureKey(key);
     if (texture_find_memo_enabled_) {
       // [draw-prep-lite2]
-      const Texture* texture = FindTextureMemo(key);
-      return !texture || is_texture_outdated(texture);
+      return FindTextureMemo(key);
     }
     auto texture_it = textures_.find(key);
-    if (texture_it == textures_.end()) {
-      return true;
-    }
-    return is_texture_outdated(texture_it->second.get());
+    return texture_it != textures_.end() ? texture_it->second.get() : nullptr;
   };
 
   uint32_t remaining_bits = work_mask;
-  uint32_t index = 0;
-  while (rex::bit_scan_forward(remaining_bits, &index)) {
+  while (remaining_bits) {
+    const uint32_t index = uint32_t(__builtin_ctz(remaining_bits));
     const uint32_t index_bit = UINT32_C(1) << index;
-    remaining_bits = rex::clear_lowest_bit(remaining_bits);
+    remaining_bits &= remaining_bits - 1;
 
     const TextureBinding& binding = texture_bindings_[index];
     const TextureKey old_key = binding.key;
@@ -595,7 +621,8 @@ bool TextureCache::MayRequestTexturesLoadData(
 
     TextureKey new_key;
     uint8_t new_swizzled_signs = kSwizzledSignsUnsigned;
-    if (texture_bindings_in_sync_ & index_bit) {
+    const bool was_in_sync = (texture_bindings_in_sync_ & index_bit) != 0;
+    if (was_in_sync) {
       new_key = old_key;
       new_swizzled_signs = old_swizzled_signs;
     } else {
@@ -616,30 +643,67 @@ bool TextureCache::MayRequestTexturesLoadData(
     const bool any_sign_is_signed =
         texture_util::IsAnySignSigned(new_swizzled_signs);
 
-    if (IsSignedVersionSeparateForFormat(new_key)) {
+    const bool separate_signed = IsSignedVersionSeparateForFormatFast(new_key);
+    if (separate_signed) {
+      Texture* resolved_unsigned = nullptr;
+      Texture* resolved_signed = nullptr;
       if (any_sign_is_not_signed) {
         if (key_changed || !any_sign_was_not_signed) {
-          if (key_may_need_load(new_key)) {
+          resolved_unsigned = find_host_texture(new_key);
+          if (!resolved_unsigned || is_texture_outdated(resolved_unsigned)) {
             return true;
           }
-        } else if (is_texture_outdated(binding.texture)) {
-          return true;
+        } else {
+          resolved_unsigned = binding.texture;
+          if (is_texture_outdated(resolved_unsigned)) {
+            return true;
+          }
         }
       }
       if (any_sign_is_signed) {
-        TextureKey signed_key = new_key;
-        signed_key.signed_separate = 1;
         if (key_changed || !any_sign_was_signed) {
-          if (key_may_need_load(signed_key)) {
+          TextureKey signed_key = new_key;
+          signed_key.signed_separate = 1;
+          resolved_signed = find_host_texture(signed_key);
+          if (!resolved_signed || is_texture_outdated(resolved_signed)) {
             return true;
           }
-        } else if (is_texture_outdated(binding.texture_signed)) {
-          return true;
+        } else {
+          resolved_signed = binding.texture_signed;
+          if (is_texture_outdated(resolved_signed)) {
+            return true;
+          }
         }
       }
-    } else if (key_changed ? key_may_need_load(new_key)
-                           : is_texture_outdated(binding.texture)) {
-      return true;
+      if (!was_in_sync) {
+        pre_resolved_slots_[index] = {
+            fetch_slot_generation_[index],
+            textures_generation_,
+            scaled_resolve_gen,
+            new_key,
+            resolved_unsigned,
+            resolved_signed,
+            new_swizzled_signs,
+            true};
+      }
+    } else {
+      Texture* resolved =
+          key_changed ? find_host_texture(new_key) : binding.texture;
+      if (key_changed ? (!resolved || is_texture_outdated(resolved))
+                      : is_texture_outdated(resolved)) {
+        return true;
+      }
+      if (!was_in_sync && resolved) {
+        pre_resolved_slots_[index] = {
+            fetch_slot_generation_[index],
+            textures_generation_,
+            scaled_resolve_gen,
+            new_key,
+            resolved,
+            nullptr,
+            new_swizzled_signs,
+            false};
+      }
     }
   }
 
@@ -744,7 +808,7 @@ bool TextureCache::IsBindingOutdatedForUse(
   }
   bool needs_texture = true;
   bool needs_texture_signed = false;
-  if (IsSignedVersionSeparateForFormat(binding.key)) {
+  if (IsSignedVersionSeparateForFormatFast(binding.key)) {
     needs_texture = texture_util::IsAnySignNotSigned(binding.swizzled_signs);
     needs_texture_signed = texture_util::IsAnySignSigned(binding.swizzled_signs);
   }
@@ -1031,24 +1095,18 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
     BindingInfoFromFetchConstant(fetch, key_out, swizzled_signs_out);
     return;
   }
-  uint64_t words[3];
-  std::memcpy(words, &fetch, sizeof(words));
 
-  // L1-hot per-slot fast path: consecutive decodes of the same slot within a
-  // draw (MayRequestTexturesLoadData -> RequestTextures ->
-  // PrepareTextureMaterialization) hit with zero hashing.
+  // L1-hot per-slot fast path: when fetch_slot_generation_ matches, the
+  // register slot has not been written since we decoded it (1 integer compare,
+  // avoiding 24-byte load/compare and hashing).
   FetchDecodeMemoEntry* slot_entry =
       fetch_constant_index < slot_fetch_decode_cache_.size()
           ? &slot_fetch_decode_cache_[fetch_constant_index]
           : nullptr;
-  if (slot_entry && slot_entry->valid &&
-      ((slot_entry->words[0] ^ words[0]) | (slot_entry->words[1] ^ words[1]) |
-       (slot_entry->words[2] ^ words[2])) == 0) {
+  const uint64_t slot_gen =
+      slot_entry ? fetch_slot_generation_[fetch_constant_index] : 0;
+  if (slot_entry && slot_entry->valid && slot_entry->slot_gen == slot_gen) {
     ++tex_key_memo_stats_.fetch_hits;
-    if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
-        [[unlikely]] {
-      TexKeyMemoLog(tex_key_memo_stats_);
-    }
     if (tex_key_memo_verify_enabled_) [[unlikely]] {
       TextureKey ref_key;
       uint8_t ref_signs = kSwizzledSignsUnsigned;
@@ -1068,6 +1126,8 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
     return;
   }
 
+  uint64_t words[3];
+  std::memcpy(words, &fetch, sizeof(words));
   uint64_t h = words[0] * UINT64_C(0x9E3779B97F4A7C15);
   h = (h ^ words[1]) * UINT64_C(0xBF58476D1CE4E5B9);
   h = (h ^ words[2]) * UINT64_C(0x94D049BB133111EB);
@@ -1077,10 +1137,6 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
       ((entry.words[0] ^ words[0]) | (entry.words[1] ^ words[1]) |
        (entry.words[2] ^ words[2])) == 0) {
     ++tex_key_memo_stats_.fetch_hits;
-    if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
-        [[unlikely]] {
-      TexKeyMemoLog(tex_key_memo_stats_);
-    }
     if (tex_key_memo_verify_enabled_) [[unlikely]] {
       TextureKey ref_key;
       uint8_t ref_signs = kSwizzledSignsUnsigned;
@@ -1093,7 +1149,13 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
       }
     }
     if (slot_entry) {
-      *slot_entry = entry;
+      slot_entry->words[0] = entry.words[0];
+      slot_entry->words[1] = entry.words[1];
+      slot_entry->words[2] = entry.words[2];
+      slot_entry->slot_gen = slot_gen;
+      slot_entry->key = entry.key;
+      slot_entry->swizzled_signs = entry.swizzled_signs;
+      slot_entry->valid = true;
     }
     key_out = entry.key;
     if (swizzled_signs_out) {
@@ -1102,7 +1164,7 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
     return;
   }
   ++tex_key_memo_stats_.fetch_misses;
-  if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 20) - 1)) == 0)
+  if ((++tex_key_memo_log_counter_ & ((UINT32_C(1) << 16) - 1)) == 0)
       [[unlikely]] {
     TexKeyMemoLog(tex_key_memo_stats_);
   }
@@ -1117,10 +1179,12 @@ void TextureCache::BindingInfoFromFetchConstantMemo(
     entry.words[0] = words[0];
     entry.words[1] = words[1];
     entry.words[2] = words[2];
+    entry.slot_gen = 0;
     entry.key = key_out;
     entry.swizzled_signs = signs;
     if (slot_entry) {
       *slot_entry = entry;
+      slot_entry->slot_gen = slot_gen;
     }
   }
 }
@@ -1641,7 +1705,9 @@ void TextureCache::ResetTextureBindings(bool from_destructor) {
   texture_bindings_outdated_check_ &= ~bindings_reset;
   for (auto& slot : slot_fetch_decode_cache_) {
     slot.valid = false;
+    slot.slot_gen = 0;
   }
+  pre_resolved_slots_.fill({});
   BumpLoadCheckEpoch();  // [draw-prep-lite2]
   if (!from_destructor && bindings_reset) {
     UpdateTextureBindingsImpl(bindings_reset);

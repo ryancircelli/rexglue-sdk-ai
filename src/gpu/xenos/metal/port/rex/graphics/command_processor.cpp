@@ -1846,8 +1846,8 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(ringv10::RingBuffer* reader, u
   if (trace_hooks_) [[unlikely]] {
     trace_hooks_->OnMemoryRead(addr & 0x1FFFFFFF, size_dwords * sizeof(uint32_t));
   }
-  auto shader =
-      LoadShader(shader_type, addr, memory_->TranslatePhysical<uint32_t*>(addr), size_dwords);
+  auto shader = LoadShaderFromPhysicalMemory(
+      shader_type, addr, memory_->TranslatePhysical<uint32_t*>(addr), size_dwords);
   switch (shader_type) {
     case xenos::ShaderType::kVertex:
       active_vertex_shader_ = shader;
