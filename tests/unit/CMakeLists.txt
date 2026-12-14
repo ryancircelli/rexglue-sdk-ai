@@ -679,6 +679,18 @@ target_include_directories(metal_constant_overrides_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME metal_constant_overrides_tests COMMAND metal_constant_overrides_tests)
 
+# Byte-for-byte golden output of the Metal shader translators (src/gpu/xenos/metal/tools/shader_golden).
+if (TARGET msl_xlate_tool)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(_shader_golden_dir ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/tools/shader_golden)
+  add_test(NAME metal_shader_translation_golden
+    COMMAND ${Python3_EXECUTABLE} -I ${_shader_golden_dir}/run_golden.py
+            --tool $<TARGET_FILE:msl_xlate_tool>
+            --fixtures ${_shader_golden_dir}/fixtures
+            --golden ${_shader_golden_dir}/golden.txt
+  )
+endif ()
+
 add_executable(metal_readback_merge_tests gpu/metal_readback_merge_test.cpp)
 target_include_directories(metal_readback_merge_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port ${PROJECT_SOURCE_DIR}/include)
@@ -710,14 +722,15 @@ if (APPLE AND REXGLUE_USE_METAL)
                                     ${_mp}/pipeline/texture/extent.cpp)
   add_executable(shader_parse_tests gpu/shader_parse_test.cpp ${_mp}/pipeline/shader/translator.cpp
                                     ${_mp}/pipeline/shader/translator_disasm.cpp ${_mp}/pipeline/shader/shader.cpp
-                                    ${_mp}/format/ucode.cpp ${_mp}/flags.cpp
+                                    ${_mp}/flags.cpp
                                     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/renderdoc_api.cpp
                                     ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/support/filesystem_posix.cpp)
   foreach(_t texture_util_tests shader_parse_tests)
     target_include_directories(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
     target_compile_definitions(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
     target_compile_options(${_t} PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
-    target_link_libraries(${_t} PRIVATE rex::base xxHash::xxhash Catch2::Catch2WithMain)
+    # The port's Xenos enums, microcode opcode tables and register layouts are the shared rex::xenos ones.
+    target_link_libraries(${_t} PRIVATE rex::base rex::xenos xxHash::xxhash Catch2::Catch2WithMain)
     rexglue_link_host_allocator(${_t})
     add_test(NAME ${_t} COMMAND ${_t})
   endforeach()

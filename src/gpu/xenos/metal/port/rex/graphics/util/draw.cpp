@@ -212,7 +212,7 @@ bool IsPixelShaderNeededWithRasterization(const Shader& shader,
     rts_remaining &= ~(uint32_t(1) << rt_index);
     uint32_t format_component_count = GetColorRenderTargetFormatComponentCount(
         regs.Get<reg::RB_COLOR_INFO>(
-                reg::RB_COLOR_INFO::rt_register_indices[rt_index])
+                reg::RB_COLOR_INFO::kRTRegisterIndices[rt_index])
             .color_format);
     if ((rb_color_mask >> (rt_index * 4)) &
         ((uint32_t(1) << format_component_count) - 1)) {
@@ -812,7 +812,7 @@ uint32_t GetNormalizedColorMask(const RegisterFile& regs,
     uint32_t format_component_mask =
         (uint32_t(1) << xenos::GetColorRenderTargetFormatComponentCount(
              regs.Get<reg::RB_COLOR_INFO>(
-                     reg::RB_COLOR_INFO::rt_register_indices[i])
+                     reg::RB_COLOR_INFO::kRTRegisterIndices[i])
                  .color_format)) -
         1;
     uint32_t rt_write_mask = (rb_color_mask >> (4 * i)) & format_component_mask;
@@ -1252,7 +1252,7 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
     uint32_t dest_base_x = dest_addr_x0 & ~dest_base_relative_x_mask;
     uint32_t dest_base_y = dest_addr_y0 & ~dest_base_relative_y_mask;
     if (rb_copy_dest_info.copy_dest_array) {
-      // The base pointer is already adjusted to the Z / 8 (copy_dest_slice is
+      // The base pointer is already adjusted to the Z / 8 (copy_dest_layer is
       // 3-bit).
       copy_dest_base_adjusted += uint32_t(texture_address::Tiled3D(
           int32_t(dest_base_x), int32_t(dest_base_y), 0,
@@ -1260,12 +1260,12 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
       copy_dest_extent_start =
           dest_addr_base +
           uint32_t(texture_util::GetTiledAddressLowerBound3D(
-              dest_addr_x0, dest_addr_y0, rb_copy_dest_info.copy_dest_slice,
+              dest_addr_x0, dest_addr_y0, rb_copy_dest_info.copy_dest_layer,
               copy_dest_pitch_aligned, copy_dest_height_aligned, bpp_log2));
       copy_dest_extent_end =
           dest_addr_base +
           uint32_t(texture_util::GetTiledAddressUpperBound3D(
-              dest_addr_x1, dest_addr_y1, rb_copy_dest_info.copy_dest_slice + 1,
+              dest_addr_x1, dest_addr_y1, rb_copy_dest_info.copy_dest_layer + 1,
               copy_dest_pitch_aligned, copy_dest_height_aligned, bpp_log2));
     } else {
       copy_dest_base_adjusted +=
@@ -1344,7 +1344,7 @@ bool GetResolveInfo(const RegisterFile& regs, const rex::memory::Memory& memory,
   if (!is_depth) {
     // Color.
     auto color_info = regs.Get<reg::RB_COLOR_INFO>(
-        reg::RB_COLOR_INFO::rt_register_indices[rb_copy_control
+        reg::RB_COLOR_INFO::kRTRegisterIndices[rb_copy_control
                                                     .copy_src_select]);
     uint32_t is_64bpp = uint32_t(
         xenos::IsColorRenderTargetFormat64bpp(color_info.color_format));

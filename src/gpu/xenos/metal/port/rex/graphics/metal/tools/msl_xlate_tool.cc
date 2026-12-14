@@ -2,7 +2,10 @@
 // (docs/native-translator.md). Diagnostic only; not part of the game.
 //
 //   fable2-msl-xlate <shader.ucode.bin.frag> <modification hex> <out.metal>
-//       [--scale N] [--gamma-unorm8 0|1]
+//       [--scale N] [--gamma-unorm8 0|1] [--dxbc <out.dxbc>] [--disasm-file <out.txt>]
+//
+// --dxbc and --disasm-file also write the DXBC container and the microcode
+// disassembly (used by tools/shader_golden).
 //
 // Runs the DXBC translator first (bindings), then the MSL translator. Exit
 // code 0 = translated, 2 = fallback (reason on stdout), 1 = error.
@@ -24,12 +27,14 @@ using namespace rex::gpu::v10;
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <ucode.bin> <mod hex> <out.metal> [--scale N] [--gamma-unorm8 0|1] [--points 1|2|3|4] [--rects 1|2] (even: with point coordinates; 3|4: mesh) [--ds-cpu 1] [--snap-uv 1] [--disasm]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <ucode.bin> <mod hex> <out.metal> [--scale N] [--gamma-unorm8 0|1] [--points 1|2|3|4] [--rects 1|2] (even: with point coordinates; 3|4: mesh) [--ds-cpu 1] [--snap-uv 1] [--dxbc out.dxbc] [--disasm-file out.txt] [--disasm]\n", argv[0]);
     return 1;
   }
   uint32_t scale = 1;
   bool gamma_unorm8 = true;
   uint32_t points = 0, rects = 0, ds_cpu = 0, snap_uv = 0;
+  const char* dxbc_path = nullptr;
+  const char* disasm_path = nullptr;
   for (int i = 4; i + 1 < argc; i += 2) {
     if (!std::strcmp(argv[i], "--scale")) scale = uint32_t(std::atoi(argv[i + 1]));
     if (!std::strcmp(argv[i], "--gamma-unorm8")) gamma_unorm8 = std::atoi(argv[i + 1]) != 0;
@@ -37,6 +42,8 @@ int main(int argc, char** argv) {
     if (!std::strcmp(argv[i], "--rects")) rects = uint32_t(std::atoi(argv[i + 1]));
     if (!std::strcmp(argv[i], "--ds-cpu")) ds_cpu = uint32_t(std::atoi(argv[i + 1]));
     if (!std::strcmp(argv[i], "--snap-uv")) snap_uv = uint32_t(std::atoi(argv[i + 1]));
+    if (!std::strcmp(argv[i], "--dxbc")) dxbc_path = argv[i + 1];
+    if (!std::strcmp(argv[i], "--disasm-file")) disasm_path = argv[i + 1];
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> bytes((std::istreambuf_iterator<char>(f)), {});
@@ -57,12 +64,20 @@ int main(int argc, char** argv) {
       std::fputs(shader.ucode_disassembly().c_str(), stderr);
     }
   }
-  DxbcShaderTranslator dxbc(rex::gpu::v10::GraphicsProvider::GpuVendorID::kApple, true, false,
+  if (disasm_path) {
+    std::ofstream(disasm_path) << shader.ucode_disassembly();
+  }
+  DxbcShaderTranslator dxbc(ui::GraphicsProvider::GPUVendorID::kApple, true, false,
                             gamma_unorm8, true, scale, scale, false);
   Shader::Translation* t = shader.GetOrCreateTranslation(modification);
   if (!dxbc.TranslateAnalyzedShader(*t)) {
     std::printf("dxbc translation failed\n");
     return 1;
+  }
+  if (dxbc_path) {
+    const std::vector<uint8_t>& binary = t->translated_binary();
+    std::ofstream(dxbc_path, std::ios::binary)
+        .write(reinterpret_cast<const char*>(binary.data()), std::streamsize(binary.size()));
   }
   rex::gpu::v10::metal::MslTranslatorConfig config;
   config.draw_resolution_scale_x = scale;
@@ -155,4 +170,3 @@ int main(int argc, char** argv) {
   std::printf("ok\n");
   return 0;
 }
-extern "C" void rex_metal_ring_writeback_stored() {}

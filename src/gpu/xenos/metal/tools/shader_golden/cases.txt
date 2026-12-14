@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: 0BSD
+# Cases of the Metal shader translation golden test: <fixture> <modification hex> [tool options].
+# Vertex modification: interpolator_mask 0-15, user_clip_plane_count 16-18, user_clip_plane_cull 19,
+#   vertex_kill_and 20, output_point_size 21, dynamic_addressable_register_count 22-29.
+# Pixel modification: interpolator_mask 0-15, interpolators_centroid 16-31, param_gen_enable 32,
+#   param_gen_interpolator 33-36, param_gen_point 37, dynamic_addressable_register_count 38-45,
+#   depth_stencil_mode 46-48.
+
+vs_passthrough.bin.vert       0
+vs_passthrough.bin.vert       1
+vs_passthrough.bin.vert       1 --points 1
+vs_passthrough.bin.vert       1 --points 4
+vs_passthrough.bin.vert       1 --rects 2
+vs_passthrough.bin.vert       30001
+vs_passthrough.bin.vert       230001
+vs_transform.bin.vert         3
+vs_transform.bin.vert         20003
+vs_transform.bin.vert         b0003
+vs_transform.bin.vert         3 --scale 2
+vs_memexport.bin.vert         1
+vs_memexport.bin.vert         1 --scale 2
+vs_memexport.bin.vert         100001
+vs_control_flow.bin.vert      0
+vs_control_flow.bin.vert      2000000
+vs_loops.bin.vert             0
+vs_loops.bin.vert             2000000
+
+ps_constant_color.bin.frag    0
+ps_constant_color.bin.frag    0 --gamma-unorm8 0
+ps_constant_color.bin.frag    400000000000
+ps_constant_color.bin.frag    800000000000
+ps_constant_color.bin.frag    c00000000000
+ps_texture_2d.bin.frag        1
+ps_texture_2d.bin.frag        10001
+ps_texture_2d.bin.frag        1 --scale 2
+ps_texture_2d.bin.frag        300000001
+ps_texture_variants.bin.frag  1
+ps_texture_variants.bin.frag  1 --scale 3
+ps_texture_queries.bin.frag   1
+ps_texture_lod_query.bin.frag 1
+ps_kill_depth.bin.frag        3
+ps_kill_depth.bin.frag        400000000003
+ps_kill_depth.bin.frag        800000000003
+ps_four_targets.bin.frag      f
+ps_four_targets.bin.frag      20000000000f

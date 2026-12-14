@@ -4091,7 +4091,7 @@ bool MetalCommandProcessor::TryAliasClearDraw(
       return fail("colour mask", u.ac_fb_state);
     }
     const auto blend = regs.Get<reg::RB_BLENDCONTROL>(
-        reg::RB_BLENDCONTROL::rt_register_indices[0]);
+        reg::RB_BLENDCONTROL::kRTRegisterIndices[0]);
     if (blend.color_srcblend != xenos::BlendFactor::kOne ||
         blend.color_destblend != xenos::BlendFactor::kZero ||
         blend.color_comb_fcn != xenos::BlendOp::kAdd ||
@@ -4101,7 +4101,7 @@ bool MetalCommandProcessor::TryAliasClearDraw(
       return fail("blending", u.ac_fb_state);
     }
     const auto color_info = regs.Get<reg::RB_COLOR_INFO>(
-        reg::RB_COLOR_INFO::rt_register_indices[0]);
+        reg::RB_COLOR_INFO::kRTRegisterIndices[0]);
     const xenos::ColorRenderTargetFormat format =
         xenos::GetStorageColorFormat(color_info.color_format);
     switch (format) {
@@ -8787,7 +8787,7 @@ MetalCommandProcessor::BuildPreparedDrawRenderTargetKey(
   key.rb_depth_info = regs.Get<reg::RB_DEPTH_INFO>().value;
   for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
     key.rb_color_info[i] =
-        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i])
+        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::kRTRegisterIndices[i])
             .value;
   }
   key.normalized_depth_control = normalized_depth_control.value;
@@ -14380,7 +14380,7 @@ void MetalCommandProcessor::UpdateSystemConstantValues(
   reg::RB_COLOR_INFO color_infos[4];
   for (uint32_t i = 0; i < 4; ++i) {
     color_infos[i] = regs.Get<reg::RB_COLOR_INFO>(
-        reg::RB_COLOR_INFO::rt_register_indices[i]);
+        reg::RB_COLOR_INFO::kRTRegisterIndices[i]);
   }
 
   // Build flags

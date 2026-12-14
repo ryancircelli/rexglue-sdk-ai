@@ -1575,7 +1575,7 @@ void Replayer::RecordDraw(const DrawEvent& draw) {
     for (uint32_t rt = 0; rt < xenos::kMaxColorRenderTargets; ++rt) {
       if (color_depth && ps && ps->writes_color_target(rt) && ((color_mask >> (4 * rt)) & 0xF)) {
         reg::RB_COLOR_INFO info;
-        info.value = regs.values[reg::RB_COLOR_INFO::rt_register_indices[rt]];
+        info.value = regs[reg::RB_COLOR_INFO::kRTRegisterIndices[rt]];
         used_bases.push_back(info.color_base);
       }
     }
@@ -1605,7 +1605,7 @@ void Replayer::RecordDraw(const DrawEvent& draw) {
           continue;
         }
         reg::RB_COLOR_INFO color_info;
-        color_info.value = regs.values[reg::RB_COLOR_INFO::rt_register_indices[rt]];
+        color_info.value = regs[reg::RB_COLOR_INFO::kRTRegisterIndices[rt]];
         uint32_t h = clamp_height(color_info.color_base,
                                   xenos::IsColorRenderTargetFormat64bpp(color_info.color_format));
         if (!h) {

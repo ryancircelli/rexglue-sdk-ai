@@ -2382,7 +2382,7 @@ uint32_t MslShaderTranslator::FindSamplerBinding(
     mag_filter = xenos::TextureFilter::kLinear;
     min_filter = xenos::TextureFilter::kLinear;
     mip_filter = xenos::TextureFilter::kLinear;
-    aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax_16_1);
+    aniso_filter = std::min(aniso_filter, xenos::AnisoFilter::kMax161);
   }
   const auto& bindings = dxbc_shader_->GetSamplerBindingsAfterTranslation();
   for (const auto& b : bindings) {
@@ -2441,7 +2441,7 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
   UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition);
 
   switch (instr.opcode) {
-    case FetchOpcode::kSetTextureLod:
+    case FetchOpcode::kSetTextureLOD:
       Line("xe_grad_h_lod.w = {};", LoadOperand(instr.operands[0]).Comp(0));
       return;
     case FetchOpcode::kSetTextureGradientsHorz:
@@ -2480,7 +2480,7 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
     StoreResult(instr.result, res);
     return;
   }
-  if (instr.opcode == FetchOpcode::kGetTextureComputedLod) {
+  if (instr.opcode == FetchOpcode::kGetTextureComputedLOD) {
     // getCompTexLOD: the mip level the texture unit would pick for this
     // coordinate, in x (the DXBC translator forces linear mip filtering for it
     // and uses the `lod` instruction). Needs pixel-shader derivatives; 2D only

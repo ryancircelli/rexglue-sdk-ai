@@ -42,6 +42,10 @@ class RegisterFile {
 
   const uint32_t& operator[](uint32_t reg) const { return values[reg]; }
   uint32_t& operator[](uint32_t reg) { return values[reg]; }
+  const uint32_t& operator[](::rex::xenos::Register reg) const {
+    return values[static_cast<uint32_t>(reg)];
+  }
+  uint32_t& operator[](::rex::xenos::Register reg) { return values[static_cast<uint32_t>(reg)]; }
 
   template <typename T>
   T Get(uint32_t reg) const {
@@ -52,8 +56,12 @@ class RegisterFile {
     return Get<T>(static_cast<uint32_t>(reg));
   }
   template <typename T>
+  T Get(::rex::xenos::Register reg) const {
+    return Get<T>(static_cast<uint32_t>(reg));
+  }
+  template <typename T>
   T Get() const {
-    return Get<T>(T::register_index);
+    return Get<T>(T::kRegisterIndex);
   }
 
   xenos::xe_gpu_vertex_fetch_t GetVertexFetch(uint32_t index) const {
