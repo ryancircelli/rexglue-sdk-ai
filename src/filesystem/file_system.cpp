@@ -17,6 +17,8 @@
 #include <rex/string/text.h>
 #include <rex/string/path.h>
 
+#include "filesystem/m360_archive.h"
+#include "filesystem/m360_provider.h"
 #include "filesystem/node_file.h"
 
 namespace rex::filesystem {
@@ -25,8 +27,13 @@ namespace {
 
 constexpr std::string_view kGamePartition = "\\Device\\Harddisk0\\Partition1";
 constexpr std::string_view kUpdatePartition = "\\Device\\Harddisk0\\PartitionUpdate";
+constexpr std::string_view kContentPartition = "\\Device\\Harddisk0\\PartitionContent";
 constexpr std::string_view kHarddisk = "\\Device\\Harddisk0";
 constexpr size_t kMaxLinkDepth = 64;
+
+bool HasM360Extension(const std::filesystem::path& path) {
+  return string::utf8_equal_case(string::PathToUTF8(path.extension()), ".m360");
+}
 
 Access ExpandAccess(Access access) {
   if (HasFlags(access, Access::kReadAccess)) {
@@ -375,12 +382,27 @@ Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& ga
   if (game_root.empty()) {
     return Err(BuildError(FileSystemError::kNotFound, "game_data_root is empty"));
   }
+  std::shared_ptr<M360Archive> m360_archive;
   if (std::filesystem::is_directory(game_path, ec)) {
     REX_TRY_VOID(Mount(
         {std::string(kGamePartition), ProviderType::kHostDirectory, game_path, game_flags, {}}));
   } else if (std::filesystem::is_regular_file(game_path, ec)) {
-    REX_TRY_VOID(Mount(
-        {std::string(kGamePartition), ProviderType::kDiscImage, game_path, MountFlags::kNone, {}}));
+    if (M360Archive::IsM360File(game_path) || HasM360Extension(game_path)) {
+      REX_TRY(m360_archive, M360Archive::Open(game_path));
+      if (!m360_archive->HasMount("game")) {
+        return Err(BuildError(FileSystemError::kCorrupt,
+                              std::format("M360 '{}' has no 'game' mount entries",
+                                          string::PathToUTF8(game_path))));
+      }
+      MountEntry game_entry{std::string(kGamePartition), ProviderType::kM360Archive, game_path,
+                            MountFlags::kNone,           {},                         "game"};
+      REX_TRY(std::unique_ptr<Provider> game_provider,
+              M360Provider::CreateFromArchive(game_entry, m360_archive));
+      providers_.push_back(std::move(game_provider));
+    } else {
+      REX_TRY_VOID(Mount({std::string(kGamePartition), ProviderType::kDiscImage, game_path,
+                          MountFlags::kNone, {}}));
+    }
   } else {
     return Err(BuildError(
         FileSystemError::kNotFound,
@@ -389,6 +411,7 @@ Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& ga
   REX_TRY_VOID(Link("game:", kGamePartition));
   REX_TRY_VOID(Link("d:", kGamePartition));
 
+  bool update_mounted = false;
   if (!update_root.empty()) {
     const std::filesystem::path update_path = std::filesystem::absolute(update_root, ec);
     if (std::filesystem::exists(update_path, ec)) {
@@ -398,10 +421,28 @@ Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& ga
                                 MountFlags::kNone,
                                 {}})) {
         REX_TRY_VOID(Link("update:", kUpdatePartition));
+        update_mounted = true;
       } else {
         REXFS_WARN("update_data_root is not mounted, {}", mounted.error().message);
       }
     }
+  }
+  if (!update_mounted && m360_archive && m360_archive->HasMount("update")) {
+    MountEntry update_entry{std::string(kUpdatePartition), ProviderType::kM360Archive, game_path,
+                            MountFlags::kNone,             {},                         "update"};
+    REX_TRY(std::unique_ptr<Provider> update_provider,
+            M360Provider::CreateFromArchive(update_entry, m360_archive));
+    providers_.push_back(std::move(update_provider));
+    REX_TRY_VOID(Link("update:", kUpdatePartition));
+  }
+
+  if (m360_archive && m360_archive->HasMount("content")) {
+    MountEntry content_entry{std::string(kContentPartition), ProviderType::kM360Archive, game_path,
+                             MountFlags::kNone,              {},                         "content"};
+    REX_TRY(std::unique_ptr<Provider> content_provider,
+            M360Provider::CreateFromArchive(content_entry, m360_archive));
+    providers_.push_back(std::move(content_provider));
+    REX_TRY_VOID(Link("content:", kContentPartition));
   }
 
   return Mount({std::string(kHarddisk),

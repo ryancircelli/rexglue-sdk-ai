@@ -30,9 +30,10 @@ using rex::operator^=;
 
 enum class ProviderType : u8 {
   kHostDirectory,
-  kSTFS,      /**< An STFS or SVOD package file, detected from the header. */
-  kDiscImage, /**< A GDFX disc image. */
-  kNull,      /**< Answers a fixed list of paths with empty files. */
+  kSTFS,        /**< An STFS or SVOD package file, detected from the header. */
+  kDiscImage,   /**< A GDFX disc image. */
+  kNull,        /**< Answers a fixed list of paths with empty files. */
+  kM360Archive, /**< A clean-room .m360 single-file uncompressed archive. */
 };
 
 enum class MountFlags : u8 {
@@ -45,7 +46,8 @@ struct MountEntry {
   ProviderType type = ProviderType::kHostDirectory;
   std::filesystem::path source; /**< Host folder or container file, empty for kNull. */
   MountFlags flags = MountFlags::kNone;
-  std::vector<std::string> null_paths; /**< Paths the null provider answers. */
+  std::vector<std::string> null_paths = {}; /**< Paths the null provider answers. */
+  std::string mount_slice = {}; /**< Logical mount inside a multi-mount container (e.g. .m360 "game", "update", "content"). */
 };
 
 }  // namespace rex::filesystem

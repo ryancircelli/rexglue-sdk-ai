@@ -84,10 +84,10 @@ class IFileSystem : public NonCopyable {
   [[nodiscard]] virtual std::optional<std::string> FindLink(std::string_view path) const = 0;
 
   /**
-   * Replaces the table with the standard game, update and Harddisk0 mounts.
+   * Replaces the table with the standard game, update, content and Harddisk0 mounts.
    *
-   * @param game_root The host folder or GDFX disc image (.iso) of the game files.
-   * @param update_root The host folder of the title update files, empty for none.
+   * @param game_root The host folder, GDFX disc image (.iso), or .m360 archive of the game files.
+   * @param update_root The host folder of the title update files, empty for none (overrides .m360 update slice when present).
    * @return kNotFound when game_root is empty or does not exist.
    */
   [[nodiscard]] virtual Result<void> ConfigureStandardMounts(

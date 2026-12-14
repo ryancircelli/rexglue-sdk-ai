@@ -6,6 +6,8 @@ add_library(
   gdfx.cpp
   host_provider.cpp
   lzx.cpp
+  m360_archive.cpp
+  m360_provider.cpp
   node.cpp
   node_file.cpp
   null_provider.cpp
