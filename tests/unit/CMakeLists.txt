@@ -38,6 +38,7 @@ add_executable(
   gpu/xenos_base_test.cpp
   gpu/headless_test.cpp
   gpu/metal_savepoint_test.cpp
+  gpu/metal_neon_swap_test.cpp
   gpu/draw_state_test.cpp
   gpu/draw_range_gather_test.cpp
   gpu/draw_extent_estimator_test.cpp

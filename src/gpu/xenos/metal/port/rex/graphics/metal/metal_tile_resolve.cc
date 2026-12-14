@@ -38,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -145,6 +146,27 @@ const TileLibrary kTileLibraries[] = {
 const TileLibrary* FindTileLibrary(const std::string& name) {
   for (const TileLibrary& lib : kTileLibraries) {
     if (name == lib.name) return &lib;
+  }
+  return nullptr;
+}
+
+const TileLibrary* FindTileLibraryForCsLabel(std::string_view cs_label) {
+  constexpr std::string_view kCsSuffix = "_cs";
+  constexpr std::string_view kTileSuffix = "_rtt_tile";
+  if (cs_label.size() <= kCsSuffix.size() ||
+      cs_label.substr(cs_label.size() - kCsSuffix.size()) != kCsSuffix) {
+    return nullptr;
+  }
+  const std::string_view stem =
+      cs_label.substr(0, cs_label.size() - kCsSuffix.size());
+  const size_t expected_len = stem.size() + kTileSuffix.size();
+  for (const TileLibrary& lib : kTileLibraries) {
+    const std::string_view name(lib.name);
+    if (name.size() == expected_len &&
+        name.compare(0, stem.size(), stem) == 0 &&
+        name.compare(stem.size(), kTileSuffix.size(), kTileSuffix) == 0) {
+      return &lib;
+    }
   }
   return nullptr;
 }
@@ -267,10 +289,41 @@ struct MetalRenderTargetCache::TileResolvePipelines {
     MTL::PixelFormat formats[8];
     uint32_t samples;
   };
+  struct FastKey {
+    const TileLibrary* lib = nullptr;
+    uint32_t formats[8] = {};
+    uint32_t samples = 0;
+    bool operator==(const FastKey& other) const {
+      return lib == other.lib && samples == other.samples &&
+             std::memcmp(formats, other.formats, sizeof(formats)) == 0;
+    }
+  };
+  struct FastKeyHasher {
+    size_t operator()(const FastKey& k) const {
+      uint64_t h = reinterpret_cast<uintptr_t>(k.lib);
+      h = (h ^ k.samples) * UINT64_C(0x9E3779B97F4A7C15);
+      for (uint32_t f : k.formats) {
+        h = (h ^ f) * UINT64_C(0x9E3779B97F4A7C15);
+      }
+      return static_cast<size_t>(h ^ (h >> 33));
+    }
+  };
+  static FastKey MakeFastKey(const TileLibrary* lib,
+                             const MTL::PixelFormat formats[8],
+                             uint32_t samples) {
+    FastKey fk;
+    fk.lib = lib;
+    fk.samples = samples;
+    for (uint32_t i = 0; i < 8; ++i) {
+      fk.formats[i] = static_cast<uint32_t>(formats[i]);
+    }
+    return fk;
+  }
   MTL::Device* device = nullptr;
   std::mutex mutex;
   std::condition_variable cv;
   std::unordered_map<std::string, Entry> entries;
+  std::unordered_map<FastKey, Entry*, FastKeyHasher> fast_entries;
   std::deque<Job> queue;
   bool stop = false;
   std::thread worker;
@@ -386,7 +439,8 @@ struct MetalRenderTargetCache::TileResolvePipelines {
   // mutex held.
   void QueueLocked(const std::string& key, const TileLibrary* lib,
                    const MTL::PixelFormat formats[8], uint32_t samples) {
-    entries.emplace(key, Entry());
+    auto [it, inserted] = entries.emplace(key, Entry());
+    fast_entries[MakeFastKey(lib, formats, samples)] = &it->second;
     Job job;
     job.key = key;
     job.lib = lib;
@@ -413,10 +467,23 @@ struct MetalRenderTargetCache::TileResolvePipelines {
   MTL::RenderPipelineState* Get(const TileLibrary* lib,
                                 const MTL::PixelFormat formats[8],
                                 uint32_t samples) {
-    const std::string key = KeyFor(lib, formats, samples);
+    const FastKey fk = MakeFastKey(lib, formats, samples);
     std::lock_guard<std::mutex> lock(mutex);
+    auto fit = fast_entries.find(fk);
+    if (fit != fast_entries.end()) {
+      Entry& e = *fit->second;
+      if (!e.used) {
+        e.used = true;
+        if (e.prewarmed) {
+          ++prewarm_used;
+        }
+      }
+      return e.done ? e.pso : nullptr;
+    }
+    const std::string key = KeyFor(lib, formats, samples);
     auto it = entries.find(key);
     if (it != entries.end()) {
+      fast_entries[fk] = &it->second;
       if (!it->second.used) {
         it->second.used = true;
         if (it->second.prewarmed) {
@@ -722,10 +789,13 @@ bool MetalRenderTargetCache::TryTileResolveEncode(
   const draw_util::ResolveInfo& ri = *r.resolve_info;
   auto fallback = [&](uint32_t& counter, const char* reason) {
     ++counter;
-    TraceFallback(reason, fmt::format("{} w{}h{}", r.pipeline_label,
-                                      uint32_t(ri.coordinate_info.width_div_8)
-                                          << 3,
-                                      ri.height_div_8 << 3));
+    if (TraceOn()) {
+      TraceFallback(reason, fmt::format("{} w{}h{}",
+                                        r.pipeline_label ? r.pipeline_label : "",
+                                        uint32_t(ri.coordinate_info.width_div_8)
+                                            << 3,
+                                        ri.height_div_8 << 3));
+    }
     return false;
   };
   UploadTraceCounters& u = UploadTrace();
@@ -740,15 +810,13 @@ bool MetalRenderTargetCache::TryTileResolveEncode(
   if (!pass) return fallback(u.tres_fb_pass, "no-descriptor");
   if (!encoder) return fallback(u.tres_fb_pass, "no-encoder");
 
-  std::string label = r.pipeline_label ? r.pipeline_label : "";
-  const std::string suffix = "_cs";
-  if (label.size() <= suffix.size() ||
-      label.compare(label.size() - suffix.size(), suffix.size(), suffix)) {
-    return fallback(u.tres_fb_shape, "label");
+  const std::string_view label(r.pipeline_label ? r.pipeline_label : "");
+  const TileLibrary* lib = FindTileLibraryForCsLabel(label);
+  if (!lib) {
+    const bool has_cs_suffix =
+        label.size() > 3 && label.substr(label.size() - 3) == "_cs";
+    return fallback(u.tres_fb_shape, has_cs_suffix ? "variant" : "label");
   }
-  const TileLibrary* lib = FindTileLibrary(
-      label.substr(0, label.size() - suffix.size()) + "_rtt_tile");
-  if (!lib) return fallback(u.tres_fb_shape, "variant");
 
   // The source must be colour attachment 0 of the open pass, as the same
   // texture object the compute resolve reads.
@@ -758,10 +826,10 @@ bool MetalRenderTargetCache::TryTileResolveEncode(
   // target; its tile variant reads the attachment's bits (resolve_tile_entry).
   const bool half_bits_view =
       REXCVAR_GET(metal_tile_resolve_half_bits) && a0 && a0->texture() && r.source_texture &&
-      r.source_texture->parentTexture() == a0->texture() &&
       a0->texture()->pixelFormat() == MTL::PixelFormatRGBA16Float &&
       r.source_texture->pixelFormat() == MTL::PixelFormatRGBA16Uint &&
-      label.find("_uint_64bpp_") != std::string::npos;
+      r.source_texture->parentTexture() == a0->texture() &&
+      label.find("_uint_64bpp_") != std::string_view::npos;
   if (!a0 || (a0->texture() != r.source_texture && !half_bits_view)) {
     return fallback(u.tres_fb_pass, "not-attachment0");
   }

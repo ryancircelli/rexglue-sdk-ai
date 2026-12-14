@@ -4852,7 +4852,8 @@ void MetalTextureCache::WriteActiveTextureSRVKeys(
 
 uint32_t MetalTextureCache::GetBindlessSRVIndexForBinding(
     uint32_t fetch_constant, xenos::FetchOpDimension dimension, bool is_signed,
-    MTL::Texture** texture_for_encoder_out, uint32_t view_levels) {
+    MTL::Texture** texture_for_encoder_out, uint32_t view_levels,
+    MTL::Texture** root_texture_for_encoder_out) {
   auto get_null_texture_for_dimension = [&]() -> MTL::Texture* {
     switch (dimension) {
       case xenos::FetchOpDimension::k1D:
@@ -4880,8 +4881,14 @@ uint32_t MetalTextureCache::GetBindlessSRVIndexForBinding(
     }
   };
   auto return_null_index_for_dimension = [&]() -> uint32_t {
-    if (texture_for_encoder_out) {
-      *texture_for_encoder_out = get_null_texture_for_dimension();
+    if (texture_for_encoder_out || root_texture_for_encoder_out) {
+      MTL::Texture* null_tex = get_null_texture_for_dimension();
+      if (texture_for_encoder_out) {
+        *texture_for_encoder_out = null_tex;
+      }
+      if (root_texture_for_encoder_out) {
+        *root_texture_for_encoder_out = null_tex;
+      }
     }
     return get_null_index_for_dimension();
   };
@@ -4909,16 +4916,18 @@ uint32_t MetalTextureCache::GetBindlessSRVIndexForBinding(
     return return_null_index_for_dimension();
   }
 
-  texture->MarkAsUsed();
+  texture->MarkAsUsedFast();
   auto* metal_texture = static_cast<MetalTexture*>(texture);
   if (!metal_texture) {
     return return_null_index_for_dimension();
   }
   metal_texture->tres_bind_serial_ = ++tres_bind_serial_counter_;
   MTL::Texture* texture_for_encoder = nullptr;
+  MTL::Texture* root_texture_for_encoder = nullptr;
   uint32_t srv_index = metal_texture->GetOrCreateBindlessSRVIndexAndView(
       binding->host_swizzle, dimension, is_signed,
-      texture_for_encoder_out ? &texture_for_encoder : nullptr, view_levels);
+      texture_for_encoder_out ? &texture_for_encoder : nullptr, view_levels,
+      root_texture_for_encoder_out ? &root_texture_for_encoder : nullptr);
   if (srv_index == UINT32_MAX) {
     return return_null_index_for_dimension();
   }
@@ -4926,6 +4935,11 @@ uint32_t MetalTextureCache::GetBindlessSRVIndexForBinding(
     *texture_for_encoder_out = texture_for_encoder
                                    ? texture_for_encoder
                                    : get_null_texture_for_dimension();
+  }
+  if (root_texture_for_encoder_out) {
+    *root_texture_for_encoder_out = root_texture_for_encoder
+                                        ? root_texture_for_encoder
+                                        : get_null_texture_for_dimension();
   }
   return srv_index;
 }
@@ -5182,35 +5196,49 @@ static MetalTextureCache::SamplerParameters BuildSamplerParametersFromFetch(
 MetalTextureCache::SamplerParameters MetalTextureCache::GetSamplerParameters(
     const DxbcShader::SamplerBinding& binding) const {
   if (DrawPrepLite2On()) {
-    const auto& regs = register_file();
-    uint32_t dwords[6];
-    static_assert(sizeof(xenos::xe_gpu_texture_fetch_t) == sizeof(dwords));
-    const xenos::xe_gpu_texture_fetch_t fetch =
-        regs.GetTextureFetch(binding.fetch_constant);
-    std::memcpy(dwords, &fetch, sizeof(dwords));
+    const uint32_t slot = binding.fetch_constant & 31u;
     const uint32_t request = uint32_t(binding.mag_filter) |
                              (uint32_t(binding.min_filter) << 8) |
                              (uint32_t(binding.mip_filter) << 16) |
                              (uint32_t(binding.aniso_filter) << 24);
     const int32_t aniso_override = int32_t(REXCVAR_GET(anisotropic_override));
-    uint64_t h = request;
-    for (uint32_t d : dwords) {
-      h = (h ^ d) * UINT64_C(0x9E3779B97F4A7C15);
+    const uint64_t slot_gen = fetch_slot_generation(slot);
+    SamplerParamsL1Entry& l1 = sampler_params_l1_[slot];
+    if (l1.slot_gen == slot_gen && l1.request == request &&
+        l1.aniso_override == aniso_override) {
+      return l1.parameters;
     }
+    const auto& regs = register_file();
+    const uint32_t* dwords =
+        &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6];
+    uint64_t q0, q1, q2;
+    std::memcpy(&q0, dwords, sizeof(q0));
+    std::memcpy(&q1, dwords + 2, sizeof(q1));
+    std::memcpy(&q2, dwords + 4, sizeof(q2));
+    uint64_t h = (uint64_t(request) ^ q0) * UINT64_C(0x9E3779B97F4A7C15);
+    h = (h ^ q1) * UINT64_C(0x9E3779B97F4A7C15);
+    h = (h ^ q2) * UINT64_C(0x9E3779B97F4A7C15);
     SamplerParamsMemoEntry& entry =
         sampler_params_memo_[h >> (64 - kSamplerParamsMemoSizeLog2)];
     if (entry.valid && entry.request == request &&
-        entry.aniso_override == aniso_override &&
-        !std::memcmp(entry.dwords, dwords, sizeof(dwords))) {
-      return entry.parameters;
+        entry.aniso_override == aniso_override) {
+      uint64_t eq0, eq1, eq2;
+      std::memcpy(&eq0, entry.dwords, sizeof(eq0));
+      std::memcpy(&eq1, entry.dwords + 2, sizeof(eq1));
+      std::memcpy(&eq2, entry.dwords + 4, sizeof(eq2));
+      if (((q0 ^ eq0) | (q1 ^ eq1) | (q2 ^ eq2)) == 0) {
+        l1 = {slot_gen, request, aniso_override, entry.parameters};
+        return entry.parameters;
+      }
     }
     entry.parameters = BuildSamplerParametersFromFetch(
         regs, binding.fetch_constant, binding.mag_filter, binding.min_filter,
         binding.mip_filter, binding.aniso_filter);
-    std::memcpy(entry.dwords, dwords, sizeof(dwords));
+    std::memcpy(entry.dwords, dwords, sizeof(entry.dwords));
     entry.request = request;
     entry.aniso_override = aniso_override;
     entry.valid = true;
+    l1 = {slot_gen, request, aniso_override, entry.parameters};
     return entry.parameters;
   }
   return BuildSamplerParametersFromFetch(
@@ -6279,6 +6307,7 @@ MetalTextureCache::MetalTexture::MetalTexture(MetalTextureCache& texture_cache,
     mtl_props_cached_ = true;
   }
   if (metal_texture_) {
+    RefreshRootMetalTexture();
     SetHostMemoryUsage(EstimateTextureBytes(metal_texture_));
     if (!is_3d_as_2d_wrapper_) {
       mem_report_bytes_ = uint64_t(metal_texture_->allocatedSize());
@@ -6653,26 +6682,18 @@ MTL::Texture* MetalTextureCache::MetalTexture::GetOrCreateView(
   return view;
 }
 
-uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndView(
-    uint32_t host_swizzle, xenos::FetchOpDimension dimension, bool is_signed,
-    MTL::Texture** view_out, uint32_t view_levels) {
+uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndViewSlow(
+    uint64_t raw_key, uint32_t host_swizzle, xenos::FetchOpDimension dimension,
+    bool is_signed, MTL::Texture** view_out, uint32_t view_levels,
+    MTL::Texture** root_texture_out) {
   if (view_out) {
     *view_out = nullptr;
   }
+  if (root_texture_out) {
+    *root_texture_out = nullptr;
+  }
   if (!metal_texture_) {
     return UINT32_MAX;
-  }
-  const uint64_t raw_key =
-      (uint64_t(host_swizzle) & 0xFFFFu) |
-      ((uint64_t(dimension) & 0xFFu) << 16) |
-      ((uint64_t(is_signed ? 1u : 0u)) << 24) |
-      ((uint64_t(view_levels) & 0xFFu) << 32);
-  if (raw_key == last_bindless_srv_raw_key_ &&
-      last_bindless_srv_index_ != UINT32_MAX) {
-    if (view_out) {
-      *view_out = last_bindless_srv_view_;
-    }
-    return last_bindless_srv_index_;
   }
   if (view_levels >= MtlLevelCount() ||
       is_3d_as_2d_wrapper_ || key().dimension == xenos::DataDimension::k3D) {
@@ -6740,11 +6761,18 @@ uint32_t MetalTextureCache::MetalTexture::GetOrCreateBindlessSRVIndexAndView(
   if (srv_index == UINT32_MAX) {
     return UINT32_MAX;
   }
+  MTL::Texture* root_tex = resolved_texture->root_metal_texture()
+                               ? resolved_texture->root_metal_texture()
+                               : resolved_texture->metal_texture();
   last_bindless_srv_raw_key_ = raw_key;
   last_bindless_srv_index_ = srv_index;
   last_bindless_srv_view_ = view;
+  last_bindless_srv_root_ = root_tex;
   if (view_out) {
     *view_out = view;
+  }
+  if (root_texture_out) {
+    *root_texture_out = root_tex;
   }
   return srv_index;
 }

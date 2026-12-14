@@ -563,6 +563,8 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   MTL::ComputePipelineState*
       direct_host_depth_resolve_pipelines_[kDirectHostResolveMsaaCount]
                                           [kDirectHostResolveScaledCount] = {};
+  std::unordered_map<const MTL::ComputePipelineState*, const char*>
+      direct_host_resolve_pipeline_labels_;
 
   // [tile-resolve] state of a kept-open draw pass (TileResolveOffer).
   bool tile_resolve_open_ = false;

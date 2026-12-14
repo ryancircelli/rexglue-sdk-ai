@@ -27,6 +27,10 @@
 
 #include <simde/x86/ssse3.h>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 
 namespace rex {
@@ -93,6 +97,31 @@ void copy_and_swap_32_aligned(void* dest_ptr, const void* src_ptr, size_t count)
   REX_ASSERT((reinterpret_cast<uintptr_t>(dest_ptr) & 0xF) == 0);
   REX_ASSERT((reinterpret_cast<uintptr_t>(src_ptr) & 0xF) == 0);
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+  auto* dest = static_cast<u8*>(dest_ptr);
+  const auto* src = static_cast<const u8*>(src_ptr);
+  size_t i = 0;
+  while (count - i >= 16) {
+    const u8* s = src + i * 4;
+    u8* d = dest + i * 4;
+    const uint8x16_t v0 = vld1q_u8(s);
+    const uint8x16_t v1 = vld1q_u8(s + 16);
+    const uint8x16_t v2 = vld1q_u8(s + 32);
+    const uint8x16_t v3 = vld1q_u8(s + 48);
+    vst1q_u8(d, vrev32q_u8(v0));
+    vst1q_u8(d + 16, vrev32q_u8(v1));
+    vst1q_u8(d + 32, vrev32q_u8(v2));
+    vst1q_u8(d + 48, vrev32q_u8(v3));
+    i += 16;
+  }
+  for (; i + 4 <= count; i += 4) {
+    vst1q_u8(dest + i * 4, vrev32q_u8(vld1q_u8(src + i * 4)));
+  }
+  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 4 == 0);
+  for (; i < count; ++i) {
+    store(dest + i * 4, byte_swap(load<u32>(src + i * 4)));
+  }
+#else
   auto dest = reinterpret_cast<u32*>(dest_ptr);
   auto src = reinterpret_cast<const u32*>(src_ptr);
   simde__m128i shufmask = simde_mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04,
@@ -108,9 +137,35 @@ void copy_and_swap_32_aligned(void* dest_ptr, const void* src_ptr, size_t count)
   for (; i < count; ++i) {
     dest[i] = byte_swap(src[i]);
   }
+#endif
 }
 
 void copy_and_swap_32_unaligned(void* dest_ptr, const void* src_ptr, size_t count) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  auto* dest = static_cast<u8*>(dest_ptr);
+  const auto* src = static_cast<const u8*>(src_ptr);
+  size_t i = 0;
+  while (count - i >= 16) {
+    const u8* s = src + i * 4;
+    u8* d = dest + i * 4;
+    const uint8x16_t v0 = vld1q_u8(s);
+    const uint8x16_t v1 = vld1q_u8(s + 16);
+    const uint8x16_t v2 = vld1q_u8(s + 32);
+    const uint8x16_t v3 = vld1q_u8(s + 48);
+    vst1q_u8(d, vrev32q_u8(v0));
+    vst1q_u8(d + 16, vrev32q_u8(v1));
+    vst1q_u8(d + 32, vrev32q_u8(v2));
+    vst1q_u8(d + 48, vrev32q_u8(v3));
+    i += 16;
+  }
+  for (; i + 4 <= count; i += 4) {
+    vst1q_u8(dest + i * 4, vrev32q_u8(vld1q_u8(src + i * 4)));
+  }
+  REX_WORKAROUND_CONSTANT_RETURN_IF(count % 4 == 0);
+  for (; i < count; ++i) {
+    store(dest + i * 4, byte_swap(load<u32>(src + i * 4)));
+  }
+#else
   auto dest = reinterpret_cast<u32*>(dest_ptr);
   auto src = reinterpret_cast<const u32*>(src_ptr);
   simde__m128i shufmask = simde_mm_set_epi8(0x0C, 0x0D, 0x0E, 0x0F, 0x08, 0x09, 0x0A, 0x0B, 0x04,
@@ -126,6 +181,7 @@ void copy_and_swap_32_unaligned(void* dest_ptr, const void* src_ptr, size_t coun
   for (; i < count; ++i) {
     store(&dest[i], byte_swap(load<u32>(&src[i])));
   }
+#endif
 }
 
 void copy_and_swap_64_aligned(void* dest_ptr, const void* src_ptr, size_t count) {

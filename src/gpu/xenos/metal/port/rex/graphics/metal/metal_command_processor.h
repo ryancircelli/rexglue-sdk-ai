@@ -535,6 +535,8 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   bool CanFastWriteRegisterRange(uint32_t start_index,
                                  uint32_t num_registers) const;
+  void WriteKnownFastRegisterRangeFromMem(uint32_t start_index, uint32_t* base,
+                                          uint32_t num_registers);
   bool TryWriteKnownRegisterRangeFromMem(uint32_t start_index, uint32_t* base,
                                          uint32_t num_registers);
   void WriteFastRegisterRangeFromRing(rex::gpu::v10::ringv10::RingBuffer* ring, uint32_t base,
@@ -693,6 +695,7 @@ class MetalCommandProcessor final : public CommandProcessor {
 
   struct RenderResourceRef {
     MTL::Resource* resource = nullptr;
+    MTL::Resource* root_resource = nullptr;
     MTL::ResourceUsage usage = MTL::ResourceUsageRead;
     MTL::RenderStages stages = MTL::RenderStages(0);
   };
@@ -1667,6 +1670,9 @@ class MetalCommandProcessor final : public CommandProcessor {
   float current_depth_bias_values_[3] = {0.0f, 0.0f, 0.0f};
   MTL::DepthClipMode current_depth_clip_mode_ = MTL::DepthClipModeClip;
   MTL::DepthStencilState* current_depth_stencil_state_ = nullptr;
+  DepthStencilStateKey current_depth_stencil_key_ = {};
+  bool current_depth_stencil_key_valid_ = false;
+  bool current_render_pass_has_stencil_attachment_ = false;
   bool stencil_reference_valid_ = false;
   uint32_t current_stencil_reference_ = 0;
   bool viewport_dirty_ = true;
@@ -1841,17 +1847,22 @@ class MetalCommandProcessor final : public CommandProcessor {
   uint64_t draw_consts_hits_ = 0;
   uint64_t draw_consts_calls_ = 0;
   uint64_t draw_consts_verify_mismatches_ = 0;
+  bool draw_consts_verify_env_ = false;
+  uint64_t diag_tex_vs_ = 0;
+  uint64_t diag_tex_frame_ = 0;
+  std::vector<uint64_t> ns_log_consts_list_;
+  uint32_t ns_log_consts_n_ = 256;
   uint64_t fetch_value_epoch_ = 1;  // bumped when any fetch dword changes
   std::vector<MTL::Texture*> current_texture_bindless_resources_vertex_;
+  std::vector<MTL::Texture*> current_texture_bindless_roots_vertex_;
   std::vector<MTL::Texture*> current_texture_bindless_resources_pixel_;
+  std::vector<MTL::Texture*> current_texture_bindless_roots_pixel_;
   std::vector<uint32_t> current_descriptor_indices_vertex_;
   std::vector<uint32_t> current_descriptor_indices_pixel_;
-  std::vector<uint32_t> scratch_texture_bindless_indices_vertex_;
   std::vector<MTL::Texture*> scratch_texture_bindless_resources_vertex_;
-  std::vector<uint32_t> scratch_sampler_bindless_indices_vertex_;
-  std::vector<uint32_t> scratch_texture_bindless_indices_pixel_;
+  std::vector<MTL::Texture*> scratch_texture_bindless_roots_vertex_;
   std::vector<MTL::Texture*> scratch_texture_bindless_resources_pixel_;
-  std::vector<uint32_t> scratch_sampler_bindless_indices_pixel_;
+  std::vector<MTL::Texture*> scratch_texture_bindless_roots_pixel_;
   std::vector<uint32_t> scratch_descriptor_indices_vertex_;
   std::vector<uint32_t> scratch_descriptor_indices_pixel_;
   std::array<bool, kStageCount> current_bindless_stage_root_valid_ = {};
@@ -1867,6 +1878,24 @@ class MetalCommandProcessor final : public CommandProcessor {
   uint64_t render_encoder_bindless_fixed_resources_serial_ = 0;
   uint64_t render_encoder_bindless_texture_resources_serial_ = 0;
   uint64_t render_encoder_bindless_root_resources_serial_ = 0;
+  struct AppliedResourceSetCacheEntry {
+    uint64_t encoder_gen = 0;
+    uint64_t source_serial = 0;
+    uint32_t resource_count = 0;
+    uint32_t reserved = 0;
+  };
+  static constexpr size_t kAppliedResourceSetCacheSize = 128;
+  std::array<std::array<AppliedResourceSetCacheEntry,
+                        kAppliedResourceSetCacheSize>,
+             kRenderResourceSetKindCount>
+      render_encoder_applied_source_serial_cache_ = {};
+  uint64_t render_encoder_applied_source_serial_gen_ = 1;
+  void ResetAppliedResourceSetCache() {
+    if (++render_encoder_applied_source_serial_gen_ == 0) {
+      render_encoder_applied_source_serial_cache_ = {};
+      render_encoder_applied_source_serial_gen_ = 1;
+    }
+  }
   std::array<uint64_t, kStageCount>
       render_encoder_bindless_stage_root_bind_serials_ = {};
   bool render_encoder_bindless_table_bind_mesh_path_ = false;
@@ -1944,8 +1973,6 @@ class MetalCommandProcessor final : public CommandProcessor {
   // [draw-prep-lite2] RetireFenceWaitedSharedMemoryWrites builds the retained list here and
   // swaps it in (no 64-entry stack array fill, no copy back).
   std::vector<PendingSharedMemoryWrite> pending_shared_memory_writes_scratch_;
-  // [draw-prep-lite2] descriptor-indices payload scratch (was a vector per upload).
-  std::vector<uint8_t> descriptor_payload_scratch_;
   MTL::RenderStages active_render_encoder_shared_memory_write_stages_ =
       MTL::RenderStages(0);
   // REX_METAL_RENDER_BARRIER_DEDUP (default on): skip a render-encoder memory
