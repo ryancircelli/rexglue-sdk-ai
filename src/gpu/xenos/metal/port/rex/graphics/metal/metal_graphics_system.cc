@@ -2,9 +2,11 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <sys/event.h>
 #include "rex/graphics/metal/metal_graphics_system.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -362,10 +364,16 @@ Result<void> MetalGraphicsSystem::AttachTitle(
     const f64 nanoseconds_per_tick = 1e9 / static_cast<f64>(guest_tick_frequency);
     constexpr std::chrono::milliseconds kLongestSleep{50};
     u64 last_frame_time = Clock::QueryGuestTickCount();
-    // Precise wakes: macOS coalesces plain sleeps (vblanks arrive 13-21 ms apart), which starves a guest that
-    // waits on vblank. Time-constraint policy + mach_wait_until, as the v0.10 phase-locked worker did.
+    // Precise wakes: macOS coalesces plain sleeps and even mach_wait_until (~200 ms under App Nap
+    // or background QoS / taskpolicy -c background), which starves guests waiting on VBlank.
+    // Combine time-constraint policy with a NOTE_CRITICAL kqueue timer so 60 Hz VBlanks stay
+    // accurate under foreground, background, and Low Power Mode without busy-spinning.
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
+    const int kq = kqueue();
+    ScopeGuard close_kq([kq] {
+      if (kq >= 0) close(kq);
+    });
     {
       const f64 ns_to_abs = static_cast<f64>(tb.denom) / static_cast<f64>(tb.numer);
       thread_time_constraint_policy_data_t policy;
@@ -403,8 +411,21 @@ Result<void> MetalGraphicsSystem::AttachTitle(
       const f64 wait_ns = std::min(static_cast<f64>(remaining_ticks) * nanoseconds_per_tick,
                                    static_cast<f64>(kLongestSleep.count()) * 1e6);
       if (wait_ns > 0) {
-        mach_wait_until(mach_absolute_time() +
-                        static_cast<u64>(wait_ns * static_cast<f64>(tb.denom) / static_cast<f64>(tb.numer)));
+        bool waited = false;
+        if (kq >= 0) {
+          struct kevent64_s ev{};
+          ev.ident = 1;
+          ev.filter = EVFILT_TIMER;
+          ev.flags = EV_ADD | EV_ONESHOT;
+          ev.fflags = NOTE_CRITICAL | NOTE_NSECONDS;
+          ev.data = std::max<int64_t>(1, static_cast<int64_t>(std::llround(wait_ns)));
+          struct kevent64_s out{};
+          waited = (kevent64(kq, &ev, 1, &out, 1, 0, nullptr) >= 0 || errno == EINTR);
+        }
+        if (!waited) {
+          mach_wait_until(mach_absolute_time() +
+                          static_cast<u64>(wait_ns * static_cast<f64>(tb.denom) / static_cast<f64>(tb.numer)));
+        }
       }
     }
   });

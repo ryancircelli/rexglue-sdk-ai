@@ -64,7 +64,7 @@ SpinWaitSettings& GetSpinWaitSettings() {
   return settings;
 }
 
-std::atomic<u64> g_polls{0}, g_backoffs{0}, g_slept_us{0}, g_kicks{0};
+std::atomic<u64> g_polls{0}, g_backoffs{0}, g_slept_us{0}, g_kicks{0}, g_wakes{0};
 PollPark g_park;
 std::atomic<u64> g_last_log_ns{0};
 thread_local SpinTracker t_tracker;
@@ -80,32 +80,63 @@ u64 NowNs() {
 
 }  // namespace
 
+namespace {
+constexpr u64 kPollWaiterBit = 1;
+constexpr u64 kPollGenerationStep = 2;
+}  // namespace
+
 u64 PollPark::generation() const {
   static_assert(std::atomic_ref<u64>::is_always_lock_free);
-  return std::atomic_ref<u64>(const_cast<u64&>(generation_)).load(std::memory_order_seq_cst);
+  return std::atomic_ref<u64>(const_cast<u64&>(generation_)).load(std::memory_order_seq_cst) &
+         ~kPollWaiterBit;
 }
 
 void PollPark::Park(u32 us, u64 seen) {
+  seen &= ~kPollWaiterBit;
 #if defined(REX_POLL_ADDRESS_WAIT)
   if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
-    // Mach-suspended threads may be abandoned by save-state load. Keep all wait queue state
-    // in the OS so no abandoned thread can leave a userspace lock or waiter count behind.
-    os_sync_wait_on_address_with_timeout(&generation_, seen, sizeof(generation_), OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                                         OS_CLOCK_MACH_ABSOLUTE_TIME, u64{us} * 1000);
+    auto gen = std::atomic_ref<u64>(generation_);
+    const u64 parked = seen | kPollWaiterBit;
+    u64 cur = seen;
+    // Mark waiter presence in bit 0 of generation_ before entering the kernel wait. Kick() clears
+    // bit 0 atomically as it advances bits 1..63, so no persistent waiter count can leak if a
+    // Mach-suspended thread is abandoned by save-state load, and Kick() skips __ulock_wake when
+    // no waiter has parked on the current generation.
+    if (!gen.compare_exchange_strong(cur, parked, std::memory_order_seq_cst,
+                                     std::memory_order_seq_cst)) {
+      if (cur != parked) {
+        return;  // Kick() already advanced past `seen`.
+      }
+    }
+    os_sync_wait_on_address_with_timeout(&generation_, parked, sizeof(generation_),
+                                         OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME,
+                                         u64{us} * 1000);
     return;
   }
 #endif
   // Keep stop and work latency bounded on hosts without a timed address wait.
-  if (generation() == seen) rex::platform::SleepFor(std::chrono::microseconds(std::min(us, 1000u)));
+  if (generation() == seen) {
+    rex::platform::SleepFor(std::chrono::microseconds(std::min(us, 1000u)));
+  }
 }
 
-void PollPark::Kick() {
-  std::atomic_ref<u64>(generation_).fetch_add(1, std::memory_order_seq_cst);
+bool PollPark::Kick() {
+  auto gen = std::atomic_ref<u64>(generation_);
+  u64 cur = gen.load(std::memory_order_relaxed);
+  u64 next = 0;
+  do {
+    next = (cur & ~kPollWaiterBit) + kPollGenerationStep;
+  } while (!gen.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
+                                      std::memory_order_relaxed));
+  const bool had_waiters = (cur & kPollWaiterBit) != 0;
 #if defined(REX_POLL_ADDRESS_WAIT)
-  if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
-    os_sync_wake_by_address_all(&generation_, sizeof(generation_), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+  if (had_waiters) {
+    if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+      os_sync_wake_by_address_all(&generation_, sizeof(generation_), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    }
   }
 #endif
+  return had_waiters;
 }
 
 void WakeGuestPolls() {
@@ -144,8 +175,9 @@ static void NotePoll(bool from_hook, u64 seen = 0) {
     const u64 after = NowNs();
     u64 last = g_last_log_ns.load(std::memory_order_relaxed);
     if (after - last > 30'000'000'000ull && g_last_log_ns.compare_exchange_strong(last, after)) {
-      REXKRNL_INFO("[spin] {} polls, {} backoffs, {} ms slept, {} work kicks", g_polls.load(),
-                   g_backoffs.load(), g_slept_us.load() / 1000, g_kicks.load());
+      REXKRNL_INFO("[spin] {} polls, {} backoffs, {} ms slept, {} work kicks ({} wakes)",
+                   g_polls.load(), g_backoffs.load(), g_slept_us.load() / 1000, g_kicks.load(),
+                   g_wakes.load());
     }
     t_tracker.OnReturn(after);
   } else {
@@ -178,7 +210,9 @@ void rex_guest_work_posted() {
   using namespace rex::kernel;
   if (!GetSpinWaitSettings().guest_hooks.Get()) return;
   g_kicks.fetch_add(1, std::memory_order_relaxed);
-  g_park.Kick();
+  if (g_park.Kick()) {
+    g_wakes.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void rex_guest_acquire_fence() {

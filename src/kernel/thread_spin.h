@@ -43,7 +43,8 @@ class PollPark {
  public:
   u64 generation() const;
   void Park(u32 us, u64 seen);
-  void Kick();
+  /** Advances the generation and wakes parked waiters if any were present. Returns true if woke. */
+  bool Kick();
 
  private:
   alignas(std::atomic_ref<u64>::required_alignment) u64 generation_ = 0;

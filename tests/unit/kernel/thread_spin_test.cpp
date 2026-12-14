@@ -111,10 +111,72 @@ REX_TEST_CASE("One post releases every waiter using the previous generation", "[
   ready.wait();
   std::this_thread::sleep_for(milliseconds(10));
   const auto start = steady_clock::now();
-  park.Kick();
+  CHECK(park.Kick());
   first.join();
   second.join();
   CHECK(steady_clock::now() - start < milliseconds(250));
+}
+
+REX_TEST_CASE("Kick skips wake syscalls when no waiter is parked", "[kernel][thread_spin]") {
+  rex::kernel::PollPark park;
+  const auto g0 = park.generation();
+  CHECK_FALSE(park.Kick());
+  const auto g1 = park.generation();
+  CHECK(g1 != g0);
+  CHECK_FALSE(park.Kick());
+  CHECK(park.generation() != g1);
+}
+
+REX_TEST_CASE("Concurrent PollPark stress test has zero lost wakeups", "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  rex::kernel::PollPark park;
+  constexpr int kWaiterCount = 4;
+  constexpr int kRounds = 400;
+  std::atomic<int> work_seq{0};
+  std::atomic<int> completed_waiters{0};
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> max_wake_ms{0};
+
+  std::vector<std::thread> waiters;
+  waiters.reserve(kWaiterCount);
+  for (int w = 0; w < kWaiterCount; ++w) {
+    waiters.emplace_back([&] {
+      int observed = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        const auto seen = park.generation();
+        const int cur = work_seq.load(std::memory_order_acquire);
+        if (cur != observed) {
+          observed = cur;
+          completed_waiters.fetch_add(1, std::memory_order_release);
+          continue;
+        }
+        if (stop.load(std::memory_order_acquire)) break;
+        const auto t0 = steady_clock::now();
+        // Long timeout (500 ms): any lost wakeup immediately trips the latency check.
+        park.Park(500000, seen);
+        const auto dt = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+        int64_t prev = max_wake_ms.load(std::memory_order_relaxed);
+        while (dt > prev && !max_wake_ms.compare_exchange_weak(prev, dt)) {}
+      }
+    });
+  }
+
+  for (int r = 1; r <= kRounds; ++r) {
+    completed_waiters.store(0, std::memory_order_release);
+    work_seq.store(r, std::memory_order_release);
+    park.Kick();
+    const auto deadline = steady_clock::now() + milliseconds(200);
+    while (completed_waiters.load(std::memory_order_acquire) < kWaiterCount &&
+           steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    REQUIRE(completed_waiters.load(std::memory_order_acquire) == kWaiterCount);
+  }
+
+  stop.store(true, std::memory_order_release);
+  park.Kick();
+  for (auto& t : waiters) t.join();
+  CHECK(max_wake_ms.load(std::memory_order_relaxed) < 200);
 }
 
 REX_TEST_CASE("rex_guest_acquire_fence resolves, links, and pairs with release",

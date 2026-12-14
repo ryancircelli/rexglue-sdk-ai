@@ -47,6 +47,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #include <pthread/qos.h>
+#include <sys/event.h>
 #endif
 #include <semaphore.h>
 
@@ -312,6 +313,37 @@ void MarkThreadLatencyCritical() {
 constexpr std::chrono::microseconds kPreciseSpan{150};
 constexpr std::chrono::milliseconds kPreciseMax{50};
 
+struct ThreadStrictSleepTimer {
+  int kq = -1;
+
+  ~ThreadStrictSleepTimer() {
+    if (kq >= 0) {
+      close(kq);
+      kq = -1;
+    }
+  }
+
+  bool WaitNs(uint64_t ns) {
+    if (kq < 0) {
+      kq = kqueue();
+    }
+    if (kq < 0) {
+      return false;
+    }
+    struct kevent64_s ev{};
+    ev.ident = 1;
+    ev.filter = EVFILT_TIMER;
+    ev.flags = EV_ADD | EV_ONESHOT;
+    ev.fflags = NOTE_CRITICAL | NOTE_NSECONDS;
+    ev.data = static_cast<int64_t>(ns);
+    struct kevent64_s out{};
+    const int ret = kevent64(kq, &ev, 1, &out, 1, 0, nullptr);
+    return ret >= 0 || errno == EINTR;
+  }
+};
+
+thread_local ThreadStrictSleepTimer t_strict_sleep_timer;
+
 void PreciseSleepMac(std::chrono::microseconds duration) {
   MarkThreadLatencyCritical();
   static const mach_timebase_info_data_t tb = [] {
@@ -320,14 +352,18 @@ void PreciseSleepMac(std::chrono::microseconds duration) {
     return t;
   }();
   const uint64_t ns = static_cast<uint64_t>(duration.count()) * 1000ull;
-  const uint64_t ticks = ns * tb.denom / tb.numer;
-  const uint64_t spin_ticks = 150000ull * tb.denom / tb.numer;
+  const uint64_t ticks = (ns * tb.denom + tb.numer - 1) / tb.numer;
   const uint64_t deadline = mach_absolute_time() + ticks;
-  if (ticks > spin_ticks) {
-    mach_wait_until(deadline - spin_ticks);
-  }
-  while (mach_absolute_time() < deadline) {
-    sched_yield();
+  for (;;) {
+    const uint64_t now = mach_absolute_time();
+    if (now >= deadline) {
+      return;
+    }
+    const uint64_t remaining_ns = ((deadline - now) * tb.numer + tb.denom - 1) / tb.denom;
+    if (!t_strict_sleep_timer.WaitNs(remaining_ns)) {
+      mach_wait_until(deadline);
+      return;
+    }
   }
 }
 #endif
