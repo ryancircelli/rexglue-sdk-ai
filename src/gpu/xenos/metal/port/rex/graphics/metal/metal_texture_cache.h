@@ -78,7 +78,8 @@ class MetalTextureCache : public TextureCache {
   uint32_t GetBindlessSRVIndexForBinding(
       uint32_t fetch_constant, xenos::FetchOpDimension dimension,
       bool is_signed, MTL::Texture** texture_for_encoder_out = nullptr,
-      uint32_t view_levels = 0);
+      uint32_t view_levels = 0,
+      MTL::Texture** root_texture_for_encoder_out = nullptr);
   // Returns the persistent sampler_bindless_heap_ slot for the sampler that
   // would be created for the given binding.  Falls back to
   // null_sampler_bindless_index_ when no sampler can be resolved.
@@ -187,6 +188,14 @@ class MetalTextureCache : public TextureCache {
   // constant dwords, the binding's four requested filters and the
   // anisotropic_override cvar: memoized by all of them (direct-mapped, command
   // processor thread only, like the bindings).
+  struct SamplerParamsL1Entry {
+    uint64_t slot_gen = 0;
+    uint32_t request = 0;
+    int32_t aniso_override = 0;
+    SamplerParameters parameters;
+  };
+  mutable std::array<SamplerParamsL1Entry, xenos::kTextureFetchConstantCount>
+      sampler_params_l1_;
   struct SamplerParamsMemoEntry {
     uint32_t dwords[6] = {};
     uint32_t request = 0;
@@ -636,6 +645,7 @@ class MetalTextureCache : public TextureCache {
     ~MetalTexture() override;
 
     MTL::Texture* metal_texture() const { return metal_texture_; }
+    MTL::Texture* root_metal_texture() const { return root_metal_texture_; }
     MTL::Texture* GetOrCreateView(uint32_t host_swizzle,
                                   xenos::FetchOpDimension dimension,
                                   bool is_signed, uint32_t view_levels = 0);
@@ -644,7 +654,28 @@ class MetalTextureCache : public TextureCache {
                                         bool is_signed);
     uint32_t GetOrCreateBindlessSRVIndexAndView(
         uint32_t host_swizzle, xenos::FetchOpDimension dimension,
-        bool is_signed, MTL::Texture** view_out, uint32_t view_levels = 0);
+        bool is_signed, MTL::Texture** view_out, uint32_t view_levels = 0,
+        MTL::Texture** root_texture_out = nullptr) {
+      if (!metal_texture_) {
+        if (view_out) *view_out = nullptr;
+        if (root_texture_out) *root_texture_out = nullptr;
+        return UINT32_MAX;
+      }
+      const uint64_t raw_key =
+          (uint64_t(host_swizzle) & 0xFFFFu) |
+          ((uint64_t(dimension) & 0xFFu) << 16) |
+          ((uint64_t(is_signed ? 1u : 0u)) << 24) |
+          ((uint64_t(view_levels) & 0xFFu) << 32);
+      if (raw_key == last_bindless_srv_raw_key_ &&
+          last_bindless_srv_index_ != UINT32_MAX) {
+        if (view_out) *view_out = last_bindless_srv_view_;
+        if (root_texture_out) *root_texture_out = last_bindless_srv_root_;
+        return last_bindless_srv_index_;
+      }
+      return GetOrCreateBindlessSRVIndexAndViewSlow(
+          raw_key, host_swizzle, dimension, is_signed, view_out, view_levels,
+          root_texture_out);
+    }
 
     // [texture-precommit] set after the first successful data load; set when
     // the texture is handed to the presenter (never pre-committed then).
@@ -706,6 +737,18 @@ class MetalTextureCache : public TextureCache {
 
     MetalTextureCache& texture_cache_;
     MTL::Texture* metal_texture_;
+    MTL::Texture* root_metal_texture_ = nullptr;
+    void RefreshRootMetalTexture() {
+      MTL::Texture* root = metal_texture_;
+      for (int depth = 0; root && depth < 4; ++depth) {
+        MTL::Texture* parent = root->parentTexture();
+        if (!parent) {
+          break;
+        }
+        root = parent;
+      }
+      root_metal_texture_ = root;
+    }
     // [draw-prep-lite2] properties of metal_texture_ (set in the constructor and
     // refreshed where tex-rename swaps the backing), read on every view / bindless
     // lookup instead of three Objective-C messages.
@@ -775,14 +818,21 @@ class MetalTextureCache : public TextureCache {
       texture_cache_.MarkHasMipLodCandidates();
     }
    private:
+    uint32_t GetOrCreateBindlessSRVIndexAndViewSlow(
+        uint64_t raw_key, uint32_t host_swizzle,
+        xenos::FetchOpDimension dimension, bool is_signed,
+        MTL::Texture** view_out, uint32_t view_levels,
+        MTL::Texture** root_texture_out);
     void InvalidateLastBindlessSRVCache() {
       last_bindless_srv_raw_key_ = UINT64_MAX;
       last_bindless_srv_index_ = UINT32_MAX;
       last_bindless_srv_view_ = nullptr;
+      last_bindless_srv_root_ = nullptr;
     }
     uint64_t last_bindless_srv_raw_key_ = UINT64_MAX;
     uint32_t last_bindless_srv_index_ = UINT32_MAX;
     MTL::Texture* last_bindless_srv_view_ = nullptr;
+    MTL::Texture* last_bindless_srv_root_ = nullptr;
     std::unordered_map<uint64_t, MTL::Texture*> swizzled_view_cache_;
     std::unordered_map<uint64_t, uint32_t> swizzled_view_bindless_srv_indices_;
   };

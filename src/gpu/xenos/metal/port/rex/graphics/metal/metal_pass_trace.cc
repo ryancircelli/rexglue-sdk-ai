@@ -300,9 +300,14 @@ CbRecord* RecordFor(State& s, MTL::CommandBuffer* cmd, uint32_t samples) {
 
 }  // namespace
 
-bool Enabled() {
+namespace detail {
+std::atomic<bool> g_pass_trace_ready(false);
+std::atomic<void (*)(MTL::CommandBuffer*)> g_encode_barrier{nullptr};
+
+bool EnabledSlow() {
   return EnvEnabled() && frame_log::Enabled() && Get().timestamp_set != nullptr;
 }
+}  // namespace detail
 
 void Initialize(MTL::Device* device) {
   if (!EnvEnabled() || !device) return;
@@ -328,6 +333,7 @@ void Initialize(MTL::Device* device) {
   s.device = device;
   Calibrate(s);
   OpenFile(s);
+  detail::g_pass_trace_ready.store(true, std::memory_order_relaxed);
 }
 
 PassRef BeginRender(MTL::CommandBuffer* cmd, MTL::RenderPassDescriptor* desc,
@@ -412,23 +418,15 @@ void EndPass(PassRef pass, const char* end_reason) {
   static_cast<CbRecord*>(pass.cb)->passes[pass.index].end_reason = end_reason;
 }
 
-namespace {
-void (*g_encode_barrier)(MTL::CommandBuffer*) = nullptr;
-}
-void SetEncodeBarrier(void (*fn)(MTL::CommandBuffer*)) { g_encode_barrier = fn; }
-void EncodeBarrier(MTL::CommandBuffer* cmd) {
-  if (g_encode_barrier) g_encode_barrier(cmd);
+void SetEncodeBarrier(void (*fn)(MTL::CommandBuffer*)) {
+  detail::g_encode_barrier.store(fn, std::memory_order_relaxed);
 }
 
-MTL::ComputeCommandEncoder* Compute(MTL::CommandBuffer* cmd, const char* site) {
-  return Compute(cmd, site, nullptr);
-}
+namespace detail {
 
-MTL::ComputeCommandEncoder* Compute(MTL::CommandBuffer* cmd, const char* site,
-                                    const char* key) {
-  if (!cmd) return nullptr;
-  EncodeBarrier(cmd);
-  if (!Enabled()) return cmd->computeCommandEncoder();
+MTL::ComputeCommandEncoder* ComputeTraced(MTL::CommandBuffer* cmd,
+                                          const char* site,
+                                          const char* key) {
   auto& s = Get();
   std::unique_lock<std::mutex> lock(s.mutex);
   CbRecord* rec = RecordFor(s, cmd, 2);
@@ -453,10 +451,8 @@ MTL::ComputeCommandEncoder* Compute(MTL::CommandBuffer* cmd, const char* site,
   return cmd->computeCommandEncoder(d);
 }
 
-MTL::BlitCommandEncoder* Blit(MTL::CommandBuffer* cmd, const char* site) {
-  if (!cmd) return nullptr;
-  EncodeBarrier(cmd);
-  if (!Enabled()) return cmd->blitCommandEncoder();
+MTL::BlitCommandEncoder* BlitTraced(MTL::CommandBuffer* cmd,
+                                    const char* site) {
   auto& s = Get();
   std::unique_lock<std::mutex> lock(s.mutex);
   CbRecord* rec = RecordFor(s, cmd, 2);
@@ -480,5 +476,7 @@ MTL::BlitCommandEncoder* Blit(MTL::CommandBuffer* cmd, const char* site) {
   lock.unlock();
   return cmd->blitCommandEncoder(d);
 }
+
+}  // namespace detail
 
 }  // namespace rex::gpu::v10::metal::pass_trace

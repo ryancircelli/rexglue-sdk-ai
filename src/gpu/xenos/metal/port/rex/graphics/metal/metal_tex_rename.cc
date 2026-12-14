@@ -296,6 +296,7 @@ MTL::Texture* MetalTextureCache::MetalTexture::RenameBacking(
   InvalidateLastBindlessSRVCache();
   metal_texture_ = new_texture;
   RefreshMtlProps();  // [draw-prep-lite2] same descriptor; refreshed anyway
+  RefreshRootMetalTexture();
   return old;
 }
 
@@ -304,6 +305,7 @@ void MetalTextureCache::MetalTexture::SwapBackingForVerify(
   std::swap(metal_texture_, texture);
   InvalidateLastBindlessSRVCache();
   RefreshMtlProps();  // [draw-prep-lite2]
+  RefreshRootMetalTexture();
   std::swap(direct_write_view_, direct_view);
   // The swapped-in direct view (if any) is rebuilt on demand.
   direct_write_view_texel_bytes_ = 0;

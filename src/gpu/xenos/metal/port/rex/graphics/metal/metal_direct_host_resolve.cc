@@ -24,6 +24,7 @@
 #include <string>
 #include <type_traits>
 #include <map>
+#include <mutex>
 #include <vector>
 
 #include "rex/graphics/shaders/bytecode/metal/resolve_host_color_32bpp_1xmsaa_cs.h"
@@ -324,6 +325,7 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
     bool draw_resolution_scaled) {
   // [startup-par] Each config writes its own slot; created in parallel.
   const auto par_start = std::chrono::steady_clock::now();
+  std::mutex label_map_mutex;
   struct DirectHostResolvePipelineConfig {
     const void* metallib_data;
     size_t metallib_size;
@@ -386,6 +388,10 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
     direct_host_resolve_pipelines_[DirectHostResolveBppIndex(cfg.is_64bpp)]
                                   [msaa_index][cfg.scaled ? 1u : 0u]
                                   [cfg.source_is_uint ? 1u : 0u] = pipeline;
+    {
+      std::lock_guard<std::mutex> lock(label_map_mutex);
+      direct_host_resolve_pipeline_labels_[pipeline] = cfg.debug_name;
+    }
   });
 
   struct DirectHostColorFullResolvePipelineConfig {
@@ -468,6 +474,10 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
     direct_host_color_full_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u]
                                              [cfg.source_is_uint ? 1u : 0u]
                                              [dest_index] = pipeline;
+    {
+      std::lock_guard<std::mutex> lock(label_map_mutex);
+      direct_host_resolve_pipeline_labels_[pipeline] = cfg.debug_name;
+    }
   });
 
   struct DirectHostDepthResolvePipelineConfig {
@@ -515,6 +525,10 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
     }
     direct_host_depth_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u] =
         pipeline;
+    {
+      std::lock_guard<std::mutex> lock(label_map_mutex);
+      direct_host_resolve_pipeline_labels_[pipeline] = cfg.debug_name;
+    }
   });
   REXLOG_INFO("[startup-par] direct host resolve pipelines in {:.0f} ms",
               startup::MsSince(par_start));
@@ -540,6 +554,7 @@ void ReleaseComputePipelineArray(T& element, bool release_existing) {
 
 void MetalRenderTargetCache::ResetDirectHostResolvePipelines(
     bool release_existing) {
+  direct_host_resolve_pipeline_labels_.clear();
   ReleaseComputePipelineArray(direct_host_resolve_pipelines_, release_existing);
   ReleaseComputePipelineArray(direct_host_color_full_resolve_pipelines_,
                               release_existing);
@@ -1073,9 +1088,16 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
       request.host_constants = &constants;
       request.host_constants_size = sizeof(constants);
       request.source_texture = source.texture;
-      request.pipeline_label =
-          source.pipeline->label() ? source.pipeline->label()->utf8String()
-                                   : "";
+      if (auto label_it =
+              direct_host_resolve_pipeline_labels_.find(source.pipeline);
+          label_it != direct_host_resolve_pipeline_labels_.end() &&
+          label_it->second) {
+        request.pipeline_label = label_it->second;
+      } else {
+        request.pipeline_label =
+            source.pipeline->label() ? source.pipeline->label()->utf8String()
+                                     : "";
+      }
       request.pixels_per_thread = source.pixels_per_thread;
       request.scaled = draw_resolution_scaled;
       request.dest_buffer = destination.buffer;
@@ -1147,12 +1169,14 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
   EndSharedMemoryUploadBlitEncoderForCommandBuffer(command_processor_, cmd);
   // [tex-resolve] trace-only key: format / guest size x MSAA / shader / fused
   // texture count, so per-resolve cost shows up in the pass CSV.
-  std::string trace_key;
   static const uint64_t texres_diag_frame = [] {
     const char* v = MetalDebugEnv("TEXRES_DIAG");
     return v ? std::strtoull(v, nullptr, 10) : 0ull;
   }();
-  if (rex::gpu::v10::metal::pass_trace::Enabled() || texres_diag_frame) {
+  const bool build_trace_key =
+      rex::gpu::v10::metal::pass_trace::Enabled() || texres_diag_frame != 0;
+  std::string trace_key;
+  if (build_trace_key) {
     const char* shader_kind = "other";
     switch (copy_shader) {
       case draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA:
@@ -1193,8 +1217,9 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
         shader_kind, rtt_fused ? rtt_plan.params.count : 0u, sources.size());
   }
   MTL::ComputeCommandEncoder* encoder =
-      rex::gpu::v10::metal::pass_trace::Compute(cmd, "direct_host_resolve",
-                                                trace_key.c_str());
+      rex::gpu::v10::metal::pass_trace::Compute(
+          cmd, "direct_host_resolve",
+          build_trace_key ? trace_key.c_str() : nullptr);
   {
     const uint64_t diag_frame = texres_diag_frame;
     if (diag_frame) {

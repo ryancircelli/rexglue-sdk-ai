@@ -118,6 +118,7 @@ class TextureCache {
 
   void TextureFetchConstantWritten(uint32_t index) {
     texture_bindings_in_sync_ &= ~(UINT32_C(1) << index);
+    ++fetch_slot_generation_[index & 31u];
   }
   void TextureFetchConstantsWritten(uint32_t first_index, uint32_t last_index) {
     // generate a mask of all bits from before the first index, and xor it with
@@ -128,11 +129,21 @@ class TextureCache {
     // todo: check that this is right
 
     texture_bindings_in_sync_ &= ~res;
+    const uint32_t end = std::min<uint32_t>(last_index, 31u);
+    for (uint32_t i = first_index; i <= end; ++i) {
+      ++fetch_slot_generation_[i];
+    }
+  }
+  uint64_t fetch_slot_generation(uint32_t index) const {
+    return fetch_slot_generation_[index & 31u];
   }
   // Forces all texture bindings to be checked for outdated textures at next use
   // (e.g. after savepoint register restore).
   void MarkTextureBindingsOutdatedCheck() {
     texture_bindings_outdated_check_ = UINT32_MAX;
+    for (uint64_t& gen : fetch_slot_generation_) {
+      ++gen;
+    }
     BumpLoadCheckEpoch();
   }
 
@@ -365,6 +376,14 @@ class TextureCache {
     // referenced by any GPU work in the implementation to make sure it's not
     // destroyed while still in use.
     void MarkAsUsed();
+    void MarkAsUsedFast() {
+      if (!in_usage_list_ ||
+          last_usage_submission_index_ >=
+              texture_cache_.current_submission_index_) {
+        return;
+      }
+      MarkAsUsed();
+    }
 
     void LogAction(const char* action) const;
 
@@ -780,6 +799,10 @@ class TextureCache {
   SharedMemory::GlobalWatchHandle scaled_resolve_global_watch_handle_ = nullptr;
 
   uint64_t current_submission_index_ = 0;
+  std::array<uint64_t, xenos::kTextureFetchConstantCount>
+      fetch_slot_generation_ = {
+          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
   uint64_t current_submission_time_ = 0;
 
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher>

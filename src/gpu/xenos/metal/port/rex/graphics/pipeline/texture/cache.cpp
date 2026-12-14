@@ -211,7 +211,12 @@ bool TextureCache::ClampDrawResolutionScaleToMaxSupported(
   return !was_clamped;
 }
 
-void TextureCache::ClearCache() { DestroyAllTextures(); }
+void TextureCache::ClearCache() {
+  for (uint64_t& gen : fetch_slot_generation_) {
+    ++gen;
+  }
+  DestroyAllTextures();
+}
 
 void TextureCache::CompletedSubmissionUpdated(
     uint64_t completed_submission_index) {
