@@ -355,8 +355,8 @@ void UISystem::State::OpenWindow() {
         auto* guide = overlays ? static_cast<ui::GuideDialog*>(overlays->Get("guide")) : nullptr;
         if (!guide) return;
         if (imgui->Contains(*guide)) {
-          guide->RequestClose();  // the Guide button toggles it, as on the console
-        } else if (!overlays->IsExclusiveVisible()) {
+          guide->RequestClose(/*by_guide=*/true);  // the Guide button toggles it, as on the console
+        } else if (!overlays->IsExclusiveVisible() && !guide->RecentlyClosedByGuide()) {
           guide->SetOwner(static_cast<int>(user));
           overlays->Show("guide", true);
         }

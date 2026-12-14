@@ -892,11 +892,18 @@ bool GuideDialog::HandleNumberEntry(std::vector<guide::Item>& items) {
   return true;
 }
 
-void GuideDialog::RequestClose() {
+void GuideDialog::RequestClose(bool by_guide) {
   if (close_requested_) return;
   close_requested_ = true;
+  if (by_guide) {
+    last_guide_close_ms_ = NowMs();
+  }
   REXUI_INFO("[guide] closed");  // the guide gate (gate.py guide) waits for this line
   context_.base.ui.ShowOverlay("guide", false);
+}
+
+bool GuideDialog::RecentlyClosedByGuide(int64_t window_ms) const {
+  return last_guide_close_ms_ >= 0 && (NowMs() - last_guide_close_ms_) < window_ms;
 }
 
 void GuideDialog::SwitchBlade(int delta) {
@@ -927,12 +934,11 @@ void GuideDialog::Back() {
 }
 
 void GuideDialog::HandleButtons(uint32_t pressed, std::vector<guide::Item>& items) {
-  // With hid.guide_button off the press listener (UISystem) toggles the Guide; closing here too let the
-  // same press reopen it once the title polled again after XN_SYS_UI.
-  hid::IInputSystem* input = context_.base.input;
-  const bool title_gets_guide = !input || input->GetSettings().guide_button.Get();
-  if ((pressed & kY) || ((pressed & kGuide) && title_gets_guide)) {
-    RequestClose();
+  // Always close on a fresh Guide press (first_poll_ ignores the opening press). UISystem's
+  // OnGuidePress suppresses re-opening within RecentlyClosedByGuide() so a concurrent poll
+  // from GetUIState / XInputGetState for the same press cannot reopen the Guide.
+  if (pressed & (kY | kGuide)) {
+    RequestClose((pressed & kGuide) != 0);
     return;
   }
   if (pressed & kLB) SwitchBlade(-1);

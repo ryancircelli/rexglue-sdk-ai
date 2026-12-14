@@ -4,6 +4,9 @@
 #include "rex/logging.h"
 
 #include <mach/mach_time.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -38,6 +41,10 @@ struct Config {
 const Config& Cfg() {
   static const Config cfg = [] {
     Config c;
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    c.enabled = false;
+    REXLOG_INFO("[vsync-lock] off on iOS (native CAMetalLayer ProMotion pacing)");
+#else
     // Default on (2026-10-22); metal_vsync_phase_lock=false turns it off.
     c.enabled = REXCVAR_GET(metal_vsync_phase_lock);
     c.c0 = EnvMs("VSYNC_LOCK_LATCH_MS", 3.0) / 1000.0;  // beyond one refresh
@@ -47,6 +54,7 @@ const Config& Cfg() {
     c.log_frames = EnvMs("VSYNC_LOCK_TRACE", 0.0) != 0.0;
     REXLOG_INFO("[vsync-lock] {} (metal_vsync_phase_lock): latch {:.1f} ms, margin {:.1f} ms, gain {:.2f}",
                 c.enabled ? "on" : "off", c.c0 * 1e3, c.margin * 1e3, c.gain);
+#endif
     return c;
   }();
   return cfg;

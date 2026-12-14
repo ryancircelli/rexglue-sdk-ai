@@ -742,3 +742,43 @@ REX_TEST_CASE("the UI starts without an input system and shows bindings as text"
   CHECK(app.Pump());
   app.Shutdown();
 }
+
+REX_TEST_CASE("Guide closes cleanly on a fresh Guide press without reopening", "[ui][guide]") {
+  UIApp app;
+  app.input_drivers = "fake_a";
+  REQUIRE(app.Start());
+  rex::ui::IUISystem& ui = app.GetUI();
+  NullRenderer renderer;
+
+  // Connect a pad and open the Guide via a title GetState() poll (hid.guide_button defaults false).
+  rex::test_input::g_fake[0].devices.push_back(rex::test_input::MakePad(1, 0));
+  ++rex::test_input::g_fake[0].revision;
+  rex::hid::PadState guide_pressed{};
+  guide_pressed.buttons = rex::hid::kPadGuide;
+  rex::test_input::g_fake[0].states[1] = guide_pressed;
+  REQUIRE(app.GetInput().GetState(0));
+  app.Pump();
+  REQUIRE(ui.IsAnyOverlayVisible());
+
+  // Holding Guide across the first frames must not immediately close the Guide.
+  Frames(app, ui, renderer, 2);
+  CHECK(ui.IsAnyOverlayVisible());
+
+  // Release Guide while the Guide is open.
+  rex::test_input::g_fake[0].states[1] = {};
+  Frames(app, ui, renderer, 1);
+  CHECK(ui.IsAnyOverlayVisible());
+
+  // Press Guide again without the title polling GetState() (e.g., title paused).
+  // GuideDialog must close on the fresh press and UISystem must not reopen it on the queued post.
+  rex::test_input::g_fake[0].states[1] = guide_pressed;
+  Frames(app, ui, renderer, 2);
+  CHECK_FALSE(ui.IsAnyOverlayVisible());
+
+  // Release and pump again to confirm it stays closed.
+  rex::test_input::g_fake[0].states[1] = {};
+  app.Pump();
+  CHECK_FALSE(ui.IsAnyOverlayVisible());
+
+  app.Shutdown();
+}

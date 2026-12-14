@@ -66,7 +66,8 @@ class GuideDialog : public DialogBase {
   bool Draw(ImGuiIO& io) override;
   void OnShow() override;
   bool WantsExclusiveInput() const override { return true; }
-  void RequestClose();
+  void RequestClose(bool by_guide = false);
+  bool RecentlyClosedByGuide(int64_t window_ms = 250) const;
 
  private:
   struct Entry {
@@ -142,6 +143,7 @@ class GuideDialog : public DialogBase {
   uint32_t prev_buttons_ = 0;
   bool first_poll_ = true;
   bool close_requested_ = false;
+  int64_t last_guide_close_ms_ = -1;
   int64_t repeat_at_ms_ = 0;
   uint32_t repeat_button_ = 0;
   std::string pending_blade_;
