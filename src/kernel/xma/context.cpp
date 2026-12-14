@@ -99,10 +99,17 @@ bool XMAContext::Work() {
   // is left of the frame it was decoding (xenia-canary a4ef31cdf).
   if (data.input_buffer_read_offset != last_stored_read_offset_) {
     current_frame_remaining_subframes_ = 0;
+    end_of_input_pending_ = false;
   }
 
-  if (data.input_buffer_0_valid && data.input_buffer_1_valid) {
+  if ((data.input_buffer_0_valid && data.input_buffer_1_valid) ||
+      (data.input_buffer_0_ptr != 0 && data.input_buffer_0_packet_count > 0 &&
+       data.input_buffer_1_ptr != 0 && data.input_buffer_1_packet_count > 0)) {
     double_buffered_ = true;
+  }
+
+  if (data.IsAnyInputBufferValid()) {
+    end_of_input_pending_ = false;
   }
 
   if (!data.output_buffer_valid) {
@@ -137,15 +144,25 @@ bool XMAContext::Work() {
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count()) {
     const u32 previous_offset = data.input_buffer_read_offset;
     const u32 previous_buffer = data.current_buffer;
+    const bool had_input = data.IsAnyInputBufferValid();
+    const bool decode_ran = (current_frame_remaining_subframes_ == 0);
     Decode(&data);
+    if (had_input && !data.IsAnyInputBufferValid()) {
+      end_of_input_pending_ = carry_valid_;
+    }
+    if (!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0 &&
+        end_of_input_pending_ && carry_valid_) {
+      FlushCarryFrame(&data);
+    }
     // No frame and no input movement: Decode waits for the other buffer (or cannot read this one).
     const bool waiting = !current_frame_remaining_subframes_ &&
                          previous_offset == data.input_buffer_read_offset &&
                          previous_buffer == data.current_buffer;
     wrote_any |= (Consume(&output_rb, &data) > 0);
 
-    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0) ||
-        data.error_status == 4 || waiting) {
+    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0 &&
+         !(end_of_input_pending_ && carry_valid_)) ||
+        (decode_ran && data.error_status == 4) || waiting) {
       break;
     }
   }
@@ -201,6 +218,7 @@ void XMAContext::CaptureSavepoint(SavepointState& state) {
   state.pending_start_skip = pending_start_skip_;
   state.allocated = IsAllocated();
   state.enabled = IsEnabled();
+  state.end_of_input_pending = end_of_input_pending_;
 }
 
 void XMAContext::RestoreSavepoint(const SavepointState& state) {
@@ -224,6 +242,7 @@ void XMAContext::RestoreSavepoint(const SavepointState& state) {
   pending_start_skip_ = state.pending_start_skip;
   is_allocated_.store(state.allocated, std::memory_order_release);
   is_enabled_.store(state.enabled, std::memory_order_release);
+  end_of_input_pending_ = state.end_of_input_pending;
 }
 
 void XMAContext::ClearLocked(XMA_CONTEXT_DATA* data) {
@@ -247,6 +266,7 @@ void XMAContext::ResetDecoderState() {
   decoded_frame_.fill(0);
   carry_frame_.fill(0);
   carry_valid_ = false;
+  end_of_input_pending_ = false;
   pending_output_limit_ = 0;
   pending_start_skip_ = 0;
   current_frame_remaining_subframes_ = 0;
@@ -594,6 +614,10 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
 
+  // Re-evaluate error_status on this decode attempt so recovering after a missing refill does not
+  // leave Work() breaking after one iteration per kick; active errors below set it again.
+  data->error_status = 0;
+
   if (!data->IsCurrentInputBufferValid()) {
     SwapInputBuffer(data);
     if (!data->IsCurrentInputBufferValid()) {
@@ -639,6 +663,18 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
 
   u8* packet = current_input_buffer + static_cast<size_t>(packet_index) * kBytesPerPacket;
   const u32 packet_first_frame_offset = xma::GetPacketFrameOffset(packet);
+  if (packet_first_frame_offset > kMaxFrameSizeInBits) {
+    // Continuation-only packet with no frame starting inside it: advance to the next stream packet.
+    const u32 next_packet_index =
+        xma::NextStreamPacket(packet, packet_index, current_input_packet_count);
+    const u32 next_input_offset = GetNextPacketReadOffset(current_input_buffer, next_packet_index,
+                                                          current_input_packet_count);
+    if (next_input_offset == kBitsPerPacketHeader) {
+      SwapInputBuffer(data);
+    }
+    data->input_buffer_read_offset = next_input_offset;
+    return;
+  }
   u32 relative_offset = data->input_buffer_read_offset % kBitsPerPacket;
 
   if (relative_offset < packet_first_frame_offset) {
@@ -672,7 +708,8 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     const u8* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
     if (!next_packet) {
       // Only the header's start is here: keep this buffer until the game refills the other one.
-      if (relative_offset + kBitsPerFrameHeader > kBitsPerPacket && rest_not_refilled) {
+      if (relative_offset < kBitsPerPacket &&
+          relative_offset + kBitsPerFrameHeader > kBitsPerPacket && rest_not_refilled) {
         return;
       }
       SwapInputBuffer(data);
@@ -764,23 +801,7 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     loop_start_skip_pending_ = false;
 
     if (carry_valid_) {
-      std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
-      std::memcpy(raw_frame_.data() + carry_bytes, decoded_frame_.data(), pad_bytes);
-
-      current_frame_remaining_subframes_ = 4 << data->is_stereo;
-      loop_frame_output_limit_ = pending_output_limit_;
-      current_frame_remaining_subframes_ -=
-          std::min(pending_start_skip_, current_frame_remaining_subframes_);
-
-      // Decode position start: skip the leading subframes the game asked for, then clear the count.
-      if (data->output_buffer_padding) {
-        const u8 skip = static_cast<u8>(data->output_buffer_padding << data->is_stereo);
-        if (skip < current_frame_remaining_subframes_) {
-          REXAPU_INFO("XMA: decode position, skipping {} leading subframes", skip);
-          current_frame_remaining_subframes_ -= skip;
-        }
-        data->output_buffer_padding = 0;
-      }
+      EmitCarriedFrame(data, decoded_frame_.data());
     }
 
     std::memcpy(carry_frame_.data(), decoded_frame_.data() + pad_bytes, carry_bytes);
@@ -819,6 +840,41 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
     }
   }
   data->input_buffer_read_offset = next_input_offset;
+}
+
+void XMAContext::EmitCarriedFrame(XMA_CONTEXT_DATA* data, const u8* tail_padding) {
+  const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data->is_stereo;
+  const size_t carry_bytes = (kBytesPerFrameChannel << data->is_stereo) - pad_bytes;
+
+  std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
+  if (tail_padding) {
+    std::memcpy(raw_frame_.data() + carry_bytes, tail_padding, pad_bytes);
+  } else {
+    std::memset(raw_frame_.data() + carry_bytes, 0, pad_bytes);
+  }
+
+  current_frame_remaining_subframes_ = 4 << data->is_stereo;
+  loop_frame_output_limit_ = pending_output_limit_;
+  current_frame_remaining_subframes_ -=
+      std::min(pending_start_skip_, current_frame_remaining_subframes_);
+
+  // Decode position start: skip the leading subframes the game asked for, then clear the count.
+  if (data->output_buffer_padding) {
+    const u8 skip = static_cast<u8>(data->output_buffer_padding << data->is_stereo);
+    if (skip < current_frame_remaining_subframes_) {
+      REXAPU_INFO("XMA: decode position, skipping {} leading subframes", skip);
+      current_frame_remaining_subframes_ -= skip;
+    }
+    data->output_buffer_padding = 0;
+  }
+}
+
+void XMAContext::FlushCarryFrame(XMA_CONTEXT_DATA* data) {
+  EmitCarriedFrame(data, nullptr);
+  carry_valid_ = false;
+  end_of_input_pending_ = false;
+  pending_output_limit_ = 0;
+  pending_start_skip_ = 0;
 }
 
 void XMAContext::ConvertFrame(const u8** samples, bool is_two_channel, u8* output_buffer) {
