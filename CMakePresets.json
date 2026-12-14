@@ -168,6 +168,23 @@
                 "REXGLUE_GPU_VULKAN": "OFF",
                 "REXGLUE_ENABLE_TRACY": "OFF"
             }
+        },
+        {
+            "name": "ios-sim-arm64",
+            "displayName": "iOS Simulator ARM64",
+            "description": "Native Apple Silicon iOS 17+ Simulator ARM64 (iphonesimulator) using AppleClang",
+            "inherits": "mac-arm64-base",
+            "cacheVariables": {
+                "CMAKE_SYSTEM_NAME": "iOS",
+                "CMAKE_SYSTEM_PROCESSOR": "arm64",
+                "CMAKE_OSX_SYSROOT": "iphonesimulator",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "17.0",
+                "CMAKE_TRY_COMPILE_TARGET_TYPE": "STATIC_LIBRARY",
+                "REXGLUE_BUILD_TESTS": "OFF",
+                "REXGLUE_GPU_VULKAN": "OFF",
+                "REXGLUE_ENABLE_TRACY": "OFF"
+            }
         }
     ],
     "buildPresets": [
@@ -279,6 +296,21 @@
         {
             "name": "ios-arm64-relwithdebinfo",
             "configurePreset": "ios-arm64",
+            "configuration": "RelWithDebInfo"
+        },
+        {
+            "name": "ios-sim-arm64-debug",
+            "configurePreset": "ios-sim-arm64",
+            "configuration": "Debug"
+        },
+        {
+            "name": "ios-sim-arm64-release",
+            "configurePreset": "ios-sim-arm64",
+            "configuration": "Release"
+        },
+        {
+            "name": "ios-sim-arm64-relwithdebinfo",
+            "configurePreset": "ios-sim-arm64",
             "configuration": "RelWithDebInfo"
         }
     ],

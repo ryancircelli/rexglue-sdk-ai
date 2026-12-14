@@ -26,9 +26,11 @@
 
 #include "rex_test.h"
 
+#include <rex/filesystem/file_system.h>
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/file_system_factory.h>
 #include <rex/filesystem/stfs.h>
+#include "filesystem/m360_archive.h"
 #include <rex/module.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/xam/content_manager.h>
@@ -385,3 +387,99 @@ REX_TEST_CASE("A content call stuck in host I/O holds the save point probe",
   });
 }
 #endif
+
+REX_TEST_CASE("ContentManager discovers and mounts DLC from an M360 content slice",
+              "[xam][content][m360]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&](Caller& c) {
+    constexpr rex::u32 kBO2TitleId = 0x415608C3;
+    constexpr const char* kDlcName = "303D76C31440625195B6B338D4F88241661B782E41";
+    constexpr rex::u32 kExpectedLicense = 0x00000001u;
+
+    rex::kernel::XCONTENT_AGGREGATE_DATA header_data{};
+    header_data.device_id = 1;
+    header_data.content_type = rex::kernel::XContentType::kMarketplaceContent;
+    header_data.title_id = kBO2TitleId;
+    header_data.xuid = 0;
+    header_data.SetDisplayName(u"Revolution");
+    header_data.SetFileName(kDlcName);
+
+    std::string header_bytes(sizeof(header_data) + sizeof(kExpectedLicense), '\0');
+    std::memcpy(header_bytes.data(), &header_data, sizeof(header_data));
+    std::memcpy(header_bytes.data() + sizeof(header_data), &kExpectedLicense,
+                sizeof(kExpectedLicense));
+
+    // Build a minimal valid .m360 containing game + content (DLC file + .header).
+    const std::string game_bytes = "XEX2";
+    const std::string dlc_bytes = "DLC1_ZOMBIES_MAP_BYTES";
+    std::vector<rex::u8> buf(4096 * 4, 0);
+    std::memcpy(buf.data() + 4096, game_bytes.data(), game_bytes.size());
+    std::memcpy(buf.data() + 8192, dlc_bytes.data(), dlc_bytes.size());
+    std::memcpy(buf.data() + 12288, header_bytes.data(), header_bytes.size());
+    const rex::u64 toc_offset = buf.size();
+    const std::string toc = std::format(
+        R"({{"version":1,"game_id":"bo2","title_id":"415608C3","display_name":"BO2","disc_count":1,"mounts":["game","content"],"dlc_count":1,"entries":[{{"mount":"game","path":"default_mp.xex","offset":4096,"size":{}}},{{"mount":"content","path":"0000000000000000/415608C3/00000002/{}/dlc1_load_zm.ff","offset":8192,"size":{}}},{{"mount":"content","path":"0000000000000000/415608C3/Headers/00000002/{}.header","offset":12288,"size":{}}}]}})",
+        game_bytes.size(), kDlcName, dlc_bytes.size(), kDlcName, header_bytes.size());
+    const rex::u32 crc = rex::filesystem::M360Archive::ComputeCRC32(
+        std::span<const rex::u8>(reinterpret_cast<const rex::u8*>(toc.data()), toc.size()));
+    buf.insert(buf.end(), toc.begin(), toc.end());
+    const rex::u64 total_size = buf.size();
+    auto put16 = [&](size_t o, rex::u16 v) {
+      buf[o] = static_cast<rex::u8>(v & 0xFFu);
+      buf[o + 1] = static_cast<rex::u8>(v >> 8);
+    };
+    auto put32 = [&](size_t o, rex::u32 v) {
+      for (size_t i = 0; i < 4; ++i) buf[o + i] = static_cast<rex::u8>((v >> (i * 8)) & 0xFFu);
+    };
+    auto put64 = [&](size_t o, rex::u64 v) {
+      for (size_t i = 0; i < 8; ++i) buf[o + i] = static_cast<rex::u8>((v >> (i * 8)) & 0xFFu);
+    };
+    buf[0] = 'M';
+    buf[1] = '3';
+    buf[2] = '6';
+    buf[3] = '0';
+    put16(4, 1);
+    put16(6, 0);
+    put64(8, toc_offset);
+    put64(16, toc.size());
+    put32(24, crc);
+    put32(28, 4096);
+    put64(32, total_size);
+
+    const std::filesystem::path m360_path = fixture.GetRoot() / "bo2_test.m360";
+    {
+      std::ofstream out(m360_path, std::ios::binary | std::ios::trunc);
+      REQUIRE(out.is_open());
+      out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+
+    auto& fs = c.GetRuntime().GetFileSystem();
+    REQUIRE(fs.ConfigureStandardMounts(m360_path, {}, rex::filesystem::MountFlags::kNone));
+
+    auto& manager = c.GetRuntime().GetContentManager();
+    const auto listed = manager.ListContent(1, 0, rex::kernel::XContentType::kMarketplaceContent,
+                                            kBO2TitleId);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].GetFileName() == kDlcName);
+    CHECK(listed[0].GetDisplayName() == u"Revolution");
+    CHECK(manager.HasContent(0, listed[0]));
+
+    auto license = manager.OpenContent("dlc1", 0, listed[0]);
+    REQUIRE(license);
+    CHECK(*license == kExpectedLicense);
+
+    auto opened = fs.Open("dlc1:\\dlc1_load_zm.ff", {});
+    REQUIRE(opened);
+    std::string read_back(dlc_bytes.size(), '\0');
+    auto n = opened->file->Read(
+        std::span<rex::u8>(reinterpret_cast<rex::u8*>(read_back.data()), read_back.size()), 0);
+    REQUIRE(n);
+    CHECK(*n == dlc_bytes.size());
+    CHECK(read_back == dlc_bytes);
+    opened = {};
+
+    REQUIRE(manager.CloseContent("dlc1"));
+    // Closing the DLC package must NOT unmount content: itself.
+    CHECK(fs.Stat("content:\\0000000000000000\\415608C3\\00000002").has_value());
+  });
+}

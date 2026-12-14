@@ -22,6 +22,10 @@
 #include <vector>
 
 #include <SDL3/SDL.h>
+#if REX_PLATFORM_IOS
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+#endif
 
 #include <rex/driver.h>
 #include <rex/driver_context.h>
@@ -501,6 +505,8 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
           SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX_360_WIRELESS, "1");
         }
 #elif REX_PLATFORM_IOS
+        // Embedded iOS host (SwiftUI) owns UIApplicationMain; mark SDL ready before any subsystem init.
+        SDL_SetMainReady();
         // iOS uses Apple's GameController framework (GCController) via SDL3 for Bluetooth/MFi pads;
         // raw libusb USB HID access is unavailable on iOS.
         SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB, "0");
@@ -588,30 +594,32 @@ u64 SDL3InputDriver::GetDeviceRevision() const {
 
 void SDL3InputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
   out.clear();
-  if (!state_ || !state_->gamepad_up) {
+  if (!state_) {
     return;
   }
-  state_->QueuePump(state_);
-  auto guard = state_->DrainAndLock();
-  for (const State::Controller& controller : state_->controllers) {
-    SDL_Gamepad* sdl = controller.sdl;
-    PadDevice device;
-    device.id = controller.id;
-    const char* name = SDL_GetGamepadName(sdl);
-    device.name = name ? name : "";
-    device.info.type = ToPadType(SDL_GetGamepadType(sdl));
-    device.info.vendor = SDL_GetGamepadVendor(sdl);
-    device.info.product = SDL_GetGamepadProduct(sdl);
-    device.identity.xinput_slot = controller.xinput_slot;
-    device.identity.vendor = device.info.vendor;
-    device.identity.product = device.info.product;
-    const char* serial = SDL_GetGamepadSerial(sdl);
-    device.identity.serial = serial ? serial : "";
-    const char* path = SDL_GetGamepadPath(sdl);
-    device.identity.path = path ? path : "";
-    out.push_back(std::move(device));
+  if (state_->gamepad_up) {
+    state_->QueuePump(state_);
+    auto guard = state_->DrainAndLock();
+    for (const State::Controller& controller : state_->controllers) {
+      SDL_Gamepad* sdl = controller.sdl;
+      PadDevice device;
+      device.id = controller.id;
+      const char* name = SDL_GetGamepadName(sdl);
+      device.name = name ? name : "";
+      device.info.type = ToPadType(SDL_GetGamepadType(sdl));
+      device.info.vendor = SDL_GetGamepadVendor(sdl);
+      device.info.product = SDL_GetGamepadProduct(sdl);
+      device.identity.xinput_slot = controller.xinput_slot;
+      device.identity.vendor = device.info.vendor;
+      device.identity.product = device.info.product;
+      const char* serial = SDL_GetGamepadSerial(sdl);
+      device.identity.serial = serial ? serial : "";
+      const char* path = SDL_GetGamepadPath(sdl);
+      device.identity.path = path ? path : "";
+      out.push_back(std::move(device));
+    }
   }
-  if (state_->controllers.empty() && rex_touch_input_read(nullptr) != 0) {
+  if (out.empty() && rex_touch_input_read(nullptr) != 0) {
     PadDevice device{};
     device.id = kTouchSlot0DeviceID;
     device.name = "Virtual Touch Controller";
@@ -624,11 +632,9 @@ void SDL3InputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
 }
 
 Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
-  if (!state_ || !state_->gamepad_up) {
+  if (!state_) {
     return std::unexpected(NotConnected());
   }
-  state_->QueuePump(state_);
-  auto guard = state_->DrainAndLock();
   if (id == kTouchSlot0DeviceID) {
     RexTouchInputSnapshot snap{};
     if (!rex_touch_input_read(&snap)) {
@@ -636,6 +642,11 @@ Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
     }
     return TouchSnapshotToPad(snap);
   }
+  if (!state_->gamepad_up) {
+    return std::unexpected(NotConnected());
+  }
+  state_->QueuePump(state_);
+  auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());
@@ -650,11 +661,9 @@ Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
 }
 
 Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
-  if (!state_ || !state_->gamepad_up) {
+  if (!state_) {
     return std::unexpected(NotConnected());
   }
-  state_->QueuePump(state_);
-  auto guard = state_->DrainAndLock();
   if (id == kTouchSlot0DeviceID) {
     if (!rex_touch_input_read(nullptr)) {
       return std::unexpected(NotConnected());
@@ -672,6 +681,11 @@ Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
     caps.motors.right_motor = 0xFFFF;
     return caps;
   }
+  if (!state_->gamepad_up) {
+    return std::unexpected(NotConnected());
+  }
+  state_->QueuePump(state_);
+  auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());
@@ -716,11 +730,9 @@ Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
 }
 
 Result<void> SDL3InputDriver::SetDeviceVibration(PadDeviceID id, const PadVibration& vibration) {
-  if (!state_ || !state_->gamepad_up) {
+  if (!state_) {
     return std::unexpected(NotConnected());
   }
-  state_->QueuePump(state_);
-  auto guard = state_->DrainAndLock();
   if (id == kTouchSlot0DeviceID) {
     if (!rex_touch_input_read(nullptr)) {
       return std::unexpected(NotConnected());
@@ -728,6 +740,11 @@ Result<void> SDL3InputDriver::SetDeviceVibration(PadDeviceID id, const PadVibrat
     rex_touch_input_set_vibration(vibration.left_motor, vibration.right_motor);
     return {};
   }
+  if (!state_->gamepad_up) {
+    return std::unexpected(NotConnected());
+  }
+  state_->QueuePump(state_);
+  auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());

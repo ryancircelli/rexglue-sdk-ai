@@ -142,7 +142,10 @@ class GameApp : public app::TitleApp {
         root = home ? std::filesystem::path(home) / text.substr(2) : std::filesystem::path();
       }
       std::error_code ec;
-      if (!root.empty() && std::filesystem::is_directory(root, ec)) paths.game_data_root = root;
+      if (!root.empty() &&
+          (std::filesystem::is_directory(root, ec) || std::filesystem::is_regular_file(root, ec))) {
+        paths.game_data_root = root;
+      }
     }
     for (auto& fn : api_->configure_paths_) fn(*this, paths);
     REX_TRY_VOID(StorePath(Paths().game_root, before.game_data_root, paths.game_data_root));

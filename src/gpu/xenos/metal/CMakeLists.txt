@@ -44,13 +44,22 @@ endforeach()
 
 file(GLOB _metal_helper_wrappers CONFIGURE_DEPENDS ${_metal_dir}/shaders/*)
 set(_metal_helpers_stamp ${_metal_gen}/helpers.stamp)
+if(IOS)
+  if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+    set(_metal_helper_platform "ios-sim")
+  else()
+    set(_metal_helper_platform "ios")
+  endif()
+else()
+  set(_metal_helper_platform "macos")
+endif()
 add_custom_command(
   OUTPUT ${_metal_helpers_stamp}
   COMMAND ${Python3_EXECUTABLE} -I ${_metal_dir}/tools/compile_metal_helpers.py
-          ${_xenios} ${_metal_gen} 8 $<IF:$<BOOL:${IOS}>,ios,macos>
+          ${_xenios} ${_metal_gen} 8 ${_metal_helper_platform}
   COMMAND ${CMAKE_COMMAND} -E touch ${_metal_helpers_stamp}
   DEPENDS ${_metal_dir}/tools/compile_metal_helpers.py ${_metal_helper_wrappers}
-  COMMENT "rexgpu-xenos-metal: compiling built-in Metal helper shaders"
+  COMMENT "rexgpu-xenos-metal: compiling built-in Metal helper shaders (${_metal_helper_platform})"
   VERBATIM
 )
 add_custom_target(rexgpu-metal-helpers DEPENDS ${_metal_helpers_stamp})
@@ -144,10 +153,14 @@ target_link_libraries(rexgpu-xenos-metal PRIVATE
   "$<IF:$<BOOL:${IOS}>,-framework UIKit,-framework AppKit>"
   "-framework QuartzCore"
   "-framework MetalKit"
-  "-framework MetalFX"
   "-framework ImageIO"
   "-framework CoreGraphics"
 )
+if(NOT CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+  target_link_libraries(rexgpu-xenos-metal PRIVATE
+    "$<IF:$<BOOL:${IOS}>,-weak_framework MetalFX,-framework MetalFX>"
+  )
+endif()
 
 if(REXGLUE_BUILD_TESTS)
   include(${_metal_dir}/tools/shader_golden/shader_golden.cmake)

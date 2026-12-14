@@ -25,12 +25,15 @@
 
 #if REX_PLATFORM_WIN32
 #include <malloc.h>
+#elif REX_PLATFORM_IOS
+#include <malloc/malloc.h>
 #endif
 
 namespace rex::memory {
 
 namespace {
 
+#if !REX_PLATFORM_IOS
 #ifdef NDEBUG
 constexpr bool kChecks = false;
 #else
@@ -38,7 +41,6 @@ constexpr bool kChecks = true;
 #endif
 
 constexpr size_t kHeaderSize = 16;
-constexpr size_t kTagCount = kMaxTags;
 constexpr u32 kLiveMagic = 0xA110C8ED;
 constexpr u32 kFreedMagic = 0xDEADF00D;
 constexpr u8 kNewFill = 0xCD;
@@ -53,6 +55,8 @@ struct Header {
   u64 packed;
 };
 static_assert(sizeof(Header) == kHeaderSize);
+#endif
+constexpr size_t kTagCount = kMaxTags;
 
 struct alignas(64) Counters {
   std::atomic<u64> live_bytes{0};
@@ -108,6 +112,7 @@ void CountAlloc(Tag tag, u64 size) noexcept {
   RaisePeak(g_total, all);
 }
 
+#if !REX_PLATFORM_IOS
 void CountFree(Tag tag, u64 size) noexcept {
   Counters& counters = g_tags[static_cast<size_t>(tag)];
   counters.live_bytes.fetch_sub(size, std::memory_order_relaxed);
@@ -115,6 +120,7 @@ void CountFree(Tag tag, u64 size) noexcept {
   g_total.live_bytes.fetch_sub(size, std::memory_order_relaxed);
   g_total.live_count.fetch_sub(1, std::memory_order_relaxed);
 }
+#endif
 
 #ifdef REXGLUE_ENABLE_PROFILING
 
@@ -151,6 +157,7 @@ void ReportFree(const void* ptr, Tag tag) noexcept {
 
 #endif
 
+#if !REX_PLATFORM_IOS
 void* BackendAlloc(size_t bytes, size_t align) noexcept {
 #if REX_PLATFORM_WIN32
   return align > kHeaderSize ? _aligned_malloc(bytes, align) : std::malloc(bytes);
@@ -182,6 +189,7 @@ u64 Pack(u64 size, Tag tag, detail::AllocType type) noexcept {
 Header* HeaderOf(void* ptr) noexcept {
   return reinterpret_cast<Header*>(static_cast<u8*>(ptr) - kHeaderSize);
 }
+#endif
 
 [[maybe_unused]] void ReportError(detail::BlockError error, const void* ptr) noexcept {
   if (auto handler = g_error_handler.load(std::memory_order_relaxed)) {
@@ -206,6 +214,28 @@ void* AllocBlock(size_t size, size_t align, detail::AllocType type) noexcept {
   if (align != 0 && !std::has_single_bit(align)) {
     return nullptr;
   }
+#if REX_PLATFORM_IOS
+  // On iOS, engine and title dylibs are dlopen'd into a SwiftUI host binary whose libc++.1.dylib
+  // uses system libsystem_malloc directly. Any pointer allocated in rex dylibs can be grown or
+  // freed inside libc++.1.dylib (e.g. std::string / std::filesystem::path), so AllocBlock MUST
+  // return raw libsystem_malloc pointers with zero prefix header.
+  (void)type;
+  const size_t alloc_size = size ? size : 1;
+  void* ptr = nullptr;
+  if (align > alignof(std::max_align_t)) {
+    const size_t effective_align = align < sizeof(void*) ? sizeof(void*) : align;
+    if (posix_memalign(&ptr, effective_align, alloc_size) != 0) {
+      return nullptr;
+    }
+  } else {
+    ptr = std::malloc(alloc_size);
+  }
+  if (!ptr) {
+    return nullptr;
+  }
+  CountAlloc(t_tag, alloc_size);
+  return ptr;
+#else
   const size_t effective = align > kHeaderSize ? align : kHeaderSize;
   if (size > kSizeMask || size > SIZE_MAX - effective - kHeaderSize) {
     return nullptr;
@@ -231,6 +261,7 @@ void* AllocBlock(size_t size, size_t align, detail::AllocType type) noexcept {
 #endif
   CountAlloc(tag, size);
   return user;
+#endif
 }
 
 }  // namespace
@@ -245,8 +276,12 @@ void HostFree(void* ptr, size_t size, size_t align) noexcept {
 }
 
 size_t HostSize(const void* ptr) noexcept {
+#if REX_PLATFORM_IOS
+  return ptr ? malloc_size(ptr) : 0;
+#else
   const Header* header = reinterpret_cast<const Header*>(static_cast<const u8*>(ptr) - kHeaderSize);
   return static_cast<size_t>(header->packed & kSizeMask);
+#endif
 }
 
 HostStats GetHostStats() noexcept {
@@ -344,6 +379,12 @@ void DeleteBlock(void* ptr, size_t size, AllocType type) noexcept {
   if (!ptr) {
     return;
   }
+#if REX_PLATFORM_IOS
+  (void)size;
+  (void)type;
+  std::free(ptr);
+  return;
+#else
   Header* header = HeaderOf(ptr);
   if constexpr (kChecks) {
     if (reinterpret_cast<uintptr_t>(ptr) % kHeaderSize != 0 || header->magic != kLiveMagic) {
@@ -374,6 +415,7 @@ void DeleteBlock(void* ptr, size_t size, AllocType type) noexcept {
   }
   CountFree(tag, block_size);
   BackendFree(static_cast<u8*>(ptr) - offset, offset > kHeaderSize);
+#endif
 }
 
 }  // namespace detail

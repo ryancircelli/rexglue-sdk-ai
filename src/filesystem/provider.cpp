@@ -9,6 +9,7 @@
 
 #include "filesystem/container_provider.h"
 #include "filesystem/host_provider.h"
+#include "filesystem/m360_provider.h"
 #include "filesystem/null_provider.h"
 
 namespace rex::filesystem {
@@ -41,6 +42,8 @@ Result<std::unique_ptr<Provider>> CreateProvider(const MountEntry& entry) {
       return ContainerProvider::Create(entry);
     case ProviderType::kNull:
       return NullProvider::Create(entry);
+    case ProviderType::kM360Archive:
+      return M360Provider::Create(entry);
   }
   return Err<std::unique_ptr<Provider>>(BuildError(
       FileSystemError::kUnsupported, std::format("mount '{}' names provider type {}", entry.path,

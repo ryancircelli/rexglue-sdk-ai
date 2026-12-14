@@ -52,20 +52,26 @@ ContentPackage::ContentPackage(filesystem::IFileSystem& file_system, u32 device_
                                const std::filesystem::path& package_path)
     : file_system_(file_system), root_name_(root_name), package_path_(package_path), license_(0) {
   device_index_ = device_index;
-  device_path_ = std::format("\\Device\\Content\\{0}\\", device_index);
   content_data_ = data;
 
   auto* fs = &file_system_;
-  std::error_code ec;
-  const bool folder = std::filesystem::is_directory(package_path, ec);
-  filesystem::MountEntry entry;
-  entry.path = device_path_;
-  entry.type = folder ? filesystem::ProviderType::kHostDirectory : filesystem::ProviderType::kSTFS;
-  entry.source = package_path;
-  entry.flags = folder ? filesystem::MountFlags::kWritable : filesystem::MountFlags::kNone;
-  if (auto mounted = fs->Mount(entry); !mounted) {
-    REXSYS_WARN("content package '{}' is not mounted, {}", rex::string::PathToUTF8(package_path),
-                mounted.error().message);
+  const std::string utf8_path = rex::string::PathToUTF8(package_path);
+  if (rex::string::utf8_starts_with_case(utf8_path, "\\Device\\")) {
+    owns_mount_ = false;
+    device_path_ = utf8_path;
+  } else {
+    owns_mount_ = true;
+    device_path_ = std::format("\\Device\\Content\\{0}\\", device_index);
+    std::error_code ec;
+    const bool folder = std::filesystem::is_directory(package_path, ec);
+    filesystem::MountEntry entry;
+    entry.path = device_path_;
+    entry.type = folder ? filesystem::ProviderType::kHostDirectory : filesystem::ProviderType::kSTFS;
+    entry.source = package_path;
+    entry.flags = folder ? filesystem::MountFlags::kWritable : filesystem::MountFlags::kNone;
+    if (auto mounted = fs->Mount(entry); !mounted) {
+      REXSYS_WARN("content package '{}' is not mounted, {}", utf8_path, mounted.error().message);
+    }
   }
   if (auto linked = fs->Link(root_name_ + ":", device_path_); !linked) {
     REXSYS_WARN("content root '{}:' is not linked, {}", root_name_, linked.error().message);
@@ -78,8 +84,10 @@ ContentPackage::~ContentPackage() {
     if (auto unlinked = fs->Unlink(root_name_ + ":"); !unlinked) {
       REXSYS_DEBUG("{}", unlinked.error().message);
     }
-    if (auto unmounted = fs->Unmount(device_path_); !unmounted) {
-      REXSYS_DEBUG("{}", unmounted.error().message);
+    if (owns_mount_) {
+      if (auto unmounted = fs->Unmount(device_path_); !unmounted) {
+        REXSYS_DEBUG("{}", unmounted.error().message);
+      }
     }
   });
 }
@@ -102,6 +110,22 @@ void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path& header_
 
   file.seekg(sizeof(kernel::XCONTENT_AGGREGATE_DATA));
   file.read(reinterpret_cast<char*>(&license_), sizeof(license_));
+}
+
+void ContentPackage::LoadPackageLicenseMaskFromFileSystem(std::string_view guest_header_path) {
+  auto opened = file_system_.Open(guest_header_path, {});
+  if (!opened || !opened->file) {
+    return;
+  }
+  const auto info = opened->file->GetInfo();
+  if (info.size < sizeof(kernel::XCONTENT_AGGREGATE_DATA) + sizeof(license_)) {
+    return;
+  }
+  std::array<u8, sizeof(license_)> bytes{};
+  auto read = opened->file->Read(bytes, sizeof(kernel::XCONTENT_AGGREGATE_DATA));
+  if (read && *read == bytes.size()) {
+    std::memcpy(&license_, bytes.data(), sizeof(license_));
+  }
 }
 
 namespace {
@@ -170,9 +194,54 @@ std::filesystem::path ContentManager::ResolveHeaderPathFor(
   return ResolvePackageHeaderPath(data.GetFileName(), used_xuid, data.title_id, data.content_type);
 }
 
+std::optional<std::string> ContentManager::ResolveVirtualPackageRoot(
+    u64 xuid, rex::kernel::XContentType content_type, u32 title_id) const {
+  const std::optional<std::string> content_root = title_.file_system.FindLink("content:");
+  if (!content_root || content_root->empty()) {
+    return std::nullopt;
+  }
+  if (title_id == kernel::kRunningTitleID) {
+    title_id = this->GetTitleID();
+  }
+  return std::format("{}\\{:016X}\\{:08X}\\{:08X}", *content_root, xuid, title_id,
+                     static_cast<u32>(content_type));
+}
+
+std::optional<std::string> ContentManager::ResolveVirtualPackagePath(
+    u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) const {
+  u64 used_xuid =
+      (data.xuid != static_cast<u64>(-1) && data.xuid != 0) ? static_cast<u64>(data.xuid) : xuid;
+  if (data.content_type == rex::kernel::XContentType::kMarketplaceContent) {
+    used_xuid = 0;
+  }
+  const auto root = ResolveVirtualPackageRoot(used_xuid, data.content_type, data.title_id);
+  if (!root) {
+    return std::nullopt;
+  }
+  return std::format("{}\\{}", *root, data.GetFileName());
+}
+
+std::optional<std::string> ContentManager::ResolveVirtualHeaderPath(
+    const std::string_view file_name, u64 xuid, u32 title_id,
+    rex::kernel::XContentType content_type) const {
+  const std::optional<std::string> content_root = title_.file_system.FindLink("content:");
+  if (!content_root || content_root->empty()) {
+    return std::nullopt;
+  }
+  if (title_id == kernel::kRunningTitleID) {
+    title_id = this->GetTitleID();
+  }
+  if (content_type == rex::kernel::XContentType::kMarketplaceContent) {
+    xuid = 0;
+  }
+  return std::format("{}\\{:016X}\\{:08X}\\{}\\{:08X}\\{}.header", *content_root, xuid, title_id,
+                     detail::kGameContentHeaderDirName, static_cast<u32>(content_type), file_name);
+}
+
 std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
     u32 device_id, u64 xuid, rex::kernel::XContentType content_type, u32 title_id) {
   std::vector<kernel::XCONTENT_AGGREGATE_DATA> result;
+  std::vector<std::string> seen_names;
 
   if (title_id == kernel::kRunningTitleID) {
     title_id = this->GetTitleID();
@@ -189,22 +258,61 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
     if (name_utf8.ends_with(".staging") || name_utf8.ends_with(".old")) {
       continue;  // Skip temporary staging or backup folders from interrupted saves.
     }
-    if (!IsContentEnabled(title_id, content_type, rex::string::PathToUTF8(name))) {
+    if (!IsContentEnabled(title_id, content_type, name_utf8)) {
       continue;
     }
+    seen_names.push_back(name_utf8);
 
     kernel::XCONTENT_AGGREGATE_DATA content_data{};
-    if (auto header =
-            ReadContentHeaderFile(rex::string::PathToUTF8(name), xuid, title_id, content_type)) {
+    if (auto header = ReadContentHeaderFile(name_utf8, xuid, title_id, content_type)) {
       result.emplace_back(*header);
     } else {
       content_data.device_id = device_id;
       content_data.content_type = content_type;
       content_data.SetDisplayName(rex::string::PathToUTF16(name));
-      content_data.SetFileName(rex::string::PathToUTF8(name));
+      content_data.SetFileName(name_utf8);
       content_data.title_id = title_id;
       content_data.xuid = xuid;
       result.emplace_back(content_data);
+    }
+  }
+
+  if (const auto virtual_root = ResolveVirtualPackageRoot(xuid, content_type, title_id)) {
+    if (auto listing = title_.file_system.List(*virtual_root, "")) {
+      while (auto entry = (*listing)->Next()) {
+        if (!filesystem::HasFlags(entry->attributes, filesystem::FileAttributes::kDirectory)) {
+          continue;
+        }
+        const std::string& name_utf8 = entry->name;
+        if (name_utf8.ends_with(".staging") || name_utf8.ends_with(".old")) {
+          continue;
+        }
+        if (std::ranges::any_of(seen_names, [&](const std::string& existing) {
+              return rex::string::utf8_equal_case(existing, name_utf8);
+            })) {
+          continue;
+        }
+        if (!IsContentEnabled(title_id, content_type, name_utf8)) {
+          continue;
+        }
+        seen_names.push_back(name_utf8);
+
+        if (auto header = ReadContentHeaderFile(name_utf8, xuid, title_id, content_type)) {
+          if (header->device_id == 0) {
+            header->device_id = device_id;
+          }
+          result.emplace_back(*header);
+        } else {
+          kernel::XCONTENT_AGGREGATE_DATA content_data{};
+          content_data.device_id = device_id;
+          content_data.content_type = content_type;
+          content_data.SetDisplayName(rex::string::ToUTF16(name_utf8));
+          content_data.SetFileName(name_utf8);
+          content_data.title_id = title_id;
+          content_data.xuid = xuid;
+          result.emplace_back(content_data);
+        }
+      }
     }
   }
 
@@ -214,18 +322,24 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
 std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
     const std::string_view root_name, u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) {
   auto package_path = ResolvePackagePath(xuid, data);
-  if (!std::filesystem::exists(package_path)) {
-    return nullptr;
-  }
-  if (const std::optional<std::filesystem::path> source = FindInPlaceSource(xuid, data)) {
-    if (!std::filesystem::exists(*source)) {
-      return nullptr;
+  if (std::filesystem::exists(package_path)) {
+    if (const std::optional<std::filesystem::path> source = FindInPlaceSource(xuid, data)) {
+      if (!std::filesystem::exists(*source)) {
+        return nullptr;
+      }
+      package_path = *source;
     }
-    package_path = *source;
+    return std::make_unique<ContentPackage>(title_.file_system, ++device_count_, root_name, data,
+                                            package_path);
   }
-  auto package = std::make_unique<ContentPackage>(title_.file_system, ++device_count_, root_name,
-                                                  data, package_path);
-  return package;
+  if (const auto virtual_path = ResolveVirtualPackagePath(xuid, data)) {
+    if (auto stat = title_.file_system.Stat(*virtual_path);
+        stat && filesystem::HasFlags(stat->attributes, filesystem::FileAttributes::kDirectory)) {
+      return std::make_unique<ContentPackage>(title_.file_system, ++device_count_, root_name, data,
+                                              rex::string::to_path(*virtual_path));
+    }
+  }
+  return nullptr;
 }
 
 bool ContentManager::HasContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) {
@@ -235,7 +349,16 @@ bool ContentManager::HasContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA&
     return false;
   }
   auto path = ResolvePackagePath(xuid, data);
-  return std::filesystem::exists(path);
+  if (std::filesystem::exists(path)) {
+    return true;
+  }
+  if (const auto virtual_path = ResolveVirtualPackagePath(xuid, data)) {
+    if (auto stat = title_.file_system.Stat(*virtual_path);
+        stat && filesystem::HasFlags(stat->attributes, filesystem::FileAttributes::kDirectory)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 Result<void> ContentManager::WriteContentHeaderFile(u64 xuid, kernel::XCONTENT_AGGREGATE_DATA data,
@@ -274,26 +397,37 @@ Result<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ReadContentHeaderFile(
   auto header_file_path = ResolvePackageHeaderPath(file_name, xuid, title_id, content_type);
   constexpr u32 kHeaderSize = sizeof(kernel::XCONTENT_AGGREGATE_DATA);
 
-  if (!std::filesystem::exists(header_file_path)) {
-    return Err<kernel::XCONTENT_AGGREGATE_DATA>(
-        kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+  if (std::filesystem::exists(header_file_path)) {
+    std::ifstream file(header_file_path, std::ios::binary);
+    if (!file) {
+      return Err<kernel::XCONTENT_AGGREGATE_DATA>(
+          kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+    }
+
+    std::array<u8, kHeaderSize> buffer;
+    if (!file.read(reinterpret_cast<char*>(buffer.data()), kHeaderSize)) {
+      return Err<kernel::XCONTENT_AGGREGATE_DATA>(
+          kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+    }
+
+    kernel::XCONTENT_AGGREGATE_DATA data;
+    std::memcpy(&data, buffer.data(), buffer.size());
+    return data;
   }
 
-  std::ifstream file(header_file_path, std::ios::binary);
-  if (!file) {
-    return Err<kernel::XCONTENT_AGGREGATE_DATA>(
-        kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+  if (const auto virtual_header = ResolveVirtualHeaderPath(file_name, xuid, title_id, content_type)) {
+    if (auto opened = title_.file_system.Open(*virtual_header, {}); opened && opened->file) {
+      std::array<u8, kHeaderSize> buffer{};
+      if (auto read = opened->file->Read(buffer, 0); read && *read == kHeaderSize) {
+        kernel::XCONTENT_AGGREGATE_DATA data;
+        std::memcpy(&data, buffer.data(), buffer.size());
+        return data;
+      }
+    }
   }
 
-  std::array<u8, kHeaderSize> buffer;
-  if (!file.read(reinterpret_cast<char*>(buffer.data()), kHeaderSize)) {
-    return Err<kernel::XCONTENT_AGGREGATE_DATA>(
-        kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
-  }
-
-  kernel::XCONTENT_AGGREGATE_DATA data;
-  std::memcpy(&data, buffer.data(), buffer.size());
-  return data;
+  return Err<kernel::XCONTENT_AGGREGATE_DATA>(
+      kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
 }
 
 Result<void> ContentManager::CreateContent(const std::string_view root_name, u64 xuid,
@@ -336,16 +470,24 @@ Result<u32> ContentManager::OpenContent(const std::string_view root_name, u64 xu
 
   const u32 title_id =
       data.title_id == kernel::kRunningTitleID ? GetTitleID() : static_cast<u32>(data.title_id);
-  auto package_path = ResolvePackagePath(xuid, data);
-  if (!std::filesystem::exists(package_path) ||
-      !IsContentEnabled(title_id, data.content_type, data.GetFileName())) {
+  if (!IsContentEnabled(title_id, data.content_type, data.GetFileName())) {
     return Err<u32>(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
   }
   auto package = ResolvePackage(root_name, xuid, data);
   if (!package) {
     return Err<u32>(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
   }
-  package->LoadPackageLicenseMask(ResolveHeaderPathFor(xuid, data));
+  const auto host_header = ResolveHeaderPathFor(xuid, data);
+  if (std::filesystem::exists(host_header)) {
+    package->LoadPackageLicenseMask(host_header);
+  } else {
+    const u64 used_xuid =
+        (data.xuid != static_cast<u64>(-1) && data.xuid != 0) ? static_cast<u64>(data.xuid) : xuid;
+    if (const auto virtual_header =
+            ResolveVirtualHeaderPath(data.GetFileName(), used_xuid, data.title_id, data.content_type)) {
+      package->LoadPackageLicenseMaskFromFileSystem(*virtual_header);
+    }
+  }
   const u32 license = package->GetPackageLicense();
 
   {
@@ -420,9 +562,19 @@ Result<std::vector<u8>> ContentManager::GetContentThumbnail(
   std::lock_guard lock(mutex_);
   if (std::filesystem::exists(thumb_path)) {
     return platform::ReadHostFile(thumb_path);
-  } else {
-    return Err<std::vector<u8>>(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
   }
+  if (const auto virtual_path = ResolveVirtualPackagePath(xuid, data)) {
+    const std::string virtual_thumb =
+        std::format("{}\\{}", *virtual_path, detail::kThumbnailFileName);
+    if (auto opened = title_.file_system.Open(virtual_thumb, {}); opened && opened->file) {
+      const auto info = opened->file->GetInfo();
+      std::vector<u8> buffer(static_cast<size_t>(info.size));
+      if (auto read = opened->file->Read(buffer, 0); read && *read == buffer.size()) {
+        return buffer;
+      }
+    }
+  }
+  return Err<std::vector<u8>>(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
 }
 
 Result<void> ContentManager::SetContentThumbnail(u64 xuid,

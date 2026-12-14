@@ -2621,6 +2621,16 @@ void MetalCommandProcessor::ShutdownContext() {
     system_view_tables_->release();
     system_view_tables_ = nullptr;
   }
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  if (sim_tex_arg_encoder_) {
+    sim_tex_arg_encoder_->release();
+    sim_tex_arg_encoder_ = nullptr;
+  }
+  if (sim_tex_arg_scratch_) {
+    sim_tex_arg_scratch_->release();
+    sim_tex_arg_scratch_ = nullptr;
+  }
+#endif
   view_bindless_heap_free_.clear();
   sampler_bindless_heap_free_.clear();
   retired_view_bindless_indices_.clear();
@@ -2838,6 +2848,57 @@ IRDescriptorTableEntry* MetalCommandProcessor::GetSamplerBindlessHeapEntry(
   return reinterpret_cast<IRDescriptorTableEntry*>(
              sampler_bindless_heap_->contents()) +
          index;
+}
+
+uint64_t MetalCommandProcessor::GetBindlessTextureResourceID(
+    MTL::Texture* texture) {
+  if (!texture) {
+    return 0;
+  }
+  uint64_t id = texture->gpuResourceID()._impl;
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  if (id == 0 && device_) {
+    if (!sim_tex_arg_encoder_) {
+      MTL::ArgumentDescriptor* desc =
+          MTL::ArgumentDescriptor::argumentDescriptor();
+      desc->setIndex(0);
+      desc->setDataType(MTL::DataTypeTexture);
+      desc->setTextureType(MTL::TextureType2DArray);
+      desc->setAccess(MTL::BindingAccessReadOnly);
+      NS::Object* objs[1] = {desc};
+      NS::Array* arr = NS::Array::array(objs, 1);
+      sim_tex_arg_encoder_ = device_->newArgumentEncoder(arr);
+    }
+    if (sim_tex_arg_encoder_ && !sim_tex_arg_scratch_) {
+      NS::UInteger len = sim_tex_arg_encoder_->encodedLength();
+      if (len < 16) len = 16;
+      sim_tex_arg_scratch_ =
+          device_->newBuffer(len, MTL::ResourceStorageModeShared);
+    }
+    if (sim_tex_arg_encoder_ && sim_tex_arg_scratch_) {
+      std::memset(sim_tex_arg_scratch_->contents(), 0,
+                  sim_tex_arg_scratch_->length());
+      sim_tex_arg_encoder_->setArgumentBuffer(sim_tex_arg_scratch_, 0);
+      sim_tex_arg_encoder_->setTexture(texture, 0);
+      std::memcpy(&id, sim_tex_arg_scratch_->contents(), sizeof(id));
+    }
+  }
+#endif
+  return id;
+}
+
+void MetalCommandProcessor::EncodeTextureDescriptor(
+    IRDescriptorTableEntry* entry, MTL::Texture* texture, float min_lod_clamp,
+    uint32_t metadata) {
+  if (!entry || !texture) {
+    return;
+  }
+  IRDescriptorTableSetTexture(entry, texture, min_lod_clamp, metadata);
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+  if (entry->textureViewID == 0) {
+    entry->textureViewID = GetBindlessTextureResourceID(texture);
+  }
+#endif
 }
 
 void MetalCommandProcessor::InitializeShaderStorage(
@@ -8701,8 +8762,33 @@ bool MetalCommandProcessor::PopulateBindlessTables(
                                    kIRSamplerHeapBindPoint);
         SetRenderEncoderFragmentBuffer(sampler_bindless_heap_, 0,
                                        kIRSamplerHeapBindPoint);
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        current_render_encoder_->setObjectBuffer(view_bindless_heap_, 0, 10);
+        current_render_encoder_->setObjectBuffer(view_bindless_heap_, 0, 11);
+        current_render_encoder_->setMeshBuffer(view_bindless_heap_, 0, 10);
+        current_render_encoder_->setMeshBuffer(view_bindless_heap_, 0, 11);
+        current_render_encoder_->setFragmentBuffer(view_bindless_heap_, 0, 10);
+        current_render_encoder_->setFragmentBuffer(view_bindless_heap_, 0, 11);
+#endif
         heap_binds_set_on_encoder_ = true;
       }
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      {
+        constexpr NS::UInteger kEntrySize = sizeof(IRDescriptorTableEntry);
+        const NS::UInteger srv0_off =
+            (shared_memory_is_uav ? kSystemViewTableSRVNull : kSystemViewTableSRVSharedMemory) *
+            kEntrySize;
+        const NS::UInteger uav0_off =
+            (shared_memory_is_uav ? kSystemViewTableUAVSharedMemoryStart : kSystemViewTableUAVNullStart) *
+            kEntrySize;
+        current_render_encoder_->setObjectBuffer(system_view_tables_, srv0_off, 12);
+        current_render_encoder_->setObjectBuffer(system_view_tables_, uav0_off, 13);
+        current_render_encoder_->setMeshBuffer(system_view_tables_, srv0_off, 12);
+        current_render_encoder_->setMeshBuffer(system_view_tables_, uav0_off, 13);
+        current_render_encoder_->setFragmentBuffer(system_view_tables_, srv0_off, 12);
+        current_render_encoder_->setFragmentBuffer(system_view_tables_, uav0_off, 13);
+      }
+#endif
     } else {
       if (vertex_root_argument_binding_needs_update) {
         SetRenderEncoderVertexBuffer(graphics_root_arguments.buffer,
@@ -8724,8 +8810,29 @@ bool MetalCommandProcessor::PopulateBindlessTables(
                                      kIRSamplerHeapBindPoint);
         SetRenderEncoderFragmentBuffer(sampler_bindless_heap_, 0,
                                        kIRSamplerHeapBindPoint);
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        current_render_encoder_->setVertexBuffer(view_bindless_heap_, 0, 10);
+        current_render_encoder_->setVertexBuffer(view_bindless_heap_, 0, 11);
+        current_render_encoder_->setFragmentBuffer(view_bindless_heap_, 0, 10);
+        current_render_encoder_->setFragmentBuffer(view_bindless_heap_, 0, 11);
+#endif
         heap_binds_set_on_encoder_ = true;
       }
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      {
+        constexpr NS::UInteger kEntrySize = sizeof(IRDescriptorTableEntry);
+        const NS::UInteger srv0_off =
+            (shared_memory_is_uav ? kSystemViewTableSRVNull : kSystemViewTableSRVSharedMemory) *
+            kEntrySize;
+        const NS::UInteger uav0_off =
+            (shared_memory_is_uav ? kSystemViewTableUAVSharedMemoryStart : kSystemViewTableUAVNullStart) *
+            kEntrySize;
+        current_render_encoder_->setVertexBuffer(system_view_tables_, srv0_off, 12);
+        current_render_encoder_->setVertexBuffer(system_view_tables_, uav0_off, 13);
+        current_render_encoder_->setFragmentBuffer(system_view_tables_, srv0_off, 12);
+        current_render_encoder_->setFragmentBuffer(system_view_tables_, uav0_off, 13);
+      }
+#endif
     }
     if (vertex_root_argument_binding_needs_update) {
       render_encoder_bindless_stage_root_bind_serials_[kStageVertex] =
@@ -14299,8 +14406,10 @@ MTL::RenderPassDescriptor* MetalCommandProcessor::GetDrawRenderPassDescriptor(
           want_vis != cached_rpd_vis_buffer_) {
         if (want_vis) {
           cache_desc->setVisibilityResultBuffer(want_vis);
+#if !TARGET_OS_IPHONE
           cache_desc->setVisibilityResultType(
               MTL::VisibilityResultTypeAccumulate);
+#endif
         } else {
           cache_desc->setVisibilityResultBuffer(nullptr);
         }

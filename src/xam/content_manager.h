@@ -62,6 +62,7 @@ class ContentPackage {
   ~ContentPackage();
 
   void LoadPackageLicenseMask(const std::filesystem::path& header_path);
+  void LoadPackageLicenseMaskFromFileSystem(std::string_view guest_header_path);
 
   const kernel::XCONTENT_AGGREGATE_DATA& GetPackageContentData() const { return content_data_; }
 
@@ -80,6 +81,7 @@ class ContentPackage {
   std::filesystem::path package_path_;
   kernel::XCONTENT_AGGREGATE_DATA content_data_;
   u32 license_ = 0;
+  bool owns_mount_ = true;
 };
 
 class ContentManager final : public rex::xam::IContentManager {
@@ -161,6 +163,14 @@ class ContentManager final : public rex::xam::IContentManager {
   std::filesystem::path ResolvePackageHeaderPath(const std::string_view file_name, u64 xuid,
                                                  u32 title_id,
                                                  rex::kernel::XContentType content_type) const;
+  std::optional<std::string> ResolveVirtualPackageRoot(u64 xuid,
+                                                       rex::kernel::XContentType content_type,
+                                                       u32 title_id = 0xFFFFFFFF) const;
+  std::optional<std::string> ResolveVirtualPackagePath(
+      u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) const;
+  std::optional<std::string> ResolveVirtualHeaderPath(const std::string_view file_name, u64 xuid,
+                                                      u32 title_id,
+                                                      rex::kernel::XContentType content_type) const;
 
   std::filesystem::path ResolveManifestPath(u64 xuid,
                                             const kernel::XCONTENT_AGGREGATE_DATA& data) const;

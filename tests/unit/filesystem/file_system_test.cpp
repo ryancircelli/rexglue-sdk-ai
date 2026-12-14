@@ -15,6 +15,7 @@
 #include "rex_test.h"
 
 #include "filesystem/fixture.h"
+#include "fixture_dir.h"
 
 namespace {
 
@@ -370,6 +371,27 @@ REX_TEST_CASE("Standard mounts serve game, d, update and the null paths", "[file
                                                                  MountFlags::kNone);
   REQUIRE_FALSE(missing);
   CHECK(CodeOf(missing.error()) == FileSystemError::kNotFound);
+}
+
+REX_TEST_CASE("Standard mounts serve a GDFX disc image as game and d", "[filesystem][mounts]") {
+  Fixture fixture;
+  const std::filesystem::path iso_path = rex::test::GetFixtureFolder() / "gdfx.iso";
+  REQUIRE(fixture.GetFileSystem().ConfigureStandardMounts(iso_path, {}, MountFlags::kWritable));
+
+  CHECK(ReadText(*fixture.Open("game:\\a.txt").file) == "alpha\n");
+  CHECK(ReadText(*fixture.Open("d:\\folder\\c.txt").file) == "charlie in folder\n");
+  auto stat = fixture.GetFileSystem().Stat("game:\\a.txt");
+  REQUIRE(stat);
+  CHECK(stat->size == 6);
+  CHECK(OpenError(fixture, "game:\\new.txt",
+                  {.disposition = Disposition::kCreate, .access = Access::kWriteAccess}) ==
+        FileSystemError::kAccessDenied);
+
+  const std::filesystem::path bad_file = fixture.GetTemp() / "not_an_iso.iso";
+  WriteHost(bad_file, "not a gdfx image");
+  auto corrupt = fixture.GetFileSystem().ConfigureStandardMounts(bad_file, {}, MountFlags::kNone);
+  REQUIRE_FALSE(corrupt);
+  CHECK(CodeOf(corrupt.error()) == FileSystemError::kCorrupt);
 }
 
 REX_TEST_CASE("the game partition is read only", "[filesystem][mounts]") {

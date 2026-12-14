@@ -52,6 +52,7 @@ target_sources(
           threading.cpp
           timer_queue.cpp
           touch_input_c.cpp
+          ios_host_surface_c.cpp
           utf8.cpp
           utility.cpp
           virtual_key.cpp

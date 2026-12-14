@@ -22,6 +22,10 @@
 #include <rex/result.h>
 #include <rex/types.h>
 
+namespace rex::filesystem {
+class HostFile;
+}  // namespace rex::filesystem
+
 namespace rex::filesystem::detail {
 
 /**
@@ -74,6 +78,9 @@ inline rex::Error Corrupt(std::string message) {
 /** Reports whether an image holds the GDFX magic at one of the candidate offsets. */
 bool IsGDFX(std::span<const u8> image);
 
+/** Reports whether a host file holds the GDFX magic at one of the candidate offsets. */
+bool IsGDFX(HostFile& file, u64 file_size);
+
 /**
  * Parses a GDFX disc image into nodes. nodes holds the root on entry.
  *
@@ -81,5 +88,17 @@ bool IsGDFX(std::span<const u8> image);
  * @return kCorrupt when the magic is missing or an entry is out of range.
  */
 [[nodiscard]] Result<void> ParseGDFX(std::span<const u8> image, std::vector<ContainerNode>& nodes);
+
+/**
+ * Parses a GDFX disc image from a host file via positional reads into nodes.
+ * nodes holds the root on entry.
+ *
+ * @param file Open read-only host file handle.
+ * @param file_size Total byte size of the host file.
+ * @param nodes The node list to fill.
+ * @return kCorrupt when the magic is missing or an entry is out of range, or kIO on read error.
+ */
+[[nodiscard]] Result<void> ParseGDFX(HostFile& file, u64 file_size,
+                                     std::vector<ContainerNode>& nodes);
 
 }  // namespace rex::filesystem::detail
