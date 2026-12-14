@@ -224,7 +224,7 @@ RegisterEffects GetRegisterEffects(const Instruction& instr) {
   }
 
   ppc_insn insn{};
-  Disassemble(&instr.code, 4, instr.address, insn);
+  DisassembleNoText(&instr.code, 4, instr.address, insn);
   if (insn.opcode == nullptr) {
     return effects;
   }

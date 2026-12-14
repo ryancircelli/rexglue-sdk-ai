@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "parallel.h"
 #include <rex/memory/endian.h>
 #include <rex/types.h>
 
@@ -9,7 +10,7 @@ namespace rex::codegen {
 
 DecodedBinary::DecodedBinary(const BinaryView& binary) : binary_(binary) {}
 
-void DecodedBinary::Decode() {
+void DecodedBinary::Decode(u32 jobs) {
   sections_.clear();
   code_regions_.clear();
 
@@ -22,15 +23,27 @@ void DecodedBinary::Decode() {
 
     if (section.executable) {
       size_t insn_count = section.size / 4;
-      sec.instructions.reserve(insn_count);
+      sec.instructions.resize(insn_count);
 
-      for (u32 offset = 0; offset < section.size; offset += 4) {
-        u32 addr = section.base_address + offset;
-        u32 raw = memory::load<be_u32>(section.data + offset);
-
-        auto insn = rex::codegen::detail::DecodeInstruction(addr, raw);
-        sec.instructions.push_back(insn);
+      if (insn_count > 0) {
+        // Warm the read-only opcode lookup index before spawning workers.
+        (void)rex::codegen::detail::DecodeInstruction(
+            section.base_address, memory::load<be_u32>(section.data));
       }
+
+      const u8* sec_data = section.data;
+      const u32 sec_base = section.base_address;
+      ParallelForRange(
+          insn_count, jobs,
+          [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+              const u32 offset = static_cast<u32>(i * 4);
+              const u32 addr = sec_base + offset;
+              const u32 raw = memory::load<be_u32>(sec_data + offset);
+              sec.instructions[i] = rex::codegen::detail::DecodeInstruction(addr, raw);
+            }
+          },
+          4096);
     }
 
     sections_.push_back(std::move(sec));
@@ -79,9 +92,13 @@ const u8* DecodedBinary::GetRawData(u32 addr, size_t len) const {
 }
 
 const CodeRegion* DecodedBinary::FindRegionContaining(u32 addr) const {
-  for (const auto& region : code_regions_) {
-    if (region.Contains(addr))
-      return &region;
+  auto it = std::upper_bound(code_regions_.begin(), code_regions_.end(), addr,
+                             [](u32 a, const CodeRegion& r) { return a < r.start; });
+  if (it != code_regions_.begin()) {
+    --it;
+    if (it->Contains(addr)) {
+      return &(*it);
+    }
   }
   return nullptr;
 }

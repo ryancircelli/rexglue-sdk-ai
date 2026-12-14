@@ -12,6 +12,7 @@
 #pragma once
 
 #include <unordered_set>
+#include <vector>
 
 #include "codegen_context.h"
 
@@ -41,8 +42,10 @@ inline std::unordered_set<u32> BuildKnownFunctions(const FunctionGraph& graph,
  * Discovers blocks for all pending functions.
  *
  * @param known_functions Function entry points that bound a function.
+ * @param discovered_out Optional output receiving the addresses attempted in this pass.
  */
 size_t DiscoverPendingFunctions(CodegenContext& ctx,
-                                const std::unordered_set<u32>& known_functions);
+                                const std::unordered_set<u32>& known_functions,
+                                std::vector<u32>* discovered_out = nullptr);
 
 }  // namespace rex::codegen

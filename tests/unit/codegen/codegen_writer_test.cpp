@@ -28,6 +28,7 @@
 
 #include "codegen/codegen_context.h"
 #include "codegen/codegen_writer.h"
+#include "codegen/decoded_binary.h"
 #include "codegen/module_stub.h"
 
 namespace fs = std::filesystem;
@@ -285,5 +286,119 @@ REX_TEST_CASE("Every name a recomp file calls is declared in its header",
       INFO("file " << name << " calls " << called << " with no declaration");
       CHECK(declared.contains(called));
     }
+  }
+}
+
+namespace {
+
+void AppendBE32(std::vector<u8>& buf, u32 word) {
+  buf.push_back(static_cast<u8>(word >> 24));
+  buf.push_back(static_cast<u8>(word >> 16));
+  buf.push_back(static_cast<u8>(word >> 8));
+  buf.push_back(static_cast<u8>(word));
+}
+
+std::vector<std::pair<std::string, std::string>> SnapshotDirectory(const fs::path& dir) {
+  std::vector<std::pair<std::string, std::string>> files;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    if (!entry.is_regular_file())
+      continue;
+    files.emplace_back(entry.path().filename().string(), ReadText(entry.path()));
+  }
+  std::ranges::sort(files, {}, &std::pair<std::string, std::string>::first);
+  return files;
+}
+
+}  // namespace
+
+REX_TEST_CASE("Parallel codegen produces byte-identical output to serial codegen",
+              "[codegen][codegen_writer][parallel]") {
+  constexpr u32 kFuncCount = 64;
+  constexpr u32 kWordsPerFunc = 8;
+  constexpr u32 kFuncBytes = kWordsPerFunc * 4;
+
+  // Build 64 varied functions with arithmetic, stack loads/stores, internal branches,
+  // cross-function calls, and returns so CallUsage, NoReturn, EmitCpp, partitioning,
+  // and parallel file writes are all exercised across multiple buckets.
+  std::vector<u8> binary_data;
+  binary_data.reserve(size_t{kFuncCount} * kFuncBytes);
+  for (u32 i = 0; i < kFuncCount; ++i) {
+    AppendBE32(binary_data, 0x9421FFE0u);  // stwu r1, -32(r1)
+    AppendBE32(binary_data, 0x90610008u);  // stw r3, 8(r1)
+    AppendBE32(binary_data, 0x80810008u);  // lwz r4, 8(r1)
+    AppendBE32(binary_data, 0x38640000u | (i & 0xFFFFu));  // addi r3, r4, i
+    AppendBE32(binary_data, 0x2C030000u);  // cmpwi r3, 0
+    AppendBE32(binary_data, 0x41820008u);  // beq +8 (to addi r1, r1, 32)
+    if (i + 1 < kFuncCount) {
+      // bl next_func (offset = kFuncBytes - 6*4 = 8 bytes)
+      AppendBE32(binary_data, 0x48000009u);
+    } else {
+      AppendBE32(binary_data, 0x60000000u);  // nop
+    }
+    AppendBE32(binary_data, 0x4E800020u);  // blr
+  }
+
+  auto run_with_jobs = [&](u32 jobs, std::string_view tag) {
+    rex::test::TempFolder folder(std::string("rexglue_parallel_") + std::string(tag) + "_");
+    StubModule mod;
+    mod.Load(kBaseAddress, binary_data.data(), binary_data.size());
+
+    RecompilerConfig config;
+    config.project_name = "parproj";
+    config.out_directory_path = "generated";
+
+    auto ctx = CodegenContext::Create(BinaryView::FromModule(mod), std::move(config));
+    ctx.SetConfigDir(folder.path);
+    ctx.SetJobs(jobs);
+    Limits limits;
+    limits.max_file_size_bytes = 4096;  // Force multiple recomp buckets.
+    ctx.SetLimits(limits);
+    ctx.GetAnalysisState().format = "xex";
+    ctx.GetAnalysisState().load_address = kBaseAddress;
+    ctx.GetAnalysisState().entry_point = kBaseAddress;
+    ctx.GetAnalysisState().image_size = static_cast<u32>(binary_data.size());
+    ctx.InitDecoded();
+
+    for (u32 i = 0; i < kFuncCount; ++i) {
+      const u32 addr = kBaseAddress + i * kFuncBytes;
+      auto* node = ctx.graph.AddFunction(addr, kFuncBytes, FunctionAuthority::kDiscovered, true);
+      REQUIRE(node != nullptr);
+      std::vector<rex::codegen::detail::Instruction*> insns;
+      insns.reserve(kWordsPerFunc);
+      for (u32 w = 0; w < kWordsPerFunc; ++w) {
+        insns.push_back(ctx.GetDecoded().FindInsn(addr + w * 4));
+      }
+      node->Discover({{addr, kFuncBytes}}, std::move(insns), {addr + 7 * 4});
+    }
+    for (u32 i = 0; i + 1 < kFuncCount; ++i) {
+      const u32 addr = kBaseAddress + i * kFuncBytes;
+      const u32 next_addr = kBaseAddress + (i + 1) * kFuncBytes;
+      auto* target = ctx.graph.GetFunction(next_addr);
+      REQUIRE(target != nullptr);
+      ctx.graph.AddCallToFunction(addr, addr + 6 * 4, CallTarget::MakeFunction(target));
+    }
+    ctx.graph.SealAll();
+
+    CodegenWriter writer(ctx);
+    REQUIRE(writer.Write(false));
+    return std::pair{writer.GetWrittenFiles(), SnapshotDirectory(folder.path / "generated")};
+  };
+
+  const auto [serial_written, serial_files] = run_with_jobs(1, "j1");
+  const auto [parallel4_written, parallel4_files] = run_with_jobs(4, "j4");
+  const auto [parallel8_written, parallel8_files] = run_with_jobs(8, "j8");
+
+  REQUIRE(serial_files.size() > 10);
+  CHECK(parallel4_written == serial_written);
+  CHECK(parallel8_written == serial_written);
+  REQUIRE(parallel4_files.size() == serial_files.size());
+  REQUIRE(parallel8_files.size() == serial_files.size());
+
+  for (size_t i = 0; i < serial_files.size(); ++i) {
+    INFO("Comparing file: " << serial_files[i].first);
+    CHECK(parallel4_files[i].first == serial_files[i].first);
+    CHECK(parallel4_files[i].second == serial_files[i].second);
+    CHECK(parallel8_files[i].first == serial_files[i].first);
+    CHECK(parallel8_files[i].second == serial_files[i].second);
   }
 }

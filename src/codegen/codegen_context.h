@@ -183,6 +183,12 @@ class CodegenContext : public rex::MoveOnly {
   void SetHasDLLModules(bool has) { has_dll_modules_ = has; }
   bool HasDLLModules() const { return has_dll_modules_; }
 
+  /** Sets the worker thread count for parallel codegen phases (0 = auto / REX_CODEGEN_JOBS). */
+  void SetJobs(u32 jobs) { jobs_ = jobs; }
+  u32 GetJobs() const { return jobs_; }
+  /** Returns the resolved positive worker thread count for this context. */
+  u32 GetEffectiveJobs() const;
+
  private:
   CodegenContext() = default;
 
@@ -192,6 +198,7 @@ class CodegenContext : public rex::MoveOnly {
   Limits limits_;
   std::unique_ptr<DecodedBinary> decoded_;
   std::filesystem::path config_dir_;
+  u32 jobs_ = 0;
   bool is_dll_module_ = false;
   bool has_dll_modules_ = false;
 };

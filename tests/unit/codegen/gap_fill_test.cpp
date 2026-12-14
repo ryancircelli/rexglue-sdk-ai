@@ -12,7 +12,11 @@
 #include "rex_test.h"
 #include "temp_folder.h"
 #include "base/xex_builder.h"
+#include "codegen/codegen_context.h"
+#include "codegen/module_stub.h"
+#include "codegen/pipeline.h"
 
+#include <algorithm>
 #include <format>
 #include <string>
 #include <vector>
@@ -404,4 +408,86 @@ REX_TEST_CASE("A forward branch over alignment nops stays 1 function", "[codegen
                               kCmpwiR3Nine, kBltBack4, kBlr});
   CHECK(HasFunction(tree, 2));
   CHECK_FALSE(HasFunction(tree, 6));
+}
+
+REX_TEST_CASE(
+    "Large uncovered gap-fill regions complete deterministically across serial and parallel runs",
+    "[codegen][gapfill][discover][parallel]") {
+  // Build a synthetic executable section with:
+  //  - A single large uncovered region (>16,384 words) mixing valid frameless functions,
+  //    nonvolatile-first data words, and a forward tail-call thunk
+  //  - Hundreds of null-delimited small gap-fill regions
+  // Verify that GapFill scales linearly without quadratic blowup and produces identical function
+  // graphs between jobs=1 and jobs=4.
+  constexpr u32 kBase = 0x82000000;
+  constexpr u32 kLargeFuncCount = 4500;  // 4500 * 4 words = 18,000 words (> 16,384 threshold)
+  constexpr u32 kSmallRegionCount = 500;
+
+  std::vector<u8> bytes;
+  bytes.reserve((kLargeFuncCount * 4 + kSmallRegionCount * 3 + 4) * 4);
+  auto push_be32 = [&](u32 word) {
+    bytes.push_back(static_cast<u8>(word >> 24));
+    bytes.push_back(static_cast<u8>(word >> 16));
+    bytes.push_back(static_cast<u8>(word >> 8));
+    bytes.push_back(static_cast<u8>(word));
+  };
+
+  // Entry function (covered before GapFill)
+  push_be32(kLiR3One);
+  push_be32(kBlr);
+
+  // Large contiguous region: alternating nonvolatile-first data word + valid 3-word function
+  for (u32 i = 0; i < kLargeFuncCount; ++i) {
+    push_be32(kLwzR16FromR9);  // data word skipped by HasNonvolatileFirst
+    push_be32(kLiR3Two);
+    push_be32(kAddiR3Eight);
+    push_be32(kBlr);
+  }
+  // Null separator before many small regions
+  push_be32(0);
+  push_be32(0);
+  for (u32 i = 0; i < kSmallRegionCount; ++i) {
+    push_be32(kLiR3Three);
+    push_be32(kBlr);
+    push_be32(0);
+  }
+
+  auto run_analysis = [&](u32 jobs) {
+    rex::codegen::StubModule mod;
+    mod.Load(kBase, bytes.data(), bytes.size());
+
+    rex::codegen::RecompilerConfig cfg;
+    cfg.project_name = "gapfill_scale";
+    auto ctx = rex::codegen::CodegenContext::Create(rex::codegen::BinaryView::FromModule(mod),
+                                                    std::move(cfg));
+    ctx.SetJobs(jobs);
+    ctx.GetAnalysisState().format = "xex";
+    ctx.GetAnalysisState().load_address = kBase;
+    ctx.GetAnalysisState().entry_point = kBase;
+    ctx.GetAnalysisState().image_size = static_cast<u32>(bytes.size());
+
+    ctx.InitDecoded();
+    ctx.graph.AddFunction(kBase, 8, rex::codegen::FunctionAuthority::kPData, true);
+    ctx.scan.pdata_sizes[kBase] = 8;
+
+    REQUIRE(rex::codegen::detail::ScanRegions(ctx));
+    REQUIRE(rex::codegen::detail::DiscoverFunctions(ctx));
+    REQUIRE(rex::codegen::detail::GapFill(ctx));
+    REQUIRE(rex::codegen::detail::MergeFunctions(ctx));
+    REQUIRE(rex::codegen::detail::ValidateGraph(ctx));
+
+    std::vector<std::pair<u32, u32>> funcs;
+    funcs.reserve(ctx.graph.GetFunctionCount());
+    for (const auto& [addr, node] : ctx.graph.GetFunctions()) {
+      funcs.emplace_back(addr, node->GetSize());
+    }
+    std::sort(funcs.begin(), funcs.end());
+    return funcs;
+  };
+
+  const auto serial = run_analysis(1);
+  const auto parallel = run_analysis(4);
+
+  REQUIRE(serial.size() == 1 + kLargeFuncCount + kSmallRegionCount);
+  CHECK(parallel == serial);
 }

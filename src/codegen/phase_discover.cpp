@@ -12,9 +12,12 @@
 #include "decoded_binary.h"
 #include "function_scanner.h"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "pipeline.h"
 #include "known_function.h"
@@ -67,16 +70,51 @@ bool CanRegisterTailTarget(const CodegenContext& ctx, u32 target) {
   return true;
 }
 
-bool IsInsideAnyDiscoveredBlock(const FunctionGraph& graph, u32 addr) {
-  for (const auto& [base, node] : graph.GetFunctions()) {
-    if (addr < base || addr >= base + node->GetSize())
-      continue;
-    for (const auto& block : node->GetBlocks()) {
-      if (block.Contains(addr))
-        return true;
+const CodeRegion* FindCodeRegion(const std::vector<CodeRegion>& regions, u32 addr) {
+  auto it = std::upper_bound(regions.begin(), regions.end(), addr,
+                             [](u32 a, const CodeRegion& r) { return a < r.start; });
+  if (it != regions.begin()) {
+    --it;
+    if (it->Contains(addr)) {
+      return &(*it);
     }
   }
-  return false;
+  return nullptr;
+}
+
+std::vector<std::pair<u32, u32>> BuildDiscoveredBlockIndex(const FunctionGraph& graph) {
+  std::vector<std::pair<u32, u32>> ranges;
+  ranges.reserve(graph.GetFunctionCount());
+  for (const auto& [base, node] : graph.GetFunctions()) {
+    const u32 func_end = base + node->GetSize();
+    for (const auto& block : node->GetBlocks()) {
+      const u32 start = std::max(block.base, base);
+      const u32 end = std::min(block.GetEnd(), func_end);
+      if (start < end) {
+        ranges.emplace_back(start, end);
+      }
+    }
+  }
+  if (ranges.size() <= 1) {
+    return ranges;
+  }
+  std::sort(ranges.begin(), ranges.end());
+  size_t out = 0;
+  for (size_t i = 1; i < ranges.size(); ++i) {
+    if (ranges[i].first <= ranges[out].second) {
+      ranges[out].second = std::max(ranges[out].second, ranges[i].second);
+    } else {
+      ranges[++out] = ranges[i];
+    }
+  }
+  ranges.resize(out + 1);
+  return ranges;
+}
+
+bool IsInsideBlockIndex(const std::vector<std::pair<u32, u32>>& ranges, u32 addr) {
+  auto it = std::upper_bound(ranges.begin(), ranges.end(), addr,
+                             [](u32 a, const std::pair<u32, u32>& r) { return a < r.first; });
+  return it != ranges.begin() && addr < std::prev(it)->second;
 }
 
 void DiscoverFunction(CodegenContext& ctx, u32 func_addr,
@@ -115,13 +153,7 @@ void DiscoverFunction(CodegenContext& ctx, u32 func_addr,
     }
   }
 
-  const CodeRegion* region = nullptr;
-  for (const auto& r : ctx.scan.code_regions) {
-    if (r.Contains(func_addr)) {
-      region = &r;
-      break;
-    }
-  }
+  const CodeRegion* region = FindCodeRegion(ctx.scan.code_regions, func_addr);
   if (!region) {
     REXCG_WARN("Analyze: function 0x{:08X} not in any code region", func_addr);
     return;
@@ -367,6 +399,7 @@ void DiscoverAllFunctions(CodegenContext& ctx) {
   // fall inside an existing function's discovered blocks (for example, an assembly target reached
   // only via `b target` or an unvisited trailing thunk).
   for (size_t tail_iter = 0; tail_iter < max_iterations; ++tail_iter) {
+    auto block_index = BuildDiscoveredBlockIndex(graph);
     std::vector<u32> new_targets;
     std::unordered_set<u32> seen;
     for (const auto& [base, node] : graph.GetFunctions()) {
@@ -375,7 +408,7 @@ void DiscoverAllFunctions(CodegenContext& ctx) {
           continue;
         }
         if (seen.insert(jump.target).second && CanRegisterTailTarget(ctx, jump.target) &&
-            !IsInsideAnyDiscoveredBlock(graph, jump.target)) {
+            !IsInsideBlockIndex(block_index, jump.target)) {
           new_targets.push_back(jump.target);
         }
       }
@@ -397,15 +430,14 @@ void DiscoverAllFunctions(CodegenContext& ctx) {
 }  // anonymous namespace
 
 size_t DiscoverPendingFunctions(CodegenContext& ctx,
-                                const std::unordered_set<u32>& known_functions) {
-  std::vector<u32> pending;
-  for (const auto& [addr, node] : ctx.graph.GetFunctions()) {
-    if (node->CanDiscover()) {
-      pending.push_back(addr);
-    }
-  }
+                                const std::unordered_set<u32>& known_functions,
+                                std::vector<u32>* discovered_out) {
+  std::vector<u32> pending = ctx.graph.TakeDiscoverableFunctions();
   for (u32 func_addr : pending) {
     DiscoverFunction(ctx, func_addr, known_functions);
+    if (discovered_out) {
+      discovered_out->push_back(func_addr);
+    }
   }
   return pending.size();
 }

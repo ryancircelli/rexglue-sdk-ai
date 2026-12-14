@@ -506,6 +506,7 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
 
     auto ctx = CodegenContext::Create(std::move(bv), std::move(cfg));
     ctx.SetLimits(opts.limits);
+    ctx.SetJobs(opts.jobs);
     ctx.SetConfigDir(config_dir);
     ctx.GetAnalysisState().format = "xex";
     ctx.GetAnalysisState().load_address = ctx.GetBinary().GetBaseAddress();
@@ -529,6 +530,7 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
 
     auto ctx = CodegenContext::Create(std::move(bv), std::move(cfg));
     ctx.SetLimits(opts.limits);
+    ctx.SetJobs(opts.jobs);
     ctx.SetConfigDir(config_dir);
     ctx.GetAnalysisState().format = "xex";
     ctx.GetAnalysisState().load_address = ctx.GetBinary().GetBaseAddress();

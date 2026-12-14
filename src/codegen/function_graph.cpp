@@ -24,6 +24,7 @@
 #include <rex/assert.h>
 #include "binary_view.h"
 #include "function_graph.h"
+#include "parallel.h"
 #include <rex/logging/log_category.h>
 #include "codegen_categories.h"
 #include <rex/memory/endian.h>
@@ -446,9 +447,24 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
     REXCG_TRACE("Function 0x{:08X} has {} SEH scopes", GetBase(), seh_info->scopes.size());
   }
 
-  std::unordered_set<size_t> labels;
-  labels.reserve(64);
-  std::unordered_set<u32> unknown_labels;
+  struct EmitScratch {
+    std::unordered_set<size_t> labels;
+    std::unordered_set<u32> unknown_labels;
+    std::string body;
+    std::unordered_set<size_t> emitted_labels;
+    std::unordered_map<u32, CSRState> pending_entries;
+    std::unordered_map<u32, CSRState> label_entries;
+
+    EmitScratch() {
+      labels.reserve(64);
+      body.reserve(8192);
+    }
+  };
+  thread_local EmitScratch scratch;
+  auto& labels = scratch.labels;
+  auto& unknown_labels = scratch.unknown_labels;
+  labels.clear();
+  unknown_labels.clear();
 
   for (const auto& block : GetBlocks()) {
     auto* block_data = reinterpret_cast<const u32*>(ctx.binary.Translate(block.base));
@@ -612,14 +628,14 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
   CSRState csr_state = CSRState::kUnknown;
   RecompilerLocalVariables local_variables;
 
-  std::string body;
-  body.reserve(4096);
+  auto& body = scratch.body;
+  body.clear();
 
   ppc_insn insn;
-  std::unordered_set<size_t> emitted_labels;
+  auto& emitted_labels = scratch.emitted_labels;
   StackForwarding forwarding;
-  std::unordered_map<u32, CSRState> pending_entries;
-  std::unordered_map<u32, CSRState> label_entries;
+  auto& pending_entries = scratch.pending_entries;
+  auto& label_entries = scratch.label_entries;
   bool restart = false;
 
   do {
@@ -737,6 +753,9 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         continue;
       }
 
+      bool have_cached_insn = false;
+      ppc_insn cached_insn;
+
       while (block_base < block_end && !restart) {
         if (labels.find(block_base) != labels.end() && emitted_labels.insert(block_base).second) {
           EmitPrintln(body, "loc_{:X}:", block_base);
@@ -771,7 +790,12 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
           active_jt = &st_it->second;
         }
 
-        Disassemble(data, 4, block_base, insn);
+        if (have_cached_insn) {
+          insn = cached_insn;
+          have_cached_insn = false;
+        } else {
+          Disassemble(data, 4, block_base, insn);
+        }
 
         ppc_insn next_insn;
         const u32 next_address = block_base + 4;
@@ -918,6 +942,10 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
             FallsThrough(ctx.graph, rex::codegen::detail::DecodeInstruction(
                                         block_base + 4 * (consumed - 1),
                                         memory::load<be_u32>(data + consumed - 1)));
+        if (consumed == 1 && can_peek) {
+          cached_insn = next_insn;
+          have_cached_insn = true;
+        }
         block_base += 4 * consumed;
         data += consumed;
       }
@@ -1072,6 +1100,7 @@ FunctionNode* FunctionGraph::AddFunction(u32 base, u32 size, FunctionAuthority a
   tables_->functions[base] = std::move(node);
   tables_->functions_by_base[base] = node_ptr;
   tables_->no_return.reset();
+  tables_->pending_discovery.push_back(base);
 
   tables_->function_has_xrefs[base] = has_xrefs;
 
@@ -1100,20 +1129,50 @@ class NoReturnSolver {
   explicit NoReturnSolver(const FunctionGraph& graph) : graph_(graph) {}
 
   /** Computes the entry points of the functions that never return. */
-  std::unordered_set<u32> Solve() {
-    std::vector<Flow> flows;
+  std::unordered_set<u32> Solve(u32 jobs = 1) {
+    std::vector<const FunctionNode*> candidates;
+    candidates.reserve(graph_.GetFunctionCount());
     for (const auto& [base, node] : graph_.GetFunctions()) {
       if (node->IsImport() || !node->IsSealed() || node->GetInstructions().empty())
         continue;
-      Flow flow{node.get(), {node->GetInstructions().begin(), node->GetInstructions().end()}};
-      std::ranges::sort(flow.insns, {}, &Instruction::address);
-      flows.push_back(std::move(flow));
+      candidates.push_back(node.get());
     }
+
+    std::vector<Flow> flows(candidates.size());
+    ParallelForRange(
+        candidates.size(), jobs,
+        [&](size_t begin, size_t end) {
+          for (size_t i = begin; i < end; ++i) {
+            const FunctionNode* node = candidates[i];
+            flows[i].node = node;
+            flows[i].insns.assign(node->GetInstructions().begin(), node->GetInstructions().end());
+            std::ranges::sort(flows[i].insns, {}, &Instruction::address);
+          }
+        },
+        64);
+
+    std::vector<u8> is_no_return(flows.size(), 0);
+    std::vector<u8> wave_found(flows.size(), 0);
     for (bool changed = true; changed;) {
       changed = false;
-      for (const Flow& flow : flows) {
-        if (!no_return_.contains(flow.node->GetBase()) && !MayReturn(flow)) {
-          no_return_.insert(flow.node->GetBase());
+      ParallelForRange(
+          flows.size(), jobs,
+          [&](size_t begin, size_t end) {
+            std::vector<u8> seen;
+            std::vector<size_t> stack;
+            for (size_t i = begin; i < end; ++i) {
+              if (!is_no_return[i] && !MayReturn(flows[i], seen, stack)) {
+                wave_found[i] = 1;
+              } else {
+                wave_found[i] = 0;
+              }
+            }
+          },
+          64);
+      for (size_t i = 0; i < flows.size(); ++i) {
+        if (wave_found[i]) {
+          is_no_return[i] = 1;
+          no_return_.insert(flows[i].node->GetBase());
           changed = true;
         }
       }
@@ -1135,11 +1194,11 @@ class NoReturnSolver {
    * Reports whether any path from the entry leaves the function by a return, by a jump to a
    * function that returns or by a jump to an address no instruction of the function covers.
    */
-  bool MayReturn(const Flow& flow) const {
+  bool MayReturn(const Flow& flow, std::vector<u8>& seen, std::vector<size_t>& stack) const {
     const auto& insns = flow.insns;
     const u32 base = flow.node->GetBase();
-    std::vector<bool> seen(insns.size());
-    std::vector<size_t> stack;
+    seen.assign(insns.size(), 0);
+    stack.clear();
 
     const auto find = [&](u32 addr) {
       const auto it = std::ranges::lower_bound(insns, addr, {}, &Instruction::address);
@@ -1164,7 +1223,7 @@ class NoReturnSolver {
       stack.pop_back();
       if (seen[at])
         continue;
-      seen[at] = true;
+      seen[at] = 1;
 
       const Instruction& insn = *insns[at];
       const u32 next = insn.address + 4;
@@ -1220,6 +1279,12 @@ class NoReturnSolver {
 
 }  // namespace
 
+void FunctionGraph::PrepareNoReturn(u32 jobs) const {
+  if (!tables_->no_return) {
+    tables_->no_return = NoReturnSolver(*this).Solve(jobs);
+  }
+}
+
 bool FunctionGraph::IsNoReturn(u32 entry) const {
   if (IsDeclaredNoReturn(entry))
     return true;
@@ -1263,6 +1328,32 @@ bool FunctionGraph::RemoveFunction(u32 entry_point) {
   tables_->no_return.reset();
   tables_->function_has_xrefs.erase(entry_point);
   return true;
+}
+
+std::vector<u32> FunctionGraph::TakeDiscoverableFunctions() {
+  std::vector<u32> queued;
+  queued.swap(tables_->pending_discovery);
+  if (queued.empty()) {
+    return queued;
+  }
+  if (queued.size() == 1) {
+    const FunctionNode* node = GetFunction(queued[0]);
+    if (!node || !node->CanDiscover()) {
+      queued.clear();
+    }
+    return queued;
+  }
+  std::sort(queued.begin(), queued.end());
+  queued.erase(std::unique(queued.begin(), queued.end()), queued.end());
+  std::vector<u32> result;
+  result.reserve(queued.size());
+  for (u32 base : queued) {
+    const FunctionNode* node = GetFunction(base);
+    if (node && node->CanDiscover()) {
+      result.push_back(base);
+    }
+  }
+  return result;
 }
 
 FunctionNode* FunctionGraph::GetFunctionContaining(u32 addr) {
@@ -1419,6 +1510,7 @@ void FunctionGraph::AddUnresolvedJumpToFunction(u32 entry, u32 site, u32 target,
   }
 
   node->AddUnresolvedJump(site, target, is_call, conditional);
+  tables_->unresolved_by_target[target].push_back(entry);
   REXCG_TRACE("FunctionGraph: added unresolved {} 0x{:08X}->0x{:08X} to function 0x{:08X}",
               is_call ? "call" : "jump", site, target, entry);
 }
@@ -1713,8 +1805,15 @@ TargetType FunctionGraph::ClassifyTarget(u32 target, u32 caller_addr,
 }
 
 void FunctionGraph::NotifyFunctionAdded(FunctionNode* new_function) {
-  for (auto& [base, node] : tables_->functions) {
-    if (node.get() != new_function && node->IsPending()) {
+  auto it = tables_->unresolved_by_target.find(new_function->GetBase());
+  if (it == tables_->unresolved_by_target.end()) {
+    return;
+  }
+  auto waiters = std::move(it->second);
+  tables_->unresolved_by_target.erase(it);
+  for (u32 waiter_base : waiters) {
+    auto* node = GetFunction(waiter_base);
+    if (node && node != new_function && node->IsPending()) {
       node->TryResolveAgainst(new_function);
     }
   }

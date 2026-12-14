@@ -29,7 +29,8 @@ using rex::Result;
 [[nodiscard]] Result<void> CodegenFromConfig(const std::string& config_path, const CLIContext& ctx,
                                              const std::vector<std::string>& targets,
                                              bool ignore_stamp = false,
-                                             const rex::codegen::Limits& limits = {});
+                                             const rex::codegen::Limits& limits = {},
+                                             u32 jobs = 0);
 
 [[nodiscard]] Result<std::string> DiscoverManifestInCwd();
 

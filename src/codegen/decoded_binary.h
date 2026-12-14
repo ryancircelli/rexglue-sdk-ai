@@ -73,7 +73,7 @@ class DecodedBinary : public rex::NonCopyable {
  public:
   explicit DecodedBinary(const BinaryView& binary);
 
-  void Decode();
+  void Decode(u32 jobs = 0);
 
   /**
    * Returns the instruction at an address in O(1), or null when the address is not in an executable

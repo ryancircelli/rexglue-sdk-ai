@@ -37,6 +37,7 @@ struct ProjectRecompilerOptions {
   std::string sdk_version;
 
   ToolApp* tools = nullptr; /**< App that opens the tool runtime for the run. Required. */
+  u32 jobs = 0; /**< Worker thread count for parallel codegen phases (0 = auto / REX_CODEGEN_JOBS). */
 };
 
 /** Runs code generation for every targeted module of a manifest. */

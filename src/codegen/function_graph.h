@@ -73,12 +73,27 @@ class FunctionGraph : public rex::MoveOnly {
    */
   bool IsNoReturn(u32 entry) const;
 
+  /**
+   * Computes and caches the no-return function set up front so concurrent readers can safely call
+   * IsNoReturn() without synchronization.
+   */
+  void PrepareNoReturn(u32 jobs = 0) const;
+
   /** Returns the function at an entry point in O(1), or null when absent. */
   FunctionNode* GetFunction(u32 entry_point);
   const FunctionNode* GetFunction(u32 entry_point) const;
 
   /** Removes a function, to clean up absorbed GAP_FILLs. */
   bool RemoveFunction(u32 entry_point);
+
+  /**
+   * Drains and returns all function bases currently in kRegistered state in ascending address
+   * order. Bases that have already been discovered or removed are skipped.
+   */
+  std::vector<u32> TakeDiscoverableFunctions();
+
+  /** Returns the queued (not yet drained) discoverable function bases. */
+  const std::vector<u32>& PeekDiscoverableFunctions() const { return tables_->pending_discovery; }
 
   /**
    * Returns the function containing an address in O(log f) through the sorted base index, or null
@@ -186,6 +201,10 @@ class FunctionGraph : public rex::MoveOnly {
     std::unordered_map<u32, bool> function_has_xrefs;
     std::unordered_set<u32> declared_no_return;
     std::optional<std::unordered_set<u32>> no_return;
+    /** Target address -> function bases with at least one unresolved jump to that target. */
+    std::unordered_map<u32, std::vector<u32>> unresolved_by_target;
+    /** Function bases added in kRegistered state awaiting discovery. */
+    std::vector<u32> pending_discovery;
   };
 
   std::unique_ptr<Tables> tables_ = std::make_unique<Tables>();

@@ -1,6 +1,7 @@
 #include "builder_context.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstring>
 #include <string_view>
@@ -135,46 +136,83 @@ bool BuilderContext::CanLocalizeNonVolatiles() const {
          !fn.IsRegisterSharing() && !seh_scope;
 }
 
-std::string BuilderContext::R(size_t index) {
+struct RegisterNameTables {
+  std::array<std::string, 32> r_local;
+  std::array<std::string, 32> r_ctx;
+  std::array<std::string, 32> f_local;
+  std::array<std::string, 32> f_ctx;
+  std::array<std::string, 128> v_local;
+  std::array<std::string, 128> v_ctx;
+  std::array<std::string, 8> cr_local;
+  std::array<std::string, 8> cr_ctx;
+
+  RegisterNameTables() {
+    for (size_t i = 0; i < 32; ++i) {
+      r_local[i] = std::format("r{}", i);
+      r_ctx[i] = std::format("ctx.r{}", i);
+      f_local[i] = std::format("f{}", i);
+      f_ctx[i] = std::format("ctx.f{}", i);
+    }
+    for (size_t i = 0; i < 128; ++i) {
+      v_local[i] = std::format("v{}", i);
+      v_ctx[i] = std::format("ctx.v{}", i);
+    }
+    for (size_t i = 0; i < 8; ++i) {
+      cr_local[i] = std::format("cr{}", i);
+      cr_ctx[i] = std::format("ctx.cr{}", i);
+    }
+  }
+};
+
+const RegisterNameTables& RegNames() {
+  static const RegisterNameTables kTables;
+  return kTables;
+}
+
+std::string_view BuilderContext::R(size_t index) {
   const auto& cfg = GetConfig();
+  const auto& names = RegNames();
   if (!fn.GetMillicode() && ((cfg.non_argument_registers_as_local_variables &&
                               !fn.IsRegisterSharing() &&
                               (index == 0 || index == 11 || index == 12)) ||
                              (CanLocalizeNonVolatiles() && index >= 14))) {
     locals.r[index] = true;
-    return std::format("r{}", index);
+    return names.r_local[index];
   }
-  return std::format("ctx.r{}", index);
+  return names.r_ctx[index];
 }
 
-std::string BuilderContext::F(size_t index) {
+std::string_view BuilderContext::F(size_t index) {
   const auto& cfg = GetConfig();
+  const auto& names = RegNames();
   if (!fn.GetMillicode() && ((cfg.non_argument_registers_as_local_variables && index == 0) ||
                              (CanLocalizeNonVolatiles() && index >= 14))) {
     locals.f[index] = true;
-    return std::format("f{}", index);
+    return names.f_local[index];
   }
-  return std::format("ctx.f{}", index);
+  return names.f_ctx[index];
 }
 
-std::string BuilderContext::V(size_t index) {
+std::string_view BuilderContext::V(size_t index) {
   const auto& cfg = GetConfig();
+  const auto& names = RegNames();
   if (!fn.GetMillicode() &&
       ((cfg.non_argument_registers_as_local_variables && (index >= 32 && index <= 63)) ||
        (CanLocalizeNonVolatiles() &&
         ((index >= 14 && index <= 31) || (index >= 64 && index <= 127))))) {
     locals.v[index] = true;
-    return std::format("v{}", index);
+    return names.v_local[index];
   }
-  return std::format("ctx.v{}", index);
+  return names.v_ctx[index];
 }
 
-std::string BuilderContext::CR(size_t index) {
+std::string_view BuilderContext::CR(size_t index) {
+  const auto& names = RegNames();
   if (GetConfig().cr_registers_as_local_variables) {
     locals.cr[index] = true;
-    return std::format("cr{}", index);
+    return names.cr_local[index];
   }
-  return std::format("ctx.cr{}", index);
+  return names.cr_ctx[index];
 }
 
 const char* BuilderContext::CTR() {
@@ -476,7 +514,7 @@ void BuilderContext::EmitMidAsmHook() {
                       mid_asm_hook->second.jump_address_on_false != 0 ||
                       mid_asm_hook->second.jump_address_on_true != 0;
 
-  const std::string r1 = R(1);
+  const std::string_view r1 = R(1);
   Println("\t{}.u64 -= rex::ppc::kRedZone;", r1);
   Print("\t");
   if (returns_bool)

@@ -52,6 +52,7 @@ CallUsage ComputeCallUsage(const FunctionNode& fn, const std::unordered_set<u32>
  * @return The registers read by each function that reads any, by entry address.
  */
 std::unordered_map<u32, CallUsage> ComputeCallUsages(std::span<const FunctionNode* const> functions,
-                                                     const std::unordered_set<u32>& millicode);
+                                                     const std::unordered_set<u32>& millicode,
+                                                     u32 jobs = 0);
 
 }  // namespace rex::codegen

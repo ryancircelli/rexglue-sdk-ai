@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -13,6 +14,7 @@
 #include "call_usage.h"
 #include "function_graph.h"
 #include "output_partition.h"
+#include "parallel.h"
 #include "template_registry.h"
 #include <rex/logging/log_category.h>
 #include "codegen_categories.h"
@@ -25,7 +27,8 @@ namespace {
 
 nlohmann::json BuildTemplateData(const rex::codegen::CodegenContext& ctx,
                                  const std::vector<const rex::codegen::FunctionNode*>& functions,
-                                 const std::unordered_map<u32, std::string>& shim_by_addr) {
+                                 const std::unordered_map<u32, std::string>& shim_by_addr,
+                                 u32 jobs) {
   const auto& cfg = ctx.GetConfig();
 
   size_t code_min = ~static_cast<size_t>(0);
@@ -40,6 +43,7 @@ nlohmann::json BuildTemplateData(const rex::codegen::CodegenContext& ctx,
   }
 
   nlohmann::json functions_json = nlohmann::json::array();
+  functions_json.get_ref<nlohmann::json::array_t&>().reserve(functions.size());
   for (const auto* fn : functions) {
     std::string func_name;
 
@@ -82,10 +86,11 @@ nlohmann::json BuildTemplateData(const rex::codegen::CodegenContext& ctx,
       analysed.push_back(fn);
     }
   }
-  const auto usages = rex::codegen::ComputeCallUsages(analysed, millicode_entries);
+  const auto usages = rex::codegen::ComputeCallUsages(analysed, millicode_entries, jobs);
   std::vector<std::pair<u32, rex::codegen::CallUsage>> usage_entries(usages.begin(), usages.end());
   std::ranges::sort(usage_entries, {}, &decltype(usage_entries)::value_type::first);
   nlohmann::json call_usage_json = nlohmann::json::array();
+  call_usage_json.get_ref<nlohmann::json::array_t&>().reserve(usage_entries.size());
   for (const auto& [address, usage] : usage_entries) {
     call_usage_json.push_back({
         {"address", std::format("0x{:X}", address)},
@@ -307,13 +312,21 @@ bool CodegenWriter::Write(bool force) {
     }
   }
 
+  const u32 jobs = ctx_.GetEffectiveJobs();
+  const auto t_start = std::chrono::steady_clock::now();
+
   const std::string& project_name = GetConfig().project_name;
+  const std::filesystem::path template_override_dir =
+      GetConfig().template_dir.empty() ? std::filesystem::path{}
+                                       : (ctx_.GetConfigDir() / GetConfig().template_dir);
 
   TemplateRegistry registry;
-  if (!GetConfig().template_dir.empty())
-    registry.LoadOverrides(ctx_.GetConfigDir() / GetConfig().template_dir);
+  if (!template_override_dir.empty())
+    registry.LoadOverrides(template_override_dir);
 
-  auto tmpl_data = BuildTemplateData(ctx_, functions, shim_by_addr);
+  auto tmpl_data = BuildTemplateData(ctx_, functions, shim_by_addr, jobs);
+  tmpl_data["is_dll"] = ctx_.IsDLLModule();
+  const auto t_tmpl_data = std::chrono::steady_clock::now();
 
   REXCG_TRACE("Recompile: generating {}_pch.h", project_name);
   out_ = RenderWithJSON(registry, "codegen/pch_h", tmpl_data);
@@ -332,9 +345,9 @@ bool CodegenWriter::Write(bool force) {
   QueueOutput(std::format("{}_init.cpp", project_name));
 
   REXCG_TRACE("Recompile: generating {}_register.cpp", project_name);
-  tmpl_data["is_dll"] = ctx_.IsDLLModule();
   out_ = RenderWithJSON(registry, "codegen/register_cpp", tmpl_data);
   QueueOutput(std::format("{}_register.cpp", project_name));
+  const auto t_templates = std::chrono::steady_clock::now();
 
   // image.bin: the image as loaded (title update patches applied), for tools that analyse the generated code
   // against its bytes. Extracting it from the .xex on disk would miss the patch.
@@ -358,36 +371,51 @@ bool CodegenWriter::Write(bool force) {
     return shim_by_addr.contains(fn->GetBase());
   });
 
-  EmitContext emit_ctx{GetBinary(), GetConfig(), GetGraph(), ctx_.GetLimits(),
-                       static_cast<u32>(GetAnalysisState().entry_point)};
+  // Pre-compute the no-return set so worker threads read FunctionGraph without races.
+  GetGraph().PrepareNoReturn(jobs);
 
-  REXCG_TRACE("Recompiling {} functions...", functions.size());
+  REXCG_TRACE("Recompiling {} functions with {} worker(s)...", functions.size(), jobs);
 
-  std::vector<std::string> bodies;
-  std::vector<FunctionSize> sizes;
-  std::vector<std::unordered_set<std::string>> references;
-  bodies.reserve(functions.size());
-  sizes.reserve(functions.size());
-  references.reserve(functions.size());
+  const size_t fn_count = functions.size();
+  std::vector<std::string> bodies(fn_count);
+  std::vector<FunctionSize> sizes(fn_count);
+  std::vector<std::unordered_set<std::string>> references(fn_count);
+  std::vector<std::vector<MMIOReportSite>> per_fn_mmio(fn_count);
 
   const size_t max_file_bytes = ctx_.GetLimits().max_file_size_bytes;
-  std::unordered_set<std::string> referenced;
+  const u32 entry_point = static_cast<u32>(GetAnalysisState().entry_point);
+
+  ParallelForRange(
+      fn_count, jobs,
+      [&](size_t begin, size_t end) {
+        EmitContext local_emit_ctx{GetBinary(), GetConfig(), GetGraph(), ctx_.GetLimits(),
+                                   entry_point};
+        for (size_t i = begin; i < end; ++i) {
+          const auto* fn = functions[i];
+          local_emit_ctx.referenced = &references[i];
+          local_emit_ctx.mmio_sites = &per_fn_mmio[i];
+          std::string code = fn->EmitCpp(local_emit_ctx);
+          sizes[i] = {fn->GetBase(), code.size()};
+          bodies[i] = std::move(code);
+        }
+      },
+      32);
+
   std::vector<MMIOReportSite> mmio_sites;
-  emit_ctx.referenced = &referenced;
-  emit_ctx.mmio_sites = &mmio_sites;
-  for (const auto* fn : functions) {
-    referenced.clear();
-    std::string code = fn->EmitCpp(emit_ctx);
-    if (code.size() > max_file_bytes) {
-      REXCG_WARN("Function 0x{:08X} is {} bytes, exceeds max_file_size_bytes ({})", fn->GetBase(),
-                 code.size(), max_file_bytes);
+  size_t total_mmio = 0;
+  for (size_t i = 0; i < fn_count; ++i) {
+    if (bodies[i].size() > max_file_bytes) {
+      REXCG_WARN("Function 0x{:08X} is {} bytes, exceeds max_file_size_bytes ({})",
+                 functions[i]->GetBase(), bodies[i].size(), max_file_bytes);
     }
-    sizes.push_back({fn->GetBase(), code.size()});
-    bodies.push_back(std::move(code));
-    references.push_back(referenced);
+    total_mmio += per_fn_mmio[i].size();
   }
-  emit_ctx.referenced = nullptr;
-  emit_ctx.mmio_sites = nullptr;
+  mmio_sites.reserve(total_mmio);
+  for (auto& sites : per_fn_mmio) {
+    mmio_sites.insert(mmio_sites.end(), std::make_move_iterator(sites.begin()),
+                      std::make_move_iterator(sites.end()));
+  }
+  const auto t_emit = std::chrono::steady_clock::now();
 
   for (const auto& [address, declared] : GetConfig().declared_mmio_accesses) {
     const std::string_view block = declared.block == rex::ppc::MMIOBlock::kGPU ? "gpu" : "apu";
@@ -414,28 +442,61 @@ bool CodegenWriter::Write(bool force) {
   auto partition = OutputPartition::Load(output_path / kPartitionFileName);
   auto buckets = partition.Assign(sizes, max_file_bytes);
 
-  for (size_t index = 0; index < buckets.size(); ++index) {
-    // Buckets are address ordered, so a call can precede its definition.
-    std::unordered_set<std::string> needed;
-    for (size_t entry : buckets[index]) {
-      needed.insert(references[entry].begin(), references[entry].end());
-    }
+  struct BucketOutput {
+    std::string header_name;
+    std::string header_content;
+    std::string cpp_name;
+    std::string cpp_content;
+  };
+  std::vector<BucketOutput> bucket_outputs(buckets.size());
 
-    std::vector<std::string> ordered(needed.begin(), needed.end());
-    std::sort(ordered.begin(), ordered.end());
-    Println("#pragma once\n");
-    Println("#include \"{}_pch.h\"\n", project_name);
-    for (const auto& name : ordered) {
-      Println("DECLARE_REX_FUNC({});", name);
-    }
-    QueueOutput(std::format("{}_funcs.{}.h", project_name, index));
+  ParallelFor(
+      buckets.size(), jobs,
+      [&](size_t index) {
+        auto& out_bucket = bucket_outputs[index];
+        out_bucket.header_name = std::format("{}_funcs.{}.h", project_name, index);
+        out_bucket.cpp_name = std::format("{}_recomp.{}.cpp", project_name, index);
 
-    Println("#include \"{}_funcs.{}.h\"\n", project_name, index);
-    for (size_t entry : buckets[index]) {
-      out_ += bodies[entry];
-    }
-    QueueOutput(std::format("{}_recomp.{}.cpp", project_name, index));
+        // Buckets are address ordered, so a call can precede its definition.
+        std::unordered_set<std::string_view> needed;
+        size_t total_body_bytes = 0;
+        for (size_t entry : buckets[index]) {
+          total_body_bytes += bodies[entry].size();
+          for (const auto& ref : references[entry]) {
+            needed.insert(ref);
+          }
+        }
+
+        std::vector<std::string_view> ordered(needed.begin(), needed.end());
+        std::sort(ordered.begin(), ordered.end());
+
+        std::string& header = out_bucket.header_content;
+        header.reserve(ordered.size() * 36 + 128);
+        header += "#pragma once\n\n";
+        std::format_to(std::back_inserter(header), "#include \"{}_pch.h\"\n\n", project_name);
+        for (const auto name : ordered) {
+          header += "DECLARE_REX_FUNC(";
+          header += name;
+          header += ");\n";
+        }
+
+        std::string& cpp = out_bucket.cpp_content;
+        cpp.reserve(total_body_bytes + 64);
+        std::format_to(std::back_inserter(cpp), "#include \"{}_funcs.{}.h\"\n\n", project_name,
+                       index);
+        for (size_t entry : buckets[index]) {
+          cpp += bodies[entry];
+        }
+      },
+      4);
+
+  for (auto& bucket_out : bucket_outputs) {
+    out_ = std::move(bucket_out.header_content);
+    QueueOutput(bucket_out.header_name);
+    out_ = std::move(bucket_out.cpp_content);
+    QueueOutput(bucket_out.cpp_name);
   }
+  const auto t_buckets = std::chrono::steady_clock::now();
 
   out_ = partition.Serialize();
   QueueOutput(kPartitionFileName);
@@ -456,7 +517,19 @@ bool CodegenWriter::Write(bool force) {
     QueueOutput("sources.cmake");
   }
 
-  return FlushPendingWrites();
+  const bool flushed = FlushPendingWrites();
+  const auto t_end = std::chrono::steady_clock::now();
+
+  auto ms = [](auto a, auto b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  REXCG_DEBUG(
+      "CodegenWriter timings (jobs={}): template_data={:.1f}ms templates={:.1f}ms "
+      "emit_cpp={:.1f}ms buckets={:.1f}ms flush={:.1f}ms total={:.1f}ms",
+      jobs, ms(t_start, t_tmpl_data), ms(t_tmpl_data, t_templates), ms(t_templates, t_emit),
+      ms(t_emit, t_buckets), ms(t_buckets, t_end), ms(t_start, t_end));
+
+  return flushed;
 }
 
 void CodegenWriter::QueueOutput(const std::string_view name) {
@@ -475,11 +548,22 @@ bool CodegenWriter::FlushPendingWrites() {
   // A swallowed failure would be stamped as success and skipped on the next run.
   bool ok = true;
 
-  for (const auto& [filename, content] : pending_writes_) {
+  std::vector<WriteOutcome> outcomes(pending_writes_.size(), WriteOutcome::kFailed);
+  const u32 io_jobs = std::min(ctx_.GetEffectiveJobs(), 8u);
+  ParallelFor(
+      pending_writes_.size(), io_jobs,
+      [&](size_t i) {
+        const auto& [filename, content] = pending_writes_[i];
+        outcomes[i] = WriteIfChanged(output_path / filename, content);
+      },
+      4);
+
+  for (size_t i = 0; i < pending_writes_.size(); ++i) {
+    const auto& [filename, content] = pending_writes_[i];
     emitted.insert(filename);
     auto file_path = output_path / filename;
 
-    switch (WriteIfChanged(file_path, content)) {
+    switch (outcomes[i]) {
       case WriteOutcome::kFailed:
         REXCG_ERROR("Failed to write {}", file_path.string());
         ok = false;

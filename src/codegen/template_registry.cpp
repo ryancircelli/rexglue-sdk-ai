@@ -178,9 +178,26 @@ std::string GetEmbeddedTemplatesHash() {
   return kHash;
 }
 
+struct TemplateRegistryAccess {
+  static std::string RenderJSON(TemplateRegistry& registry, const std::string& id,
+                                const nlohmann::json& data) {
+    try {
+      return registry.impl_->Render(id, data);
+    } catch (const TemplateError&) {
+      throw;
+    } catch (const nlohmann::json::exception& e) {
+      throw TemplateError(id, std::string("JSON error: ") + e.what());
+    } catch (const inja::InjaError& e) {
+      throw TemplateError(id, e.what());
+    } catch (const std::exception& e) {
+      throw TemplateError(id, e.what());
+    }
+  }
+};
+
 std::string RenderWithJSON(TemplateRegistry& registry, const std::string& id,
                            const nlohmann::json& data) {
-  return registry.Render(id, data.dump());
+  return TemplateRegistryAccess::RenderJSON(registry, id, data);
 }
 
 }  // namespace rex::codegen

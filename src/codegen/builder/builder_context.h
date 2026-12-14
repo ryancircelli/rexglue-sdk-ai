@@ -113,7 +113,7 @@ struct BuilderContext {
    *
    * @param index Register index, 0 to 31
    */
-  std::string R(size_t index);
+  std::string_view R(size_t index);
 
   /**
    * Returns the expression for floating point register access. The expression is "fN" for local
@@ -121,7 +121,7 @@ struct BuilderContext {
    *
    * @param index Register index, 0 to 31
    */
-  std::string F(size_t index);
+  std::string_view F(size_t index);
 
   /**
    * Returns the expression for vector register access. The expression is "vN" for local variables
@@ -129,7 +129,7 @@ struct BuilderContext {
    *
    * @param index Register index, 0 to 127 with the extended VMX128 range
    */
-  std::string V(size_t index);
+  std::string_view V(size_t index);
 
   /**
    * Returns the expression for condition register field access. The expression is "crN" for local
@@ -137,7 +137,7 @@ struct BuilderContext {
    *
    * @param index CR field index, 0 to 7
    */
-  std::string CR(size_t index);
+  std::string_view CR(size_t index);
 
   /** Returns "ctr" when CTR is kept in a local, otherwise "ctx.ctr". */
   const char* CTR();

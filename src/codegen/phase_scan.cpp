@@ -9,6 +9,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <algorithm>
 #include <unordered_set>
 
 #include "pipeline.h"
@@ -105,6 +106,11 @@ void ScanBinary(CodegenContext& ctx) {
 
     auto regions = SegmentSection(section, exception_handler_funcs, export_table);
     scan.code_regions.insert(scan.code_regions.end(), regions.begin(), regions.end());
+  }
+
+  auto by_start = [](const CodeRegion& a, const CodeRegion& b) { return a.start < b.start; };
+  if (!std::is_sorted(scan.code_regions.begin(), scan.code_regions.end(), by_start)) {
+    std::sort(scan.code_regions.begin(), scan.code_regions.end(), by_start);
   }
 
   REXCG_TRACE("Analyze: segmented into {} code regions", scan.code_regions.size());

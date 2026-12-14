@@ -3,6 +3,7 @@
 #include <format>
 
 #include "codegen_context.h"
+#include "parallel.h"
 #include <rex/logging/log_category.h>
 #include "codegen_categories.h"
 
@@ -80,9 +81,13 @@ const DecodedBinary& CodegenContext::GetDecoded() const {
   return *decoded_;
 }
 
+u32 CodegenContext::GetEffectiveJobs() const {
+  return ResolveCodegenJobs(jobs_);
+}
+
 void CodegenContext::InitDecoded() {
   decoded_ = std::make_unique<DecodedBinary>(binary_);
-  decoded_->Decode();
+  decoded_->Decode(GetEffectiveJobs());
 }
 
 }  // namespace rex::codegen

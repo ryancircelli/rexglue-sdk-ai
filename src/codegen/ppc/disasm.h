@@ -24,6 +24,9 @@ extern "C" {
  * @param position The operand position, as in the operands array of a decoded instruction.
  */
 int OperandRegisterClass(const powerpc_opcode* entry, unsigned position);
+void InitPPCDisasmIndex(void);
+int FastDecodeInsnPPC(const void* code, int bigendian, bfd_vma memaddr, int dialect,
+                      ppc_insn* oinsn, int format_op_str);
 }
 
 namespace rex::codegen::detail {
@@ -48,12 +51,17 @@ struct DisassemblerEngine {
    * @return Number of bytes decoded
    */
   int Disassemble(const void* code, size_t size, u64 base, ppc_insn& out);
+  int DisassembleNoText(const void* code, size_t size, u64 base, ppc_insn& out);
 };
 
 thread_local extern DisassemblerEngine g_big_endian_disassembler;
 
 inline int Disassemble(const void* code, size_t size, u64 base, ppc_insn& out) {
   return g_big_endian_disassembler.Disassemble(code, size, base, out);
+}
+
+inline int DisassembleNoText(const void* code, size_t size, u64 base, ppc_insn& out) {
+  return g_big_endian_disassembler.DisassembleNoText(code, size, base, out);
 }
 
 inline int Disassemble(const void* code, u64 base, ppc_insn& out) {

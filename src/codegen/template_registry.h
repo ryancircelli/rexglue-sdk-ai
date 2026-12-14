@@ -76,6 +76,7 @@ class TemplateRegistry : public rex::MoveOnly {
   std::vector<std::string> GetRegisteredIDs() const;
 
  private:
+  friend struct TemplateRegistryAccess;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
