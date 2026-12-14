@@ -110,6 +110,8 @@ REX_KERNEL_API void HoldEnabled();
 // guest.<name> per entry (saved like any setting). While a setting holds a value, HoldEnabled keeps it in guest
 // memory; empty or "default" leaves the game's value, and going back to it restores the value the game had.
 REX_KERNEL_API Result<void> ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars);
+// Unregisters and clears all manifest guest variables (called on App::Shutdown between in-process runs).
+REX_KERNEL_API void ClearGuestVariables();
 
 // Guest bytes shadowed by a live preference. Save files carry these alongside guest memory,
 // so a newly launched process can still put the game's own value back.

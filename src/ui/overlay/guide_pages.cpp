@@ -382,6 +382,11 @@ void UnregisterPage(std::string_view id) {
               pages.end());
 }
 
+void ClearPages() {
+  std::lock_guard lock(RegistryMutex());
+  Registry().clear();
+}
+
 std::vector<Page> Pages() {
   std::vector<Page> out;
   {
@@ -411,6 +416,11 @@ bool HasListProvider(std::string_view source) {
 void UnregisterListProvider(std::string_view source) {
   std::lock_guard lock(RegistryMutex());
   ListProviders().erase(std::string(source));
+}
+
+void ClearListProviders() {
+  std::lock_guard lock(RegistryMutex());
+  ListProviders().clear();
 }
 
 void EnterList(std::string_view source) {

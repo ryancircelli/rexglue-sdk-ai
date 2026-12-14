@@ -14,6 +14,7 @@
 #include <rex/utility.h>
 
 #include "app/lifecycle.h"
+#include "base/app_state.h"
 
 #if REX_PLATFORM_WIN32
 #include <windows.h>
@@ -88,6 +89,11 @@ void ForwardSignal(int received, siginfo_t* info, void*) {
 
 void ResetTeardown() {}
 #endif
+
+struct IOSShutdownRegistrar {
+  IOSShutdownRegistrar() { ::rex::detail::SetIOSShutdownHandler(&RequestShutdown); }
+};
+const IOSShutdownRegistrar g_ios_shutdown_registrar;
 
 }  // namespace
 
@@ -183,6 +189,8 @@ void FinishTeardown() {}
 
 void ResetAppState() {
   g_request.store(0);
+  ::rex::detail::ResetIOSShutdownState();
+  ::rex::detail::SetIOSShutdownHandler(&RequestShutdown);
   std::lock_guard lock(g_state_mutex);
   g_wake = {};
   g_restart.reset();
@@ -206,6 +214,9 @@ bool ReleaseInitOwner(const void* owner) {
 void SetShutdownWake(rex::MoveOnlyFunction<void()> wake) {
   std::lock_guard lock(g_state_mutex);
   g_wake = std::move(wake);
+  if (g_wake && g_request.load() != 0) {
+    g_wake();
+  }
 }
 
 std::optional<i32> GetRequestedExitCode() {

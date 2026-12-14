@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <mutex>
 #include <optional>
+#include <rex/ui/ios_host_surface_c.h>
 #include <rex/ui/ui_system.h>
 
 #include "app/lifecycle.h"
@@ -228,6 +229,18 @@ void TitleApp::OnTitleExit(rex::kernel::TitleExitReason reason) {
   // XamLoaderLaunchTitle of another executable of this package: shut down, then become its binary.
   if (auto request = rex::TakeLaunchRequest()) {
     const std::string want = LowerFileName(request->path);
+#if REX_PLATFORM_IOS
+    // iOS forbids execv(). Stage the full LaunchRequest (flags + binary launch data) in librexbase
+    // and publish the target module basename for the Swift host loop to dlopen & re-run in-process.
+    if (!want.empty()) {
+      REXLOG_INFO("[ios-relaunch] XamLoaderLaunchTitle -> module '{}' (flags={:#x}, data={} bytes)",
+                  want, request->flags, request->data.size());
+      rex::StageIncomingLaunch(*request);
+      rex_ios_set_pending_relaunch(want.c_str(), "");
+      ::rex::app::RequestShutdown(0);
+      return;
+    }
+#endif
     for (const auto& [file, binary] : rex::Game().launch_modules) {
       if (LowerFileName(file) != want) continue;
       {
@@ -249,6 +262,12 @@ void TitleApp::OnTitleExit(rex::kernel::TitleExitReason reason) {
       return;
     }
   }
+#if REX_PLATFORM_IOS
+  // On iOS, exiting a title returns cleanly to the Swift host launcher instead of blocking on a
+  // desktop Restart/Exit ImGui prompt.
+  ::rex::app::RequestShutdown(0);
+  return;
+#endif
   if (IsShutdownRequested() || !GetUI().HasWindow()) {
     ::rex::app::RequestShutdown(0);
     return;

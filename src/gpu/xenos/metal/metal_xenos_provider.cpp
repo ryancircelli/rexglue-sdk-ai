@@ -89,15 +89,29 @@ class MetalXenosProvider final : public IModule, public IDriverModule, public IF
     if (auto* graphics = factory.Get<rex::gpu::IGraphicsSystem>()) {
       rex::gpu::v10::metal::MetalGraphicsSystem::SetGraphicsSettings(&graphics->GetSettings());
     }
-    if (auto* registry = factory.Get<ISettingsRegistry>()) {
-      bridge_.Build(*registry);
-      if (auto r = registry->Register(bridge_); r) bridge_.ApplyCurrent();
+    registry_ = factory.Get<ISettingsRegistry>();
+    if (registry_) {
+      bridge_ = std::make_unique<MetalSettingsBridge>();
+      bridge_->Build(*registry_);
+      if (auto r = registry_->Register(*bridge_); r) {
+        bridge_registered_ = true;
+        bridge_->ApplyCurrent();
+      }
     }
     ApplyMetalEnv();
     ArmTraceTrigger();
     return {};
   }
-  void Disconnect() override { rex::gpu::v10::metal::MetalGraphicsSystem::SetGraphicsSettings(nullptr); }
+  void Disconnect() override {
+    if (registry_ && bridge_ && bridge_registered_) {
+      registry_->Unregister(*bridge_);
+    }
+    bridge_registered_ = false;
+    bridge_.reset();
+    registry_ = nullptr;
+    rex::cvar::ResetAllToDefaults();
+    rex::gpu::v10::metal::MetalGraphicsSystem::SetGraphicsSettings(nullptr);
+  }
   [[nodiscard]] Result<void> Init() override { return {}; }
   void Shutdown() override {}
   IInterface* QueryInterface(std::string_view name, u32 version) override {
@@ -161,7 +175,9 @@ class MetalXenosProvider final : public IModule, public IDriverModule, public IF
   }
 
   std::filesystem::path pending_;
-  MetalSettingsBridge bridge_;
+  ISettingsRegistry* registry_ = nullptr;
+  std::unique_ptr<MetalSettingsBridge> bridge_;
+  bool bridge_registered_ = false;
 };
 }  // namespace rex::gpu::metal
 

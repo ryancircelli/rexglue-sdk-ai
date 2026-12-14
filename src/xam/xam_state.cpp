@@ -77,6 +77,10 @@ void SetInitialLaunchData(std::vector<u8> data, u32 flags, std::string path) {
   }
 }
 
+void ResetInitialLaunchData() {
+  g_initial_launch = {};
+}
+
 XAMState::XAMState(const XAMKernelInterfaces& title) : title_(title) {
   // Started by a hand-over from another executable of the package: its launch path, flags and data.
   if (!g_initial_launch.set) {

@@ -5,10 +5,16 @@
  */
 
 #include <rex/ui/ios_host_surface_c.h>
+#include <rex/launch_request.h>
+
+#include "base/app_state.h"
 
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <string>
 
 namespace {
 
@@ -23,7 +29,45 @@ GlobalIOSHostSurfaceStore& Store() {
   return store;
 }
 
+struct GlobalIOSLifecycleStore {
+  std::mutex mutex;
+  std::atomic<bool> shutdown_requested{false};
+  void (*shutdown_handler)(rex::i32) = nullptr;
+  std::string pending_relaunch_module;
+  std::string pending_relaunch_args;
+};
+
+GlobalIOSLifecycleStore& LifecycleStore() {
+  static GlobalIOSLifecycleStore store;
+  return store;
+}
+
+void CopyCString(const std::string& src, char* dst, size_t cap) {
+  if (!dst || cap == 0) {
+    return;
+  }
+  const size_t n = src.size() < cap - 1 ? src.size() : cap - 1;
+  if (n > 0) {
+    std::memcpy(dst, src.data(), n);
+  }
+  dst[n] = '\0';
+}
+
 }  // namespace
+
+namespace rex::detail {
+
+void SetIOSShutdownHandler(void (*handler)(i32 exit_code)) {
+  auto& store = LifecycleStore();
+  std::lock_guard lock(store.mutex);
+  store.shutdown_handler = handler;
+}
+
+void ResetIOSShutdownState() {
+  LifecycleStore().shutdown_requested.store(false, std::memory_order_release);
+}
+
+}  // namespace rex::detail
 
 extern "C" {
 
@@ -94,6 +138,68 @@ REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_get_host_metal_layer(RexIOSHostSurfac
 
 REX_IOS_HOST_SURFACE_C_API uint64_t rex_ios_host_metal_layer_revision(void) {
   return Store().revision.load(std::memory_order_acquire);
+}
+
+REX_IOS_HOST_SURFACE_C_API void rex_ios_request_shutdown(void) {
+  auto& store = LifecycleStore();
+  store.shutdown_requested.store(true, std::memory_order_release);
+  void (*handler)(rex::i32) = nullptr;
+  {
+    std::lock_guard lock(store.mutex);
+    store.pending_relaunch_module.clear();
+    store.pending_relaunch_args.clear();
+    handler = store.shutdown_handler;
+  }
+  rex::ClearIncomingLaunch();
+  (void)rex::TakeLaunchRequest();
+#if !defined(_WIN32)
+  unsetenv("REX_LAST_LAUNCH_REQUEST_AT");
+  unsetenv("REX_QUICK_RELAUNCHES");
+#endif
+  if (handler) {
+    handler(0);
+  }
+}
+
+REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_is_shutdown_requested(void) {
+  return LifecycleStore().shutdown_requested.load(std::memory_order_acquire) ? 1u : 0u;
+}
+
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_pending_relaunch(const char* target_module,
+                                                             const char* args) {
+  auto& store = LifecycleStore();
+  std::lock_guard lock(store.mutex);
+  if (!target_module || !*target_module) {
+    store.pending_relaunch_module.clear();
+    store.pending_relaunch_args.clear();
+    return;
+  }
+  store.pending_relaunch_module = target_module;
+  store.pending_relaunch_args = args ? args : "";
+}
+
+REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_take_pending_relaunch(char* out_module,
+                                                                 size_t cap,
+                                                                 char* out_args,
+                                                                 size_t args_cap) {
+  auto& store = LifecycleStore();
+  std::string module;
+  std::string args;
+  {
+    std::lock_guard lock(store.mutex);
+    if (store.pending_relaunch_module.empty()) {
+      CopyCString(module, out_module, cap);
+      CopyCString(args, out_args, args_cap);
+      return 0u;
+    }
+    module = std::move(store.pending_relaunch_module);
+    args = std::move(store.pending_relaunch_args);
+    store.pending_relaunch_module.clear();
+    store.pending_relaunch_args.clear();
+  }
+  CopyCString(module, out_module, cap);
+  CopyCString(args, out_args, args_cap);
+  return 1u;
 }
 
 }  // extern "C"

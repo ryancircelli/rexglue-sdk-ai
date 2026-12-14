@@ -1,4 +1,5 @@
 #include <rex/app/app.h>
+#include <rex/game_info.h>
 #include <rex/path_settings.h>
 #include <rex/instance_env.h>
 #include <rex/split_screen.h>
@@ -658,12 +659,14 @@ int App::Shutdown() {
     OnShutdown();
   }
   OnRelease();
+  patches::ClearGuestVariables();
   if (state.registered) {
     REX_SETTINGS().Unregister(*this);
     state.registered = false;
   }
   state.lock.reset();
   rex::Stop();
+  rex::ResetGame();
 
   if (auto requested = detail::GetRequestedExitCode()) {
     state.final_code = *requested;

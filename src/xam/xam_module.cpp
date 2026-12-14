@@ -130,6 +130,7 @@ void XAMModule::Shutdown() {
   if (settings_) {
     settings_->Unregister(g_commands);
   }
+  ResetInitialLaunchData();
   g_settings = {};
 }
 

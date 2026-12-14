@@ -29,4 +29,10 @@ void BeginTimerResolution();
 /** Restores the timer resolution BeginTimerResolution raised. */
 void EndTimerResolution();
 
+/** Registers the app shutdown callback invoked by rex_ios_request_shutdown(). */
+REX_BASE_API void SetIOSShutdownHandler(void (*handler)(i32 exit_code));
+
+/** Clears the iOS shutdown-requested flag at the start of a new app run. */
+REX_BASE_API void ResetIOSShutdownState();
+
 }  // namespace rex::detail

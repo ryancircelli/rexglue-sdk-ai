@@ -27,7 +27,8 @@ namespace rex {
 namespace {
 std::mutex g_mutex;
 std::optional<LaunchRequest> g_request;
-std::optional<LaunchRequest> g_incoming;  // what TakeIncomingLaunch read
+std::optional<LaunchRequest> g_staged_incoming;  // in-process handoff for platforms without execv
+std::optional<LaunchRequest> g_incoming;         // what TakeIncomingLaunch read
 std::atomic<bool> g_relaunch_queued{false};
 constexpr char kEnvName[] = "REX_HANDOVER_FILE";
 constexpr char kMagic[8] = {'R', 'X', 'H', 'O', 'V', 'R', '0', '2'};
@@ -85,20 +86,45 @@ std::optional<LaunchRequest> ReadLaunchFile(const std::filesystem::path& path) {
 
 std::optional<LaunchRequest> TakeIncomingLaunch() {
   const char* env = std::getenv(kEnvName);
-  if (!env || !*env) return std::nullopt;
-  const std::filesystem::path path(env);
+  if (env && *env) {
+    const std::filesystem::path path(env);
 #if !defined(_WIN32)
-  unsetenv(kEnvName);
+    unsetenv(kEnvName);
 #endif
-  auto request = ReadLaunchFile(path);
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
-  if (!request) REXLOG_WARN("Handover file {} is unreadable; starting without launch data", path.string());
-  g_incoming = request;
-  return request;
+    auto request = ReadLaunchFile(path);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (!request) REXLOG_WARN("Handover file {} is unreadable; starting without launch data", path.string());
+    std::lock_guard lock(g_mutex);
+    g_incoming = request;
+    return request;
+  }
+  std::lock_guard lock(g_mutex);
+  if (g_staged_incoming) {
+    auto request = std::move(g_staged_incoming);
+    g_staged_incoming.reset();
+    g_incoming = request;
+    return request;
+  }
+  g_incoming.reset();
+  return std::nullopt;
 }
 
-std::optional<LaunchRequest> IncomingLaunch() { return g_incoming; }
+std::optional<LaunchRequest> IncomingLaunch() {
+  std::lock_guard lock(g_mutex);
+  return g_incoming;
+}
+
+void StageIncomingLaunch(LaunchRequest request) {
+  std::lock_guard lock(g_mutex);
+  g_staged_incoming = std::move(request);
+}
+
+void ClearIncomingLaunch() {
+  std::lock_guard lock(g_mutex);
+  g_staged_incoming.reset();
+  g_incoming.reset();
+}
 
 void HandOver(const std::filesystem::path& binary, const LaunchRequest& request, char** argv) {
 #if defined(_WIN32)

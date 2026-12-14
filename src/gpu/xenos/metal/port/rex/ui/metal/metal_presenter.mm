@@ -721,14 +721,14 @@ void MetalPresenter::CloseScreenCaptures() {
 // 3 or 0 = 3 (old behaviour; 0 is the launcher's "off"). Read once (static).
 namespace {
 NSUInteger PresentDrawableCount() {
-  static const NSUInteger count = [] {
-    const int32_t v = REXCVAR_GET(metal_present_drawables);
-    const bool old = v == 3 || v == 0;
-    const NSUInteger n = old ? 3 : 2;
+  const int32_t v = REXCVAR_GET(metal_present_drawables);
+  const bool old = v == 3 || v == 0;
+  const NSUInteger n = old ? 3 : 2;
+  static std::atomic<int32_t> last_logged{INT32_MIN};
+  if (last_logged.exchange(v, std::memory_order_relaxed) != v) {
     REXLOG_INFO("[present] maximumDrawableCount = {} (metal_present_drawables={})", uint32_t(n), v);
-    return n;
-  }();
-  return count;
+  }
+  return n;
 }
 }  // namespace
 

@@ -22,6 +22,7 @@
 #include "ui/overlay/console/model.h"
 #include "ui/overlay/console_host.h"
 #include "ui/overlay/guide_overlay.h"
+#include <rex/ui/guide.h>
 #include "ui/overlay/overlay_registry.h"
 #include "ui/prompt.h"
 #include "ui/ui_state.h"
@@ -472,6 +473,9 @@ void UISystem::Stop() {
   }
   s.ExecutePosts();
   s.CloseWindow();
+  guide::ClearPages();
+  guide::ClearListProviders();
+  guide::SetWindowHooks({}, {});
   s.ExecutePosts();
   {
     std::unique_lock lock(s.post_mutex);
