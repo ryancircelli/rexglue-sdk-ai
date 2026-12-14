@@ -160,3 +160,32 @@ REX_TEST_CASE("The vertex fetch gatherer appends to the ranges and marks indices
   CHECK(gathered[0] == u64{1} << 63);
   CHECK(gathered[1] == u64{1} << 31);
 }
+
+REX_TEST_CASE("The vertex fetch gatherer includes vertex buffers fetched by the pixel shader",
+              "[gpu][xenos]") {
+  const Constants constants;
+  const u32 vs_bitmap[3] = {1u << 2, 0, 0};
+  const u32 ps_bitmap[3] = {1u << 2, 1u << 5, 1u << 31};
+  u32 merged[3] = {};
+  rex::gpu::MergeVertexFetchBitmaps(vs_bitmap, &ps_bitmap, merged);
+  CHECK(merged[0] == (1u << 2));
+  CHECK(merged[1] == (1u << 5));
+  CHECK(merged[2] == (1u << 31));
+
+  const u64 in_sync[2] = {};
+  Ranges ranges;
+  u64 gathered[2] = {};
+  REQUIRE(GatherVertexFetchRanges(merged, in_sync, false, constants.Getter(), ranges, gathered)
+              .error == VertexFetchGatherError::kNone);
+  // Shared slot 2 is gathered once; pixel-only slots 37 and 95 are also made resident.
+  CHECK(ranges == Ranges{RangeOf(constants.fetches[2]), RangeOf(constants.fetches[37]),
+                         RangeOf(constants.fetches[95])});
+  CHECK(gathered[0] == ((u64{1} << 2) | (u64{1} << 37)));
+  CHECK(gathered[1] == (u64{1} << 31));
+
+  // Null pixel shader keeps only the vertex shader bitmap.
+  rex::gpu::MergeVertexFetchBitmaps(vs_bitmap, nullptr, merged);
+  CHECK(merged[0] == (1u << 2));
+  CHECK(merged[1] == 0);
+  CHECK(merged[2] == 0);
+}

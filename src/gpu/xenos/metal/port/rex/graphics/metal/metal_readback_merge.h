@@ -2,10 +2,66 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace rex::graphics::metal {
+
+// Transitively expands [start, end) to cover any watched ranges that overlap it
+// (directly or via a chain of overlapping resolves), so overlapping resolves are
+// awaited and copied in chronological order (xenia-canary 47c5fe5dc7).
+// Range must expose .start and .end (uint32_t, half-open [start, end)).
+template <typename Range>
+std::pair<uint32_t, uint32_t> ExpandOverlappingReadWatchSpan(
+    const std::vector<Range>& ranges, uint32_t start, uint32_t end) {
+  if (start >= end || ranges.empty()) {
+    return {start, end};
+  }
+  uint32_t range_start = start;
+  uint32_t range_end = end;
+  bool grown = true;
+  while (grown) {
+    grown = false;
+    for (const Range& r : ranges) {
+      if (r.end <= range_start || r.start >= range_end) {
+        continue;
+      }
+      if (r.start < range_start) {
+        range_start = r.start;
+        grown = true;
+      }
+      if (r.end > range_end) {
+        range_end = r.end;
+        grown = true;
+      }
+    }
+  }
+  return {range_start, range_end};
+}
+
+// Retires ranges matching predicate(r) in chronological order, calling
+// on_retire(r) for each retired range and compacting the remaining ranges in
+// place without reordering them.
+template <typename Range, typename Predicate, typename OnRetire>
+void RetireOrderedReadWatchRanges(std::vector<Range>& ranges,
+                                  Predicate&& should_retire,
+                                  OnRetire&& on_retire) {
+  size_t kept = 0;
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    if (should_retire(ranges[i])) {
+      on_retire(ranges[i]);
+    } else {
+      if (kept != i) {
+        ranges[kept] = ranges[i];
+      }
+      ++kept;
+    }
+  }
+  ranges.resize(kept);
+}
 
 // Merges a completed memexport readback into guest memory one dword at a
 // time when the CPU also wrote the range after the export. The CPU's data wins

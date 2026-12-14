@@ -39,6 +39,18 @@ struct VertexFetchGatherResult {
 };
 
 /**
+ * Combines the vertex fetch bitmaps of the vertex shader and optional pixel shader. Pixel shaders
+ * can execute vfetch too, so their vertex buffers must be made resident alongside the vertex
+ * shader's (xenia-canary fc87e02699).
+ */
+inline void MergeVertexFetchBitmaps(const u32 (&vertex_bitmap)[3], const u32 (*pixel_bitmap)[3],
+                                    u32 (&merged_out)[3]) {
+  for (u32 i = 0; i < 3; ++i) {
+    merged_out[i] = vertex_bitmap[i] | (pixel_bitmap ? (*pixel_bitmap)[i] : 0);
+  }
+}
+
+/**
  * Appends the byte ranges of the vertex fetch constants in the bitmap that are not in sync, without
  * requesting them. Stops at the first constant with a bad type.
  *

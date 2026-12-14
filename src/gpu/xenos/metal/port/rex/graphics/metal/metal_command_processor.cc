@@ -19,6 +19,7 @@
  */
 
 #include "rex/graphics/metal/metal_command_processor.h"
+#include "rex/graphics/metal/metal_readback_merge.h"
 #include <rex/graphics/metal_runtime.h>
 #include "rex/graphics/metal/metal_emu_draw_stats.h"
 #include "rex/graphics/metal/metal_ref_tessellator.h"
@@ -1200,15 +1201,23 @@ bool ShaderUsesVertexFetch(const Shader& shader) {
 
 bool CollectMetalVertexFetchSharedMemoryRanges(const RegisterFile& regs,
                                                const Shader& vertex_shader,
+                                               const Shader* pixel_shader,
                                                SharedMemory::Range* ranges,
                                                uint32_t max_ranges,
                                                uint32_t* range_count,
                                                bool strict_logging) {
   *range_count = 0;
+  // Pixel shaders can execute vfetch too, so their vertex buffers must be
+  // materialized into shared memory alongside the vertex shader's
+  // (xenia-canary fc87e02699).
   const Shader::ConstantRegisterMap& constant_map =
       vertex_shader.constant_register_map();
+  const Shader::ConstantRegisterMap* constant_map_pixel =
+      pixel_shader ? &pixel_shader->constant_register_map() : nullptr;
   for (uint32_t i = 0; i < rex::countof(constant_map.vertex_fetch_bitmap); ++i) {
-    uint32_t vfetch_bits_remaining = constant_map.vertex_fetch_bitmap[i];
+    uint32_t vfetch_bits_remaining =
+        constant_map.vertex_fetch_bitmap[i] |
+        (constant_map_pixel ? constant_map_pixel->vertex_fetch_bitmap[i] : 0u);
     uint32_t j;
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
       vfetch_bits_remaining &= ~(uint32_t(1) << j);
@@ -2411,12 +2420,21 @@ void MetalCommandProcessor::FlushCommandBufferAndWait(uint64_t timeout_ns,
   }
 }
 
+void MetalCommandProcessor::KickPendingReadWatch() {
+  if (read_watch_kick_.load(std::memory_order_relaxed) &&
+      read_watch_kick_.exchange(false, std::memory_order_acq_rel) &&
+      current_command_buffer_) {
+    EndCommandBuffer();
+  }
+}
+
 void MetalCommandProcessor::BeforeGuestFenceWrite() {
   // On Xenos memexport data is in RAM before a later fence. Here it reaches
   // guest RAM only when the command buffer completes. Once the guest sees the
   // fence it may free or reuse the export target (BO2 zone loader, Town load
   // faults), and a late readback would then overwrite its new data. So land
   // the readbacks before storing the fence value.
+  KickPendingReadWatch();
   ++fence_writes_;
   if (frame_current_ >= fence_log_frame_ + 600) {
     if (fence_log_frame_) {
@@ -4267,11 +4285,7 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   rex::gpu::v10::GetPerfStats().draws.fetch_add(1, std::memory_order_relaxed);
   // A guest thread waits on a read-watched resolve in the open submission:
   // hand that submission to the GPU now instead of at the end of the frame.
-  if (read_watch_kick_.load(std::memory_order_relaxed) &&
-      read_watch_kick_.exchange(false, std::memory_order_acq_rel) &&
-      current_command_buffer_) {
-    EndCommandBuffer();
-  }
+  KickPendingReadWatch();
   if (hle_census::Enabled()) {
     census_draw_site_ = hle_census::CurrentSite();
     if (hle_census::TilingTraceActive(frame_log::CurrentFrame())) {
@@ -5994,7 +6008,8 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   // written incrementally
   if (shared_memory_) {
     if (!CollectMetalVertexFetchSharedMemoryRanges(
-            regs, *vertex_shader, vertex_fetch_ranges.data(),
+            regs, *vertex_shader, is_rasterization_done ? pixel_shader : nullptr,
+            vertex_fetch_ranges.data(),
             uint32_t(vertex_fetch_ranges.size()), &vertex_fetch_range_count,
             true)) {
       return false;
@@ -10977,28 +10992,33 @@ void MetalCommandProcessor::ReadWatchRetireLocked(uint32_t start, uint32_t end,
   uint8_t* guest = static_cast<uint8_t*>(memory_->TranslatePhysical(0));
   // Pairs with the release in the command buffer completion handler.
   std::atomic_thread_fence(std::memory_order_acquire);
-  std::vector<ReadWatchRange> retired;
-  for (size_t i = 0; i < read_watch_ranges_.size();) {
-    const ReadWatchRange r = read_watch_ranges_[i];
-    if (r.end <= start || r.start >= end ||
-        (copy && r.submission > completed)) {
-      ++i;
-      continue;
-    }
-    if (copy && guest && (r.scaled || gpu)) {
-      // The resolve uploaded its whole extent first and the guest could not
-      // write it since (no-access), so a plain copy is exact.
-      std::memcpy(guest + r.start,
-                  r.scaled ? static_cast<const uint8_t*>(r.scaled->contents())
-                           : gpu + r.start,
-                  r.end - r.start);
-      read_watch_copied_bytes_ += r.end - r.start;
-    }
-    if (r.scaled) r.scaled->release();
-    retired.push_back(r);
-    read_watch_ranges_[i] = read_watch_ranges_.back();
-    read_watch_ranges_.pop_back();
+  if (end != UINT32_MAX && !read_watch_ranges_.empty()) {
+    std::tie(start, end) =
+        rex::graphics::metal::ExpandOverlappingReadWatchSpan(
+            read_watch_ranges_, start, end);
   }
+  std::vector<ReadWatchRange> retired;
+  rex::graphics::metal::RetireOrderedReadWatchRanges(
+      read_watch_ranges_,
+      [start, end, completed, copy](const ReadWatchRange& r) {
+        return r.end > start && r.start < end &&
+               (!copy || r.submission <= completed);
+      },
+      [&](ReadWatchRange& r) {
+        if (copy && guest && (r.scaled || gpu)) {
+          // The resolve uploaded its whole extent first and the guest could not
+          // write it since (no-access), so a plain copy is exact.
+          std::memcpy(guest + r.start,
+                      r.scaled
+                          ? static_cast<const uint8_t*>(r.scaled->contents())
+                          : gpu + r.start,
+                      r.end - r.start);
+          read_watch_copied_bytes_ += r.end - r.start;
+        }
+        if (r.scaled) r.scaled->release();
+        r.scaled = nullptr;
+        retired.push_back(r);
+      });
   // Unwatch the 4 KB pages of the request and of retired ranges that no
   // remaining range still needs.
   if (end != UINT32_MAX) retired.push_back({start, end, 0, nullptr});
@@ -11021,10 +11041,15 @@ void MetalCommandProcessor::ReadWatchRetireLocked(uint32_t start, uint32_t end,
 }
 
 void MetalCommandProcessor::ServeReadWatch(uint32_t start, uint32_t length) {
-  const uint32_t end = start + length;
+  start &= SharedMemory::kBufferSize - 1;
+  uint32_t end = uint32_t(
+      std::min<uint64_t>(uint64_t(start) + length, SharedMemory::kBufferSize));
   uint64_t need = 0;
   {
     std::lock_guard<std::mutex> lock(read_watch_mutex_);
+    std::tie(start, end) =
+        rex::graphics::metal::ExpandOverlappingReadWatchSpan(
+            read_watch_ranges_, start, end);
     for (const ReadWatchRange& r : read_watch_ranges_) {
       if (r.end > start && r.start < end) need = std::max(need, r.submission);
     }
@@ -11087,7 +11112,7 @@ void MetalCommandProcessor::ServeReadWatch(uint32_t start, uint32_t length) {
   if (n <= 16 || !(n % 1000)) {
     REXLOG_INFO("[read-watch] serve#{} 0x{:08X}+{} waits={} wait_us={} "
                 "copied_bytes={} live_ranges={}",
-                n, start, length, read_watch_waits_.load(),
+                n, start, end - start, read_watch_waits_.load(),
                 read_watch_wait_us_.load(), read_watch_copied_bytes_.load(),
                 read_watch_ranges_.size());
   }
@@ -11869,6 +11894,18 @@ void MetalCommandProcessor::ProcessCompletedSubmissions() {
   if (shared_memory_ && (MetalSharedMemory::MemexportReadbackEnabled() ||
                          REXCVAR_GET(metal_resolve_readback_max_bytes) > 0 ||
                          read_watch_active_)) {
+    // Earlier watched resolves overlapping completed memexport ranges must land
+    // first so a later read-watch copy (especially a downscaled buffer) never
+    // overwrites the memexport bytes (xenia-canary 47c5fe5dc7).
+    if (read_watch_active_ && shared_memory_->HasPendingMemexportReadbacks()) {
+      std::lock_guard<std::mutex> lock(read_watch_mutex_);
+      if (!read_watch_ranges_.empty()) {
+        shared_memory_->ForEachCompletedMemexportReadback(
+            completed, [&](uint32_t range_start, uint32_t range_end) {
+              ReadWatchRetireLocked(range_start, range_end, completed, true);
+            });
+      }
+    }
     shared_memory_->ApplyCompletedMemexportReadbacks(completed);
   }
   PruneCompletedSharedMemoryWrites(completed);

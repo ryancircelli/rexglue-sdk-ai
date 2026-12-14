@@ -475,6 +475,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   // deallocation.
   void PrepareForWait() override;
   void BeforeGuestFenceWrite() override;
+  void KickPendingReadWatch() override;
   void ReturnFromWait() override;  // [gpu-time-trace] idle-wait timing only
 
   // Use base class WriteRegister - don't override with empty implementation!

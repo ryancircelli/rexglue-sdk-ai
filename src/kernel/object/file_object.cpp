@@ -83,6 +83,11 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
                 memory::PageAccess::kReadWrite) {
           result = X_STATUS_ACCESS_VIOLATION;
         } else {
+          // The file read writes through the unwatched physical view, so deliver pending GPU
+          // read watches first (otherwise a later guest read would clobber the file bytes).
+          if (buffer_physical_heap) {
+            memory->DeliverPhysicalReadWatch(buffer_address, buffer_length);
+          }
           auto read = file->Read(
               std::span<u8>(buffer_physical_heap
                                 ? memory->TranslatePhysical(
@@ -261,10 +266,12 @@ X_STATUS FileObject::Write(TitleRuntime& runtime, u32 buffer_address, u32 buffer
 
   size_t bytes_written = 0;
   X_STATUS result = X_STATUS_SUCCESS;
+  auto* memory = StateOf(runtime).GetAddressSpace();
+  // Host file write syscalls do not trigger guest fault handlers on no-access read-watched pages;
+  // deliver pending GPU output first so file writes see the resolved data.
+  memory->DeliverPhysicalReadWatch(buffer_address, buffer_length);
   auto written = file->Write(
-      std::span<const u8>(StateOf(runtime).GetAddressSpace()->TranslateVirtual(buffer_address),
-                          buffer_length),
-      byte_offset);
+      std::span<const u8>(memory->TranslateVirtual(buffer_address), buffer_length), byte_offset);
   if (written) {
     bytes_written = *written;
   } else {

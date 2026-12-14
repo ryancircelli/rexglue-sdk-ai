@@ -2349,10 +2349,15 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   }
 
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->GetConstantRegisterMap();
+  u32 vfetch_bitmap[3];
+  MergeVertexFetchBitmaps(
+      constant_map_vertex.vertex_fetch_bitmap,
+      pixel_shader ? &pixel_shader->GetConstantRegisterMap().vertex_fetch_bitmap : nullptr,
+      vfetch_bitmap);
   draw_request_ranges_.clear();
   u64 vfetch_gathered[2] = {};
   const VertexFetchGatherResult vfetch_gather = GatherVertexFetchRanges(
-      constant_map_vertex.vertex_fetch_bitmap, vertex_buffers_in_sync_,
+      vfetch_bitmap, vertex_buffers_in_sync_,
       GetXenosSettings().allow_invalid_fetch_constants.Get(),
       [&regs](u32 index) { return regs.GetVertexFetch(index); }, draw_request_ranges_,
       vfetch_gathered);

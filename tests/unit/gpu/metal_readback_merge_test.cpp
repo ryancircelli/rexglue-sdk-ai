@@ -31,5 +31,43 @@ int main() {
   kept = MergeMemexportReadback(guest.data(), gpu.data(), snap.data(), gpu_snap.data(), 4, [](size_t, uint32_t, uint32_t) {});
   CHECK(kept == 0);
   CHECK((guest == std::vector<uint32_t>{1, 0x7F000012, 3, 4}));
+
+  // Transitive overlap expansion & chronological compaction (xenia-canary 47c5fe5dc7).
+  struct FakeWatch {
+    uint32_t start;
+    uint32_t end;
+    uint32_t id;
+  };
+  std::vector<FakeWatch> watches = {
+      {0x1000, 0x3000, 1},  // oldest
+      {0x8000, 0x9000, 2},  // disjoint
+      {0x2000, 0x4000, 3},  // overlaps 1
+      {0x3800, 0x5000, 4},  // overlaps 3 transitively
+  };
+  const auto [span_start, span_end] =
+      ExpandOverlappingReadWatchSpan(watches, 0x1000, 0x2000);
+  CHECK(span_start == 0x1000);
+  CHECK(span_end == 0x5000);
+
+  // Retiring disjoint entry 2 first must preserve the chronological order of 1, 3, 4.
+  std::vector<uint32_t> retired_ids;
+  RetireOrderedReadWatchRanges(
+      watches, [](const FakeWatch& w) { return w.id == 2; },
+      [&](const FakeWatch& w) { retired_ids.push_back(w.id); });
+  CHECK((retired_ids == std::vector<uint32_t>{2}));
+  CHECK(watches.size() == 3);
+  CHECK(watches[0].id == 1 && watches[1].id == 3 && watches[2].id == 4);
+
+  // Now retiring the overlapping chain copies oldest-to-newest (1, 3, 4).
+  retired_ids.clear();
+  RetireOrderedReadWatchRanges(
+      watches,
+      [span_start, span_end](const FakeWatch& w) {
+        return w.end > span_start && w.start < span_end;
+      },
+      [&](const FakeWatch& w) { retired_ids.push_back(w.id); });
+  CHECK((retired_ids == std::vector<uint32_t>{1, 3, 4}));
+  CHECK(watches.empty());
+
   std::cout << "metal_readback_merge_tests ok\n";
 }

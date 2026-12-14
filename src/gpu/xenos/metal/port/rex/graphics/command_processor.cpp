@@ -506,6 +506,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     uint32_t scratch_reg = index - XE_GPU_REG_SCRATCH_REG0;
     if ((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) {
       // Enabled - write to address.
+      BeforeGuestFenceWrite();
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
@@ -1168,6 +1169,7 @@ bool CommandProcessor::ExecutePacketType3_INTERRUPT(ringv10::RingBuffer* reader,
 
   // generate interrupt from the command stream
   uint32_t cpu_mask = reader->ReadAndSwap<uint32_t>();
+  BeforeGuestFenceWrite();
   for (int n = 0; n < 6; n++) {
     if (cpu_mask & (1 << n)) {
       if (graphics_system_) {
@@ -1215,6 +1217,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(ringv10::RingBuffer* reader, u
   last_swap_[2] = frontbuffer_height;
   std::memcpy(&last_swap_[3], &register_file_->values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0],
               6 * sizeof(uint32_t));
+  BeforeGuestFenceWrite();
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
 
   ++counter_;
@@ -1328,6 +1331,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(ringv10::RingBuffer* read
           return false;
         }
       } else {
+        KickPendingReadWatch();
         rex::thread::MaybeYield();
       }
     }
@@ -1401,6 +1405,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(ringv10::RingBuffer* reader
 
   uint32_t reg_val = ReadRegisterValue(reg_addr);
 
+  BeforeGuestFenceWrite();
   auto endianness = static_cast<xenos::Endian>(mem_addr & 0x3);
   mem_addr &= ~0x3;
   reg_val = GpuSwap(reg_val, endianness);
@@ -1477,6 +1482,7 @@ bool CommandProcessor::ExecutePacketType3_COND_WRITE(ringv10::RingBuffer* reader
     // Write.
     if (wait_info & 0x100) {
       // Memory.
+      BeforeGuestFenceWrite();
       auto endianness = static_cast<xenos::Endian>(write_reg_addr & 0x3);
       write_reg_addr &= ~0x3;
       write_data = GpuSwap(write_data, endianness);
@@ -1555,6 +1561,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(ringv10::RingBuffer* r
       1,                                         // max z
   };
   assert_true(endianness == xenos::Endian::k8in16);
+  BeforeGuestFenceWrite();
   memory::copy_and_swap_16_unaligned(memory_->TranslatePhysical(address), extents,
                                      rex::countof(extents));
   return true;
@@ -1574,6 +1581,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(ringv10::RingBuffer* r
   // As a workaround report some fixed amount of passed samples.
   auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
   if (fake_sample_count >= 0) {
+    BeforeGuestFenceWrite();
     auto* pSampleCounts = memory_->TranslatePhysical<xe_gpu_depth_sample_counts*>(
         register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR]);
     if (!pSampleCounts) {

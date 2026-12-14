@@ -766,6 +766,11 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
   /** Watches or unwatches the 4 KB physical pages overlapping the range. */
   void WatchPhysicalReads(u32 physical_address, u32 length, bool watch);
   bool IsPhysicalReadWatched(u32 physical_address, u32 length) const;
+  /**
+   * Delivers pending read-watched GPU output for a guest virtual range before host-side memory
+   * access (such as file IO) that bypasses virtual page protection (xenia-canary 47c5fe5dc7).
+   */
+  void DeliverPhysicalReadWatch(u32 virtual_address, u32 length);
 
   /**
    * Allocates virtual memory from the system heap, kept apart from title memory but reachable with
