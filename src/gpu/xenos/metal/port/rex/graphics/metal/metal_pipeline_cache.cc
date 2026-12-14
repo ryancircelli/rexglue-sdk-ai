@@ -5353,38 +5353,52 @@ MetalPipelineCache::GetOrCreatePipelineState(
   // cached handle: skip the description build, XXH3 and map lookup.  Handles
   // are never erased except by the full clear that resets fast_pipeline_lookup_.
   const bool fastpath = draw_fastpath_all_;
-  FastPipelineLookupEntry* fast_entry = nullptr;
+  size_t fast_set_index = 0;
   if (fastpath) {
-    const uint64_t h =
+    uint64_t h =
         (uint64_t(reinterpret_cast<uintptr_t>(vertex_translation)) >> 4) ^
         ((uint64_t(reinterpret_cast<uintptr_t>(pixel_translation)) >> 4) *
          UINT64_C(0x9E3779B97F4A7C15)) ^
+        (uint64_t(rendering_key.blendcontrol[0]) * UINT64_C(0xBF58476D1CE4E5B9)) ^
         (uint64_t(rendering_key.normalized_color_mask) << 8) ^
+        (uint64_t(rendering_key.alpha_to_mask_enable ? 1u : 0u) << 31) ^
         (uint64_t(attachment_formats.depth_format) << 16) ^
         uint64_t(attachment_formats.color_formats[0]);
-    fast_entry =
-        &fast_pipeline_lookup_[(h ^ (h >> 8)) & (kFastPipelineLookupSize - 1)];
-    if (fast_entry->handle &&
-        fast_entry->vertex_translation == vertex_translation &&
-        fast_entry->pixel_translation == pixel_translation &&
-        fast_entry->rendering_key.normalized_color_mask ==
-            rendering_key.normalized_color_mask &&
-        fast_entry->rendering_key.alpha_to_mask_enable ==
-            rendering_key.alpha_to_mask_enable &&
-        std::memcmp(fast_entry->rendering_key.blendcontrol,
-                    rendering_key.blendcontrol,
-                    sizeof(rendering_key.blendcontrol)) == 0 &&
-        std::memcmp(fast_entry->formats.color_formats,
-                    attachment_formats.color_formats,
-                    sizeof(attachment_formats.color_formats)) == 0 &&
-        fast_entry->formats.depth_format == attachment_formats.depth_format &&
-        fast_entry->formats.stencil_format ==
-            attachment_formats.stencil_format &&
-        fast_entry->formats.sample_count == attachment_formats.sample_count) {
-      if (fast_entry->handle->ns_pixel_translation) {
-        fast_entry->handle->ns_pixel_translation->NoteUse();
+    if (rendering_key.normalized_color_mask > 0xFu) {
+      h ^= (uint64_t(rendering_key.blendcontrol[1]) << 32) ^
+           uint64_t(rendering_key.blendcontrol[2]) ^
+           (uint64_t(rendering_key.blendcontrol[3]) << 17);
+    }
+    fast_set_index =
+        size_t((h ^ (h >> 8) ^ (h >> 16)) & (kFastPipelineLookupSetCount - 1));
+    auto& ways = fast_pipeline_lookup_[fast_set_index];
+    for (size_t w = 0; w < kFastPipelineLookupWays; ++w) {
+      FastPipelineLookupEntry& entry = ways[w];
+      if (entry.handle &&
+          entry.vertex_translation == vertex_translation &&
+          entry.pixel_translation == pixel_translation &&
+          entry.rendering_key.normalized_color_mask ==
+              rendering_key.normalized_color_mask &&
+          entry.rendering_key.alpha_to_mask_enable ==
+              rendering_key.alpha_to_mask_enable &&
+          entry.rendering_key.blendcontrol[0] == rendering_key.blendcontrol[0] &&
+          entry.rendering_key.blendcontrol[1] == rendering_key.blendcontrol[1] &&
+          entry.rendering_key.blendcontrol[2] == rendering_key.blendcontrol[2] &&
+          entry.rendering_key.blendcontrol[3] == rendering_key.blendcontrol[3] &&
+          entry.formats.color_formats[0] == attachment_formats.color_formats[0] &&
+          entry.formats.color_formats[1] == attachment_formats.color_formats[1] &&
+          entry.formats.color_formats[2] == attachment_formats.color_formats[2] &&
+          entry.formats.color_formats[3] == attachment_formats.color_formats[3] &&
+          entry.formats.depth_format == attachment_formats.depth_format &&
+          entry.formats.stencil_format == attachment_formats.stencil_format &&
+          entry.formats.sample_count == attachment_formats.sample_count) {
+        fast_pipeline_victim_[fast_set_index] =
+            uint8_t((w + 1) & (kFastPipelineLookupWays - 1));
+        if (entry.handle->ns_pixel_translation) {
+          entry.handle->ns_pixel_translation->NoteUse();
+        }
+        return entry.handle;
       }
-      return fast_entry->handle;
     }
   }
   MetalPipelineDescription description = BuildStandardPipelineDescription(
@@ -5403,12 +5417,21 @@ MetalPipelineCache::GetOrCreatePipelineState(
         !existing->creation_complete.load(std::memory_order_acquire)) {
       RaisePipelinePriority(existing, 1);
     }
-    if (fast_entry && !seeded) {
-      fast_entry->handle = existing;
-      fast_entry->vertex_translation = vertex_translation;
-      fast_entry->pixel_translation = pixel_translation;
-      fast_entry->formats = attachment_formats;
-      fast_entry->rendering_key = rendering_key;
+    if (fastpath && !seeded) {
+      auto& ways = fast_pipeline_lookup_[fast_set_index];
+      size_t victim =
+          !ways[0].handle ? 0
+          : (!ways[1].handle ? 1
+                             : size_t(fast_pipeline_victim_[fast_set_index] &
+                                      (kFastPipelineLookupWays - 1)));
+      FastPipelineLookupEntry& dst = ways[victim];
+      dst.handle = existing;
+      dst.vertex_translation = vertex_translation;
+      dst.pixel_translation = pixel_translation;
+      dst.formats = attachment_formats;
+      dst.rendering_key = rendering_key;
+      fast_pipeline_victim_[fast_set_index] =
+          uint8_t((victim + 1) & (kFastPipelineLookupWays - 1));
     }
     return existing;
   }

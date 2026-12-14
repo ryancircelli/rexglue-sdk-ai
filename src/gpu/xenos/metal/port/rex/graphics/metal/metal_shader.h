@@ -107,7 +107,16 @@ class MetalShader : public DxbcShader {
       return is_native_xlate() ? native_function_name_ : function_name_;
     }
     // Draw count (lookups), used to optimize the hottest shaders first.
-    void NoteUse() { use_count_.fetch_add(1, std::memory_order_relaxed); }
+    // Once optimization and specialization are both finished (or the count is
+    // already saturated), skip the per-draw atomic RMW.
+    void NoteUse() {
+      if ((native_shader_state_.load(std::memory_order_relaxed) == 2 &&
+           spec_state_.load(std::memory_order_relaxed) == 2) ||
+          use_count_.load(std::memory_order_relaxed) >= (UINT32_C(1) << 20)) {
+        return;
+      }
+      use_count_.fetch_add(1, std::memory_order_relaxed);
+    }
     uint32_t use_count() const {
       return use_count_.load(std::memory_order_relaxed);
     }

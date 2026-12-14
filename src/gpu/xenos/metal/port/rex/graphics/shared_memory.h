@@ -96,6 +96,52 @@ class SharedMemory {
   // Non-mutating residency check for paths that must not open transfer
   // encoders. Returns true only if RequestRange would fast-path without upload.
   bool IsRangeValid(uint32_t start, uint32_t length) const;
+  // Acquires a single snapshot of the active valid-page bitset so callers
+  // validating multiple ranges in one draw pay only one acquire load.
+  uint64_t* LoadActiveValidFlagsSnapshot() const {
+    return active_valid_flags_.load(std::memory_order_acquire);
+  }
+  bool IsRangeValidSnapshot(uint64_t* valid_flags, uint32_t start,
+                            uint32_t length) const {
+    if (!length) {
+      return true;
+    }
+    if (!valid_flags || start > kBufferSize || (kBufferSize - start) < length) {
+      return false;
+    }
+    const uint32_t page_first = start >> page_size_log2_;
+    const uint32_t page_last = (start + length - 1) >> page_size_log2_;
+    const uint32_t block_first = page_first >> 6;
+    const uint32_t block_last = page_last >> 6;
+    uint64_t first_mask = ~((uint64_t(1) << (page_first & 63)) - 1);
+    if (block_first == block_last) [[likely]] {
+      if ((page_last & 63) != 63) {
+        first_mask &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+      }
+      const uint64_t bits =
+          std::atomic_ref<uint64_t>(valid_flags[block_first])
+              .load(std::memory_order_relaxed);
+      return (bits & first_mask) == first_mask;
+    }
+    if ((std::atomic_ref<uint64_t>(valid_flags[block_first])
+             .load(std::memory_order_relaxed) &
+         first_mask) != first_mask) {
+      return false;
+    }
+    for (uint32_t i = block_first + 1; i < block_last; ++i) {
+      if (std::atomic_ref<uint64_t>(valid_flags[i])
+              .load(std::memory_order_relaxed) != UINT64_MAX) {
+        return false;
+      }
+    }
+    const uint64_t last_mask =
+        (page_last & 63) == 63
+            ? UINT64_MAX
+            : ((uint64_t(1) << ((page_last & 63) + 1)) - 1);
+    return (std::atomic_ref<uint64_t>(valid_flags[block_last])
+                .load(std::memory_order_relaxed) &
+            last_mask) == last_mask;
+  }
   // Non-mutating check for CPU-backed upload paths. Returns true only if no
   // page in the range is currently valid in the host GPU shared-memory copy.
   bool IsRangeInvalid(uint32_t start, uint32_t length) const;
@@ -103,6 +149,13 @@ class SharedMemory {
   // shared-memory residency. Used by paths that upload directly from CPU memory
   // to a derived resource rather than to the shared-memory buffer.
   void WatchRangeForCpuWrites(uint32_t start, uint32_t length);
+  bool HasMemoryInvalidationCallback() const {
+    return memory_invalidation_callback_handle_ != nullptr;
+  }
+  uint32_t GetPageSizeLog2() const { return page_size_log2_; }
+  global_unique_lock_type AcquireGlobalLock() {
+    return global_critical_region_.Acquire();
+  }
   uint64_t GetInvalidationEpoch() const {
     return invalidation_epoch_.load(std::memory_order_relaxed);
   }

@@ -1501,12 +1501,14 @@ void MetalCommandProcessor::RestoreEdramSnapshot(const void* snapshot) {
 }
 
 void MetalCommandProcessor::ClearCaches() {
+  InvalidatePhysicalShaderCache();
   CommandProcessor::ClearCaches();
   // TODO(wmarti): Add cache_clear_requested_ flag like D3D12 for deferred
   // clearing of pipeline caches, texture caches, etc.
 }
 
 void MetalCommandProcessor::InvalidateGpuMemory() {
+  InvalidatePhysicalShaderCache();
   if (shared_memory_) {
     shared_memory_->InvalidateAllPages();
   }
@@ -2125,6 +2127,10 @@ bool MetalCommandProcessor::SetupContext() {
     REXLOG_ERROR("Failed to initialize shared memory");
     return false;
   }
+  physical_shader_cache_.Initialize(SharedMemory::kBufferSize,
+                                    shared_memory_->GetPageSizeLog2());
+  physical_shader_cache_watch_handle_ = shared_memory_->RegisterGlobalWatch(
+      PhysicalShaderCacheWatchThunk, this);
   if (REXCVAR_GET(metal_resolve_read_watch)) {
     memory_->SetPhysicalReadWatchCallback(ServeReadWatchThunk, this);
     read_watch_active_ = true;
@@ -2691,6 +2697,12 @@ void MetalCommandProcessor::ShutdownContext() {
 
   // Shut down ZPD query resources.
   ZpdShutdown();
+
+  if (physical_shader_cache_watch_handle_ && shared_memory_) {
+    shared_memory_->UnregisterGlobalWatch(physical_shader_cache_watch_handle_);
+    physical_shader_cache_watch_handle_ = nullptr;
+  }
+  physical_shader_cache_.Shutdown();
 
   shared_memory_.reset();
   if (shared_memory_fence_) {
@@ -3949,10 +3961,75 @@ bool MetalCommandProcessor::EncodeSharedMemoryBlitReadDependency(
   return true;
 }
 
+void MetalCommandProcessor::PhysicalShaderCacheWatchThunk(
+    const global_unique_lock_type&, void* context, uint32_t address_first,
+    uint32_t address_last, bool) {
+  auto* self = static_cast<MetalCommandProcessor*>(context);
+  self->physical_shader_cache_.OnRangeInvalidatedLocked(address_first,
+                                                        address_last);
+}
+
+void MetalCommandProcessor::InvalidatePhysicalShaderCache() {
+  if (!physical_shader_cache_.initialized()) {
+    return;
+  }
+  if (shared_memory_) {
+    auto global_lock = shared_memory_->AcquireGlobalLock();
+    physical_shader_cache_.InvalidateAllLocked();
+  } else {
+    physical_shader_cache_.InvalidateAllLocked();
+  }
+}
+
 Shader* MetalCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                                           const uint32_t* host_address,
                                           uint32_t dword_count) {
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+}
+
+Shader* MetalCommandProcessor::LoadShaderFromPhysicalMemory(
+    xenos::ShaderType shader_type, uint32_t guest_address,
+    const uint32_t* host_address, uint32_t dword_count) {
+  if (!shared_memory_ || !physical_shader_cache_.initialized() ||
+      !physical_shader_cache_watch_handle_ || !memory_ ||
+      !memory_->HasWriteWatch() ||
+      !shared_memory_->HasMemoryInvalidationCallback() || !dword_count) {
+    return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+  }
+  const uint32_t phys_addr = guest_address & 0x1FFFFFFFu;
+  const uint64_t byte_len64 = uint64_t(dword_count) * sizeof(uint32_t);
+  if (phys_addr >= SharedMemory::kBufferSize ||
+      byte_len64 > (SharedMemory::kBufferSize - phys_addr)) {
+    return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+  }
+  if (rex::memory::MetalDeferredPending().load(std::memory_order_acquire))
+      [[unlikely]] {
+    auto drain_lock = shared_memory_->AcquireGlobalLock();
+    (void)drain_lock;
+  }
+  if (void* cached = physical_shader_cache_.Lookup(
+          uint32_t(shader_type), phys_addr, dword_count)) [[likely]] {
+    return static_cast<Shader*>(cached);
+  }
+  // Arm OS write-watch outside the global lock before hashing guest bytes, then
+  // record watched pages under the global lock so any concurrent CPU write
+  // invalidates the generation before StoreLocked commits the entry.
+  const uint32_t byte_len = uint32_t(byte_len64);
+  shared_memory_->WatchRangeForCpuWrites(phys_addr, byte_len);
+  uint64_t watched_gen = 0;
+  {
+    auto global_lock = shared_memory_->AcquireGlobalLock();
+    watched_gen =
+        physical_shader_cache_.MarkWatchedPagesLocked(phys_addr, byte_len);
+  }
+  Shader* shader =
+      pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+  if (shader && watched_gen) {
+    auto global_lock = shared_memory_->AcquireGlobalLock();
+    physical_shader_cache_.StoreLocked(uint32_t(shader_type), phys_addr,
+                                       dword_count, watched_gen, shader);
+  }
+  return shader;
 }
 
 namespace {
@@ -6091,17 +6168,27 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
       prepared_draw.materialization_ranges;
   current_draw_shared_memory_ranges.reserve(kMaxCurrentDrawVertexFetchRanges +
                                             memexport_ranges_.size() + 2);
+  uint64_t* shared_memory_valid_flags_snapshot =
+      shared_memory_ ? shared_memory_->LoadActiveValidFlagsSnapshot() : nullptr;
+  bool current_draw_has_invalid_shared_memory = false;
   auto add_current_draw_shared_memory_range =
       [&](DrawMaterializationSource source, uint32_t start, uint32_t length) {
         if (!length) {
           return;
+        }
+        const bool range_invalid =
+            shared_memory_ &&
+            !shared_memory_->IsRangeValidSnapshot(
+                shared_memory_valid_flags_snapshot, start, length);
+        if (range_invalid) {
+          current_draw_has_invalid_shared_memory = true;
         }
         size_t source_index = static_cast<size_t>(source);
         if (source_index < kDrawMaterializationSourceCount) {
           ++backend_telemetry_.draw_materialization_source_ranges[source_index];
           backend_telemetry_.draw_materialization_source_bytes[source_index] +=
               length;
-          if (shared_memory_ && !shared_memory_->IsRangeValid(start, length)) {
+          if (range_invalid) {
             ++backend_telemetry_
                   .draw_materialization_source_invalid_ranges[source_index];
             backend_telemetry_
@@ -6419,11 +6506,8 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
     }
   }
 
-  const bool current_draw_has_invalid_shared_memory =
-      shared_memory_ && !current_draw_shared_memory_ranges.empty() &&
-      AnySharedMemoryRangeInvalid(
-          current_draw_shared_memory_ranges.data(),
-          static_cast<uint32_t>(current_draw_shared_memory_ranges.size()));
+  // current_draw_has_invalid_shared_memory was already computed in one pass
+  // during add_current_draw_shared_memory_range using a single acquire snapshot.
   if (shared_memory_ && !current_draw_shared_memory_ranges.empty()) {
     ++backend_telemetry_.draw_materialization_per_draw_requests;
     if (current_draw_has_invalid_shared_memory) {
@@ -7373,25 +7457,36 @@ bool MetalCommandProcessor::PrepareDrawConstants(
       vertex_draw_metadata.active_cbv_mask,
       pixel_draw_metadata ? pixel_draw_metadata->active_cbv_mask : 0};
   std::array<DxbcShader::FetchConstantDwordMask, kStageCount>
-      fetch_constant_dword_masks = {
-          metal_vertex_shader
-              ? metal_vertex_shader->GetFetchConstantDwordMaskAfterTranslation()
-              : DxbcShader::FetchConstantDwordMask(),
-          metal_pixel_shader
-              ? metal_pixel_shader->GetFetchConstantDwordMaskAfterTranslation()
-              : DxbcShader::FetchConstantDwordMask()};
-  MergeFetchConstantDwordMask(
-      fetch_constant_dword_masks[kStageVertex],
-      vertex_draw_metadata.shader_fetch_constant_dword_mask);
-  if (pixel_draw_metadata) {
-    MergeFetchConstantDwordMask(
-        fetch_constant_dword_masks[kStagePixel],
-        pixel_draw_metadata->shader_fetch_constant_dword_mask);
-  }
-  for (size_t stage = 0; stage < kStageCount; ++stage) {
-    if ((active_cbv_masks[stage] & (uint32_t(1) << kCbvSlotFetch)) &&
-        FetchConstantDwordMaskEmpty(fetch_constant_dword_masks[stage])) {
-      MarkAllFetchConstantDwords(fetch_constant_dword_masks[stage]);
+      fetch_constant_dword_masks = {};
+  const bool any_stage_uses_fetch_cbv =
+      ((active_cbv_masks[kStageVertex] | active_cbv_masks[kStagePixel]) &
+       (uint32_t(1) << kCbvSlotFetch)) != 0;
+  if (any_stage_uses_fetch_cbv) {
+    if (active_cbv_masks[kStageVertex] & (uint32_t(1) << kCbvSlotFetch)) {
+      if (metal_vertex_shader) {
+        fetch_constant_dword_masks[kStageVertex] =
+            metal_vertex_shader->GetFetchConstantDwordMaskAfterTranslation();
+      }
+      MergeFetchConstantDwordMask(
+          fetch_constant_dword_masks[kStageVertex],
+          vertex_draw_metadata.shader_fetch_constant_dword_mask);
+      if (FetchConstantDwordMaskEmpty(fetch_constant_dword_masks[kStageVertex])) {
+        MarkAllFetchConstantDwords(fetch_constant_dword_masks[kStageVertex]);
+      }
+    }
+    if (active_cbv_masks[kStagePixel] & (uint32_t(1) << kCbvSlotFetch)) {
+      if (metal_pixel_shader) {
+        fetch_constant_dword_masks[kStagePixel] =
+            metal_pixel_shader->GetFetchConstantDwordMaskAfterTranslation();
+      }
+      if (pixel_draw_metadata) {
+        MergeFetchConstantDwordMask(
+            fetch_constant_dword_masks[kStagePixel],
+            pixel_draw_metadata->shader_fetch_constant_dword_mask);
+      }
+      if (FetchConstantDwordMaskEmpty(fetch_constant_dword_masks[kStagePixel])) {
+        MarkAllFetchConstantDwords(fetch_constant_dword_masks[kStagePixel]);
+      }
     }
   }
 
@@ -7515,21 +7610,15 @@ bool MetalCommandProcessor::PrepareDrawConstants(
     next_texture_bindless_resources_vertex.clear();
     next_texture_bindless_roots_vertex.clear();
     if (texture_cache_) {
-      next_texture_bindless_resources_vertex.reserve(texture_count_vertex);
-      next_texture_bindless_roots_vertex.reserve(texture_count_vertex);
-      for (const auto& binding : texture_bindings_vertex) {
-        MTL::Texture* texture_for_encoder = nullptr;
-        MTL::Texture* root_for_encoder = nullptr;
-        const uint32_t srv_index = texture_cache_->GetBindlessSRVIndexForBinding(
-            binding.fetch_constant, binding.dimension, binding.is_signed,
-            &texture_for_encoder, 0, &root_for_encoder);
-        next_texture_bindless_resources_vertex.push_back(texture_for_encoder);
-        next_texture_bindless_roots_vertex.push_back(root_for_encoder);
-        const uint32_t d = binding.bindless_descriptor_index;
-        assert_true(d < word_count);
-        if (d < word_count) {
-          scratch_descriptor_indices_vertex_[d] = srv_index;
-        }
+      if (texture_count_vertex) {
+        current_texture_srv_keys_vertex_.resize(std::max(
+            current_texture_srv_keys_vertex_.size(), texture_count_vertex));
+        texture_cache_->ResolveBindlessSRVsAndKeys(
+            texture_bindings_vertex.data(), texture_count_vertex, nullptr,
+            scratch_descriptor_indices_vertex_.data(), word_count,
+            next_texture_bindless_resources_vertex,
+            next_texture_bindless_roots_vertex,
+            current_texture_srv_keys_vertex_.data());
       }
       // [draw-prep-lite] current_samplers_vertex_ holds this draw's parameters
       // (built above from the same registers).
@@ -7552,8 +7641,6 @@ bool MetalCommandProcessor::PrepareDrawConstants(
 
   size_t texture_layout_uid_pixel = 0;
   size_t sampler_layout_uid_pixel = 0;
-  const std::vector<DxbcShader::TextureBinding>* texture_bindings_pixel_ptr =
-      nullptr;
   auto& next_texture_bindless_resources_pixel =
       scratch_texture_bindless_resources_pixel_;
   auto& next_texture_bindless_roots_pixel =
@@ -7565,7 +7652,6 @@ bool MetalCommandProcessor::PrepareDrawConstants(
         metal_pixel_shader->GetSamplerBindingsAfterTranslation();
     const size_t texture_count_pixel = texture_bindings_pixel.size();
     const size_t sampler_count_pixel = sampler_bindings_pixel.size();
-    texture_bindings_pixel_ptr = &texture_bindings_pixel;
     texture_layout_uid_pixel =
         metal_pixel_shader->GetTextureBindingLayoutUserUID();
     sampler_layout_uid_pixel =
@@ -7639,23 +7725,16 @@ bool MetalCommandProcessor::PrepareDrawConstants(
       next_texture_bindless_resources_pixel.clear();
       next_texture_bindless_roots_pixel.clear();
       if (texture_cache_) {
-        next_texture_bindless_resources_pixel.reserve(texture_count_pixel);
-        next_texture_bindless_roots_pixel.reserve(texture_count_pixel);
-        for (const auto& binding : texture_bindings_pixel) {
-          MTL::Texture* texture_for_encoder = nullptr;
-          MTL::Texture* root_for_encoder = nullptr;
-          const uint32_t srv_index = texture_cache_->GetBindlessSRVIndexForBinding(
-              binding.fetch_constant, binding.dimension, binding.is_signed,
-              &texture_for_encoder,
-              texture_cache_->miplod_view_levels_[binding.fetch_constant & 31],
-              &root_for_encoder);
-          next_texture_bindless_resources_pixel.push_back(texture_for_encoder);
-          next_texture_bindless_roots_pixel.push_back(root_for_encoder);
-          const uint32_t d = binding.bindless_descriptor_index;
-          assert_true(d < word_count);
-          if (d < word_count) {
-            scratch_descriptor_indices_pixel_[d] = srv_index;
-          }
+        if (texture_count_pixel) {
+          current_texture_srv_keys_pixel_.resize(std::max(
+              current_texture_srv_keys_pixel_.size(), texture_count_pixel));
+          texture_cache_->ResolveBindlessSRVsAndKeys(
+              texture_bindings_pixel.data(), texture_count_pixel,
+              texture_cache_->miplod_view_levels_,
+              scratch_descriptor_indices_pixel_.data(), word_count,
+              next_texture_bindless_resources_pixel,
+              next_texture_bindless_roots_pixel,
+              current_texture_srv_keys_pixel_.data());
         }
         // [draw-prep-lite] current_samplers_pixel_ holds this draw's parameters
         // (built above from the same registers).
@@ -8042,13 +8121,6 @@ bool MetalCommandProcessor::PrepareDrawConstants(
       current_texture_bindless_roots_vertex_.swap(
           next_texture_bindless_roots_vertex);
     }
-    if (texture_count_vertex) {
-      current_texture_srv_keys_vertex_.resize(std::max(
-          current_texture_srv_keys_vertex_.size(), texture_count_vertex));
-      texture_cache_->WriteActiveTextureSRVKeys(
-          current_texture_srv_keys_vertex_.data(),
-          texture_bindings_vertex.data(), texture_count_vertex);
-    }
   }
   if (descriptor_indices_pixel_written) {
     current_texture_layout_uid_pixel_ = texture_layout_uid_pixel;
@@ -8059,16 +8131,6 @@ bool MetalCommandProcessor::PrepareDrawConstants(
           next_texture_bindless_resources_pixel);
       current_texture_bindless_roots_pixel_.swap(
           next_texture_bindless_roots_pixel);
-    }
-    if (texture_bindings_pixel_ptr && !texture_bindings_pixel_ptr->empty()) {
-      current_texture_srv_keys_pixel_.resize(
-          std::max(current_texture_srv_keys_pixel_.size(),
-                   texture_bindings_pixel_ptr->size()));
-      texture_cache_->WriteActiveTextureSRVKeys(
-          current_texture_srv_keys_pixel_.data(),
-          texture_bindings_pixel_ptr->data(),
-          texture_bindings_pixel_ptr->size(),
-          texture_cache_->miplod_view_levels_);
     }
   }
   if ((descriptor_indices_vertex_written || descriptor_indices_pixel_written) &&
@@ -12963,8 +13025,10 @@ bool MetalCommandProcessor::AnySharedMemoryRangeInvalid(
   if (!shared_memory_ || !ranges || !range_count) {
     return false;
   }
+  uint64_t* valid_flags = shared_memory_->LoadActiveValidFlagsSnapshot();
   for (uint32_t i = 0; i < range_count; ++i) {
-    if (!shared_memory_->IsRangeValid(ranges[i].start, ranges[i].length)) {
+    if (!shared_memory_->IsRangeValidSnapshot(valid_flags, ranges[i].start,
+                                              ranges[i].length)) {
       return true;
     }
   }
@@ -13466,6 +13530,15 @@ void MetalCommandProcessor::PublishBindlessTextureResourceSet() {
       residency_set_enabled_ && residency_set_has_other_textures_;
   const bool check_null_tex =
       residency_set_enabled_ && residency_set_null_texture_covered_;
+  const size_t total_candidates =
+      current_texture_bindless_resources_vertex_.size() +
+      current_texture_bindless_resources_pixel_.size();
+  next.resources.reserve(total_candidates);
+  // Deduplicate against a compact L1-resident pointer array (8 bytes/entry vs
+  // 32-byte RenderResourceRef) for the common case (<= 64 distinct textures).
+  constexpr size_t kSeenStackCapacity = 64;
+  MTL::Texture* seen_stack[kSeenStackCapacity];
+  size_t seen_count = 0;
   auto add_texture_ref = [&](MTL::Texture* texture, MTL::Texture* root) {
     if (!texture) {
       return;
@@ -13476,9 +13549,22 @@ void MetalCommandProcessor::PublishBindlessTextureResourceSet() {
       return;
     }
     ++backend_telemetry_.residency_set_resource_refs_fallback;
-    for (const RenderResourceRef& existing : next.resources) {
-      if (existing.resource == texture) {
-        return;
+    if (seen_count <= kSeenStackCapacity) {
+      for (size_t k = 0; k < seen_count; ++k) {
+        if (seen_stack[k] == texture) {
+          return;
+        }
+      }
+      if (seen_count < kSeenStackCapacity) {
+        seen_stack[seen_count++] = texture;
+      } else {
+        ++seen_count;
+      }
+    } else {
+      for (const RenderResourceRef& existing : next.resources) {
+        if (existing.resource == texture) {
+          return;
+        }
       }
     }
     next.resources.push_back({texture, root, MTL::ResourceUsageRead, stages});
@@ -15215,6 +15301,7 @@ void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally(
   current_depth_stencil_key_valid_ = false;
   draw_consts_cache_.valid = false;
   ResetAppliedResourceSetCache();
+  InvalidatePhysicalShaderCache();
   InvalidateFrameTransientBindings();
 }
 

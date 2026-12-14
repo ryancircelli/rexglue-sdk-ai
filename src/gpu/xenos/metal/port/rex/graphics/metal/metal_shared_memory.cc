@@ -500,15 +500,14 @@ bool MetalSharedMemory::Initialize() {
   upload_buffer_pool_ = std::make_unique<MetalUploadBufferPool>(
       device, rex::align(ui::GraphicsUploadBufferPool::kDefaultPageSize,
                         size_t(1) << page_size_log2()));
-  marked_gpu_access_cache_.fill(MarkedGpuAccessRange());
   dedupe_gpu_access_ = REXCVAR_GET(metal_dedupe_gpu_access);
-  page_last_main_gpu_access_submission_.assign(kBufferSize >> page_size_log2(),
-                                               0);
-  page_standalone_gpu_access_counts_.assign(kBufferSize >> page_size_log2(), 0);
-  page_last_gpu_write_submission_.assign(kBufferSize >> page_size_log2(), 0);
-  page_last_staged_copy_submission_.assign(kBufferSize >> page_size_log2(), 0);
-  page_last_precommit_copy_submission_.assign(kBufferSize >> page_size_log2(),
-                                              0);
+  const size_t page_count = size_t(kBufferSize >> page_size_log2());
+  gpu_access_mark_tracker_.Initialize(page_count);
+  page_last_main_gpu_access_submission_.assign(page_count, 0);
+  page_standalone_gpu_access_counts_.assign(page_count, 0);
+  page_last_gpu_write_submission_.assign(page_count, 0);
+  page_last_staged_copy_submission_.assign(page_count, 0);
+  page_last_precommit_copy_submission_.assign(page_count, 0);
   (void)MemexportPreserveEnabled();  // logs once at startup when enabled
   (void)MemexportReadbackEnabled();  // logs once at startup when enabled
 
@@ -518,6 +517,7 @@ bool MetalSharedMemory::Initialize() {
 void MetalSharedMemory::ClearCache() {
   SharedMemory::ClearCache();
   pending_readbacks_.clear();
+  gpu_access_mark_tracker_.Reset();
 
   if (upload_buffer_pool_) {
     upload_buffer_pool_->ClearCache();
@@ -546,22 +546,11 @@ void MetalSharedMemory::MarkGpuAccess(uint32_t start, uint32_t length,
   const uint32_t page_last = std::min<uint32_t>(
       static_cast<uint32_t>((end - 1) >> page_size_log2()), max_page);
   uint64_t* pages = page_last_main_gpu_access_submission_.data();
-  if (page_first == page_last) {
-    if (pages[page_first] < submission_index) {
-      pages[page_first] = submission_index;
-    }
+  if (dedupe_gpu_access_) {
+    gpu_access_mark_tracker_.MarkPages(page_first, page_last, submission_index,
+                                       pages);
     return;
   }
-  MarkedGpuAccessRange& marked =
-      marked_gpu_access_cache_[(page_first ^ (page_last * 0x9E3779B1u)) &
-                               (kMarkedGpuAccessCacheSize - 1)];
-  if (dedupe_gpu_access_ && marked.page_first == page_first &&
-      marked.page_last == page_last && marked.submission >= submission_index) {
-    return;
-  }
-  marked.page_first = page_first;
-  marked.page_last = page_last;
-  marked.submission = submission_index;
   for (uint32_t page = page_first; page <= page_last; ++page) {
     if (pages[page] < submission_index) {
       pages[page] = submission_index;
@@ -1087,15 +1076,19 @@ bool MetalSharedMemory::UploadRanges(
     }
   };
 
-  auto direct_write_run = [&](uint32_t start, uint32_t end) {
+  const bool valid_first = ShmemValidFirstEnabled();
+  auto direct_write_run = [&](uint32_t start, uint32_t end,
+                              bool already_validated) {
     uint32_t size = end - start;
-    if (ShmemValidFirstEnabled()) {
+    if (valid_first) {
       // CR-02 (REX_METAL_SHMEM_VALID_FIRST, default on): validate, then copy,
       // like the staged path below and the SDK's D3D12/Vulkan uploaders.
       // MakeRangeValid re-arms the page write watch first, so a guest write
       // that lands during the copy faults, invalidates the page and is
       // re-uploaded instead of being lost behind a "valid" page.
-      MakeRangeValid(start, size, false);
+      if (!already_validated) {
+        MakeRangeValid(start, size, false);
+      }
       copy_guest_bytes(shared_buffer_contents + start, start, size);
       swcache::WriteFence();
     } else {
@@ -1125,7 +1118,8 @@ bool MetalSharedMemory::UploadRanges(
         MetalCommandProcessor::SharedMemoryUploadRoute::kDirectWrite, size);
   };
 
-  auto stage_upload_run = [&](uint32_t start, uint32_t end) -> bool {
+  auto stage_upload_run = [&](uint32_t start, uint32_t end,
+                              bool already_validated) -> bool {
     if (end <= start) {
       return true;
     }
@@ -1164,7 +1158,9 @@ bool MetalSharedMemory::UploadRanges(
       // clamp is a no-op on the default path.
       upload_size = std::min<size_t>(upload_size, remaining);
 
-      MakeRangeValid(offset, static_cast<uint32_t>(upload_size), false);
+      if (!already_validated) {
+        MakeRangeValid(offset, static_cast<uint32_t>(upload_size), false);
+      }
       copy_guest_bytes(upload_mapping, offset, upload_size);
       encoder->copyFromBuffer(upload_buffer,
                               static_cast<NS::UInteger>(upload_offset), buffer_,
@@ -1191,7 +1187,8 @@ bool MetalSharedMemory::UploadRanges(
     return true;
   };
 
-  auto precommit_upload_run = [&](const UploadRun& run) -> bool {
+  auto precommit_upload_run = [&](const UploadRun& run,
+                                  bool already_validated) -> bool {
     // Only while the render pass that the in-command-buffer blit would end is
     // still open (an earlier in-pass run in this call may have ended it).
     MTL::BlitCommandEncoder* encoder =
@@ -1201,7 +1198,7 @@ bool MetalSharedMemory::UploadRanges(
     if (!encoder) {
       staged_has_inflight = true;
       precommit_fell_back = true;
-      return stage_upload_run(run.start, run.end);
+      return stage_upload_run(run.start, run.end, already_validated);
     }
     uint32_t offset = run.start;
     uint32_t remaining = run.end - run.start;
@@ -1223,7 +1220,9 @@ bool MetalSharedMemory::UploadRanges(
       }
       upload_size = std::min<size_t>(upload_size, remaining);
       // Validate before copying (as the staged path and CR-02).
-      MakeRangeValid(offset, static_cast<uint32_t>(upload_size), false);
+      if (!already_validated) {
+        MakeRangeValid(offset, static_cast<uint32_t>(upload_size), false);
+      }
       copy_guest_bytes(upload_mapping, offset, upload_size);
       encoder->copyFromBuffer(upload_buffer,
                               static_cast<NS::UInteger>(upload_offset), buffer_,
@@ -1251,15 +1250,22 @@ bool MetalSharedMemory::UploadRanges(
     }
     upload_runs_scratch_.clear();
     build_upload_runs(start, end, upload_runs_scratch_);
+    // When valid-first is active (default) and a contiguous range splits across
+    // multiple routes/runs, coalesce MakeRangeValid + mprotect into one call
+    // covering [start, end) before any copy runs.
+    const bool coalesce_valid = valid_first && upload_runs_scratch_.size() > 1;
+    if (coalesce_valid) {
+      MakeRangeValid(start, end - start, false);
+    }
     for (const UploadRun& run : upload_runs_scratch_) {
       if (run.route == kRoutePrecommit) {
-        if (!precommit_upload_run(run)) {
+        if (!precommit_upload_run(run, coalesce_valid)) {
           return false;
         }
       } else if (REXCVAR_GET(metal_shared_memory_direct_write) &&
                  run.direct_safe) {
-        direct_write_run(run.start, run.end);
-      } else if (!stage_upload_run(run.start, run.end)) {
+        direct_write_run(run.start, run.end, coalesce_valid);
+      } else if (!stage_upload_run(run.start, run.end, coalesce_valid)) {
         return false;
       }
     }
@@ -1380,6 +1386,7 @@ bool MetalSharedMemory::UploadRanges(
 
 void MetalSharedMemory::Shutdown() {
   pending_readbacks_.clear();
+  gpu_access_mark_tracker_.Reset();
   upload_buffer_pool_.reset();
   if (buffer_) {
     buffer_->release();

@@ -552,7 +552,8 @@ class MetalPipelineCache {
 
   // MSC pipeline caches (keyed by shader combination).
   std::unordered_map<uint64_t, std::unique_ptr<PipelineHandle>> pipeline_cache_;
-  // [draw-fastpath] direct-mapped standard-pipeline lookup (command thread only).
+  // [draw-fastpath] 2-way set-associative standard-pipeline lookup (command
+  // thread only).
   struct FastPipelineLookupEntry {
     PipelineHandle* handle = nullptr;
     MetalShader::MetalTranslation* vertex_translation = nullptr;
@@ -560,10 +561,16 @@ class MetalPipelineCache {
     PipelineAttachmentFormats formats = {};
     PipelineRenderingKey rendering_key = {};
   };
-  static constexpr size_t kFastPipelineLookupSize = 256;
-  std::array<FastPipelineLookupEntry, kFastPipelineLookupSize>
+  static constexpr size_t kFastPipelineLookupSetCount = 256;
+  static constexpr size_t kFastPipelineLookupWays = 2;
+  std::array<std::array<FastPipelineLookupEntry, kFastPipelineLookupWays>,
+             kFastPipelineLookupSetCount>
       fast_pipeline_lookup_{};
-  void ClearFastPipelineLookup() { fast_pipeline_lookup_.fill({}); }
+  std::array<uint8_t, kFastPipelineLookupSetCount> fast_pipeline_victim_{};
+  void ClearFastPipelineLookup() {
+    fast_pipeline_lookup_.fill({});
+    fast_pipeline_victim_.fill(0);
+  }
   // [cmdcost-all] master latch, set by the command processor at a frame boundary.
   bool draw_fastpath_all_ = false;
   std::unordered_map<uint64_t, GeometryPipelineState> geometry_pipeline_cache_;

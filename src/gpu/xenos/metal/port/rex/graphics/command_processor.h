@@ -269,6 +269,14 @@ class CommandProcessor {
 
   virtual Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                              const uint32_t* host_address, uint32_t dword_count) = 0;
+  // Pointer-based PM4_IM_LOAD path where guest_address is a physical memory
+  // address (distinct from IM_LOAD_IMMEDIATE's ephemeral ring-buffer payload).
+  virtual Shader* LoadShaderFromPhysicalMemory(xenos::ShaderType shader_type,
+                                               uint32_t guest_address,
+                                               const uint32_t* host_address,
+                                               uint32_t dword_count) {
+    return LoadShader(shader_type, guest_address, host_address, dword_count);
+  }
 
   virtual bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                          IndexBufferInfo* index_buffer_info, bool major_mode_explicit) = 0;

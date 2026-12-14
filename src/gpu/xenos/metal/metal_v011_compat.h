@@ -89,6 +89,7 @@ class Memory final : public IPhysicalWriteListener {
     write_watch_ = &watch;
     write_listener_ = watch.AddWriteListener(*this);
   }
+  bool HasWriteWatch() const { return write_watch_ != nullptr; }
 
   template <typename T = uint8_t*>
   T TranslatePhysical(uint32_t address) const {
