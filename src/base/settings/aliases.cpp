@@ -205,6 +205,7 @@ constexpr std::pair<const char*, const char*> kAliases[] = {
     {"ignore_thread_affinities", "runtime.ignore_thread_affinities"},
     {"audio_thread_policy", "runtime.audio_thread_policy"},
     {"audio_guest_threads", "runtime.audio_guest_threads"},
+    {"audio_dispatch_hold_us", "apu.dispatch_hold_us"},
     {"xam_grant_local_privileges", "kernel.xam_grant_local_privileges"},
     {"local_profile_count", "kernel.local_profile_count"},
     {"local_profile_2_name", "kernel.local_profile_2_name"},

@@ -71,6 +71,8 @@ struct EventObject : IGuestEvent {
 
   /** True for a notification event, false for a synchronization event that resets on a wait. */
   std::atomic<bool> manual_reset{false};
+  /** Set when signalled from the audio worker; a thread waiting on it is an audio feeder. */
+  std::atomic<bool> signalled_from_audio{false};
   /** Host event that carries the signal state and wakes waiters. */
   PublishedPtr<rex::platform::Event> event;
 

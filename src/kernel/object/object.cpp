@@ -29,6 +29,7 @@
 #include <rex/kernel/guest_allocator.h>
 #include <rex/platform/sync.h>
 #include <rex/kernel/object/object_table.h>
+#include <rex/thread_audio.h>
 
 #include "kernel/thread_spin.h"
 #include "kernel/thread_wait.h"
@@ -42,6 +43,33 @@ struct WaitTarget {
   rex::platform::WaitHandle* handle = nullptr;
   MutantObject* mutant = nullptr;
 };
+
+bool IsSignalledFromAudio(const ObjectPin& object) {
+  if (const auto* ev = std::get_if<EventObject>(&object.GetData())) {
+    return ev->signalled_from_audio.load(std::memory_order_relaxed);
+  }
+  if (const auto* sem = std::get_if<SemaphoreObject>(&object.GetData())) {
+    return sem->signalled_from_audio.load(std::memory_order_relaxed);
+  }
+  return false;
+}
+
+void NoteSignalledIfAudio(const ObjectPin& object) {
+  if (!rex::thread::OnAudioDispatchThread()) {
+    return;
+  }
+  if (auto* ev = std::get_if<EventObject>(&object.GetData())) {
+    ev->signalled_from_audio.store(true, std::memory_order_relaxed);
+  } else if (auto* sem = std::get_if<SemaphoreObject>(&object.GetData())) {
+    sem->signalled_from_audio.store(true, std::memory_order_relaxed);
+  }
+}
+
+void NoteFeederIfAudioObject(const ObjectPin& object) {
+  if (!rex::thread::OnAudioDispatchThread() && IsSignalledFromAudio(object)) {
+    rex::thread::NoteAudioFeeder();
+  }
+}
 
 rex::platform::WaitHandle* HandleOf(ObjectData& data) {
   return std::visit(
@@ -230,12 +258,18 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
   const auto timeout = TimeoutOf(opt_timeout);
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
-  auto result = WaitGuest(
-      alertable, timeout,
-      [&](std::chrono::milliseconds left) {
-        return rex::platform::Wait(target.handle, true, left);
-      },
-      IsCallback);
+  NoteFeederIfAudioObject(object);
+  rex::platform::WaitResult result;
+  {
+    rex::thread::GuestWaitScope in_wait;
+    result = WaitGuest(
+        alertable, timeout,
+        [&](std::chrono::milliseconds left) {
+          return rex::platform::Wait(target.handle, true, left);
+        },
+        IsCallback);
+  }
+  NoteFeederIfAudioObject(object);
   KernelThread::CheckStop();
   const X_STATUS status = MapResult(result, timeout);
   if ((status == X_STATUS_SUCCESS || status == X_STATUS_ABANDONED_WAIT_0) && target.mutant &&
@@ -255,18 +289,25 @@ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
   }
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
+  NoteSignalledIfAudio(signal_object);
+  NoteFeederIfAudioObject(wait_object);
   bool signaled = !signal.handle;
   const auto timeout = TimeoutOf(opt_timeout);
-  auto result = WaitGuest(
-      alertable, timeout,
-      [&](std::chrono::milliseconds left) {
-        if (signaled) {
-          return rex::platform::Wait(wait.handle, true, left);
-        }
-        signaled = true;
-        return rex::platform::SignalAndWait(signal.handle, wait.handle, true, left);
-      },
-      IsCallback);
+  rex::platform::WaitResult result;
+  {
+    rex::thread::GuestWaitScope in_wait;
+    result = WaitGuest(
+        alertable, timeout,
+        [&](std::chrono::milliseconds left) {
+          if (signaled) {
+            return rex::platform::Wait(wait.handle, true, left);
+          }
+          signaled = true;
+          return rex::platform::SignalAndWait(signal.handle, wait.handle, true, left);
+        },
+        IsCallback);
+  }
+  NoteFeederIfAudioObject(wait_object);
   KernelThread::CheckStop();
   const X_STATUS status = MapResult(result, timeout);
   if ((status == X_STATUS_SUCCESS || status == X_STATUS_ABANDONED_WAIT_0) && wait.mutant &&
@@ -299,10 +340,23 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
   const auto timeout = TimeoutOf(opt_timeout);
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
+  auto note_audio_wait = [&] {
+    if (rex::thread::OnAudioDispatchThread()) {
+      return;
+    }
+    for (const ObjectPin& object : objects) {
+      if (IsSignalledFromAudio(object)) {
+        rex::thread::NoteAudioFeeder();
+        break;
+      }
+    }
+  };
+  note_audio_wait();
   if (wait_type) {
     std::pair<rex::platform::WaitResult, size_t> result{rex::platform::WaitResult::kSuccess,
                                                         idle_index};
     if (idle_index == objects.size()) {
+      rex::thread::GuestWaitScope in_wait;
       result = WaitGuest(
           alertable, timeout,
           [&](std::chrono::milliseconds left) {
@@ -316,6 +370,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
         result = polled;
       }
     }
+    note_audio_wait();
     KernelThread::CheckStop();
     switch (result.first) {
       case rex::platform::WaitResult::kSuccess:
@@ -339,12 +394,17 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
         return static_cast<X_STATUS>(X_STATUS_ABANDONED_WAIT_0 + result.second);
     }
   }
-  auto result = WaitGuest(
-      alertable, timeout,
-      [&](std::chrono::milliseconds left) {
-        return rex::platform::WaitAll(wait_handles.data(), wait_handles.size(), true, left);
-      },
-      IsCallback);
+  rex::platform::WaitResult result;
+  {
+    rex::thread::GuestWaitScope in_wait;
+    result = WaitGuest(
+        alertable, timeout,
+        [&](std::chrono::milliseconds left) {
+          return rex::platform::WaitAll(wait_handles.data(), wait_handles.size(), true, left);
+        },
+        IsCallback);
+  }
+  note_audio_wait();
   KernelThread::CheckStop();
   switch (result) {
     case rex::platform::WaitResult::kSuccess: {

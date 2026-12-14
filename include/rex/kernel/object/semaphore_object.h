@@ -52,6 +52,8 @@ struct SemaphoreObject {
 
   /** Host semaphore that carries the count and wakes waiters. */
   PublishedPtr<rex::platform::Semaphore> semaphore;
+  /** Set when released from the audio worker; a thread waiting on it is an audio feeder. */
+  std::atomic<bool> signalled_from_audio{false};
   u32 maximum_count = 0;
 
   /**

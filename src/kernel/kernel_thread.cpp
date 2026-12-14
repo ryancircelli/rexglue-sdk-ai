@@ -681,6 +681,7 @@ void KernelThread::Exit(int exit_code) {
 }
 
 void KernelThread::Finish(int exit_code) {
+  rex::thread::ReleaseAudioFeeder();
   thread_state_->ClearStop();
   const auto& title = StateOf(*runtime_);
   const bool retiring = IsGuestThread() && title.IsRetiringGuestThreads();
@@ -1220,7 +1221,11 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
   WriteKernelTime();
   if (alertable) {
     ObserveDelay(duration, true);
-    auto result = rex::platform::AlertableSleep(duration);
+    rex::platform::SleepResult result;
+    {
+      rex::thread::GuestWaitScope in_wait;
+      result = rex::platform::AlertableSleep(duration);
+    }
     CheckStop();
     switch (result) {
       default:
@@ -1232,6 +1237,7 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
   } else {
     if (duration == std::chrono::microseconds::zero()) {
       if (priority_ <= rex::platform::ThreadPriority::kBelowNormal && !std::getenv("REX_DELAY0_YIELD")) {
+        rex::thread::GuestWaitScope in_wait;
         rex::platform::SleepFor(std::chrono::microseconds(100));
       } else {
         rex::platform::MaybeYield();
@@ -1240,7 +1246,10 @@ X_STATUS KernelThread::Delay([[maybe_unused]] u32 processor_mode, u32 alertable,
     } else {
       rex::platform::MaybeYield();
       ObserveDelay(duration, false);
-      SleepFor(duration);
+      {
+        rex::thread::GuestWaitScope in_wait;
+        SleepFor(duration);
+      }
     }
     CheckStop();
   }

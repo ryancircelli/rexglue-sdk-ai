@@ -168,6 +168,7 @@ add_executable(
   base/stream_test.cpp
   base/chrono_test.cpp
   base/thread_audio_names_test.cpp
+  base/thread_audio_feeder_test.cpp
   base/clock_test.cpp
   base/color_test.cpp
   base/result_macros_test.cpp
