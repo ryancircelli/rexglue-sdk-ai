@@ -1879,7 +1879,7 @@ bool MetalRenderTargetCache::Update(
     for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
       if ((color_used_mask & (1u << i)) &&
           fast_update_cache_.rb_color_info[i] !=
-              regs[reg::RB_COLOR_INFO::rt_register_indices[i]]) {
+              regs[reg::RB_COLOR_INFO::kRTRegisterIndices[i]]) {
         match = false;
         break;
       }
@@ -2292,7 +2292,7 @@ bool MetalRenderTargetCache::Update(
     for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
       fast_update_cache_.rb_color_info[i] =
           (color_used_mask & (1u << i))
-              ? regs[reg::RB_COLOR_INFO::rt_register_indices[i]]
+              ? regs[reg::RB_COLOR_INFO::kRTRegisterIndices[i]]
               : 0;
     }
     fast_update_cache_.window_offset_reg =
