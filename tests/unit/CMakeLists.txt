@@ -132,6 +132,7 @@ add_executable(
   base/xex_test.cpp
   filesystem/file_system_test.cpp
   filesystem/filesystem_module_test.cpp
+  filesystem/gdfx_streamed_test.cpp
   filesystem/host_file_test.cpp
   filesystem/m360_test.cpp
   filesystem/open_node_test.cpp

@@ -29,6 +29,8 @@ class MappedMemory;
 
 namespace rex::filesystem {
 
+class HostFile;
+
 /**
  * Reads the package header from the first bytes of a package.
  *
@@ -62,6 +64,15 @@ class Container final : public IContainerImage, public MoveOnly {
    */
   [[nodiscard]] static Result<Container> Open(const std::filesystem::path& path);
 
+  /**
+   * Opens and parses a GDFX disc image using stateless positional pread() without mmap().
+   * Uses zero virtual address space for the image payload.
+   *
+   * @param path The GDFX image file.
+   * @return The container, kNotFound when the file cannot be opened, kCorrupt when not valid GDFX.
+   */
+  [[nodiscard]] static Result<Container> OpenStreamed(const std::filesystem::path& path);
+
   [[nodiscard]] ContainerType GetType() const override { return type_; }
   [[nodiscard]] const XContentPackageHeader* GetHeader() const override { return header_.get(); }
   [[nodiscard]] const std::filesystem::path& GetPath() const override { return path_; }
@@ -82,6 +93,7 @@ class Container final : public IContainerImage, public MoveOnly {
   std::filesystem::path path_;
   std::unique_ptr<XContentPackageHeader> header_;
   std::vector<std::unique_ptr<memory::MappedMemory>> files_;
+  std::unique_ptr<HostFile> host_file_;
   std::vector<ContainerNode> nodes_;
   u64 total_size_ = 0;
 };

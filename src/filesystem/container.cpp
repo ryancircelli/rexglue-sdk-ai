@@ -1,6 +1,7 @@
 #include "filesystem/container.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <format>
@@ -8,14 +9,17 @@
 #include <ranges>
 #include <system_error>
 
-#include <rex/logging/log_category.h>
+#include <rex/filesystem/file_open.h>
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/file_stat.h>
+#include <rex/logging/log_category.h>
 #include <rex/memory/virtual_memory.h>
+#include <rex/platform.h>
 #include <rex/platform/file.h>
 #include <rex/string/text.h>
 
 #include "container_parse.h"
+#include "filesystem/host_file.h"
 
 namespace rex::filesystem {
 
@@ -48,9 +52,13 @@ std::optional<std::filesystem::path> FindPackageIn(const std::filesystem::path& 
         queue.push_back(entry.path());
         continue;
       }
-      auto map = memory::MappedMemory::Open(entry.path(), memory::MappedMemory::Mode::kRead, 0, 4);
-      if (map && IsPackageMagic(BytesOf(*map))) {
-        return entry.path();
+      auto opened = HostFile::OpenExisting(entry.path(), Access::kReadAccess);
+      if (opened) {
+        std::array<u8, 4> magic{};
+        auto read = (*opened)->Read(0, magic);
+        if (read && *read == magic.size() && IsPackageMagic(magic)) {
+          return entry.path();
+        }
       }
     }
   }
@@ -69,6 +77,34 @@ Container::Container(Container&& other) noexcept = default;
 Container& Container::operator=(Container&& other) noexcept = default;
 Container::~Container() = default;
 
+Result<Container> Container::OpenStreamed(const std::filesystem::path& path) {
+  auto opened = HostFile::OpenExisting(path, Access::kReadAccess);
+  if (!opened) {
+    return Err<Container>(BuildError(FileSystemError::kNotFound,
+                                     std::format("cannot open '{}'", string::PathToUTF8(path))));
+  }
+  auto stat = HostStat(path);
+  if (!stat || stat->directory) {
+    return Err<Container>(BuildError(FileSystemError::kNotFound,
+                                     std::format("cannot stat '{}'", string::PathToUTF8(path))));
+  }
+  if (!detail::IsGDFX(**opened, stat->size)) {
+    return Err<Container>(BuildError(
+        FileSystemError::kCorrupt,
+        std::format("'{}' is not an STFS, SVOD or GDFX image", string::PathToUTF8(path))));
+  }
+  Container container;
+  container.path_ = path;
+  container.type_ = ContainerType::kGDFX;
+  container.total_size_ = stat->size;
+  container.nodes_.emplace_back().info.attributes = FileAttributes::kDirectory;
+  REX_TRY_VOID(detail::ParseGDFX(**opened, stat->size, container.nodes_));
+  container.host_file_ = std::move(*opened);
+  REXFS_INFO("opened GDFX '{}' via zero-mmap pread() ({} nodes, {} bytes)",
+             string::PathToUTF8(path), container.nodes_.size(), container.total_size_);
+  return container;
+}
+
 Result<Container> Container::Open(const std::filesystem::path& path) {
   std::error_code ec;
   std::filesystem::path file = path;
@@ -81,8 +117,30 @@ Result<Container> Container::Open(const std::filesystem::path& path) {
     }
     file = *found;
   }
+#if REX_PLATFORM_IOS
+  // On iOS, virtual address space is tightly constrained after reserving GuestAddressSpace.
+  // Never mmap() multi-GB GDFX disc images; detect and serve them via stateless pread().
+  if (auto opened = HostFile::OpenExisting(file, Access::kReadAccess)) {
+    if (auto stat = HostStat(file); stat && !stat->directory &&
+                                    detail::IsGDFX(**opened, stat->size)) {
+      Container container;
+      container.path_ = file;
+      container.type_ = ContainerType::kGDFX;
+      container.total_size_ = stat->size;
+      container.nodes_.emplace_back().info.attributes = FileAttributes::kDirectory;
+      REX_TRY_VOID(detail::ParseGDFX(**opened, stat->size, container.nodes_));
+      container.host_file_ = std::move(*opened);
+      REXFS_INFO("opened GDFX '{}' via zero-mmap pread() ({} nodes, {} bytes)",
+                 string::PathToUTF8(file), container.nodes_.size(), container.total_size_);
+      return container;
+    }
+  }
+#endif
   auto map = memory::MappedMemory::Open(file, memory::MappedMemory::Mode::kRead);
   if (!map) {
+    if (auto streamed = OpenStreamed(file)) {
+      return streamed;
+    }
     return Err<Container>(BuildError(FileSystemError::kNotFound,
                                      std::format("cannot map '{}'", string::PathToUTF8(file))));
   }
@@ -218,14 +276,34 @@ Result<size_t> Container::Read(const ContainerNode& node, u64 offset, std::span<
     }
     const u64 skip = offset > source ? offset - source : 0;
     const u64 length = std::min(extent.length - skip, remaining);
-    const std::span<const u8> file = BytesOf(*files_[extent.file]);
     const u64 start = extent.offset + skip;
-    if (!detail::IsInBounds(file, start, length)) {
-      REXFS_WARN("container read of '{}' stops at the end of the data file", node.info.name);
-      break;
+    if (host_file_) {
+      if (start > total_size_ || total_size_ - start < length) {
+        REXFS_WARN("container read of '{}' stops at the end of the data file", node.info.name);
+        break;
+      }
+      size_t extent_copied = 0;
+      while (extent_copied < length) {
+        REX_TRY(size_t n,
+                host_file_->Read(start + extent_copied,
+                                 buffer.subspan(copied + extent_copied,
+                                                static_cast<size_t>(length - extent_copied))));
+        if (n == 0) {
+          REXFS_WARN("container read of '{}' stops at the end of the data file", node.info.name);
+          return copied + extent_copied;
+        }
+        extent_copied += n;
+      }
+      copied += extent_copied;
+    } else {
+      const std::span<const u8> file = BytesOf(*files_[extent.file]);
+      if (!detail::IsInBounds(file, start, length)) {
+        REXFS_WARN("container read of '{}' stops at the end of the data file", node.info.name);
+        break;
+      }
+      std::memcpy(buffer.data() + copied, file.data() + start, length);
+      copied += length;
     }
-    std::memcpy(buffer.data() + copied, file.data() + start, length);
-    copied += length;
     remaining -= length;
     source += extent.length;
   }
@@ -233,10 +311,13 @@ Result<size_t> Container::Read(const ContainerNode& node, u64 offset, std::span<
 }
 
 std::span<const u8> Container::View(const ContainerNode& node) const {
-  if (node.extents.size() != 1 || node.extents.front().length < node.info.size) {
+  if (host_file_ || node.extents.size() != 1 || node.extents.front().length < node.info.size) {
     return {};
   }
   const ContainerExtent& extent = node.extents.front();
+  if (extent.file >= files_.size() || !files_[extent.file]) {
+    return {};
+  }
   const std::span<const u8> file = BytesOf(*files_[extent.file]);
   if (!detail::IsInBounds(file, extent.offset, node.info.size)) {
     return {};
@@ -331,12 +412,24 @@ Result<XContentPackageHeader> ReadSTFSHeader(std::span<const u8> bytes) {
 }
 
 Result<XContentPackageHeader> ReadSTFSHeader(const std::filesystem::path& path) {
-  auto map = memory::MappedMemory::Open(path, memory::MappedMemory::Mode::kRead);
-  if (!map) {
+  auto opened = HostFile::OpenExisting(path, Access::kReadAccess);
+  if (!opened) {
     return Err<XContentPackageHeader>(BuildError(
         FileSystemError::kNotFound, std::format("cannot open '{}'", string::PathToUTF8(path))));
   }
-  return ReadSTFSHeader(std::span<const u8>(map->GetData(), map->GetSize()));
+  std::array<u8, sizeof(XContentPackageHeader)> header_bytes{};
+  size_t total = 0;
+  while (total < header_bytes.size()) {
+    auto read = (*opened)->Read(total, std::span<u8>(header_bytes).subspan(total));
+    if (!read) {
+      return Err<XContentPackageHeader>(read.error());
+    }
+    if (*read == 0) {
+      break;
+    }
+    total += *read;
+  }
+  return ReadSTFSHeader(std::span<const u8>(header_bytes.data(), total));
 }
 
 }  // namespace rex::filesystem
