@@ -15,6 +15,7 @@ struct GlobalShaderProgressStore {
   std::atomic<uint32_t> seed_queued{0};
   std::atomic<uint32_t> seed_pending{0};
   std::atomic<uint32_t> active{0};
+  std::atomic<bool> precompile_cancelled{false};
 };
 
 GlobalShaderProgressStore& Store() {
@@ -50,6 +51,18 @@ REX_SHADER_PROGRESS_C_API void rex_shader_progress_update(uint32_t pipelines_pen
 
 REX_SHADER_PROGRESS_C_API void rex_shader_progress_reset(void) {
   rex_shader_progress_update(0, 0, 0);
+}
+
+REX_SHADER_PROGRESS_C_API void rex_shader_precompile_cancel(void) {
+  Store().precompile_cancelled.store(true, std::memory_order_release);
+}
+
+REX_SHADER_PROGRESS_C_API int rex_shader_precompile_is_cancelled(void) {
+  return Store().precompile_cancelled.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+REX_SHADER_PROGRESS_C_API void rex_shader_precompile_reset_cancel(void) {
+  Store().precompile_cancelled.store(false, std::memory_order_release);
 }
 
 }  // extern "C"

@@ -88,6 +88,13 @@ target_sources(rexgpu-xenos-metal PRIVATE
   ${_metal_dir}/port/rex/graphics/trace/texture_check.cpp
 )
 
+# rex_metal_precompile_m360_shaders (metal_headless_precompile.cc) reads the .m360 seed itself: a
+# launcher calls it without loading the file system module. Hidden copies of the reader.
+target_sources(rexgpu-xenos-metal PRIVATE
+  ${REXGLUE_ROOT}/src/filesystem/m360_archive.cpp
+  ${REXGLUE_ROOT}/src/filesystem/host_file_posix.cpp
+)
+
 foreach(_src
   port/rex/ui/metal/metal_presenter.mm
   port/rex/ui/metal/metal_immediate_drawer.mm

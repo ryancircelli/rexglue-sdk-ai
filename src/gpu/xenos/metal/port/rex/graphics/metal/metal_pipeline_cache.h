@@ -416,7 +416,22 @@ class MetalPipelineCache {
   // metal_shader_seed_background).
   void NoteFrameDraws(uint64_t draws);
 
+  // [headless-precompile] rex_metal_precompile_m360_shaders (metal_headless_precompile.cc): a
+  // launcher precompiles the shipped seed without a guest. Call before InitializeShaderTranslation.
+  // The seed then comes from these bytes, the stored-pipeline warm-up is skipped and seeded
+  // pipelines are written to the local storage, so a later run skips them.
+  void SetHeadlessSeed(std::vector<uint8_t> xsh, std::vector<uint8_t> xpso);
+  // Initializes the storage, waits for the seed and saves the archive periodically. 0 done,
+  // 1 cancelled (rex_shader_precompile_cancel), < 0 error (see shader_progress_c.h).
+  int RunHeadlessPrecompile(const std::filesystem::path& cache_root, uint32_t title_id,
+                            uint32_t* total_out);
+
  private:
+  bool headless_ = false;
+  std::vector<uint8_t> headless_xsh_;
+  std::vector<uint8_t> headless_xpso_;
+  // Pipelines read from the seed's .xpso by the last LoadShaderSeed.
+  size_t seed_descriptions_read_ = 0;
   bool InitializeShaderStorageInternal(const std::filesystem::path& cache_root,
                                       uint32_t title_id, bool blocking,
                                       const std::function<void()>& service_pending);

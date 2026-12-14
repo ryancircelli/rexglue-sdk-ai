@@ -41,6 +41,7 @@ add_executable(
   gpu/metal_neon_swap_test.cpp
   gpu/metal_edram_dump_dispatch_test.cpp
   gpu/metal_w4_fastpath_test.cpp
+  gpu/metal_headless_precompile_test.cpp
   gpu/draw_state_test.cpp
   gpu/draw_range_gather_test.cpp
   gpu/draw_extent_estimator_test.cpp
@@ -381,6 +382,12 @@ target_compile_definitions(
           REX_TEST_RECOMPILED_B_NAME="$<TARGET_FILE_BASE_NAME:rexmod-test-recompiled-b>"
           REXGLUE_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures/filesystem"
 )
+
+# metal_headless_precompile_test loads the Metal driver as a launcher does (dlopen).
+if (TARGET rexgpu-xenos-metal)
+  add_dependencies(unit_tests rexgpu-xenos-metal)
+  target_compile_definitions(unit_tests PRIVATE REX_TEST_METAL_PATH="$<TARGET_FILE:rexgpu-xenos-metal>")
+endif ()
 
 # Links the rexkernel library, as the cross modules do, and none of the kernel objects.
 add_executable(
