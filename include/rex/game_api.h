@@ -89,6 +89,18 @@ class GameApi {
   /// In App::OnShutdown.
   void OnShutdown(std::function<void(GameApp&)> fn) { shutdown_.push_back(std::move(fn)); }
 
+  /// Clears all registered hook vectors so no closures outlive a run.
+  void Clear() {
+    configure_paths_.clear();
+    config_loaded_.clear();
+    post_init_logging_.clear();
+    pre_setup_.clear();
+    load_xex_image_.clear();
+    post_setup_.clear();
+    hold_module_launch_.clear();
+    shutdown_.clear();
+  }
+
  private:
   friend class GameApp;
   std::vector<std::function<void(GameApp&, PathConfig&)>> configure_paths_;
@@ -116,9 +128,30 @@ inline void UseGameManifest(GameApi& api, std::string_view toml_text, std::strin
 /// point.
 class GameApp : public app::TitleApp {
  public:
+  /// Explicitly binds this translation unit's rex::RegisterGame into librexbase so multiple
+  /// RTLD_LOCAL game dylibs loaded in the same process never collide on rex::RegisterGame.
+  static void BindGameRegistrar() { SetGameRegistrar(&RegisterGame); }
+
+  /// Explicit registrar overload (no link-time dependency on a global rex::RegisterGame symbol).
+  GameApp(std::string_view app_name, const ppc::PPCImage& image, GameRegistrarFn registrar)
+      : TitleApp(app_name, image), api_(std::make_unique<GameApi>()) {
+    ResetGame();
+    if (registrar) {
+      registrar(*api_);
+    } else if (GameRegistrarFn active = GetGameRegistrar()) {
+      active(*api_);
+    }
+  }
+
+  /// Default overload: uses the active SetGameRegistrar() callback if set, else rex::RegisterGame.
   GameApp(std::string_view app_name, const ppc::PPCImage& image)
       : TitleApp(app_name, image), api_(std::make_unique<GameApi>()) {
-    RegisterGame(*api_);
+    ResetGame();
+    if (GameRegistrarFn active = GetGameRegistrar()) {
+      active(*api_);
+    } else {
+      RegisterGame(*api_);
+    }
   }
 
   // The accessors title hooks need.
@@ -201,6 +234,7 @@ class GameApp : public app::TitleApp {
   }
   void OnShutdown() override {
     for (auto& fn : api_->shutdown_) fn(*this);
+    api_->Clear();
     TitleApp::OnShutdown();
   }
 
@@ -240,3 +274,14 @@ class GameApp : public app::TitleApp {
   };                                                             \
   }                                                              \
   REX_TITLE_APP(ReXGameApp)
+
+/// The entry point of a title-pack dynamic library (iOS multi-game host): binds this dylib's
+/// local rex::RegisterGame via SetGameRegistrar so multiple RTLD_LOCAL game dylibs never collide.
+#define REX_GAME_DYLIB(AppName, Image)                                         \
+  namespace {                                                                  \
+  class ReXGameDylibApp final : public ::rex::GameApp {                        \
+   public:                                                                     \
+    ReXGameDylibApp() : ::rex::GameApp(AppName, Image, &::rex::RegisterGame) {} \
+  };                                                                           \
+  }                                                                            \
+  REX_TITLE_DYLIB(ReXGameDylibApp)

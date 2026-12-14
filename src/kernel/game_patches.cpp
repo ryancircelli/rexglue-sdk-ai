@@ -205,6 +205,11 @@ struct GuestVar {
   ScopeGuard change_guard;
 };
 
+class GuestVariableOwner final : public SettingOwner {
+ public:
+  GuestVariableOwner() : SettingOwner("guest") {}
+};
+
 struct State {
   std::mutex mutex;
   bool configured = false;
@@ -215,6 +220,7 @@ struct State {
   std::vector<std::unique_ptr<File>> files;
   std::vector<Module> modules;
   std::vector<std::unique_ptr<Live>> live;
+  std::unique_ptr<GuestVariableOwner> guest_var_owner;
   std::vector<std::unique_ptr<GuestVar>> guest_vars;
 };
 
@@ -622,11 +628,6 @@ void HoldEnabled() {
 
 namespace {
 
-class GuestVariableOwner final : public SettingOwner {
- public:
-  GuestVariableOwner() : SettingOwner("guest") {}
-};
-
 // Guest (big-endian) bytes for a setting text; empty when the text means "the game's own value".
 std::vector<uint8_t> GuestBytes(const std::string& type, const std::string& text, bool* bad) {
   std::vector<uint8_t> out;
@@ -744,22 +745,39 @@ void HoldGuestVariables(State& s) {
 
 }  // namespace
 
-Result<void> ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars) {
-  static GuestVariableOwner owner;
+void ClearGuestVariablesLocked(State& s) {
+  if (s.guest_var_owner) {
+    REX_SETTINGS().Unregister(*s.guest_var_owner);
+  }
+  s.guest_vars.clear();
+  s.guest_var_owner.reset();
+}
+
+void ClearGuestVariables() {
   auto& s = S();
   std::lock_guard lock(s.mutex);
-  if (!s.guest_vars.empty() || vars.empty()) return Ok();
+  ClearGuestVariablesLocked(s);
+}
+
+Result<void> ConfigureGuestVariables(const std::vector<GuestVariableInfo>& vars) {
+  auto& s = S();
+  std::lock_guard lock(s.mutex);
+  ClearGuestVariablesLocked(s);
+  if (vars.empty()) return Ok();
+  s.guest_var_owner = std::make_unique<GuestVariableOwner>();
   for (const auto& v : vars) {
     auto g = std::make_unique<GuestVar>();
     g->info = v;
     const std::string help = v.description.empty() ? "Guest value " + v.name : v.description;
-    g->setting = std::make_unique<Setting<std::string>>(&owner, v.name, std::string("default"), help);
+    g->setting = std::make_unique<Setting<std::string>>(s.guest_var_owner.get(), v.name,
+                                                        std::string("default"), help);
     auto* raw = g.get();
     g->change_guard = g->setting->OnChange([raw](const std::string&) { raw->changed = true; });
     s.guest_vars.push_back(std::move(g));
   }
-  if (auto added = REX_SETTINGS().Register(owner); !added) {
+  if (auto added = REX_SETTINGS().Register(*s.guest_var_owner); !added) {
     s.guest_vars.clear();
+    s.guest_var_owner.reset();
     return added;
   }
   REXLOG_INFO("[guest] {} variable(s) from the game manifest", s.guest_vars.size());

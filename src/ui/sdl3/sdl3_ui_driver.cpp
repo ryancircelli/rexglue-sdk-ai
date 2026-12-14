@@ -514,7 +514,7 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
   if (!rex_ios_get_host_metal_layer(&host_surface) || host_surface.ca_metal_layer == nullptr) {
     // Allow SwiftUI's fullScreenCover presentation a brief moment to mount MetalHostLayerView.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
-    while (std::chrono::steady_clock::now() < deadline) {
+    while (std::chrono::steady_clock::now() < deadline && !rex_ios_is_shutdown_requested()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       if (rex_ios_get_host_metal_layer(&host_surface) && host_surface.ca_metal_layer != nullptr) {
         break;
@@ -1080,12 +1080,22 @@ bool SDL3UIDriver::WaitEvents(IUIEventListener& listener, u32 timeout_ms) {
   State& s = *state_;
 #if REX_PLATFORM_IOS
   if (s.ios_host_surface) {
+    if (rex_ios_is_shutdown_requested()) {
+      s.quit_requested = true;
+      return false;
+    }
     s.listener = &listener;
     if (timeout_ms > 0) {
       std::unique_lock lock(s.host_wake_mutex);
-      s.host_wake_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                              [&] { return s.host_woken; });
+      s.host_wake_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+        return s.host_woken || rex_ios_is_shutdown_requested() != 0;
+      });
       s.host_woken = false;
+    }
+    if (rex_ios_is_shutdown_requested()) {
+      s.quit_requested = true;
+      s.listener = nullptr;
+      return false;
     }
     const u64 rev = rex_ios_host_metal_layer_revision();
     if (rev != s.ios_host_revision) {

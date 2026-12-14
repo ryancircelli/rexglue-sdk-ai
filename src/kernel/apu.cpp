@@ -508,8 +508,10 @@ void APU::StopWorker() {
   if (credit_pacer_.joinable()) credit_pacer_.join();
   {
     std::lock_guard pause_lock(pause_mutex_);
-    if (worker_running_) {
+    if (xma_decoder_) {
       xma_decoder_->Shutdown();
+    }
+    if (worker_running_) {
       worker_running_ = false;
       shutdown_event_->Set();
 #if defined(__APPLE__)

@@ -1047,8 +1047,10 @@ class PosixCondition<Mutant> : public PosixConditionBase {
   };
 
   static MutantRegistry& Registry() {
-    static MutantRegistry registry;
-    return registry;
+    // Process-lifetime allocation avoids static-destruction ordering races when
+    // thread_local MutantExitGuard runs AbandonOwnedBy during teardown.
+    static MutantRegistry* registry = new MutantRegistry();
+    return *registry;
   }
 
   bool GetSignaled() const override { return count_ == 0 || pthread_equal(owner_, pthread_self()); }

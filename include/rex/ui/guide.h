@@ -156,6 +156,7 @@ struct Page {
 
 REX_UI_API void RegisterPage(Page page);
 REX_UI_API void UnregisterPage(std::string_view id);
+REX_UI_API void ClearPages();
 // Snapshot of the registered pages, sorted by blade order then page order.
 REX_UI_API std::vector<Page> Pages();
 
@@ -167,6 +168,7 @@ REX_UI_API void RegisterListProvider(std::string source, ListProvider provider,
                                      ListEnterCallback on_enter = {});
 REX_UI_API bool HasListProvider(std::string_view source);
 REX_UI_API void UnregisterListProvider(std::string_view source);
+REX_UI_API void ClearListProviders();
 REX_UI_API void EnterList(std::string_view source);
 REX_UI_API std::vector<Item> BuildList(std::string_view source);
 

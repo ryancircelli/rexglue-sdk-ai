@@ -16,6 +16,7 @@
 
 #include <rex/app/app.h>
 #include <rex/cli.h>
+#include <rex/game_info.h>
 #include <rex/ppc/image.h>
 #include <rex/platform.h>
 #include <rex/result.h>
@@ -175,6 +176,16 @@ class REX_APP_API TitleApp : public App {
   extern "C" REX_DETAIL_EXPORT int rex_ios_run_title(int argc,          \
                                                      char** argv) {     \
     return ::rex::app::detail::RunGuarded([&] {                         \
+      ::rex::ResetGame();                                               \
+      if constexpr (requires { AppClass::BindGameRegistrar(); }) {      \
+        AppClass::BindGameRegistrar();                                  \
+      } else {                                                          \
+        ::rex::SetGameRegistrar(nullptr);                               \
+      }                                                                 \
+      const ::rex::ScopeGuard clear_registrar([] {                      \
+        ::rex::SetGameRegistrar(nullptr);                               \
+        ::rex::ResetGame();                                             \
+      });                                                               \
       AppClass rex_app;                                                 \
       if (rex_app.Init(::rex::CLIArgList::Parse(argc, argv)) &&         \
           rex_app.LaunchTitle()) {                                      \

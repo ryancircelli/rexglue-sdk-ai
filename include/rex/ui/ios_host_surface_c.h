@@ -7,6 +7,7 @@
 #ifndef REX_UI_IOS_HOST_SURFACE_C_H_
 #define REX_UI_IOS_HOST_SURFACE_C_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(_WIN32)
@@ -66,6 +67,38 @@ REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_get_host_metal_layer(RexIOSHostSurfac
  * Returns the monotonic revision counter incremented whenever the host surface changes.
  */
 REX_IOS_HOST_SURFACE_C_API uint64_t rex_ios_host_metal_layer_revision(void);
+
+/**
+ * Requests a clean in-process shutdown of the active title run from the iOS host (any thread).
+ * Signals rex::app::RequestShutdown(0) and wakes the active UI wait loop so TitleApp::Run()
+ * exits cleanly and runs TitleApp::Shutdown(). Also clears any pending companion-XEX relaunch.
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_request_shutdown(void);
+
+/**
+ * Returns 1 if an in-process shutdown was requested via rex_ios_request_shutdown() for the
+ * current run, else 0. Reset at the start of App::Init().
+ */
+REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_is_shutdown_requested(void);
+
+/**
+ * Records a pending in-process title relaunch target (e.g. "default_mp.xex" or "default.xex")
+ * and optional launch arguments string for platforms without execv (iOS companion-XEX switching).
+ * Pass NULL or an empty target_module to clear.
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_pending_relaunch(const char* target_module,
+                                                             const char* args);
+
+/**
+ * Consumes and clears the pending in-process title relaunch request.
+ * Writes NUL-terminated strings into out_module (if non-null and cap > 0) and out_args
+ * (if non-null and args_cap > 0).
+ * Returns 1 if a pending relaunch was present and consumed, or 0 if none was pending.
+ */
+REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_take_pending_relaunch(char* out_module,
+                                                                 size_t cap,
+                                                                 char* out_args,
+                                                                 size_t args_cap);
 
 #ifdef __cplusplus
 }

@@ -150,6 +150,20 @@ Result<void> SettingsRegistry::Register(SettingOwner& owner) {
     }
   }
   for (SettingBase* setting : owner.state_->settings) {
+    if (setting->state_->session_generation.has_value() &&
+        *setting->state_->session_generation != state_->session_generation) {
+      // Static SettingOwners unregistered before EndSession() still hold values/layers from
+      // the previous run; reset them to defaults before replaying this session's layers.
+      if (setting->Store(setting->RenderDefault())) {
+        setting->state_->layer = SettingLayer::kDefault;
+        setting->state_->restart_pending = false;
+        setting->state_->title_default.reset();
+        setting->state_->text_before_runtime.reset();
+        setting->state_->launch_override.reset();
+        setting->Publish();
+      }
+    }
+    setting->state_->session_generation = state_->session_generation;
     state_->settings.emplace(setting->GetName(), setting);
   }
   for (ConsoleCommand* command : owner.state_->commands) {
@@ -405,14 +419,18 @@ std::string SettingsRegistry::ResolveAlias(std::string_view name) const {
 
 void SettingsRegistry::EndSession() {
   std::lock_guard lock(state_->mutex);
+  ++state_->session_generation;
   for (auto& [name, setting] : state_->settings) {
     if (setting->Store(setting->RenderDefault())) {
       setting->state_->layer = SettingLayer::kDefault;
       setting->state_->restart_pending = false;
+      setting->state_->title_default.reset();
       setting->state_->text_before_runtime.reset();
+      setting->state_->launch_override.reset();
       setting->Publish();
       setting->Notify();
     }
+    setting->state_->session_generation = state_->session_generation;
   }
   state_->waiting.clear();
   state_->awaiting.clear();

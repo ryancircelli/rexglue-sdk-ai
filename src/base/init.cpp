@@ -49,6 +49,7 @@ void StopModules() {
 Result<void> Unwind(Error error) {
   StopModules();
   platform::detail::ShutdownTimerQueue();
+  g_state.stopped = true;
   return std::unexpected(std::move(error));
 }
 

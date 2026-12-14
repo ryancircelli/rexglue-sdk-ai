@@ -22,7 +22,11 @@
 
 namespace rex {
 
+class GameApi;
 class SettingsRegistry;
+
+/// Function signature for per-title registration (void rex::RegisterGame(rex::GameApi&)).
+using GameRegistrarFn = void (*)(GameApi&);
 
 /// Facts about the running title that SDK code needs without naming it.
 /// Defaults are the values the SDK used before titles registered themselves.
@@ -109,6 +113,14 @@ struct GameInfo {
 /// The process-wide title facts, set by RegisterGame() before setup. One instance for the
 /// process, owned by rexbase.
 REX_BASE_API GameInfo& Game();
+
+/// Resets the process-wide GameInfo singleton back to default values between in-process runs.
+REX_BASE_API void ResetGame();
+
+/// Sets or queries the active title registrar callback for multi-dylib in-process isolation
+/// (prevents rex::RegisterGame symbol collisions across RTLD_LOCAL game dylibs).
+REX_BASE_API void SetGameRegistrar(GameRegistrarFn fn);
+REX_BASE_API GameRegistrarFn GetGameRegistrar();
 
 /// Reads a title manifest (TOML) into `info`. Keys:
 ///   [game] name, title_ids = ["415608C3"], executable, data_root,

@@ -50,6 +50,7 @@ struct SettingBase::State {
   std::optional<std::string> title_default;
   std::optional<std::string> text_before_runtime;
   std::optional<std::pair<SettingLayer, std::string>> launch_override;
+  std::optional<u64> session_generation;
   bool restart_pending = false;
 };
 
@@ -73,6 +74,7 @@ struct SettingsRegistry::State {
   std::vector<std::string> notices;
   std::set<std::string, std::less<>> awaiting;
   std::map<std::string, std::string, std::less<>> cvar_env_sources;
+  u64 session_generation = 0;
   bool env_active = false;
 };
 

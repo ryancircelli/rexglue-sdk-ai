@@ -54,6 +54,13 @@ REX_API std::optional<LaunchRequest> TakeIncomingLaunch();
 /// own executable hands the same launch data on); empty when the process was started normally.
 REX_API std::optional<LaunchRequest> IncomingLaunch();
 
+/// Stages an incoming launch request in memory for the next in-process run (used on platforms
+/// without execv, such as iOS companion-XEX switching). Consumed once by TakeIncomingLaunch().
+REX_API void StageIncomingLaunch(LaunchRequest request);
+
+/// Clears any staged or remembered incoming launch data (e.g. when returning to the host launcher).
+REX_API void ClearIncomingLaunch();
+
 /// The handover file format (exposed for tests).
 REX_API bool WriteLaunchFile(const std::filesystem::path& path, const LaunchRequest& request);
 REX_API std::optional<LaunchRequest> ReadLaunchFile(const std::filesystem::path& path);

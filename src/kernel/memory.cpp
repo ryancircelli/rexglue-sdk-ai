@@ -208,8 +208,11 @@ GuestAddressSpace::~GuestAddressSpace() {
   g_active_memory.store(nullptr, std::memory_order_release);
   if (const u32 count = g_recovered_protect_count.exchange(0, std::memory_order_relaxed)) {
     REXSYS_WARN("Recovered stale physical page protection {} times, last at title {:08X}", count,
-                g_recovered_protect_address.load(std::memory_order_relaxed));
+                g_recovered_protect_address.exchange(0, std::memory_order_relaxed));
+  } else {
+    g_recovered_protect_address.store(0, std::memory_order_relaxed);
   }
+  t_guest_fault.reset();
 
   rex::platform::ExceptionHandler::Uninstall(OnAccessViolation, this);
 
@@ -588,6 +591,7 @@ void GuestAddressSpace::UnmapViews() {
     if (views_.all_views[n]) {
       size_t length = kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1;
       rex::memory::UnmapFileView(mapping_, views_.all_views[n], length);
+      views_.all_views[n] = nullptr;
     }
   }
 }

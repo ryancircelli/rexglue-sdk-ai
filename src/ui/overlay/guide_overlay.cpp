@@ -378,6 +378,8 @@ GuideDialog::~GuideDialog() {
       if (entry.second) ImGui::UnregisterUserTexture(entry.second.get());
     }
   }
+  g_font_body = nullptr;
+  g_font_head = nullptr;
   std::lock_guard lock(g_targets_mutex);
   g_targets.clear();
 }

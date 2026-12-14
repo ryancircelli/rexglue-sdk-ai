@@ -69,6 +69,9 @@ XAMState& CurrentXAM();
 /** Returns the kernel interfaces of the attached title, which must exist. */
 const XAMTitle& CurrentTitle();
 
+/** Resets cached initial launch data between in-process runs. */
+void ResetInitialLaunchData();
+
 /**
  * The content, profile, achievement and app managers, the XAM heap and the input connection of
  * one running title.

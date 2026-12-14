@@ -21,6 +21,7 @@ class EntryBase {
   Source source = Source::kDefault;
   virtual bool SetText(std::string_view text) = 0;
   virtual std::string GetText() const = 0;
+  virtual void ResetToDefault() = 0;
 };
 
 inline std::vector<EntryBase*>& Entries() {
@@ -72,14 +73,25 @@ inline void ApplyEnvironment() {
     }
   }
 }
+
+inline void ResetAllToDefaults() {
+  for (auto* entry : Entries()) {
+    entry->ResetToDefault();
+  }
+}
 }  // namespace rex::cvar
 
 template <typename T>
 class MetalCvarRef final : public rex::cvar::EntryBase {
  public:
   MetalCvarRef(std::string_view name, const T& default_value)
-      : EntryBase(name), value(default_value) {
+      : EntryBase(name), default_value_(default_value), value(default_value) {
     rex::cvar::Entries().push_back(this);
+  }
+
+  void ResetToDefault() override {
+    value = default_value_;
+    source = rex::cvar::Source::kDefault;
   }
 
   MetalCvarRef& lifecycle(rex::cvar::Lifecycle) { return *this; }
@@ -134,6 +146,7 @@ class MetalCvarRef final : public rex::cvar::EntryBase {
   }
 
  private:
+  T default_value_;
   T value;
 };
 
