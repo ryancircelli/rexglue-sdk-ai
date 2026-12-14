@@ -136,3 +136,37 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 exposes global virtual touch overlay on pad 
   driver->Shutdown();
   context.RunPosted();
 }
+
+REX_TEST_CASE_METHOD(Fixture, "sdl3 SetDeviceVibration on virtual touch pad reaches rumble callback",
+                     "[hid][sdl3][touch][rumble]") {
+  struct ClearGuard {
+    ~ClearGuard() { rex_touch_input_clear(); }
+  } guard;
+  rex_touch_input_clear();
+  static std::vector<std::pair<uint16_t, uint16_t>> seen;
+  seen.clear();
+  rex_touch_input_set_rumble_callback(
+      [](uint32_t, uint16_t l, uint16_t r, void*) { seen.emplace_back(l, r); }, nullptr);
+
+  auto driver = Create();
+  REQUIRE(driver);
+  TrackingContext context;
+  REQUIRE(driver->Initialize(context).has_value());
+  rex_touch_input_set(0, 0, 0, 0, 0, 0, 0, 1);
+
+  std::vector<rex::hid::PadDevice> devices;
+  driver->EnumerateDevices(devices);
+  REQUIRE_FALSE(devices.empty());
+  rex::hid::PadVibration vib{};
+  vib.left_motor = 1000;
+  vib.right_motor = 2000;
+  REQUIRE(driver->SetDeviceVibration(devices.front().id, vib).has_value());
+  REQUIRE(driver->SetDeviceVibration(devices.front().id, vib).has_value());  // deduped
+  REQUIRE(seen.size() == 1);
+  CHECK(seen[0] == std::make_pair<uint16_t, uint16_t>(1000, 2000));
+
+  driver->Shutdown();
+  context.RunPosted();
+  CHECK(seen.size() == 2);  // Shutdown stops rumble
+  CHECK(seen[1] == std::make_pair<uint16_t, uint16_t>(0, 0));
+}
