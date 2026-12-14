@@ -9,6 +9,12 @@
 #include <thread>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <cerrno>
+#include <sys/event.h>
+#include <unistd.h>
+#endif
+
 #include <rex/platform/perf.h>
 #include <rex/logging/log_category.h>
 #include <rex/apu/audio_driver.h>
@@ -51,6 +57,95 @@ void FadeOut(std::array<f32, rex::apu::kAudioFrameSamples>& frame) {
   }
 }
 
+#if defined(__APPLE__)
+constexpr uint64_t kWakeUserIdent = 1;
+constexpr uint64_t kWakeTimerIdent = 2;
+
+int CreateStrictWakeQueue() {
+  const int kq = kqueue();
+  if (kq < 0) {
+    return -1;
+  }
+  struct kevent64_s ev{};
+  ev.ident = kWakeUserIdent;
+  ev.filter = EVFILT_USER;
+  ev.flags = EV_ADD | EV_CLEAR;
+  if (kevent64(kq, &ev, 1, nullptr, 0, 0, nullptr) < 0) {
+    close(kq);
+    return -1;
+  }
+  return kq;
+}
+
+void CloseStrictWakeQueue(int& kq) {
+  if (kq >= 0) {
+    close(kq);
+    kq = -1;
+  }
+}
+
+void TriggerStrictWakeQueue(int kq) {
+  if (kq < 0) {
+    return;
+  }
+  struct kevent64_s ev{};
+  ev.ident = kWakeUserIdent;
+  ev.filter = EVFILT_USER;
+  ev.fflags = NOTE_TRIGGER;
+  kevent64(kq, &ev, 1, nullptr, 0, 0, nullptr);
+}
+
+// Waits until `deadline` using EVFILT_TIMER + NOTE_CRITICAL (immune to XNU App Nap / background
+// timer coalescing, unlike pthread_cond_timedwait and mach_wait_until under background QoS) or
+// until `should_stop()` becomes true. Returns true if interrupted by `should_stop()`.
+template <typename StopPred>
+bool WaitStrictUntil(int kq, std::chrono::steady_clock::time_point deadline,
+                     StopPred&& should_stop) {
+  for (;;) {
+    if (should_stop()) {
+      return true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const int64_t remaining_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+    if (remaining_ns <= 0) {
+      return false;
+    }
+    struct kevent64_s change{};
+    change.ident = kWakeTimerIdent;
+    change.filter = EVFILT_TIMER;
+    change.flags = EV_ADD | EV_ONESHOT;
+    change.fflags = NOTE_CRITICAL | NOTE_NSECONDS;
+    change.data = remaining_ns;
+    struct kevent64_s events[2]{};
+    const int n = kevent64(kq, &change, 1, events, 2, 0, nullptr);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return should_stop();
+    }
+    if (should_stop()) {
+      struct kevent64_s del{};
+      del.ident = kWakeTimerIdent;
+      del.filter = EVFILT_TIMER;
+      del.flags = EV_DELETE;
+      kevent64(kq, &del, 1, nullptr, 0, 0, nullptr);
+      return true;
+    }
+    for (int i = 0; i < n; ++i) {
+      if (events[i].filter == EVFILT_TIMER) {
+        return false;
+      }
+    }
+    // A latched EVFILT_USER from an earlier pause/resume cycle was cleared; continue waiting.
+  }
+}
+#endif
+
 }  // namespace
 
 APU::APU(TitleRuntime& runtime, rex::apu::IAudioSystem* audio)
@@ -64,10 +159,18 @@ APU::APU(TitleRuntime& runtime, rex::apu::IAudioSystem* audio)
   shutdown_event_ = platform::Event::CreateAutoResetEvent(false);
   wait_handles_[kMaxClients] = shutdown_event_.get();
   xma_decoder_ = std::make_unique<XMADecoder>(StateOf(runtime).GetFunctionDispatcher());
+#if defined(__APPLE__)
+  worker_wake_kq_ = CreateStrictWakeQueue();
+  pacer_wake_kq_ = CreateStrictWakeQueue();
+#endif
 }
 
 APU::~APU() {
   Shutdown();
+#if defined(__APPLE__)
+  CloseStrictWakeQueue(worker_wake_kq_);
+  CloseStrictWakeQueue(pacer_wake_kq_);
+#endif
 }
 
 Result<void> APU::Setup() {
@@ -98,8 +201,21 @@ Result<void> APU::Setup() {
       std::array<u64, 1900> lateness_samples{};
       size_t lateness_count = 0;
       for (;;) {
+#if defined(__APPLE__)
+        if (pacer_wake_kq_ >= 0) {
+          WaitStrictUntil(pacer_wake_kq_, cadence.Next(), [this] {
+            return pacer_stop_.load(std::memory_order_acquire) ||
+                   paused_.load(std::memory_order_acquire);
+          });
+        } else {
+          std::unique_lock lock(pacer_mutex_);
+          pacer_wake_.wait_until(lock, cadence.Next(), [this] { return pacer_stop_ || paused_; });
+        }
+        std::unique_lock lock(pacer_mutex_);
+#else
         std::unique_lock lock(pacer_mutex_);
         pacer_wake_.wait_until(lock, cadence.Next(), [this] { return pacer_stop_ || paused_; });
+#endif
         if (pacer_stop_) break;
         if (paused_) {
           pacer_parked_ = true;
@@ -250,11 +366,24 @@ void APU::WorkerMain() {
             wait_now, queued_frames_by_client_[index].load(std::memory_order_relaxed));
         if (deadline > wait_now) {
           bool interrupted = false;
+#if defined(__APPLE__)
+          if (worker_wake_kq_ >= 0) {
+            interrupted = WaitStrictUntil(worker_wake_kq_, deadline, [this] {
+              return !worker_running_.load(std::memory_order_acquire) ||
+                     park_requested_atomic_.load(std::memory_order_acquire);
+            });
+          } else {
+            std::unique_lock lock(park_mutex_);
+            interrupted = park_cv_.wait_until(
+                lock, deadline, [this] { return !worker_running_.load() || park_requested_; });
+          }
+#else
           {
             std::unique_lock lock(park_mutex_);
             interrupted = park_cv_.wait_until(
                 lock, deadline, [this] { return !worker_running_.load() || park_requested_; });
           }
+#endif
           if (interrupted) {
             return_credit_and_park(index, epoch);
             continue;
@@ -373,6 +502,9 @@ void APU::StopWorker() {
     pacer_stop_ = true;
   }
   pacer_wake_.notify_all();
+#if defined(__APPLE__)
+  TriggerStrictWakeQueue(pacer_wake_kq_);
+#endif
   if (credit_pacer_.joinable()) credit_pacer_.join();
   {
     std::lock_guard pause_lock(pause_mutex_);
@@ -380,6 +512,9 @@ void APU::StopWorker() {
       xma_decoder_->Shutdown();
       worker_running_ = false;
       shutdown_event_->Set();
+#if defined(__APPLE__)
+      TriggerStrictWakeQueue(worker_wake_kq_);
+#endif
     }
     paused_ = false;
     {
@@ -522,6 +657,9 @@ bool APU::SetPaused(bool paused) {
     paused_ = paused;
   }
   pacer_wake_.notify_all();
+#if defined(__APPLE__)
+  TriggerStrictWakeQueue(pacer_wake_kq_);
+#endif
   if (paused && credit_pacer_.joinable()) {
     std::unique_lock pacer_lock(pacer_mutex_);
     pacer_wake_.wait(pacer_lock, [this] { return pacer_parked_ || pacer_stop_; });
@@ -533,6 +671,9 @@ bool APU::SetPaused(bool paused) {
       park_requested_atomic_.store(true, std::memory_order_release);
       shutdown_event_->Set();
       park_cv_.notify_all();
+#if defined(__APPLE__)
+      TriggerStrictWakeQueue(worker_wake_kq_);
+#endif
       if (!park_cv_.wait_for(lock, kParkTimeout, [this] { return worker_parked_; })) {
         // The worker is inside a title callback that waits on the title: undo the pause.
         park_requested_ = false;

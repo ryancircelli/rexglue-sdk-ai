@@ -12,8 +12,11 @@
 #include <vector>
 
 #if defined(__APPLE__)
+#include <cerrno>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <sys/event.h>
+#include <unistd.h>
 #endif
 
 namespace rex::thread {
@@ -56,6 +59,36 @@ thread_local ThreadFeederSlot t_feeder;
 thread_local bool t_audio_dispatch = false;
 
 #if defined(__APPLE__)
+struct ThreadStrictTimer {
+  int kq = -1;
+  ~ThreadStrictTimer() {
+    if (kq >= 0) {
+      close(kq);
+      kq = -1;
+    }
+  }
+  void SleepUs(uint64_t us) {
+    if (kq < 0) {
+      kq = kqueue();
+    }
+    if (kq >= 0) {
+      struct kevent64_s ev{};
+      ev.ident = 1;
+      ev.filter = EVFILT_TIMER;
+      ev.flags = EV_ADD | EV_ONESHOT;
+      ev.fflags = NOTE_CRITICAL | NOTE_NSECONDS;
+      ev.data = static_cast<int64_t>(us * 1000ull);
+      struct kevent64_s out{};
+      if (kevent64(kq, &ev, 1, &out, 1, 0, nullptr) >= 0 || errno == EINTR) {
+        return;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+  }
+};
+
+thread_local ThreadStrictTimer t_strict_timer;
+
 bool QueryThread(mach_port_t port, uint64_t* cpu_us, bool* runnable) {
   thread_basic_info_data_t info{};
   mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
@@ -144,9 +177,15 @@ AudioHoldResult HoldForAudioFeeders(uint32_t cap_us, bool (*should_stop)(void*),
   if (cap_us == 0 || g_out_of_wait_feeders.load(std::memory_order_acquire) <= 0) {
     return result;
   }
-  std::array<std::shared_ptr<Feeder>, 32> stack_feeders{};
+  struct ActiveFeeder {
+    std::shared_ptr<Feeder> feeder;
+    uint64_t start_epoch = 0;
+    uint64_t start_cpu = 0;
+    bool initialized = false;
+  };
+  std::array<ActiveFeeder, 32> stack_feeders{};
   size_t stack_count = 0;
-  std::vector<std::shared_ptr<Feeder>> overflow_feeders;
+  std::vector<ActiveFeeder> overflow_feeders;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::erase_if(g_feeders, [&](const std::weak_ptr<Feeder>& weak) {
@@ -156,9 +195,9 @@ AudioHoldResult HoldForAudioFeeders(uint32_t cap_us, bool (*should_stop)(void*),
       }
       if (sp->wait_depth.load(std::memory_order_acquire) == 0) {
         if (stack_count < stack_feeders.size()) {
-          stack_feeders[stack_count++] = std::move(sp);
+          stack_feeders[stack_count++].feeder = std::move(sp);
         } else {
-          overflow_feeders.push_back(std::move(sp));
+          overflow_feeders.push_back(ActiveFeeder{std::move(sp), 0, 0, false});
         }
       }
       return false;
@@ -171,7 +210,8 @@ AudioHoldResult HoldForAudioFeeders(uint32_t cap_us, bool (*should_stop)(void*),
   const auto start = std::chrono::steady_clock::now();
   const auto deadline = start + std::chrono::microseconds(cap_us);
 
-  auto check_feeder = [](Feeder& f) -> bool {
+  auto check_feeder = [](ActiveFeeder& af) -> bool {
+    Feeder& f = *af.feeder;
     if (!f.alive.load(std::memory_order_acquire) ||
         f.wait_depth.load(std::memory_order_acquire) > 0) {
       return false;
@@ -182,34 +222,49 @@ AudioHoldResult HoldForAudioFeeders(uint32_t cap_us, bool (*should_stop)(void*),
       return false;
     }
     const uint64_t epoch = f.wake_epoch.load(std::memory_order_acquire);
-    const uint64_t prev_epoch = f.observed_wake_epoch.load(std::memory_order_relaxed);
-    const uint64_t prev_cpu = f.last_cpu_us.load(std::memory_order_relaxed);
     if (!runnable) {
-      // Blocked on the host outside a guest wait.
+      // Blocked or sleeping on the host (e.g. file I/O or mutex outside GuestWaitScope), not
+      // CPU-preempted by the audio worker: holding here cannot advance a sleeping thread and
+      // would starve the audio ring.
       f.observed_wake_epoch.store(epoch, std::memory_order_relaxed);
       f.last_cpu_us.store(cpu, std::memory_order_relaxed);
-      return true;
+      return false;
     }
-    if (epoch != prev_epoch || prev_cpu == ~0ull || cpu == prev_cpu) {
-      // Newly woken since our last check or runnable without observed CPU progress yet.
+    if (!af.initialized) {
+      af.initialized = true;
+      af.start_epoch = epoch;
+      af.start_cpu = cpu;
+      const uint64_t prev_epoch = f.observed_wake_epoch.load(std::memory_order_relaxed);
       f.observed_wake_epoch.store(epoch, std::memory_order_relaxed);
       f.last_cpu_us.store(cpu, std::memory_order_relaxed);
+      if (epoch == prev_epoch) {
+        // Already observed runnable in this same wake epoch (continuously running thread): do not
+        // hold again, since XNU thread_basic_info user_time can lag 5-10 ms on an actively running
+        // core even when the thread is making full CPU progress.
+        return false;
+      }
+      // Newly woken since our last check: hold briefly so a preempted feeder finishes its hand-off.
       return true;
     }
+    f.observed_wake_epoch.store(epoch, std::memory_order_relaxed);
     f.last_cpu_us.store(cpu, std::memory_order_relaxed);
-    return false;
+    if (epoch != af.start_epoch || cpu > af.start_cpu) {
+      // Feeder reached GuestWaitScope (new wake epoch) or made CPU progress: not preempted.
+      return false;
+    }
+    return true;
   };
 
   bool waited = false;
   for (;;) {
     uint32_t stalled = 0;
     for (size_t i = 0; i < stack_count; ++i) {
-      if (check_feeder(*stack_feeders[i])) {
+      if (check_feeder(stack_feeders[i])) {
         ++stalled;
       }
     }
-    for (const auto& f : overflow_feeders) {
-      if (check_feeder(*f)) {
+    for (auto& f : overflow_feeders) {
+      if (check_feeder(f)) {
         ++stalled;
       }
     }
@@ -225,9 +280,10 @@ AudioHoldResult HoldForAudioFeeders(uint32_t cap_us, bool (*should_stop)(void*),
       break;
     }
     waited = true;
-    // Give up the core briefly so a descheduled feeder can complete its hand-off store.
+    // Give up the core briefly so a descheduled runnable feeder can complete its hand-off store.
+    // Use a NOTE_CRITICAL kqueue timer so background QoS / App Nap cannot coalesce 40 us to 50 ms.
     thread_switch(MACH_PORT_NULL, SWITCH_OPTION_DEPRESS, 1);
-    std::this_thread::sleep_for(std::chrono::microseconds(40));
+    t_strict_timer.SleepUs(40);
   }
   if (waited) {
     result.held_us = static_cast<uint32_t>(

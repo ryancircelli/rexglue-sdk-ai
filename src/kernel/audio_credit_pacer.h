@@ -67,7 +67,6 @@ class CallbackDispatchPacer {
       std::chrono::nanoseconds(kCreditPacerPeriodNumNs / (2 * kCreditPacerPeriodDen));
   static constexpr auto kMinGapHealthy = std::chrono::microseconds(1000);
   static constexpr auto kMinGapLow = std::chrono::microseconds(500);
-  static constexpr auto kMinGapEmpty = std::chrono::microseconds(250);
 
   void Reset() {
     has_dispatched_ = false;
@@ -80,7 +79,7 @@ class CallbackDispatchPacer {
 
   CreditPacerClock::time_point NextDeadline(CreditPacerClock::time_point now,
                                             u32 queued_frames) const {
-    if (!has_dispatched_) {
+    if (!has_dispatched_ || queued_frames == 0) {
       return now;
     }
     CreditPacerClock::time_point period_deadline{};
@@ -94,7 +93,7 @@ class CallbackDispatchPacer {
       min_end_gap = kMinGapHealthy;
     } else {
       period_deadline = last_start_ + kCatchUpPeriod;
-      min_end_gap = queued_frames == 1 ? kMinGapLow : kMinGapEmpty;
+      min_end_gap = kMinGapLow;
     }
     return std::max(period_deadline, last_end_ + min_end_gap);
   }

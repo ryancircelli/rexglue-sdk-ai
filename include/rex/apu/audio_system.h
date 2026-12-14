@@ -61,9 +61,9 @@ class REX_APU_API AudioSettings final : public SettingOwner {
               kUntilLaunch);
   REX_SETTING(u32, credit_target_depth, 6,
               "Queue depth at which the guest audio credit pacer pauses", Range{1, 64});
-  REX_SETTING(u32, dispatch_hold_us, 16000,
-              "Maximum time (microseconds) the audio worker waits for a stalled guest audio "
-              "feeder thread before running the next render callback; 0 disables",
+  REX_SETTING(u32, dispatch_hold_us, 4000,
+              "Maximum time (microseconds) the audio worker waits for a stalled runnable guest "
+              "audio feeder thread before running the next render callback; 0 disables",
               Range{0, 50000});
 };
 

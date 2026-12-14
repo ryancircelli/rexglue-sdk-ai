@@ -457,6 +457,9 @@ REX_TEST_CASE("CallbackDispatchPacer prevents microsecond bursts and keeps drift
   CHECK(pacer.NextDeadline(zero, 0) == zero);
   pacer.RecordCallback(zero, zero + 200us, 1);
 
+  // Starved / empty ring (queued_frames == 0) always drains immediately without sleeping.
+  CHECK(pacer.NextDeadline(zero + 250us, 0) == zero + 250us);
+
   // Low queue depth (startup / catch-up): at least 1 ms between callback starts, never 0 us.
   CHECK(pacer.NextDeadline(zero + 250us, 1) == zero + 1000us);
   pacer.RecordCallback(zero + 1000us, zero + 1200us, 2);
@@ -691,8 +694,12 @@ void FeederOrderProducerEntry(PPCContext& ctx, rex::u8* base) {
     }
     if (g_feeder_order.slot_state.load(std::memory_order_acquire) == 0) {
       g_feeder_order.slot_state.store(1, std::memory_order_release);
-      // Simulate host scheduling preemption between voice submit and storing state = 2.
-      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      // Simulate runnable CPU work between voice submit and storing state = 2 (not a host sleep).
+      const auto work_end = std::chrono::steady_clock::now() + std::chrono::microseconds(500);
+      volatile rex::u64 spin = 0;
+      while (std::chrono::steady_clock::now() < work_end) {
+        spin = spin + 1;
+      }
       g_feeder_order.slot_state.store(2, std::memory_order_release);
     }
   }

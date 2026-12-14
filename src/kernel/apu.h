@@ -190,6 +190,10 @@ class APU : public NonCopyable {
   bool pacer_parked_ = false;
   bool pacer_enabled_ = false;
   std::atomic<u64> pacer_released_{0};
+#if defined(__APPLE__)
+  int worker_wake_kq_ = -1;
+  int pacer_wake_kq_ = -1;
+#endif
 };
 
 }  // namespace rex::kernel

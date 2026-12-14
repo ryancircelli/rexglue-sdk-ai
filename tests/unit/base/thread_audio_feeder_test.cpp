@@ -72,7 +72,8 @@ REX_TEST_CASE("Feeder inside GuestWaitScope takes zero-hold fast path", "[thread
   CHECK(r.held_us == 0);
 }
 
-REX_TEST_CASE("Feeder blocked outside GuestWaitScope is held up to cap", "[thread_audio][audio]") {
+REX_TEST_CASE("Feeder sleeping or blocked outside GuestWaitScope is never held",
+              "[thread_audio][audio]") {
   std::mutex block_mutex;
   std::condition_variable block_cv;
   bool release = false;
@@ -88,23 +89,27 @@ REX_TEST_CASE("Feeder blocked outside GuestWaitScope is held up to cap", "[threa
     release = true;
   }
   block_cv.notify_all();
-  CHECK(r.expired);
-  CHECK(r.stalled >= 1);
-  CHECK(r.held_us >= 7000);
+  CHECK_FALSE(r.expired);
+  CHECK(r.stalled == 0);
+  CHECK(r.held_us == 0);
 }
 
-REX_TEST_CASE("Feeder reaching GuestWaitScope releases the hold early", "[thread_audio][audio]") {
+REX_TEST_CASE("Runnable feeder entering GuestWaitScope releases immediately without hitting cap",
+              "[thread_audio][audio]") {
   FeederThread f([](std::atomic<bool>& stop) {
-    std::this_thread::sleep_for(6ms);
+    const auto spin_end = std::chrono::steady_clock::now() + 2ms;
+    volatile uint64_t spin = 0;
+    while (std::chrono::steady_clock::now() < spin_end) {
+      spin = spin + 1;
+    }
     rex::thread::GuestWaitScope in_wait;
     while (!stop.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(1ms);
     }
   });
-  const AudioHoldResult r = rex::thread::HoldForAudioFeeders(80000);
+  const AudioHoldResult r = rex::thread::HoldForAudioFeeders(4000);
   CHECK_FALSE(r.expired);
   CHECK(r.stalled == 0);
-  CHECK(r.held_us >= 2000);
 }
 
 REX_TEST_CASE("Continuously running feeder takes zero-hold steady-state fast path",
@@ -118,20 +123,44 @@ REX_TEST_CASE("Continuously running feeder takes zero-hold steady-state fast pat
   constexpr auto kSettle = std::chrono::milliseconds(5);
   std::this_thread::sleep_for(kSettle);
   // First call establishes baseline CPU progress for the newly registered feeder.
-  const AudioHoldResult first = rex::thread::HoldForAudioFeeders(20000);
+  const AudioHoldResult first = rex::thread::HoldForAudioFeeders(4000);
   CHECK_FALSE(first.expired);
   // Allow one host accounting tick, then verify steady-state check does not sleep or depress.
   std::this_thread::sleep_for(6ms);
-  const AudioHoldResult steady = rex::thread::HoldForAudioFeeders(20000);
+  const AudioHoldResult steady = rex::thread::HoldForAudioFeeders(4000);
   CHECK_FALSE(steady.expired);
   CHECK(steady.stalled == 0);
   CHECK(steady.held_us == 0);
 }
 
+REX_TEST_CASE("Rapidly polling feeder cycling GuestWaitScope never hits hold cap",
+              "[thread_audio][audio]") {
+  FeederThread f([](std::atomic<bool>& stop) {
+    volatile uint64_t spin = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      {
+        rex::thread::GuestWaitScope poll_wait;
+      }
+      for (int i = 0; i < 64; ++i) {
+        spin = spin + 1;
+      }
+    }
+  });
+  constexpr auto kSettle = std::chrono::milliseconds(5);
+  std::this_thread::sleep_for(kSettle);
+  for (int i = 0; i < 10; ++i) {
+    const AudioHoldResult r = rex::thread::HoldForAudioFeeders(4000);
+    CHECK_FALSE(r.expired);
+    CHECK(r.stalled == 0);
+    CHECK(r.held_us < 2000);
+  }
+}
+
 REX_TEST_CASE("HoldForAudioFeeders honors stop predicate immediately", "[thread_audio][audio]") {
   FeederThread f([](std::atomic<bool>& stop) {
+    volatile uint64_t spin = 0;
     while (!stop.load(std::memory_order_acquire)) {
-      std::this_thread::sleep_for(1ms);
+      spin = spin + 1;
     }
   });
   constexpr auto kSettle = std::chrono::milliseconds(5);
@@ -142,7 +171,7 @@ REX_TEST_CASE("HoldForAudioFeeders honors stop predicate immediately", "[thread_
   };
   const AudioHoldResult r = rex::thread::HoldForAudioFeeders(50000, check_stop, &abort_hold);
   CHECK_FALSE(r.expired);
-  CHECK(r.held_us < 5000);
+  CHECK(r.held_us == 0);
 }
 
 REX_TEST_CASE("Released and exited feeders are cleaned up automatically", "[thread_audio][audio]") {
