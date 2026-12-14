@@ -31,14 +31,29 @@
 // folder: empty = shader_prebuild beside the executable / in the app bundle's
 // Resources, 'off'/'0' = disabled, else a folder path used in place (for
 // development and harvesting).
+//
+// Title prebuild (src/gpu/xenos/metal/tools/prebuild_ios.py, for iOS): per title, in the
+// .m360's meta/shader_prebuild/ (else shader_prebuild beside the executable / in Resources):
+//   <TID>.ios.metallib          every seed translation, the function named
+//                               <vs|ps>_<XXH3-64 of its MSL source>: a translation whose
+//                               source matches skips the MSL -> AIR compile (Level 1).
+//   <TID>.<gpu arch>.binarchive metal-tt GPU binaries of the seed's pipelines for that GPU,
+//                               staged into the cache and installed as an archive segment
+//                               of the plain pipeline set (Level 2).
+//   <TID>.ios-prebuild.json     manifest; its bytes key the staged archive.
+// Keying on the source makes a translator or translator-config change a miss, never a
+// stale shader; a rejected or mismatched archive is a lookup miss (a normal compile).
 
 #pragma once
 
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -53,8 +68,13 @@ class ShaderPrebuild {
   // Discovers the shipped folder, stages it under the cache root keyed by the
   // ABI tag, and reads the index. Safe to call repeatedly (later calls are
   // no-ops). Without a device, or when nothing shipped, enabled() is false.
+  // read_meta: a file of the mounted .m360's meta mount (nullopt when absent).
+  using MetaReader =
+      std::function<std::optional<std::vector<uint8_t>>(const std::string& rel_path)>;
   void Initialize(MTL::Device* device, const std::filesystem::path& cache_root,
-                  const std::string& abi_tag);
+                  const std::string& abi_tag, uint32_t title_id = 0,
+                  const MetaReader& read_meta = {});
+  ~ShaderPrebuild();
 
   bool enabled() const { return enabled_.load(std::memory_order_acquire); }
   const std::filesystem::path& staged_dir() const { return staged_dir_; }
@@ -67,6 +87,17 @@ class ShaderPrebuild {
   bool LookupLibrary(bool vertex, uint64_t ucode_hash, uint64_t modification,
                      MTL::Library** library_out, MTL::Function** function_out,
                      std::string* entry_out);
+
+  // CompileNativeXlate hook after translating: the title prebuild's function compiled
+  // from exactly this source (+1 references to the shared library and the function).
+  bool LookupSource(bool vertex, const std::string& source,
+                    MTL::Library** library_out, MTL::Function** function_out);
+  // <vs|ps>_<XXH3-64 of source>, as prebuild_ios.py names it.
+  static std::string SourceFunctionName(bool vertex, const std::string& source);
+  static std::string TitleArchiveName(uint32_t title_id, const std::string& gpu_arch);
+  // Live GPU's metal-tt arch name (MTLDevice.architecture), empty when unknown.
+  static std::string GpuArchName(MTL::Device* device);
+  bool title_library_loaded() const { return title_library_ != nullptr; }
 
   // Number of translations served from the store (for the seed report).
   uint64_t lookup_hits() const { return lookup_hits_.load(std::memory_order_relaxed); }
@@ -85,6 +116,10 @@ class ShaderPrebuild {
   bool StageIntoCache(const std::filesystem::path& cache_root,
                       const std::string& abi_tag);
   bool LoadIndex();
+  // Level 1 + 2 of the title prebuild; returns the content id ("" when nothing loaded).
+  std::string LoadTitlePrebuild(uint32_t title_id, const MetaReader& read_meta,
+                                const std::filesystem::path& cache_root,
+                                const std::string& abi_tag);
 
   MTL::Device* device_ = nullptr;
   bool initialized_ = false;  // Initialize ran (succeed or not); CP thread only
@@ -99,6 +134,8 @@ class ShaderPrebuild {
   std::unordered_map<std::string, ShaderEntry> shaders_;  // key -> entry
   std::unordered_map<std::string, std::vector<std::string>> archives_; // set suffix -> files
   std::string id_;
+  MTL::Library* title_library_ = nullptr;  // Level 1, read-only after Initialize
+  std::unordered_set<std::string> title_functions_;
   std::atomic<uint64_t> lookup_hits_{0};
 };
 

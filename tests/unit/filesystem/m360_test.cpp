@@ -436,6 +436,36 @@ REX_TEST_CASE_METHOD(Fixture, "M360 reads embedded meta/shader_seed with sidecar
   CHECK(std::string(xpso_layered->begin(), xpso_layered->end()) == "XPSO_BASE_BYTES");
 }
 
+// The names ShaderPrebuild::LoadTitlePrebuild reads (tools prebuild_ios.py writes them).
+REX_TEST_CASE_METHOD(Fixture, "M360 reads embedded meta/shader_prebuild iOS artifacts, sidecar-appended",
+                     "[filesystem][m360]") {
+  const auto base_path = WriteSyntheticM360(
+      GetTemp() / "nfsmw.m360",
+      {
+          {"game", "default.xex", "BASE_XEX"},
+          {"meta", "shader_seed/454107D9.metal.xpso", "XPSO"},
+      });
+  CHECK_FALSE(M360Archive::ReadLayeredMetaFile(base_path, "shader_prebuild/454107D9.ios.metallib"));
+
+  // The prebuild arrives in a sibling sidecar (as a tail-appended prebuild would).
+  WriteSyntheticM360(GetTemp() / "nfsmw-prebuild.m360",
+                     {
+                         {"meta", "shader_prebuild/454107D9.ios.metallib", "MTLB_LEVEL1"},
+                         {"meta", "shader_prebuild/454107D9.applegpu_g17p.binarchive", "ARCHIVE_G17P"},
+                         {"meta", "shader_prebuild/454107D9.ios-prebuild.json", "{\"title_id\": \"454107D9\"}"},
+                     });
+  auto text = [&](const char* rel) {
+    auto bytes = M360Archive::ReadLayeredMetaFile(base_path, rel);
+    return bytes ? std::string(bytes->begin(), bytes->end()) : std::string("<missing>");
+  };
+  CHECK(text("shader_prebuild/454107D9.ios.metallib") == "MTLB_LEVEL1");
+  CHECK(text("shader_prebuild/454107d9.APPLEGPU_G17P.binarchive") == "ARCHIVE_G17P");
+  CHECK(text("shader_prebuild/454107D9.ios-prebuild.json") == "{\"title_id\": \"454107D9\"}");
+  // Another GPU's archive is absent: Level 1 only.
+  CHECK(text("shader_prebuild/454107D9.applegpu_g16p.binarchive") == "<missing>");
+  CHECK(text("shader_seed/454107D9.metal.xpso") == "XPSO");
+}
+
 REX_TEST_CASE("Shader compile progress C-ABI get/update/reset", "[base][m360]") {
   rex_shader_progress_reset();
   RexShaderCompileProgress p{99, 99, 99, 99};

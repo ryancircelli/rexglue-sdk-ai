@@ -25,6 +25,7 @@
 #include "rex/cvar.h"
 #include "rex/filesystem.h"
 #include "rex/logging.h"
+#include "xxhash.h"
 
 
 namespace rex {
@@ -40,20 +41,48 @@ std::filesystem::path PrebuildCacheRoot(const std::filesystem::path& cache_root,
   return cache_root / "shaders" / "shareable" / "metal-prebuild" / (abi_tag + "-" + id);
 }
 
-// FNV-1a of the index file: the index names every artifact and the producer adds each file's size, so a new
-// prebuild gets a new id.
-std::string IndexContentId(const std::filesystem::path& index) {
+// Title prebuild archives join the plain pipeline set (MetalPipelineCache path_suffixes[0]).
+constexpr char kTitleArchiveSet[] = "rtv-bindless";
+
+std::string ContentId(const std::vector<uint8_t>& bytes) {
   constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ull;  // published FNV-1a 64-bit constants
   constexpr uint64_t kFnvPrime = 1099511628211ull;
   uint64_t h = kFnvOffsetBasis;
-  if (std::FILE* f = std::fopen(index.string().c_str(), "rb")) {
-    int c;
-    while ((c = std::fgetc(f)) != EOF) {
-      h = (h ^ uint8_t(c)) * kFnvPrime;
-    }
-    std::fclose(f);
+  for (uint8_t c : bytes) {
+    h = (h ^ c) * kFnvPrime;
   }
   return fmt::format("{:016X}", h);
+}
+
+bool ReadFileBytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+  std::FILE* file = std::fopen(path.string().c_str(), "rb");
+  if (!file) {
+    return false;
+  }
+  bytes.clear();
+  uint8_t buffer[65536];
+  size_t bytes_read;
+  while ((bytes_read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    bytes.insert(bytes.end(), buffer, buffer + bytes_read);
+  }
+  const bool read_failed = std::ferror(file) != 0;
+  std::fclose(file);
+  return !read_failed;
+}
+
+bool WriteFile(const std::filesystem::path& path, const void* data, size_t size) {
+  std::FILE* f = std::fopen(path.string().c_str(), "wb");
+  if (!f) return false;
+  const bool ok = std::fwrite(data, 1, size, f) == size;
+  return std::fclose(f) == 0 && ok;
+}
+
+// FNV-1a of the index file: the index names every artifact and the producer adds each file's size, so a new
+// prebuild gets a new id.
+std::string IndexContentId(const std::filesystem::path& index) {
+  std::vector<uint8_t> bytes;
+  ReadFileBytes(index, bytes);
+  return ContentId(bytes);
 }
 
 bool CloneOrCopy(const std::filesystem::path& from,
@@ -89,9 +118,16 @@ bool CloneOrCopy(const std::filesystem::path& from,
 
 }  // namespace
 
+ShaderPrebuild::~ShaderPrebuild() {
+  if (title_library_) {
+    title_library_->release();
+  }
+}
+
 void ShaderPrebuild::Initialize(MTL::Device* device,
                                 const std::filesystem::path& cache_root,
-                                const std::string& abi_tag) {
+                                const std::string& abi_tag, uint32_t title_id,
+                                const MetaReader& read_meta) {
   if (initialized_) {
     return;
   }
@@ -105,19 +141,27 @@ void ShaderPrebuild::Initialize(MTL::Device* device,
     REXLOG_INFO("[shader-prebuild] off (metal_shader_prebuild={})", setting);
     return;
   }
-  if (!DiscoverSourceDir(setting)) {
-    return;  // nothing shipped: the runtime path, unchanged
-  }
-  if (!StageIntoCache(cache_root, abi_tag)) {
-    return;
-  }
-  if (!LoadIndex()) {
+  const std::string title_content_id =
+      title_id ? LoadTitlePrebuild(title_id, read_meta, cache_root, abi_tag) : std::string();
+  // Nothing shipped: the runtime path, unchanged.
+  bool folder = DiscoverSourceDir(setting) && StageIntoCache(cache_root, abi_tag);
+  if (folder && !LoadIndex()) {
     REXLOG_WARN("[shader-prebuild] {}: no usable index.tsv",
                 rex::path_to_utf8(staged_dir_));
     staged_dir_.clear();
+    folder = false;
+  }
+  if (!folder && title_content_id.empty()) {
     return;
   }
+  if (!title_content_id.empty()) {
+    // The archive installer's once-per-prebuild marker covers both.
+    id_ = folder ? id_ + "-" + title_content_id : title_content_id;
+  }
   enabled_.store(true, std::memory_order_release);
+  if (!folder) {
+    return;
+  }
   REXLOG_INFO(
       "[shader-prebuild] {} shaders, {} binary archives staged from {} "
       "(key {}-{})",
@@ -236,20 +280,8 @@ bool ShaderPrebuild::LookupLibrary(bool vertex, uint64_t ucode_hash,
     return false;
   }
   const ShaderEntry& e = it->second;
-  std::FILE* file = std::fopen((staged_dir_ / e.file).string().c_str(), "rb");
-  if (!file) {
-    REXLOG_WARN("[shader-prebuild] {} failed to open", e.file);
-    return false;
-  }
   std::vector<uint8_t> bytes;
-  uint8_t buffer[65536];
-  size_t bytes_read;
-  while ((bytes_read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
-    bytes.insert(bytes.end(), buffer, buffer + bytes_read);
-  }
-  const bool read_failed = std::ferror(file) != 0;
-  std::fclose(file);
-  if (read_failed || bytes.empty()) {
+  if (!ReadFileBytes(staged_dir_ / e.file, bytes) || bytes.empty()) {
     REXLOG_WARN("[shader-prebuild] {} failed to read", e.file);
     return false;
   }
@@ -274,6 +306,169 @@ bool ShaderPrebuild::LookupLibrary(bool vertex, uint64_t ucode_hash,
   *library_out = library;
   *function_out = function;
   *entry_out = e.entry;
+  lookup_hits_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+std::string ShaderPrebuild::SourceFunctionName(bool vertex, const std::string& source) {
+  return fmt::format("{}_{:016X}", vertex ? "vs" : "ps",
+                     XXH3_64bits(source.data(), source.size()));
+}
+
+std::string ShaderPrebuild::TitleArchiveName(uint32_t title_id, const std::string& gpu_arch) {
+  return fmt::format("{:08X}.{}.binarchive", title_id, gpu_arch);
+}
+
+std::string ShaderPrebuild::GpuArchName(MTL::Device* device) {
+  if (!device) {
+    return {};
+  }
+  if (__builtin_available(macOS 14.0, iOS 17.0, *)) {
+    MTL::Architecture* architecture = device->architecture();
+    NS::String* name = architecture ? architecture->name() : nullptr;
+    if (name) {
+      return name->utf8String();
+    }
+  }
+  return {};  // e.g. the iOS Simulator (no architecture)
+}
+
+std::string ShaderPrebuild::LoadTitlePrebuild(uint32_t title_id, const MetaReader& read_meta,
+                                              const std::filesystem::path& cache_root,
+                                              const std::string& abi_tag) {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  struct PoolRelease {
+    NS::AutoreleasePool* pool;
+    ~PoolRelease() { pool->release(); }
+  } pool_release{pool};
+  const std::filesystem::path exe = rex::filesystem::GetExecutableFolder();
+  std::string where;  // where the last read found its file (for the logs)
+  // The mounted .m360's meta/shader_prebuild first, then the shipped folders.
+  auto read = [&](const std::string& name) -> std::optional<std::vector<uint8_t>> {
+    if (read_meta) {
+      if (std::optional<std::vector<uint8_t>> bytes = read_meta("shader_prebuild/" + name);
+          bytes && !bytes->empty()) {
+        where = "meta/shader_prebuild";
+        return bytes;
+      }
+    }
+    for (const std::filesystem::path& dir :
+         {exe / "shader_prebuild", exe.parent_path() / "Resources" / "shader_prebuild"}) {
+      std::vector<uint8_t> bytes;
+      if (ReadFileBytes(dir / name, bytes) && !bytes.empty()) {
+        where = rex::path_to_utf8(dir);
+        return bytes;
+      }
+    }
+    return std::nullopt;
+  };
+  const std::string tid = fmt::format("{:08X}", title_id);
+
+  // Level 1: the universal AIR library, loaded from memory.
+  std::optional<std::vector<uint8_t>> library_bytes = read(tid + ".ios.metallib");
+  if (!library_bytes) {
+    return {};
+  }
+  const size_t library_size = library_bytes->size();
+  const std::string library_where = where;
+  // Keys the staged archive: the manifest records every artifact's size and hash.
+  const std::optional<std::vector<uint8_t>> manifest = read(tid + ".ios-prebuild.json");
+  const std::string content_id = ContentId(manifest ? *manifest : *library_bytes);
+  NS::Error* error = nullptr;
+  // The data owns the bytes (no second copy of a library that can be ~100 MB).
+  auto* owned = new std::vector<uint8_t>(std::move(*library_bytes));
+  dispatch_data_t data =
+      dispatch_data_create(owned->data(), owned->size(), nullptr, ^{ delete owned; });
+  MTL::Library* library = device_->newLibrary(data, &error);
+  dispatch_release(data);
+  if (!library) {
+    REXLOG_WARN("[shader-prebuild] embedded iOS metallib {}/{}.ios.metallib rejected ({}); "
+                "translations compile at runtime",
+                library_where, tid, error ? error->localizedDescription()->utf8String() : "unknown error");
+    return {};
+  }
+  NS::Array* names = library->functionNames();
+  for (NS::UInteger i = 0; names && i < names->count(); ++i) {
+    title_functions_.insert(static_cast<NS::String*>(names->object(i))->utf8String());
+  }
+  title_library_ = library;
+  REXLOG_INFO("[shader-prebuild] loaded embedded iOS metallib {}/{}.ios.metallib "
+              "({} functions, {} bytes, skipping MSL->AIR compile)",
+              library_where, tid, title_functions_.size(), library_size);
+
+  // Level 2: this GPU's binary archive. Metal needs a file, so it is staged once into the
+  // cache: content-addressed by the manifest (sizes and hashes), written atomically.
+  const std::string arch = GpuArchName(device_);
+  if (arch.empty()) {
+    REXLOG_INFO("[shader-prebuild] GPU architecture unknown: Level 1 metallib only");
+    return content_id;
+  }
+  const std::string archive_name = TitleArchiveName(title_id, arch);
+  const std::filesystem::path staged =
+      PrebuildCacheRoot(cache_root, abi_tag, tid + "-" + content_id) / archive_name;
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(staged, ec)) {
+    std::optional<std::vector<uint8_t>> archive_bytes = read(archive_name);
+    if (!archive_bytes) {
+      REXLOG_INFO("[shader-prebuild] no {} shipped for this GPU: Level 1 metallib only",
+                  archive_name);
+      return content_id;
+    }
+    std::filesystem::create_directories(staged.parent_path(), ec);
+    std::filesystem::path tmp = staged;
+    tmp += fmt::format(".tmp-{}", getpid());
+    bool staged_ok = WriteFile(tmp, archive_bytes->data(), archive_bytes->size());
+    if (staged_ok) {
+      std::filesystem::rename(tmp, staged, ec);
+      staged_ok = !ec;
+    }
+    if (!staged_ok) {
+      std::filesystem::remove(tmp, ec);
+      REXLOG_WARN("[shader-prebuild] could not stage {}: Level 1 metallib only",
+                  rex::path_to_utf8(staged));
+      return content_id;
+    }
+  }
+  // A device that cannot read it (another GPU, a future driver) falls back to Level 1.
+  MTL::BinaryArchiveDescriptor* desc = MTL::BinaryArchiveDescriptor::alloc()->init();
+  desc->setUrl(NS::URL::fileURLWithPath(
+      NS::String::string(staged.string().c_str(), NS::UTF8StringEncoding)));
+  NS::Error* archive_error = nullptr;
+  MTL::BinaryArchive* archive = device_->newBinaryArchive(desc, &archive_error);
+  desc->release();
+  if (!archive) {
+    REXLOG_WARN("[shader-prebuild] embedded iOS binary archive {} rejected ({}): Level 1 "
+                "metallib only",
+                archive_name,
+                archive_error ? archive_error->localizedDescription()->utf8String()
+                              : "unknown error");
+    return content_id;
+  }
+  archive->release();
+  archives_[kTitleArchiveSet].push_back(staged.string());
+  REXLOG_INFO("[shader-prebuild] loaded embedded iOS binary archive {} from {} "
+              "({} bytes, GPU {})",
+              archive_name, where, std::filesystem::file_size(staged, ec), arch);
+  return content_id;
+}
+
+bool ShaderPrebuild::LookupSource(bool vertex, const std::string& source,
+                                  MTL::Library** library_out, MTL::Function** function_out) {
+  if (!enabled() || !title_library_) {
+    return false;
+  }
+  const std::string name = SourceFunctionName(vertex, source);
+  if (!title_functions_.count(name)) {
+    return false;
+  }
+  MTL::Function* function =
+      title_library_->newFunction(NS::String::string(name.c_str(), NS::UTF8StringEncoding));
+  if (!function) {
+    return false;
+  }
+  title_library_->retain();
+  *library_out = title_library_;
+  *function_out = function;
   lookup_hits_.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
@@ -306,12 +501,6 @@ struct PrebuildOut {
 PrebuildOut& Out() {
   static PrebuildOut out;
   return out;
-}
-bool WriteFile(const std::filesystem::path& path, const void* data, size_t size) {
-  std::FILE* f = std::fopen(path.string().c_str(), "wb");
-  if (!f) return false;
-  const bool ok = std::fwrite(data, 1, size, f) == size;
-  return std::fclose(f) == 0 && ok;
 }
 }  // namespace
 

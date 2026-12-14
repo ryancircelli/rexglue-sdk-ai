@@ -741,6 +741,20 @@ if (APPLE AND REXGLUE_USE_METAL)
     rexglue_link_host_allocator(${_t})
     add_test(NAME ${_t} COMMAND ${_t})
   endforeach()
+
+  # Title shader prebuild (Level 1 metallib / Level 2 binary archive from .m360 meta).
+  set(_mpm ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal)
+  add_executable(metal_shader_prebuild_tests gpu/metal_shader_prebuild_test.cpp
+                 ${_mp}/metal/metal_shader_prebuild.cc ${_mpm}/metal_flags.cpp
+                 ${_mpm}/port/rex/ui/metal/metal_api.cc
+                 ${_mpm}/port/rex/ui/renderdoc_api.cpp ${_mpm}/port/rex/support/filesystem_posix.cpp)
+  target_include_directories(metal_shader_prebuild_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(metal_shader_prebuild_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
+  target_compile_options(metal_shader_prebuild_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
+  target_link_libraries(metal_shader_prebuild_tests PRIVATE rex::base xxHash::xxhash Catch2::Catch2WithMain
+                        "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+  rexglue_link_host_allocator(metal_shader_prebuild_tests)
+  add_test(NAME metal_shader_prebuild_tests COMMAND metal_shader_prebuild_tests)
 endif ()
 
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.
