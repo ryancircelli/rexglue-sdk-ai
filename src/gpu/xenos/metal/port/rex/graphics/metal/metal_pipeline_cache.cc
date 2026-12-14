@@ -50,9 +50,13 @@
 #include "rex/assert.h"
 #include "rex/cvar.h"
 #include "rex/filesystem.h"
+#include "rex/filesystem/file_system_factory.h"
 #include "rex/logging.h"
 #include "rex/math.h"
+#include "rex/module.h"
+#include "rex/settings_registry.h"
 #include "rex/thread.h"
+#include "rex/ui/shader_progress_c.h"
 #include "rex/hash.h"
 #include "rex/graphics/util/draw.h"
 #include "rex/graphics/flags.h"
@@ -1330,6 +1334,10 @@ MetalPipelineCache::~MetalPipelineCache() {
     }
   }
   warmup_helper_threads_.clear();
+  pipelines_pending_.store(0, std::memory_order_relaxed);
+  seed_pending_.store(0, std::memory_order_relaxed);
+  seed_queued_.store(0, std::memory_order_relaxed);
+  rex_shader_progress_reset();
 
   for (auto& item : live_shaders_) {
     if (item.second.function) item.second.function->release();
@@ -1833,6 +1841,7 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
 }
 
 void MetalPipelineCache::ShutdownShaderStorage() {
+  rex_shader_progress_reset();
   prebuild_.reset();
   {
     MetalPipelineCache* expected = this;
@@ -2691,6 +2700,13 @@ void MetalPipelineCache::PrewarmStoredPipelines(
          skipped);
 }
 
+void MetalPipelineCache::PublishShaderProgress() const {
+  rex_shader_progress_update(
+      pipelines_pending_.load(std::memory_order_relaxed),
+      seed_queued_.load(std::memory_order_relaxed),
+      seed_pending_.load(std::memory_order_relaxed));
+}
+
 std::vector<MetalPipelineCache::MetalPipelineStoredDescription>
 MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
                                    uint32_t pipeline_storage_version) {
@@ -2704,59 +2720,131 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
   if (setting == "off" || setting == "0") {
     return seeded;
   }
-  std::filesystem::path root = setting.empty()
-      ? rex::filesystem::GetExecutableFolder() / "shader_seed"
-      : std::filesystem::path(setting);
-  // An app bundle keeps it in Contents/Resources (metal360 packs it there).
-  if (std::error_code resources_ec; setting.empty() &&
-      !std::filesystem::exists(root, resources_ec)) {
-    root = rex::filesystem::GetExecutableFolder().parent_path() / "Resources" / "shader_seed";
-  }
-  const std::filesystem::path shader_path =
-      root / fmt::format("{:08X}.xsh", title_id);
-  const std::filesystem::path pipeline_path =
-      root / fmt::format("{:08X}.metal.xpso", title_id);
+
+  const std::string xsh_name = fmt::format("{:08X}.xsh", title_id);
+  const std::string xpso_name = fmt::format("{:08X}.metal.xpso", title_id);
+
+  std::filesystem::path seed_dir;
+  std::filesystem::path shader_path;
+  std::filesystem::path pipeline_path;
+  std::vector<uint8_t> embedded_xpso;
+  std::vector<uint8_t> embedded_xsh;
+  bool use_embedded = false;
+  std::string source_label;
   std::error_code ec;
-  if (!std::filesystem::exists(pipeline_path, ec)) {
-    if (!setting.empty()) {
-      REXLOG_WARN("[shader-seed] none at {}", rex::path_to_utf8(root));
+
+  // Priority 1: Explicit metal_shader_seed CVar directory if set and files exist.
+  if (!setting.empty()) {
+    const std::filesystem::path explicit_root(setting);
+    const std::filesystem::path explicit_xpso = explicit_root / xpso_name;
+    if (std::filesystem::exists(explicit_xpso, ec)) {
+      seed_dir = explicit_root;
+      shader_path = explicit_root / xsh_name;
+      pipeline_path = explicit_xpso;
+      source_label = rex::path_to_utf8(seed_dir);
     }
-    return seeded;
   }
+
+  // Priority 2: Embedded meta/shader_seed/<TITLE_ID>.{xsh,metal.xpso} inside mounted .m360
+  // (and any lexicographically layered sibling sidecars).
+  if (pipeline_path.empty()) {
+    if (auto* registry = REX_INTERFACE(rex::ISettingsRegistry)) {
+      if (auto game_root_setting = registry->Find("title.game_root");
+          game_root_setting && *game_root_setting) {
+        const std::string game_root_text = (*game_root_setting)->GetText();
+        if (!game_root_text.empty()) {
+          if (auto* fs_factory = REX_INTERFACE(rex::filesystem::IFileSystemFactory)) {
+            const std::filesystem::path game_root_path(game_root_text);
+            auto xpso_res = fs_factory->ReadM360MetaFile(
+                game_root_path, "shader_seed/" + xpso_name);
+            if (xpso_res && !xpso_res->empty()) {
+              embedded_xpso = std::move(*xpso_res);
+              if (auto xsh_res = fs_factory->ReadM360MetaFile(
+                      game_root_path, "shader_seed/" + xsh_name);
+                  xsh_res && !xsh_res->empty()) {
+                embedded_xsh = std::move(*xsh_res);
+              }
+              use_embedded = true;
+              source_label = fmt::format("{}:meta/shader_seed",
+                                         rex::path_to_utf8(game_root_path.filename()));
+              REXLOG_INFO("[shader-seed] loaded embedded meta/shader_seed/{:08X} from .m360",
+                          title_id);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Priority 3: <ExecutableFolder>/shader_seed (and app bundle Contents/Resources/shader_seed).
+  if (!use_embedded && pipeline_path.empty()) {
+    std::filesystem::path fallback_root =
+        rex::filesystem::GetExecutableFolder() / "shader_seed";
+    if (std::error_code resources_ec;
+        !std::filesystem::exists(fallback_root, resources_ec)) {
+      fallback_root = rex::filesystem::GetExecutableFolder().parent_path() /
+                      "Resources" / "shader_seed";
+    }
+    const std::filesystem::path fallback_xpso = fallback_root / xpso_name;
+    if (std::filesystem::exists(fallback_xpso, ec)) {
+      seed_dir = fallback_root;
+      shader_path = fallback_root / xsh_name;
+      pipeline_path = fallback_xpso;
+      source_label = rex::path_to_utf8(seed_dir);
+    } else {
+      if (!setting.empty()) {
+        REXLOG_WARN("[shader-seed] none at {}", setting);
+      }
+      return seeded;
+    }
+  }
+
   const auto start = std::chrono::steady_clock::now();
 
   // Pipelines first: a seed recorded with another description version is
   // ignored as a whole (regenerate it with tools/mac/shader_seed.py).
   std::vector<MetalPipelineStoredDescription> descriptions;
-  if (FILE* file = rex::filesystem::OpenFile(pipeline_path, "rb")) {
+  FILE* xpso_file = use_embedded
+                        ? fmemopen(embedded_xpso.data(), embedded_xpso.size(), "rb")
+                        : rex::filesystem::OpenFile(pipeline_path, "rb");
+  if (xpso_file) {
     PipelineStorageFileHeader header;
-    if (fread(&header, sizeof(header), 1, file) &&
+    if (fread(&header, sizeof(header), 1, xpso_file) &&
         header.magic == kPipelineStorageMagic &&
         header.magic_api == kMetalPipelineStorageMagic &&
         header.version_swapped == rex::byte_swap(pipeline_storage_version)) {
       MetalPipelineStoredDescription stored;
-      while (fread(&stored, sizeof(stored), 1, file)) {
+      while (fread(&stored, sizeof(stored), 1, xpso_file)) {
         descriptions.push_back(stored);
       }
     } else {
       REXLOG_WARN("[shader-seed] {} is for another pipeline storage version, "
                   "ignored",
-                  rex::path_to_utf8(pipeline_path));
+                  use_embedded ? (source_label + "/" + xpso_name)
+                               : rex::path_to_utf8(pipeline_path));
     }
-    fclose(file);
+    fclose(xpso_file);
   }
   if (descriptions.empty()) {
     return seeded;
   }
 
   size_t shaders_loaded = 0;
-  if (FILE* file = rex::filesystem::OpenFile(shader_path, "rb")) {
+  FILE* xsh_file = nullptr;
+  if (use_embedded) {
+    if (!embedded_xsh.empty()) {
+      xsh_file = fmemopen(embedded_xsh.data(), embedded_xsh.size(), "rb");
+    }
+  } else {
+    xsh_file = rex::filesystem::OpenFile(shader_path, "rb");
+  }
+  if (xsh_file) {
     ShaderStorageFileHeader header;
-    if (ValidateShaderStorageHeader(file, header)) {
-      ReadShaderEntries(file, [&](xenos::ShaderType type,
-                                  const uint32_t* ucode_dwords,
-                                  uint32_t ucode_dword_count,
-                                  uint64_t ucode_data_hash) {
+    if (ValidateShaderStorageHeader(xsh_file, header)) {
+      ReadShaderEntries(xsh_file, [&](xenos::ShaderType type,
+                                      const uint32_t* ucode_dwords,
+                                      uint32_t ucode_dword_count,
+                                      uint64_t ucode_data_hash) {
         if (shader_cache_.find(ucode_data_hash) == shader_cache_.end()) {
           MetalShader* shader = LoadShader(type, ucode_dwords,
                                            ucode_dword_count, ucode_data_hash);
@@ -2768,7 +2856,7 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
         return true;
       });
     }
-    fclose(file);
+    fclose(xsh_file);
   }
 
   size_t already_stored = 0;
@@ -2793,7 +2881,7 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
   }
   REXLOG_INFO("[shader-seed] {}: {} new shaders, {} pipelines to create "
               "({} already stored, {} skipped) in {:.0f} ms",
-              rex::path_to_utf8(root), shaders_loaded, seeded.size(),
+              source_label, shaders_loaded, seeded.size(),
               already_stored, skipped, startup::MsSince(start));
   return seeded;
 }
@@ -2832,17 +2920,41 @@ void MetalPipelineCache::QueueShaderSeed(
       ++queued;
     }
   }
-  seed_queued_ = queued;
+  seed_queued_.store(queued, std::memory_order_release);
+  PublishShaderProgress();
   REXLOG_INFO("[shader-seed] queued {} pipelines behind the game's own",
               queued);
   NoteSeedPipelineDone();
+
+  if (queued > 0 && REXCVAR_GET(metal_shader_seed_precompile_blocking)) {
+    const auto wait_start = std::chrono::steady_clock::now();
+    REXLOG_INFO("[shader-seed] metal_shader_seed_precompile_blocking=true: "
+                "waiting for {} seeded pipelines...",
+                queued);
+    uint32_t pending = seed_pending_.load(std::memory_order_acquire);
+    while (pending > 0) {
+      seed_pending_.wait(pending, std::memory_order_acquire);
+      pending = seed_pending_.load(std::memory_order_acquire);
+    }
+    REXLOG_INFO("[shader-seed] upfront precompile complete in {:.2f}s; "
+                "persisting binary archive",
+                std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - wait_start)
+                    .count());
+    if (REXCVAR_GET(metal_pipeline_binary_archive)) {
+      SerializePipelineBinaryArchive();
+    }
+  }
 }
 
 void MetalPipelineCache::NoteSeedPipelineDone() {
-  if (seed_pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+  const uint32_t prev = seed_pending_.fetch_sub(1, std::memory_order_acq_rel);
+  PublishShaderProgress();
+  if (prev == 1) {
+    seed_pending_.notify_all();
     REXLOG_INFO("[shader-seed] all {} seeded pipelines created, {:.2f}s after "
                 "storage init{}",
-                seed_queued_,
+                seed_queued_.load(std::memory_order_relaxed),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                               warmup_start_)
                     .count(),
@@ -5268,6 +5380,8 @@ MetalPipelineCache::GetOrCreatePipelineState(
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       creation_queue_.push(PipelineCreationRequest{raw_handle});
     }
+    pipelines_pending_.fetch_add(1, std::memory_order_relaxed);
+    PublishShaderProgress();
     creation_request_cond_.notify_one();
     return raw_handle;
   }
@@ -6121,6 +6235,8 @@ void MetalPipelineCache::CreationThread(size_t thread_index) {
     }
 
     --creation_threads_busy_;
+    pipelines_pending_.fetch_sub(1, std::memory_order_relaxed);
+    PublishShaderProgress();
   }
 
   pool->drain();

@@ -102,6 +102,20 @@ class M360Archive final : public NonCopyable {
   [[nodiscard]] Result<size_t> ReadSlice(const M360Entry& entry, u64 rel_offset,
                                          std::span<u8> buffer) const;
 
+  /**
+   * Reads the entire payload of `entry` into a byte vector.
+   */
+  [[nodiscard]] Result<std::vector<u8>> ReadEntry(const M360Entry& entry) const;
+
+  /**
+   * Reads a file from the `meta` mount across `base_path` and any lexicographically layered
+   * sibling sidecars (`<stem>-*.m360` / `<stem>.*.m360`), with later sidecars overriding earlier
+   * ones (case-insensitive path match). Returns kNotFound if `base_path` is not an `.m360`
+   * archive or the requested entry is absent.
+   */
+  [[nodiscard]] static Result<std::vector<u8>> ReadLayeredMetaFile(
+      const std::filesystem::path& base_path, std::string_view rel_path);
+
  private:
   [[nodiscard]] Result<size_t> ReadAt(u64 file_offset, std::span<u8> buffer) const;
 

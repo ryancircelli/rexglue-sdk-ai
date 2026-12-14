@@ -26,6 +26,7 @@
 #include <rex/filesystem/mount.h>
 #include <rex/math.h>
 #include <rex/types.h>
+#include <rex/ui/shader_progress_c.h>
 
 #include "filesystem/m360_archive.h"
 #include "filesystem/m360_provider.h"
@@ -391,6 +392,90 @@ REX_TEST_CASE_METHOD(Fixture, "Optional real M360 archive smoke verification via
     }
   }
   CHECK(dlc_dirs == 8);
+}
+
+REX_TEST_CASE_METHOD(Fixture, "M360 reads embedded meta/shader_seed with sidecar override",
+                     "[filesystem][m360]") {
+  const auto base_path = WriteSyntheticM360(
+      GetTemp() / "bo2.m360",
+      {
+          {"game", "default_mp.xex", "BASE_XEX"},
+          {"meta", "cover.png", "\x89PNG_BASE"},
+          {"meta", "shader_seed/415608C3.xsh", "XSH_BASE_BYTES"},
+          {"meta", "shader_seed/415608C3.metal.xpso", "XPSO_BASE_BYTES"},
+      });
+
+  // ConfigureStandardMounts must mount game: cleanly without exposing or failing on meta.
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(base_path, {}, MountFlags::kNone));
+  CHECK(ReadText(*Open("game:\\default_mp.xex").file) == "BASE_XEX");
+
+  // Direct meta/shader_seed reads from base archive (case-insensitive).
+  auto xsh_base = M360Archive::ReadLayeredMetaFile(base_path, "shader_seed/415608c3.xsh");
+  REQUIRE(xsh_base);
+  CHECK(std::string(xsh_base->begin(), xsh_base->end()) == "XSH_BASE_BYTES");
+
+  auto xpso_base = M360Archive::ReadLayeredMetaFile(base_path, "shader_seed/415608C3.metal.xpso");
+  REQUIRE(xpso_base);
+  CHECK(std::string(xpso_base->begin(), xpso_base->end()) == "XPSO_BASE_BYTES");
+
+  auto missing = M360Archive::ReadLayeredMetaFile(base_path, "shader_seed/DEADBEEF.xsh");
+  CHECK_FALSE(missing);
+
+  // Add a sibling sidecar overriding 415608C3.xsh while keeping base 415608C3.metal.xpso.
+  WriteSyntheticM360(GetTemp() / "bo2-shaders.m360",
+                     {
+                         {"meta", "shader_seed/415608C3.xsh", "XSH_SIDECAR_OVERRIDE"},
+                     });
+
+  auto xsh_layered = M360Archive::ReadLayeredMetaFile(base_path, "shader_seed/415608C3.xsh");
+  REQUIRE(xsh_layered);
+  CHECK(std::string(xsh_layered->begin(), xsh_layered->end()) == "XSH_SIDECAR_OVERRIDE");
+
+  auto xpso_layered = M360Archive::ReadLayeredMetaFile(base_path, "shader_seed/415608C3.metal.xpso");
+  REQUIRE(xpso_layered);
+  CHECK(std::string(xpso_layered->begin(), xpso_layered->end()) == "XPSO_BASE_BYTES");
+}
+
+REX_TEST_CASE("Shader compile progress C-ABI get/update/reset", "[base][m360]") {
+  rex_shader_progress_reset();
+  RexShaderCompileProgress p{99, 99, 99, 99};
+  rex_shader_progress_get(&p);
+  CHECK(p.pipelines_pending == 0u);
+  CHECK(p.seed_queued == 0u);
+  CHECK(p.seed_pending == 0u);
+  CHECK(p.active == 0u);
+
+  // Null pointer must be a safe no-op.
+  rex_shader_progress_get(nullptr);
+
+  rex_shader_progress_update(12u, 250u, 80u);
+  rex_shader_progress_get(&p);
+  CHECK(p.pipelines_pending == 12u);
+  CHECK(p.seed_queued == 250u);
+  CHECK(p.seed_pending == 80u);
+  CHECK(p.active == 1u);
+
+  // Active remains 1 when only pipelines_pending > 0.
+  rex_shader_progress_update(3u, 250u, 0u);
+  rex_shader_progress_get(&p);
+  CHECK(p.pipelines_pending == 3u);
+  CHECK(p.seed_pending == 0u);
+  CHECK(p.active == 1u);
+
+  // Active transitions to 0 when both pending counters reach 0.
+  rex_shader_progress_update(0u, 250u, 0u);
+  rex_shader_progress_get(&p);
+  CHECK(p.pipelines_pending == 0u);
+  CHECK(p.seed_queued == 250u);
+  CHECK(p.seed_pending == 0u);
+  CHECK(p.active == 0u);
+
+  rex_shader_progress_reset();
+  rex_shader_progress_get(&p);
+  CHECK(p.pipelines_pending == 0u);
+  CHECK(p.seed_queued == 0u);
+  CHECK(p.seed_pending == 0u);
+  CHECK(p.active == 0u);
 }
 
 }  // namespace rex::filesystem::test

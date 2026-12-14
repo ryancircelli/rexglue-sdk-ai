@@ -13,6 +13,7 @@
 
 #include "filesystem/container.h"
 #include "filesystem/file_system.h"
+#include "filesystem/m360_archive.h"
 #include "filesystem/xdbf_title_data.h"
 #include "filesystem/xex_image.h"
 #include <rex/kernel/types/xex.h>
@@ -87,6 +88,11 @@ class FileSystemModule final : public IModule, public IFileSystemFactory {
 
   Result<XContentPackageHeader> ReadPackageHeader(const std::filesystem::path& path) override {
     return ReadSTFSHeader(path);
+  }
+
+  Result<std::vector<u8>> ReadM360MetaFile(const std::filesystem::path& m360_path,
+                                           std::string_view rel_path) override {
+    return M360Archive::ReadLayeredMetaFile(m360_path, rel_path);
   }
 
  private:

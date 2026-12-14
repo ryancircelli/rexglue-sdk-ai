@@ -435,6 +435,7 @@ class MetalPipelineCache {
   void QueueShaderSeed(
       const std::vector<MetalPipelineStoredDescription>& descriptions);
   void NoteSeedPipelineDone();
+  void PublishShaderProgress() const;
   // Moves a queued pipeline ahead of lower-priority creation work.
   void RaisePipelinePriority(PipelineHandle* handle, uint8_t priority);
   MetalShader* LoadShader(xenos::ShaderType shader_type,
@@ -887,7 +888,8 @@ class MetalPipelineCache {
   // Shipped shader seed pipelines still being created (+1 while queueing),
   // and the total queued.
   std::atomic<uint32_t> seed_pending_{0};
-  uint32_t seed_queued_ = 0;
+  std::atomic<uint32_t> seed_queued_{0};
+  std::atomic<uint32_t> pipelines_pending_{0};
   // Seed pipelines being created now (under creation_request_lock_).
   size_t seed_inflight_ = 0;
   std::atomic<bool> seed_live_{false};
