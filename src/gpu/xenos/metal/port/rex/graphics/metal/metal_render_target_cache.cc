@@ -5039,7 +5039,7 @@ float2 XeUnpackR16G16Edram(uint packed) {
   int r = int(packed << 16u) >> 16u;
   int g = int(packed) >> 16u;
   float2 value = float2(float(r), float(g)) * (32.0f / 32767.0f);
-  return max(value, float2(-1.0f));
+  return max(value, float2(-32.0f));
 }
 
 float4 XeUnpackR16G16B16A16Edram(uint2 packed) {
@@ -5049,7 +5049,7 @@ float4 XeUnpackR16G16B16A16Edram(uint2 packed) {
   int a = int(packed.y) >> 16u;
   float4 value = float4(float(r), float(g), float(b), float(a)) *
                  (32.0f / 32767.0f);
-  return max(value, float4(-1.0f));
+  return max(value, float4(-32.0f));
 }
 
 float2 XeUnpackHalf2(uint packed) {
