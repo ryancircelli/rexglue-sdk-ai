@@ -387,7 +387,7 @@ REX_TEST_CASE("Codegen emits the macro each classified access needs", "[codegen]
   CodegenWriter writer(fixture.ctx);
   REQUIRE(writer.Write(false));
   const std::string code = fixture.Read("testproj_recomp.0.cpp");
-  CHECK(Has(code, "REX_GPU_LOAD32(ctx.r11.u32 + 16)"));
+  CHECK(Has(code, "REX_GPU_LOAD32(r11.u32 + 16)"));
   CHECK(Has(code, "REX_MM_STORE_U32("));
   CHECK(Has(code, "REX_MM_LOAD_U16("));
   CHECK(Has(code, "REX_APU_STORE32("));

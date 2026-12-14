@@ -427,10 +427,10 @@ Result<void> TitleState::InstallImage() {
   const auto& flags = image_info.codegen_flags;
   REXSYS_DEBUG(
       "Codegen config skip_lr={} skip_msr={} ctr={} xer={} cr={} reserved={} "
-      "non_argument={} non_volatile={} no_phys_alias={}",
+      "non_argument={} non_volatile={} no_phys_alias={} fpcr_sticky_ftz={}",
       flags.skip_lr, flags.skip_msr, flags.ctr_as_local, flags.xer_as_local, flags.cr_as_local,
       flags.reserved_as_local, flags.non_argument_as_local, flags.non_volatile_as_local,
-      flags.no_phys_alias);
+      flags.no_phys_alias, flags.fpcr_sticky_ftz);
 
   return Ok();
 }

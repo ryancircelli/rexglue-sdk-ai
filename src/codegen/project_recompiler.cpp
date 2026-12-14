@@ -47,7 +47,7 @@ namespace {
 [[maybe_unused]] const bool kTagNamed = (memory::SetTagName(kCodegen, "Codegen"), true);
 
 /** Revision of the emitted code, part of the module fingerprint. */
-constexpr u32 kEmitterRevision = 11;
+constexpr u32 kEmitterRevision = 12;
 
 std::string DeriveTargetNameFromFilePath(const std::string& file_path) {
   std::filesystem::path p(file_path);
@@ -99,6 +99,17 @@ std::string FingerprintModule(const RecompilerConfig& cfg,
                   static_cast<u32>(vm.fres), static_cast<u32>(vm.frsqrte)),
       std::format("generate_exception_handlers={}", cfg.generate_exception_handlers),
       std::format("auto_detect_fiber_shims={}", cfg.auto_detect_fiber_shims),
+      std::format("fpcr_sticky_ftz={}", cfg.fpcr_sticky_ftz),
+      std::format("no_phys_alias={}", cfg.no_phys_alias),
+      std::format("cr_as_local={}", cfg.cr_registers_as_local_variables),
+      std::format("ctr_as_local={}", cfg.ctr_as_local_variable),
+      std::format("xer_as_local={}", cfg.xer_as_local_variable),
+      std::format("reserved_as_local={}", cfg.reserved_register_as_local_variable),
+      std::format("non_argument_as_local={}", cfg.non_argument_registers_as_local_variables),
+      std::format("non_volatile_as_local={}", cfg.non_volatile_registers_as_local_variables),
+      std::format("skip_lr={}", cfg.skip_lr),
+      std::format("skip_msr={}", cfg.skip_msr),
+      std::format("forward_stack_stores={}", cfg.forward_stack_stores),
       std::format("max_file_size_bytes={}", limits.max_file_size_bytes),
       std::format("max_discovery_iterations={}", limits.max_discovery_iterations),
       std::format("max_vtable_iterations={}", limits.max_vtable_iterations),

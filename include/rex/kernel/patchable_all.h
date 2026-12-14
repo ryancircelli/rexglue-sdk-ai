@@ -21,21 +21,22 @@
 // file-local `rex_body_X` that the slot points at until a patch replaces it. All three stay in the recompiled code
 // section, as the generated DEFINE_REX_FUNC keeps its entry points: guest suspends and stop redirects
 // (rex::ppc::IsRecompiledCode) and the save point's frame walk recognise recompiled code by it.
-#define DEFINE_REX_FUNC(name)                                                                         \
-  extern "C" void __imp__##name(PPCContext& __restrict, uint8_t*);                                   \
-  REX_RECOMPILED_CODE_SECTION static void rex_body_##name(PPCContext& __restrict, uint8_t*);         \
-  static std::atomic<PPCFunc*>& rex_patch_slot_##name =                                              \
-      rex::patch::SlotTable::Get().DeclareBody(#name, &rex_body_##name);                             \
-  REX_RECOMPILED_CODE_SECTION __attribute__((noinline)) extern "C" void __imp__##name(              \
-      PPCContext& __restrict ctx, uint8_t* base) {                                                    \
-    [[clang::musttail]] return rex_patch_slot_##name.load(std::memory_order_acquire)(ctx, base);      \
-  }                                                                                                   \
-  REX_RECOMPILED_CODE_SECTION __attribute__((weak, noinline)) extern "C" void name(                  \
-      PPCContext& __restrict ctx, uint8_t* base) {                                                    \
-    [[clang::musttail]] return __imp__##name(ctx, base);                                             \
-  }                                                                                                   \
-  REX_RECOMPILED_CODE_SECTION static void rex_body_##name([[maybe_unused]] PPCContext& __restrict ctx, \
-                                                          [[maybe_unused]] uint8_t* base)
+#define DEFINE_REX_FUNC(name)                                                                            \
+  extern "C" void __imp__##name(PPCContext& REX_RESTRICT, uint8_t* REX_RESTRICT);                       \
+  REX_RECOMPILED_CODE_SECTION static void rex_body_##name(PPCContext& REX_RESTRICT,                     \
+                                                          uint8_t* REX_RESTRICT);                       \
+  static std::atomic<PPCFunc*>& rex_patch_slot_##name =                                                 \
+      rex::patch::SlotTable::Get().DeclareBody(#name, &rex_body_##name);                                \
+  REX_RECOMPILED_CODE_SECTION __attribute__((noinline)) extern "C" void __imp__##name(                  \
+      PPCContext& REX_RESTRICT ctx, uint8_t* REX_RESTRICT base) {                                       \
+    [[clang::musttail]] return rex_patch_slot_##name.load(std::memory_order_acquire)(ctx, base);        \
+  }                                                                                                     \
+  REX_RECOMPILED_CODE_SECTION __attribute__((weak, noinline)) extern "C" void name(                     \
+      PPCContext& REX_RESTRICT ctx, uint8_t* REX_RESTRICT base) {                                       \
+    [[clang::musttail]] return __imp__##name(ctx, base);                                                \
+  }                                                                                                     \
+  REX_RECOMPILED_CODE_SECTION static void rex_body_##name([[maybe_unused]] PPCContext& REX_RESTRICT ctx,\
+                                                          [[maybe_unused]] uint8_t* REX_RESTRICT base)
 #else
 #error "REXGLUE_PATCHABLE_ALL is implemented for clang on macOS only"
 #endif

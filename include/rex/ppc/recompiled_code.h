@@ -57,6 +57,18 @@ REX_PPC_API std::jmp_buf& GetJumpBuffer(u32 address);
 }  // namespace rex::ppc
 
 /**
+ * Restrict qualifier that survives Darwin's <sys/cdefs.h>, which defines `__restrict` to empty
+ * in C++ mode. Gives LLVM `noalias` on `ctx` and `base` across Clang, GCC, and MSVC.
+ */
+#if defined(__clang__) || defined(__GNUC__)
+#define REX_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define REX_RESTRICT __restrict
+#else
+#define REX_RESTRICT
+#endif
+
+/**
  * Declares a recompiled function with no linkage specifier.
  *
  * @param x The C++ symbol the generated code defines and calls.
@@ -65,7 +77,8 @@ REX_PPC_API std::jmp_buf& GetJumpBuffer(u32 address);
  * REX_FUNC(sub_82010000);
  * @endcode
  */
-#define REX_FUNC(x) void x([[maybe_unused]] PPCContext& __restrict ctx, [[maybe_unused]] u8* base)
+#define REX_FUNC(x) \
+  void x([[maybe_unused]] PPCContext& REX_RESTRICT ctx, [[maybe_unused]] u8* REX_RESTRICT base)
 
 /**
  * Declares a recompiled function with C linkage.

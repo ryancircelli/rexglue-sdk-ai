@@ -164,35 +164,35 @@ struct RecompilerConfig {
    */
   bool skip_lr = false;
   /**
-   * TOML key `ctr_as_local`, default false. When true, keeps CTR in a local variable instead of
+   * TOML key `ctr_as_local`, default true. When true, keeps CTR in a local variable instead of
    * `ctx.ctr`.
    */
-  bool ctr_as_local_variable = false;
+  bool ctr_as_local_variable = true;
   /**
-   * TOML key `xer_as_local`, default false. When true, keeps XER in a local variable instead of
+   * TOML key `xer_as_local`, default true. When true, keeps XER in a local variable instead of
    * `ctx.xer`.
    */
-  bool xer_as_local_variable = false;
+  bool xer_as_local_variable = true;
   /**
-   * TOML key `reserved_as_local`, default false. When true, keeps the reservation register in a
+   * TOML key `reserved_as_local`, default true. When true, keeps the reservation register in a
    * local variable instead of `ctx.reserved`.
    */
-  bool reserved_register_as_local_variable = false;
+  bool reserved_register_as_local_variable = true;
   /**
-   * TOML key `skip_msr`, default false. When true, omits the global lock check at mfmsr, and the
+   * TOML key `skip_msr`, default true. When true, omits the global lock check at mfmsr, and the
    * MSR update and the global lock enter and leave at mtmsrd.
    */
-  bool skip_msr = false;
+  bool skip_msr = true;
   /**
-   * TOML key `cr_as_local`, default false. When true, keeps the CR fields in local variables
+   * TOML key `cr_as_local`, default true. When true, keeps the CR fields in local variables
    * instead of `ctx.cr0` to `ctx.cr7`.
    */
-  bool cr_registers_as_local_variables = false;
+  bool cr_registers_as_local_variables = true;
   /**
-   * TOML key `non_argument_as_local`, default false. When true, keeps r0, r11, r12, f0 and v32 to
+   * TOML key `non_argument_as_local`, default true. When true, keeps r0, r11, r12, f0 and v32 to
    * v63 in local variables. r2 and r13 always stay in ctx.
    */
-  bool non_argument_registers_as_local_variables = false;
+  bool non_argument_registers_as_local_variables = true;
   /**
    * TOML key `non_volatile_as_local`, default false. When true, keeps r14 and above, f14 and above
    * and the high vector registers in local variables, except in register sharing functions and SEH
@@ -200,17 +200,30 @@ struct RecompilerConfig {
    */
   bool non_volatile_registers_as_local_variables = false;
   /**
-   * TOML key `no_phys_alias`, default false. When true, 4K-page physical memory is handed out at
-   * 0xC0000000 instead of 0xE0000000, so generated accesses drop the 0xE0000000 page-offset fix-up
-   * (REX_PHYS_HOST_OFFSET is 0). The image's PPCCodegenFlags::no_phys_alias tells the memory layout.
+   * TOML key `no_phys_alias`, default true on 16 KiB hosts (REX_PHYSICAL_OFFSET_IN_CODE=1, e.g.
+   * Apple Silicon / iOS ARM64) and false on 4 KiB hosts. When true, 4K-page physical memory is
+   * handed out at 0xC0000000 instead of 0xE0000000, so generated accesses drop the 0xE0000000
+   * page-offset fix-up (REX_PHYS_HOST_OFFSET is 0). The image's PPCCodegenFlags::no_phys_alias
+   * tells the memory layout.
    */
+#if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
+  bool no_phys_alias = true;
+#else
   bool no_phys_alias = false;
+#endif
   /**
-   * TOML key `forward_stack_stores`, default false. When true, a load through r1 reads the value
+   * TOML key `forward_stack_stores`, default true. When true, a load through r1 reads the value
    * an earlier store through r1 of the same offset and width left in the same basic block, instead
    * of reading guest memory.
    */
-  bool forward_stack_stores = false;
+  bool forward_stack_stores = true;
+  /**
+   * TOML key `fpcr_sticky_ftz`, default true. When true, host flush-to-zero stays synchronized
+   * with VSCR NJ across scalar FPU operations instead of toggling FPCR.FZ off on every VMX128 to
+   * scalar-FPU transition (eliminating pipeline-serializing `msr fpcr` flushes on ARM64). Set
+   * `fpcr_sticky_ftz = false` if a title relies on IEEE-754 scalar subnormals.
+   */
+  bool fpcr_sticky_ftz = true;
   /**
    * TOML key `store_order_fences`, default true. The Xbox 360 CPU makes one thread's stores visible
    * in program order; Apple cores do not. Next to an lwsync, sync or eieio in a straight run of code

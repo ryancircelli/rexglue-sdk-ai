@@ -128,26 +128,32 @@ bool ApplyTOML(const toml::table& root, RecompilerConfig& cfg, const std::string
   }
 
   auto has_bool = [&](const char* key) -> bool { return root[key].is_boolean(); };
-  MergeBool(cfg.skip_lr, root["skip_lr"].value_or(false), has_bool("skip_lr"), "skip_lr");
-  MergeBool(cfg.skip_msr, root["skip_msr"].value_or(false), has_bool("skip_msr"), "skip_msr");
-  MergeBool(cfg.ctr_as_local_variable, root["ctr_as_local"].value_or(false),
+  MergeBool(cfg.skip_lr, root["skip_lr"].value_or(cfg.skip_lr), has_bool("skip_lr"), "skip_lr");
+  MergeBool(cfg.skip_msr, root["skip_msr"].value_or(cfg.skip_msr), has_bool("skip_msr"),
+            "skip_msr");
+  MergeBool(cfg.ctr_as_local_variable, root["ctr_as_local"].value_or(cfg.ctr_as_local_variable),
             has_bool("ctr_as_local"), "ctr_as_local");
-  MergeBool(cfg.xer_as_local_variable, root["xer_as_local"].value_or(false),
+  MergeBool(cfg.xer_as_local_variable, root["xer_as_local"].value_or(cfg.xer_as_local_variable),
             has_bool("xer_as_local"), "xer_as_local");
-  MergeBool(cfg.reserved_register_as_local_variable, root["reserved_as_local"].value_or(false),
+  MergeBool(cfg.reserved_register_as_local_variable,
+            root["reserved_as_local"].value_or(cfg.reserved_register_as_local_variable),
             has_bool("reserved_as_local"), "reserved_as_local");
-  MergeBool(cfg.cr_registers_as_local_variables, root["cr_as_local"].value_or(false),
+  MergeBool(cfg.cr_registers_as_local_variables,
+            root["cr_as_local"].value_or(cfg.cr_registers_as_local_variables),
             has_bool("cr_as_local"), "cr_as_local");
   MergeBool(cfg.non_argument_registers_as_local_variables,
-            root["non_argument_as_local"].value_or(false), has_bool("non_argument_as_local"),
-            "non_argument_as_local");
+            root["non_argument_as_local"].value_or(cfg.non_argument_registers_as_local_variables),
+            has_bool("non_argument_as_local"), "non_argument_as_local");
   MergeBool(cfg.non_volatile_registers_as_local_variables,
-            root["non_volatile_as_local"].value_or(false), has_bool("non_volatile_as_local"),
-            "non_volatile_as_local");
-  MergeBool(cfg.no_phys_alias, root["no_phys_alias"].value_or(false), has_bool("no_phys_alias"),
-            "no_phys_alias");
-  MergeBool(cfg.forward_stack_stores, root["forward_stack_stores"].value_or(false),
+            root["non_volatile_as_local"].value_or(cfg.non_volatile_registers_as_local_variables),
+            has_bool("non_volatile_as_local"), "non_volatile_as_local");
+  MergeBool(cfg.no_phys_alias, root["no_phys_alias"].value_or(cfg.no_phys_alias),
+            has_bool("no_phys_alias"), "no_phys_alias");
+  MergeBool(cfg.forward_stack_stores,
+            root["forward_stack_stores"].value_or(cfg.forward_stack_stores),
             has_bool("forward_stack_stores"), "forward_stack_stores");
+  MergeBool(cfg.fpcr_sticky_ftz, root["fpcr_sticky_ftz"].value_or(cfg.fpcr_sticky_ftz),
+            has_bool("fpcr_sticky_ftz"), "fpcr_sticky_ftz");
   MergeBool(cfg.store_order_fences, root["store_order_fences"].value_or(true),
             has_bool("store_order_fences"), "store_order_fences");
   MergeBool(cfg.store_order_counter_fences, root["store_order_counter_fences"].value_or(true),

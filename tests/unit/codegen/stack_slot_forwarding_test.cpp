@@ -77,10 +77,16 @@ REX_TEST_CASE("A load from a written stack slot reads the held value", "[codegen
   CHECK_FALSE(Has(tree, "LOAD_U32"));
 }
 
-REX_TEST_CASE("Forwarding is off without the manifest key", "[codegen][forwarding]") {
-  const auto tree = Generate({kStwR11Slot50, kLisR11, kLwzR3Slot50, kBlr}, "");
-  CHECK_FALSE(Has(tree, "fwd0"));
-  CHECK(Has(tree, "REX_STACK_LOAD_U32"));
+REX_TEST_CASE("Forwarding is on by default and turns off when disabled in the manifest",
+              "[codegen][forwarding]") {
+  const auto on_default = Generate({kStwR11Slot50, kLisR11, kLwzR3Slot50, kBlr}, "");
+  CHECK(Has(on_default, "fwd0"));
+  CHECK_FALSE(Has(on_default, "REX_STACK_LOAD_U32"));
+
+  const auto off =
+      Generate({kStwR11Slot50, kLisR11, kLwzR3Slot50, kBlr}, "forward_stack_stores = false\n");
+  CHECK_FALSE(Has(off, "fwd0"));
+  CHECK(Has(off, "REX_STACK_LOAD_U32"));
 }
 
 REX_TEST_CASE("Two slots forward independently", "[codegen][forwarding]") {

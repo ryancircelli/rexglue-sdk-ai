@@ -63,20 +63,25 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
 // Mach-O/ld64 has no overridable alias: __attribute__((alias)) is rejected on
 // Darwin, and an assembler `.set` equate produces a non-weak symbol that a hook
 // could not override (and would collide with). So `name` is a distinct weak
-// symbol whose body is a guaranteed tail call to __imp__##name. It lowers to a
-// single `jmp` (no stack frame, no call/return), stays weak so hooks can replace
-// it, and keeps __imp__##name as the always-original entry point. This is a thin
-// thunk, not a same-address alias: &name != &__imp__##name by design.
-// The thunk sits in the recompiled code section too: LTO inlines __imp__##name
-// into it, and a stop may redirect a thread only inside that section.
+// symbol with hidden (private-external) visibility whose body is a guaranteed
+// tail call to __imp__##name. Hidden visibility prevents ld64 from emitting
+// dyld-interposable GOT/stub thunks (DYLD-STUB$$) on every internal call, while
+// still letting strong REX_HOOK/REX_DETOUR/REX_PATCHABLE definitions in the
+// same linkage unit override `name` at link time and call `__imp__##name` for
+// the original body. Omitting `noinline` lets the compiler fold `__imp__##name`
+// directly into `name` when unhooked. Both stay in the recompiled code section
+// so stops and savepoints recognize recompiled frames.
 #define DEFINE_REX_FUNC(name)                                                       \
-  extern "C" void __imp__##name(PPCContext& __restrict, u8*);                       \
+  extern "C" __attribute__((visibility("hidden"))) void __imp__##name(              \
+      PPCContext& REX_RESTRICT, u8* REX_RESTRICT);                                  \
   REX_RECOMPILED_CODE_SECTION                                                       \
-  __attribute__((weak, noinline)) extern "C" void name(                             \
-      PPCContext& __restrict ctx, u8* base) {                                       \
+  __attribute__((weak, visibility("hidden"))) extern "C" void name(                 \
+      PPCContext& REX_RESTRICT ctx, u8* REX_RESTRICT base) {                        \
     REX_MUSTTAIL return __imp__##name(ctx, base);                                   \
   }                                                                                 \
-  REX_RECOMPILED_CODE_SECTION extern "C" void __imp__##name([[maybe_unused]] PPCContext& __restrict ctx, u8* base)
+  REX_RECOMPILED_CODE_SECTION __attribute__((visibility("hidden")))                 \
+  extern "C" void __imp__##name([[maybe_unused]] PPCContext& REX_RESTRICT ctx,      \
+                                [[maybe_unused]] u8* REX_RESTRICT base)
 #else
 #define DEFINE_REX_FUNC(name)                                       \
   __attribute__((alias("__imp__" #name)))                           \
