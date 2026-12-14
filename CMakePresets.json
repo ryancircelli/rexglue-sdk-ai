@@ -151,6 +151,23 @@
             "displayName": "macOS ARM64",
             "description": "Multi-config build for macOS ARM64 using Clang",
             "inherits": "mac-arm64-base"
+        },
+        {
+            "name": "ios-arm64",
+            "displayName": "iOS ARM64",
+            "description": "Cross-compile build for iOS 17+ ARM64 (iphoneos) using AppleClang",
+            "inherits": "mac-arm64-base",
+            "cacheVariables": {
+                "CMAKE_SYSTEM_NAME": "iOS",
+                "CMAKE_SYSTEM_PROCESSOR": "arm64",
+                "CMAKE_OSX_SYSROOT": "iphoneos",
+                "CMAKE_OSX_ARCHITECTURES": "arm64",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "17.0",
+                "CMAKE_TRY_COMPILE_TARGET_TYPE": "STATIC_LIBRARY",
+                "REXGLUE_BUILD_TESTS": "OFF",
+                "REXGLUE_GPU_VULKAN": "OFF",
+                "REXGLUE_ENABLE_TRACY": "OFF"
+            }
         }
     ],
     "buildPresets": [
@@ -247,6 +264,21 @@
         {
             "name": "mac-arm64-relwithdebinfo",
             "configurePreset": "mac-arm64",
+            "configuration": "RelWithDebInfo"
+        },
+        {
+            "name": "ios-arm64-debug",
+            "configurePreset": "ios-arm64",
+            "configuration": "Debug"
+        },
+        {
+            "name": "ios-arm64-release",
+            "configurePreset": "ios-arm64",
+            "configuration": "Release"
+        },
+        {
+            "name": "ios-arm64-relwithdebinfo",
+            "configurePreset": "ios-arm64",
             "configuration": "RelWithDebInfo"
         }
     ],

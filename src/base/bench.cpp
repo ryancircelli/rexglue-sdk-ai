@@ -16,8 +16,9 @@
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 
+#include <rex/platform.h>
 #include "base/core_settings.h"
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !REX_PLATFORM_IOS
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <sys/resource.h>
@@ -72,7 +73,7 @@ u64 g_start_stalls = 0, g_start_gpu = 0;
 std::string g_reason;
 
 [[maybe_unused]] double MachToNs() {  // only Mac code calls it
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !REX_PLATFORM_IOS
   static const double r = [] {
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
@@ -87,7 +88,7 @@ std::string g_reason;
 Snapshot Take() {
   Snapshot s;
   s.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !REX_PLATFORM_IOS
   const int pid = getpid();
   rusage_info_v6 r{};
   if (proc_pid_rusage(pid, RUSAGE_INFO_V6, reinterpret_cast<rusage_info_t*>(&r)) == 0) {

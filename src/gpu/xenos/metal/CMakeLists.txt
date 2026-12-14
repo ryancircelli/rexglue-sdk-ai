@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Native Metal Xenos driver for Apple Silicon.
 
-if(NOT APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-  message(FATAL_ERROR "REXGLUE_USE_METAL requires macOS on Apple Silicon")
+if(NOT APPLE OR NOT (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" OR "arm64" IN_LIST CMAKE_OSX_ARCHITECTURES))
+  message(FATAL_ERROR "REXGLUE_USE_METAL requires Apple Silicon (macOS or iOS arm64)")
 endif()
 
 enable_language(OBJCXX)
@@ -47,7 +47,7 @@ set(_metal_helpers_stamp ${_metal_gen}/helpers.stamp)
 add_custom_command(
   OUTPUT ${_metal_helpers_stamp}
   COMMAND ${Python3_EXECUTABLE} -I ${_metal_dir}/tools/compile_metal_helpers.py
-          ${_xenios} ${_metal_gen} 8
+          ${_xenios} ${_metal_gen} 8 $<IF:$<BOOL:${IOS}>,ios,macos>
   COMMAND ${CMAKE_COMMAND} -E touch ${_metal_helpers_stamp}
   DEPENDS ${_metal_dir}/tools/compile_metal_helpers.py ${_metal_helper_wrappers}
   COMMENT "rexgpu-xenos-metal: compiling built-in Metal helper shaders"
@@ -141,7 +141,7 @@ target_link_libraries(rexgpu-xenos-metal PRIVATE
   z
   "-framework Metal"
   "-framework Foundation"
-  "-framework AppKit"
+  "$<IF:$<BOOL:${IOS}>,-framework UIKit,-framework AppKit>"
   "-framework QuartzCore"
   "-framework MetalKit"
   "-framework MetalFX"

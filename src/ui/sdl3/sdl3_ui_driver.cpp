@@ -30,6 +30,10 @@
 #if REX_PLATFORM_MAC
 #include <CoreFoundation/CoreFoundation.h>
 #include <SDL3/SDL_metal.h>
+#if REX_PLATFORM_IOS
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+#endif
 #include <objc/message.h>
 #include <objc/runtime.h>
 #endif
@@ -164,7 +168,7 @@ bool TileInstanceWindow(SDL_Window* window) {
   return true;
 }
 
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
 void EnableCocoaFullscreenControls(SDL_Window* window) {
   id ns_window = static_cast<id>(SDL_GetPointerProperty(
       SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr));
@@ -486,7 +490,13 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
   REX_TRY_VOID(context.GetSettingsRegistry().Register(*this));
   SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
   std::string driver = video_driver.Get();
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_IOS
+  // Embedded iOS hosts (SwiftUI/UIKit) own UIApplicationMain; mark SDL ready before video init.
+  SDL_SetMainReady();
+  if (driver.empty()) {
+    driver = "uikit";
+  }
+#elif REX_PLATFORM_MAC
   if (driver.empty()) {
     driver = "cocoa";
   }
@@ -520,7 +530,7 @@ Result<void> SDL3UIDriver::Initialize(IDriverContext& context) {
     mode = WindowMode::kHidden;
   }
   s.window_mode = mode;
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
   if (mode == WindowMode::kHidden || mode == WindowMode::kOffscreen) {
     // SDL must not make the app a regular (Dock + menu bar) app or activate windows.
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
@@ -601,11 +611,13 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
   s.window_mode = mode;
 #if REX_PLATFORM_MAC
   if (mode == WindowMode::kOffscreen) {
+#if !REX_PLATFORM_IOS
     // Ensure background activation policy before touching any Cocoa/QuartzCore objects.
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
     id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
         reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
     reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2);
+#endif
     // No SDL/Cocoa window. A layer outside any window still vends drawables paced at the main display's refresh
     // (measured 119.6 fps on a 120 Hz panel), so presentation cost and vsync pacing stay close to an on-screen run.
     using MsgFn = id (*)(id, SEL);
@@ -639,13 +651,16 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
     }
     SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED, "0");
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
     id app = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
         reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
     reinterpret_cast<void (*)(id, SEL, long)>(objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 2);
 #endif
   }
+#if REX_PLATFORM_IOS
+  flags |= SDL_WINDOW_METAL;
+#endif
 #if REX_PLATFORM_LINUX
   if (config.vulkan_surface) {
     flags |= SDL_WINDOW_VULKAN;
@@ -663,7 +678,7 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
     return Err(ErrorCategory::kPlatform,
                std::format("SDL_CreateWindow failed: {}", SDL_GetError()));
   }
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
   // SDL's non-Space mode disables the native controls at creation. Opt this
   // resizable window back in; SDL_SetWindowFullscreen still takes the instant path.
   // Not for a hidden/minimized (test) start: the flag can make SDL pick the Space path and take the screen.
@@ -685,7 +700,7 @@ Result<void> SDL3UIDriver::OpenWindow(const WindowConfig& config) {
     s.ApplyFullscreenMode();
     SDL_SetWindowFullscreen(s.window, true);
   }
-#if REX_PLATFORM_MAC
+#if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
   CFPreferencesSetAppValue(CFSTR("ApplePressAndHoldEnabled"), kCFBooleanFalse,
                            kCFPreferencesCurrentApplication);
   CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
@@ -885,7 +900,11 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
 #if REX_PLATFORM_MAC
   if (s.headless_layer) {
     NativeWindow result;
+#if REX_PLATFORM_IOS
+    result.type = NativeWindow::Type::kUIKit;
+#else
     result.type = NativeWindow::Type::kCocoa;
+#endif
     result.layer = s.headless_layer;
     return result;
   }
@@ -901,6 +920,21 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
     result.window = hwnd;
     return result;
   }
+#if REX_PLATFORM_IOS
+  if (void* uikit_window =
+          SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr)) {
+    result.type = NativeWindow::Type::kUIKit;
+    result.window = uikit_window;
+    State& mutable_state = *state_;
+    if (!mutable_state.metal_view) {
+      mutable_state.metal_view = SDL_Metal_CreateView(s.window);
+    }
+    result.layer = mutable_state.metal_view
+                       ? SDL_Metal_GetLayer(static_cast<SDL_MetalView>(mutable_state.metal_view))
+                       : nullptr;
+    return result;
+  }
+#else
   if (void* ns = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr)) {
     result.type = NativeWindow::Type::kCocoa;
     result.window = ns;
@@ -915,6 +949,7 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
 #endif
     return result;
   }
+#endif
   if (void* surface =
           SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr)) {
     result.type = NativeWindow::Type::kWayland;

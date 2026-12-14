@@ -12,6 +12,7 @@ add_library(
   keystroke.cpp
   merge.cpp
   pad_claims.cpp
+  touch_input.cpp
 )
 add_library(rexhid SHARED module_entry.cpp $<TARGET_OBJECTS:rexhid-objects>)
 add_library(rex::hid ALIAS rexhid)

@@ -19,6 +19,7 @@ struct NativeWindow {
     kNone,
     kWin32,   /**< window is an HWND. */
     kCocoa,   /**< window is an NSWindow pointer and layer a CAMetalLayer pointer. */
+    kUIKit,   /**< window is a UIWindow pointer and layer a CAMetalLayer pointer. */
     kWayland, /**< window is a wl_surface pointer and display a wl_display pointer. */
     kX11,     /**< window is an X11 Window id stored as an integer and display a Display pointer. */
   };

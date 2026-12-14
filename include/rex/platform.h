@@ -19,6 +19,9 @@
 
 #if defined(TARGET_OS_MAC) && TARGET_OS_MAC
 #define REX_PLATFORM_MAC 1
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define REX_PLATFORM_IOS 1
+#endif
 #elif defined(WIN32) || defined(_WIN32)
 #define REX_PLATFORM_WIN32 1
 #elif defined(__ANDROID__)
@@ -37,6 +40,9 @@
  */
 #ifndef REX_PLATFORM_MAC
 #define REX_PLATFORM_MAC 0
+#endif
+#ifndef REX_PLATFORM_IOS
+#define REX_PLATFORM_IOS 0
 #endif
 #ifndef REX_PLATFORM_WIN32
 #define REX_PLATFORM_WIN32 0
@@ -364,6 +370,7 @@ namespace rex::platform {
 inline constexpr bool kWindows = REX_PLATFORM_WIN32;
 inline constexpr bool kLinux = REX_PLATFORM_LINUX;
 inline constexpr bool kMac = REX_PLATFORM_MAC;
+inline constexpr bool kIOS = REX_PLATFORM_IOS;
 inline constexpr bool kPosix = kLinux || kMac;
 
 #if REX_PLATFORM_WIN32

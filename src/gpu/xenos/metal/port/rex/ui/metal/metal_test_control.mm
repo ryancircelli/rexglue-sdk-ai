@@ -1,4 +1,10 @@
+#import <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#else
 #import <AppKit/AppKit.h>
+#endif
 #include <SDL3/SDL.h>
 #include "rex/ui/metal/metal_test_control.h"
 #include "metal_cvar_compat.h"
@@ -283,6 +289,7 @@ void StartMetalTestControl(Presenter* presenter) {
           return false;
         }();
         const bool minimized = hidden_mode || env_true("REX_UI_SDL_START_MINIMIZED") || env_true("REX_WINDOW_START_MINIMIZED");
+#if !TARGET_OS_IPHONE
         if (!NSApp.active && !minimized) {
           for (NSWindow* window in NSApp.windows) {
             if (window.visible) [window orderBack:nil];
@@ -295,6 +302,10 @@ void StartMetalTestControl(Presenter* presenter) {
                     bool(NSApp.active), activity != nil,
                     bool(NSApp.occlusionState & NSApplicationOcclusionStateVisible), int(NSApp.activationPolicy),
                     bg_hint ? bg_hint : "null", shown_hint ? shown_hint : "null");
+#else
+        (void)minimized;
+        REXLOG_INFO("Metal test control: background mode (iOS, activity exemption={})", activity != nil);
+#endif
       });
     }
     std::thread([context, presenter, folder] {
@@ -321,6 +332,7 @@ void StartMetalTestControl(Presenter* presenter) {
             context->CallInUIThreadDeferred([] { SDL_Event event{}; event.type = SDL_EVENT_QUIT; SDL_PushEvent(&event); });
             std::filesystem::remove(entry.path()); return;
           } else if (command == "focus") {
+#if !TARGET_OS_IPHONE
             bool success = context->CallInUIThreadSynchronous([] {
               [NSApp activateIgnoringOtherApps:YES];
               NSWindow* window = NSApp.mainWindow ?: NSApp.keyWindow;
@@ -328,6 +340,9 @@ void StartMetalTestControl(Presenter* presenter) {
               [window makeKeyAndOrderFront:nil];
             });
             result = success ? "ok focused" : "error UI unavailable";
+#else
+            result = "ok focused";
+#endif
           } else if (std::string pad = LivePad(command, rest.empty() ? argument : argument + " " + rest);
                      !pad.empty()) {
             result = pad;
@@ -543,10 +558,17 @@ void StartMetalTestControl(Presenter* presenter) {
               Write(response, "ok physical " + kind);
               const bool quit = kind == "quit";
               context->CallInUIThreadDeferred([quit] {
+#if !TARGET_OS_IPHONE
                 if (quit) { [NSApp terminate:nil]; return; }
                 NSWindow* window = NSApp.mainWindow ?: NSApp.keyWindow;
                 if (!window) for (NSWindow* w in NSApp.windows) if (w.visible) { window = w; break; }
                 [window performClose:nil];
+#else
+                (void)quit;
+                SDL_Event event{};
+                event.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&event);
+#endif
               });
               std::filesystem::remove(entry.path()); continue;
             } else result = "error usage: physical key <name> | physical pad share|view|ls|rs | physical close-window|quit";

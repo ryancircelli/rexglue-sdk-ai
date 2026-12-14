@@ -15,6 +15,7 @@ add_executable(
   hid/input_source_test.cpp
   hid/key_capture_test.cpp
   hid/key_chord_test.cpp
+  hid/touch_input_test.cpp
   hid/virtual_key_test.cpp
   kernel/heap_allocation_test.cpp
   kernel/access_violation_test.cpp

@@ -16,6 +16,7 @@
 #include <rex/driver_context.h>
 #include <rex/driver_registration.h>
 #include <rex/hid/input_driver.h>
+#include <rex/hid/touch_input.h>
 #include <rex/logging/logger.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -102,4 +103,36 @@ REX_TEST_CASE_METHOD(Fixture,
   CHECK((*found)->GetText() == "pads.txt");
 
   driver->Shutdown();
+}
+
+REX_TEST_CASE_METHOD(Fixture, "sdl3 exposes global virtual touch overlay on pad slot 0",
+                     "[hid][sdl3][touch]") {
+  struct ClearGuard {
+    ~ClearGuard() { rex_touch_input_clear(); }
+  } guard;
+  rex_touch_input_clear();
+
+  auto driver = Create();
+  REQUIRE(driver);
+  TrackingContext context;
+  REQUIRE(driver->Initialize(context).has_value());
+
+  const u64 rev_before = driver->GetDeviceRevision();
+  rex_touch_input_set(0.75f, 0.0f, 0.0f, -0.5f, 0.0f, 1.0f, static_cast<uint16_t>(rex::hid::kPadA), 1);
+  CHECK(driver->GetDeviceRevision() > rev_before);
+
+  std::vector<rex::hid::PadDevice> devices;
+  driver->EnumerateDevices(devices);
+  REQUIRE_FALSE(devices.empty());
+
+  const auto state = driver->GetDeviceState(devices.front().id);
+  REQUIRE(state.has_value());
+  CHECK((state->buttons & rex::hid::kPadA) != 0);
+  CHECK(state->right_trigger == 255);
+  CHECK(state->thumb_lx == 24575);
+  CHECK(state->thumb_ry == -16384);
+
+  rex_touch_input_clear();
+  driver->Shutdown();
+  context.RunPosted();
 }

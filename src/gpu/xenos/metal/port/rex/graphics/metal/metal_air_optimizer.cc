@@ -2,6 +2,10 @@
 
 #include "rex/graphics/metal/metal_air_optimizer.h"
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 #include <fcntl.h>
 #include <pthread/qos.h>
 #include <pthread/spawn.h>
@@ -145,6 +149,9 @@ std::string Capture(const std::vector<std::string>& args) {
 // without prompting. REX_METAL_NS_ASSUME_NO_XCODE=1 simulates a Mac without
 // Xcode or the command-line tools (testing, docs/portable-build.md).
 bool HaveDeveloperTools() {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  return false;
+#endif
   const char* assume = MetalDebugEnv("NS_ASSUME_NO_XCODE");  // getenv-ok: toolchain discovery (compile worker)
   if (assume && assume[0] == '1') {
     return false;

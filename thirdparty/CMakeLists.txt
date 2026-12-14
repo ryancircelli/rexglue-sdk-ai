@@ -45,7 +45,9 @@ set(REQUIRED_SUBMODULES
     sdl3
 )
 
-list(APPEND REQUIRED_SUBMODULES glslang)
+if (REXGLUE_GPU_VULKAN)
+  list(APPEND REQUIRED_SUBMODULES glslang)
+endif ()
 
 if (REXGLUE_ENABLE_TRACY)
   list(APPEND REQUIRED_SUBMODULES tracy)
@@ -182,30 +184,32 @@ target_compile_options(disasm PRIVATE -w)
 # Vulkan dependencies (only when Vulkan backend is enabled)
 #=============================================================================
 
-# Vulkan headers, VMA, the loader and MoltenVK all come from the Vulkan SDK. The loader and
-# MoltenVK stay runtime loaded; no Vulkan implementation is linked into rexglue itself.
-set(REXGLUE_VULKAN_MIN_VERSION 1.4.313)
-if (UNIX
-    AND NOT APPLE
-    AND IS_ARM64
-)
-  set(REXGLUE_VULKAN_MIN_VERSION 1.3.275)
-endif ()
-set(REXGLUE_VULKAN_COMPONENTS "")
-if (APPLE)
-  set(REXGLUE_VULKAN_COMPONENTS COMPONENTS MoltenVK)
-endif ()
-find_package(Vulkan ${REXGLUE_VULKAN_MIN_VERSION} REQUIRED ${REXGLUE_VULKAN_COMPONENTS} GLOBAL)
+if (REXGLUE_GPU_VULKAN)
+  # Vulkan headers, VMA, the loader and MoltenVK all come from the Vulkan SDK. The loader and
+  # MoltenVK stay runtime loaded; no Vulkan implementation is linked into rexglue itself.
+  set(REXGLUE_VULKAN_MIN_VERSION 1.4.313)
+  if (UNIX
+      AND NOT APPLE
+      AND IS_ARM64
+  )
+    set(REXGLUE_VULKAN_MIN_VERSION 1.3.275)
+  endif ()
+  set(REXGLUE_VULKAN_COMPONENTS "")
+  if (APPLE)
+    set(REXGLUE_VULKAN_COMPONENTS COMPONENTS MoltenVK)
+  endif ()
+  find_package(Vulkan ${REXGLUE_VULKAN_MIN_VERSION} REQUIRED ${REXGLUE_VULKAN_COMPONENTS} GLOBAL)
 
-# VMA - header-only and private to the Vulkan backend. The pinned submodule
-# supplies it when the installed Vulkan SDK does not include the optional header.
-find_path(
-  REXGLUE_VMA_INCLUDE_DIR vk_mem_alloc.h
-  HINTS "${Vulkan_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-memory-allocator/include"
-  PATH_SUFFIXES vma REQUIRED
-)
-add_library(rex-vma INTERFACE)
-target_include_directories(rex-vma SYSTEM INTERFACE $<BUILD_INTERFACE:${REXGLUE_VMA_INCLUDE_DIR}>)
+  # VMA - header-only and private to the Vulkan backend. The pinned submodule
+  # supplies it when the installed Vulkan SDK does not include the optional header.
+  find_path(
+    REXGLUE_VMA_INCLUDE_DIR vk_mem_alloc.h
+    HINTS "${Vulkan_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-memory-allocator/include"
+    PATH_SUFFIXES vma REQUIRED
+  )
+  add_library(rex-vma INTERFACE)
+  target_include_directories(rex-vma SYSTEM INTERFACE $<BUILD_INTERFACE:${REXGLUE_VMA_INCLUDE_DIR}>)
+endif ()
 
 #=============================================================================
 # SDL3 - Cross-platform media layer
@@ -221,9 +225,14 @@ set(SDL_UNIX_CONSOLE_BUILD ON)
 # D3D12/Vulkan surfaces from native handles, so SDL_RENDER stays off.
 set(SDL_VIDEO ON)
 if (APPLE)
-  # macOS uses SDL for windowing + Metal/Vulkan surface creation.
+  # macOS and iOS use SDL for windowing + Metal surface creation; Vulkan is macOS-only.
   set(SDL_METAL ON)
-  set(SDL_VULKAN ON)
+  if (IOS)
+    set(SDL_VULKAN OFF)
+    set(SDL_HIDAPI_LIBUSB OFF)
+  else ()
+    set(SDL_VULKAN ON)
+  endif ()
 else ()
   set(SDL_METAL OFF)
   # Linux picks X11 or Wayland at runtime, so the surface has to come from
@@ -242,7 +251,11 @@ set(SDL_FILESYSTEM OFF)
 set(SDL_LOCALE ON)
 set(SDL_FILE OFF)
 set(SDL_MISC OFF)
-set(SDL_DIALOG ON)
+if (IOS)
+  set(SDL_DIALOG OFF)
+else ()
+  set(SDL_DIALOG ON)
+endif ()
 set(SDL_TRAY OFF)
 set(SDL_CAMERA OFF)
 
@@ -329,32 +342,34 @@ endif ()
 #=============================================================================
 # SPIR-V toolchain (only when Vulkan backend is enabled)
 #=============================================================================
-# glslang/SPIRV - SPIR-V code generation for shader translation
-set(ENABLE_GLSLANG_BINARIES OFF)
-set(ENABLE_SPVREMAPPER OFF)
-set(ENABLE_HLSL OFF)
-set(ENABLE_OPT OFF)
-set(BUILD_TESTING OFF)
-set(SKIP_GLSLANG_INSTALL ON)
-# Enable RTTI for spv::Builder inheritance in SpirvBuilder
-set(ENABLE_RTTI ON)
+if (REXGLUE_GPU_VULKAN)
+  # glslang/SPIRV - SPIR-V code generation for shader translation
+  set(ENABLE_GLSLANG_BINARIES OFF)
+  set(ENABLE_SPVREMAPPER OFF)
+  set(ENABLE_HLSL OFF)
+  set(ENABLE_OPT OFF)
+  set(BUILD_TESTING OFF)
+  set(SKIP_GLSLANG_INSTALL ON)
+  # Enable RTTI for spv::Builder inheritance in SpirvBuilder
+  set(ENABLE_RTTI ON)
 
-# Older glslang versions declare an outdated cmake_minimum_required
-block()
-set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
-add_subdirectory(glslang)
-endblock()
-foreach (glslang_target glslang MachineIndependent GenericCodeGen OSDependent SPIRV)
-  if (TARGET ${glslang_target})
-    target_compile_options(${glslang_target} PRIVATE -w)
-    set_target_properties(${glslang_target} PROPERTIES SYSTEM ON)
+  # Older glslang versions declare an outdated cmake_minimum_required
+  block()
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
+  add_subdirectory(glslang)
+  endblock()
+  foreach (glslang_target glslang MachineIndependent GenericCodeGen OSDependent SPIRV)
+    if (TARGET ${glslang_target})
+      target_compile_options(${glslang_target} PRIVATE -w)
+      set_target_properties(${glslang_target} PROPERTIES SYSTEM ON)
+    endif ()
+  endforeach ()
+  # glslang sets the FOLDER of its targets itself, which replaces the folder set above
+  rexglue_set_folder_recursive(${CMAKE_CURRENT_SOURCE_DIR}/glslang "thirdparty/glslang")
+  # Create alias for older glslang versions that don't provide it
+  if (NOT TARGET glslang::SPIRV)
+    add_library(glslang::SPIRV ALIAS SPIRV)
   endif ()
-endforeach ()
-# glslang sets the FOLDER of its targets itself, which replaces the folder set above
-rexglue_set_folder_recursive(${CMAKE_CURRENT_SOURCE_DIR}/glslang "thirdparty/glslang")
-# Create alias for older glslang versions that don't provide it
-if (NOT TARGET glslang::SPIRV)
-  add_library(glslang::SPIRV ALIAS SPIRV)
 endif ()
 
 #=============================================================================

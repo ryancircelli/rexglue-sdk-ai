@@ -22,9 +22,14 @@
 #include <dirent.h>
 #include <sys/resource.h>
 
+#include <rex/platform.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#if REX_PLATFORM_IOS
+#include <mach/vm_map.h>
+#else
 #include <mach/mach_vm.h>
+#endif
 #include <mach/vm_region.h>
 #endif
 
@@ -60,16 +65,27 @@ long CountOpenDescriptors() {
 #if defined(__APPLE__)
 
 long CountMemoryRegions() {
+#if REX_PLATFORM_IOS
+  vm_address_t address = 0;
+  vm_size_t size = 0;
+#else
   mach_vm_address_t address = 0;
   mach_vm_size_t size = 0;
+#endif
   long regions = 0;
   vm_region_basic_info_data_64_t info;
   while (true) {
     mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t object_name = MACH_PORT_NULL;
+#if REX_PLATFORM_IOS
+    const kern_return_t status =
+        vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                     reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+#else
     const kern_return_t status =
         mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
                        reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+#endif
     if (status != KERN_SUCCESS) {
       break;
     }
