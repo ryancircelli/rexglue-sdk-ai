@@ -59,6 +59,7 @@ set(REXGPU_METAL_SOURCES
   port/rex/graphics/metal/ir_runtime_impl.mm
   port/rex/graphics/metal/metal_shared_memory.cc
   port/rex/graphics/metal/metal_pipeline_cache.cc
+  port/rex/graphics/metal/metal_headless_precompile.cc
   port/rex/graphics/metal/metal_upload_buffer_pool.cc
   port/rex/graphics/metal/metal_shader_cache.cc
   port/rex/graphics/metal/metal_shader_prebuild.cc

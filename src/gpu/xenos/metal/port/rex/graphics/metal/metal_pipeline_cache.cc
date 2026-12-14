@@ -1874,7 +1874,8 @@ bool MetalPipelineCache::InitializeShaderStorageInternal(
   // Seed shaders join the cache before any warm-up thread starts.
   std::vector<MetalPipelineStoredDescription> seed_descriptions =
       LoadShaderSeed(title_id, pipeline_config.version);
-  if (prewarm_binary_archive && !stored_descriptions.empty()) {
+  // [headless-precompile] stored pipelines are in the archive already.
+  if (prewarm_binary_archive && !stored_descriptions.empty() && !headless_) {
     PrewarmStoredPipelines(stored_descriptions, blocking, service_pending);
     background_warmup_pending_ = !blocking;
   }
@@ -1923,6 +1924,9 @@ void MetalPipelineCache::ShutdownShaderStorage() {
       set.dirty = false;
       set.compacting = false;
     }
+  }
+  if (headless_) {
+    storage_writer_.WaitForQueuedWrites();  // [headless-precompile] keep every seeded pipeline
   }
   storage_writer_.ShutdownShaderStorage();
   if (PrebuildOutEnabled() && !prebuild_out_sets_.empty()) {
@@ -2785,7 +2789,7 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
     return seeded;
   }
   const std::string& setting = REXCVAR_GET(metal_shader_seed);
-  if (setting == "off" || setting == "0") {
+  if (!headless_ && (setting == "off" || setting == "0")) {
     return seeded;
   }
 
@@ -2800,9 +2804,18 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
   bool use_embedded = false;
   std::string source_label;
   std::error_code ec;
+  seed_descriptions_read_ = 0;
+
+  // [headless-precompile] The launcher's seed bytes replace every other source.
+  if (headless_) {
+    embedded_xpso = std::move(headless_xpso_);
+    embedded_xsh = std::move(headless_xsh_);
+    use_embedded = true;
+    source_label = "headless precompile";
+  }
 
   // Priority 1: Explicit metal_shader_seed CVar directory if set and files exist.
-  if (!setting.empty()) {
+  if (!use_embedded && !setting.empty()) {
     const std::filesystem::path explicit_root(setting);
     const std::filesystem::path explicit_xpso = explicit_root / xpso_name;
     if (std::filesystem::exists(explicit_xpso, ec)) {
@@ -2815,7 +2828,7 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
 
   // Priority 2: Embedded meta/shader_seed/<TITLE_ID>.{xsh,metal.xpso} inside mounted .m360
   // (and any lexicographically layered sibling sidecars).
-  if (pipeline_path.empty()) {
+  if (!use_embedded && pipeline_path.empty()) {
     if (auto* registry = REX_INTERFACE(rex::ISettingsRegistry)) {
       if (auto game_root_setting = registry->Find("title.game_root");
           game_root_setting && *game_root_setting) {
@@ -2893,6 +2906,7 @@ MetalPipelineCache::LoadShaderSeed(uint32_t title_id,
     }
     fclose(xpso_file);
   }
+  seed_descriptions_read_ = descriptions.size();
   if (descriptions.empty()) {
     return seeded;
   }
@@ -5449,7 +5463,8 @@ MetalPipelineCache::GetOrCreatePipelineState(
   handle->pending_alpha_to_mask = (description.alpha_to_mask_enable != 0);
   // Seeded pipelines are shipped with the app: not stored locally until a
   // draw creates one of them first.
-  handle->storage_write_pending = !seeded;
+  // [headless-precompile] stored, so the next precompile run skips them.
+  handle->storage_write_pending = !seeded || headless_;
   if (seeded) {
     handle->seeded = true;
     handle->priority = 0;
@@ -6242,7 +6257,7 @@ void MetalPipelineCache::CreationThread(size_t thread_index) {
       // never starve in MTLCompilerService behind thousands of seeded shaders.
 #if defined(TARGET_OS_IOS) && TARGET_OS_IOS
       const bool ios_throttle_seed =
-          !REXCVAR_GET(metal_shader_seed_precompile_blocking);
+          !REXCVAR_GET(metal_shader_seed_precompile_blocking) && !headless_;
 #else
       const bool ios_throttle_seed = false;
 #endif
@@ -6293,8 +6308,7 @@ void MetalPipelineCache::CreationThread(size_t thread_index) {
     // compiler service), so precreating pipelines nobody needs yet takes as
     // little CPU time from the game as possible.
 #if defined(TARGET_OS_IOS) && TARGET_OS_IOS
-    const bool ios_seed_bg =
-        !REXCVAR_GET(metal_shader_seed_precompile_blocking);
+    const bool ios_seed_bg = !REXCVAR_GET(metal_shader_seed_precompile_blocking) && !headless_;
 #else
     const bool ios_seed_bg = false;
 #endif
@@ -6307,10 +6321,13 @@ void MetalPipelineCache::CreationThread(size_t thread_index) {
       saved_qos = qos_class_self();
       pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     }
-    MTL::RenderPipelineState* pipeline = CreatePipelineFromHandle(
-        handle, handle->pending_vertex_translation,
-        handle->pending_pixel_translation, &optimized, nullptr,
-        &vertex_native);
+    // [headless-precompile] Cancelled: drain the queue without compiling (nothing is stored).
+    MTL::RenderPipelineState* pipeline =
+        (headless_ && rex_shader_precompile_is_cancelled())
+            ? nullptr
+            : CreatePipelineFromHandle(handle, handle->pending_vertex_translation,
+                                       handle->pending_pixel_translation, &optimized, nullptr,
+                                       &vertex_native);
     if (seed_background) {
       pthread_set_qos_class_self_np(saved_qos == QOS_CLASS_UNSPECIFIED
                                         ? QOS_CLASS_DEFAULT

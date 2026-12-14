@@ -11,6 +11,7 @@
 #ifndef XENIA_GPU_SHADER_STORAGE_H_
 #define XENIA_GPU_SHADER_STORAGE_H_
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <functional>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "fmt/format.h"
@@ -427,6 +429,20 @@ class ShaderStorageWriter {
       storage_write_shader_queue_.push_back(shader);
     }
     storage_write_request_cond_.notify_one();
+  }
+
+  // ShutdownShaderStorage drops writes still queued; this waits until the write
+  // thread has taken them all ([headless-precompile]).
+  void WaitForQueuedWrites() {
+    while (storage_write_thread_) {
+      {
+        std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+        if (storage_write_shader_queue_.empty() && storage_write_pipeline_queue_.empty()) {
+          return;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
 
   void QueuePipelineWrite(const TPipelineStoredDescription& description) {
