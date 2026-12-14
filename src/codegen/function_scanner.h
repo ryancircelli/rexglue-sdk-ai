@@ -76,14 +76,28 @@ BlockDiscoveryResult DiscoverBlocks(
     u32 pdata_size = 0, const std::unordered_map<u32, JumpTable>* manual_switch_tables = nullptr);
 
 /**
- * Finds where a function without a declared extent ends at a return. A return is a cut when no
- * conditional branch or jump table entry located before it targets an address after it, and the
- * code after it does not branch back into the part before it.
+ * Finds where a function without a declared extent ends at a return or external tail exit. An exit
+ * is a cut when no conditional branch or jump table entry located before it targets an address
+ * after it, and the code after it does not branch back into the part before it.
  *
  * @param result Blocks, instructions and jump tables found from the entry.
- * @return The address after the lowest cut return, or no value when there is none.
+ * @return The address after the lowest cut exit, or no value when there is none.
  */
 std::optional<u32> FindReturnCut(const BlockDiscoveryResult& result, u32 entry_point);
+
+/**
+ * Detects a small straight-line forward tail-branch thunk (such as a lone `b target` or an
+ * `addi`/`lwz`/`add` adjustor thunk ending in `b target`) whose forward target was absorbed
+ * because it was not yet a known function. Cuts only when the skipped region between the branch
+ * and its target is completely unvisited, contains real non-nop code, and is not jumped back into.
+ *
+ * @param result Blocks and instructions discovered from entry_point without a declared size.
+ * @param decoded Decoded binary for inspecting the skipped gap.
+ * @param entry_point Function entry address.
+ * @return The address immediately after the thunk's terminating branch, or nullopt.
+ */
+std::optional<u32> FindForwardThunkCut(const BlockDiscoveryResult& result,
+                                       const DecodedBinary& decoded, u32 entry_point);
 
 /**
  * Detects the jump table at a bctr instruction. The patterns are ABSOLUTE (lwzx loads full 32 bit

@@ -252,6 +252,7 @@ add_executable(
   codegen/config_include_test.cpp
   codegen/config_keys_test.cpp
   codegen/disasm_test.cpp
+  codegen/fiber_detector_test.cpp
   codegen/flush_mode_test.cpp
   codegen/funclet_sync_test.cpp
   codegen/gap_fill_test.cpp

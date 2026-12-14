@@ -103,6 +103,8 @@ struct AnalysisState {
   std::vector<u32> exception_handler_funcs;
   /** Entry addresses found in SEH scope tables, queued as functions after the .pdata functions. */
   std::vector<u32> eh_discovered_funcs;
+  /** Auto-detected shim entry addresses keyed by shim registry name (overridden by config [shim]). */
+  std::unordered_map<std::string, u32> detected_shims;
 };
 
 /** Owns the binary, function graph, config, analysis errors and scan artifacts of the pipeline. */

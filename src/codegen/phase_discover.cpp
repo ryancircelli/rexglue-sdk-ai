@@ -31,6 +31,54 @@ namespace rex::codegen {
 
 namespace {
 
+bool IsInsideMillicodeRun(const FunctionGraph& graph, u32 addr) {
+  const FunctionNode* node = graph.GetFunctionContaining(addr);
+  return node && node->GetMillicode() && node->GetBase() != addr;
+}
+
+/**
+ * Reports whether an external tail-branch target is a valid executable instruction eligible for
+ * automatic function registration.
+ */
+bool CanRegisterTailTarget(const CodegenContext& ctx, u32 target) {
+  const auto& graph = ctx.graph;
+  const auto& binary = ctx.GetBinary();
+  const auto& decoded = ctx.GetDecoded();
+
+  if (graph.IsEntryPoint(target) || graph.IsImport(target))
+    return false;
+  if (binary.IsInImportExportRange(target))
+    return false;
+  if (IsInsideMillicodeRun(graph, target))
+    return false;
+  if (ctx.GetAnalysisState().invalid_instructions.contains(target))
+    return false;
+  if (!decoded.FindRegionContaining(target))
+    return false;
+
+  const auto* insn = decoded.FindInsn(target);
+  if (!insn)
+    return false;
+  const u32 raw = static_cast<u32>(insn->code);
+  if (raw == 0x00000000 || raw == 0xFFFFFFFF ||
+      insn->opcode == rex::codegen::detail::Opcode::kUnknown) {
+    return false;
+  }
+  return true;
+}
+
+bool IsInsideAnyDiscoveredBlock(const FunctionGraph& graph, u32 addr) {
+  for (const auto& [base, node] : graph.GetFunctions()) {
+    if (addr < base || addr >= base + node->GetSize())
+      continue;
+    for (const auto& block : node->GetBlocks()) {
+      if (block.Contains(addr))
+        return true;
+    }
+  }
+  return false;
+}
+
 void DiscoverFunction(CodegenContext& ctx, u32 func_addr,
                       const std::unordered_set<u32>& known_functions) {
   auto& graph = ctx.graph;
@@ -82,9 +130,24 @@ void DiscoverFunction(CodegenContext& ctx, u32 func_addr,
   auto result = DiscoverBlocks(decoded, ctx.GetLimits(), func_addr, *region, known_functions,
                                pdata_size, &ctx.GetConfig().switch_tables);
 
-  if (node->GetAuthority() == FunctionAuthority::kGapFill && pdata_size == 0) {
-    if (const auto cut = FindReturnCut(result, func_addr)) {
-      REXCG_TRACE("GapFill: cut sub_{:08X} after the return at 0x{:08X}", func_addr, *cut - 4);
+  if (pdata_size == 0) {
+    const auto auth = node->GetAuthority();
+    std::optional<u32> cut;
+    if (auth == FunctionAuthority::kGapFill || auth == FunctionAuthority::kVTable ||
+        auth == FunctionAuthority::kDiscovered) {
+      cut = FindForwardThunkCut(result, decoded, func_addr);
+      if (cut) {
+        REXCG_TRACE("Discover: cut forward thunk sub_{:08X} at 0x{:08X} (size={})", func_addr,
+                    *cut, *cut - func_addr);
+      }
+    }
+    if (!cut && auth == FunctionAuthority::kGapFill) {
+      cut = FindReturnCut(result, func_addr);
+      if (cut) {
+        REXCG_TRACE("GapFill: cut sub_{:08X} after the exit at 0x{:08X}", func_addr, *cut - 4);
+      }
+    }
+    if (cut) {
       result = DiscoverBlocks(decoded, ctx.GetLimits(), func_addr, *region, known_functions,
                               *cut - func_addr, &ctx.GetConfig().switch_tables);
     }
@@ -108,6 +171,17 @@ void DiscoverFunction(CodegenContext& ctx, u32 func_addr,
       if (binary.IsInImportExportRange(target)) {
         continue;
       }
+      graph.AddFunction(target, 4, FunctionAuthority::kDiscovered, true);
+    }
+  }
+
+  for (u32 target : result.tail_calls) {
+    if (result.fall_throughs.contains(target)) {
+      continue;
+    }
+    if (CanRegisterTailTarget(ctx, target) && graph.GetFunctionContaining(target) == nullptr) {
+      REXCG_TRACE("Discover: registering external tail-branch target 0x{:08X} from sub_{:08X}",
+                  target, func_addr);
       graph.AddFunction(target, 4, FunctionAuthority::kDiscovered, true);
     }
   }
@@ -244,6 +318,36 @@ void DiscoverAllFunctions(CodegenContext& ctx) {
   }
 
   REXCG_TRACE("Analyze: {} total functions after vtable scan", graph.GetFunctionCount());
+
+  // Final pass: register any remaining unresolved unconditional tail-branch targets that do not
+  // fall inside an existing function's discovered blocks (for example, an assembly target reached
+  // only via `b target` or an unvisited trailing thunk).
+  for (size_t tail_iter = 0; tail_iter < max_iterations; ++tail_iter) {
+    std::vector<u32> new_targets;
+    std::unordered_set<u32> seen;
+    for (const auto& [base, node] : graph.GetFunctions()) {
+      for (const auto& jump : node->GetUnresolvedJumps()) {
+        if (jump.is_call || jump.is_conditional) {
+          continue;
+        }
+        if (seen.insert(jump.target).second && CanRegisterTailTarget(ctx, jump.target) &&
+            !IsInsideAnyDiscoveredBlock(graph, jump.target)) {
+          new_targets.push_back(jump.target);
+        }
+      }
+    }
+    if (new_targets.empty()) {
+      break;
+    }
+    for (u32 target : new_targets) {
+      REXCG_TRACE("Analyze: registering unresolved tail-branch target 0x{:08X}", target);
+      graph.AddFunction(target, 4, FunctionAuthority::kDiscovered, true);
+    }
+    auto known_functions = BuildKnownFunctions(graph);
+    if (DiscoverPendingFunctions(ctx, known_functions) == 0) {
+      break;
+    }
+  }
 }
 
 }  // anonymous namespace
