@@ -180,6 +180,7 @@ class XMAContext {
     u8 pending_start_skip;
     bool allocated;
     bool enabled;
+    bool end_of_input_pending;
   };
 
   /**
@@ -244,6 +245,8 @@ class XMAContext {
    * @param data The context data.
    */
   void Decode(XMA_CONTEXT_DATA* data);
+  void EmitCarriedFrame(XMA_CONTEXT_DATA* data, const u8* tail_padding);
+  void FlushCarryFrame(XMA_CONTEXT_DATA* data);
   u8 Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
   void ClearLocked(XMA_CONTEXT_DATA* data);
@@ -308,6 +311,8 @@ class XMAContext {
   u32 last_stored_read_offset_ = UINT32_MAX;
 
   bool carry_valid_ = false;
+  /** Input ran dry after decoding frames; flush carry_frame_ once current subframes drain. */
+  bool end_of_input_pending_ = false;
   /**
    * Pending limit and skip belong to the frame being assembled,
    * so they apply one decode after the frame they belong to.

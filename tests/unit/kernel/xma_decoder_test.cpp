@@ -618,3 +618,207 @@ REX_TEST_CASE("XMAContext::Work continues in the second input buffer after the f
   CHECK(after.current_buffer == 1);
   CHECK(after.output_buffer_write_offset == 2);
 }
+
+REX_TEST_CASE("XMAContext::Work flushes the final carried frame when input runs dry",
+              "[kernel][xma]") {
+  rex::test::KernelFixture fixture;
+  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  const rex::u32 ctx_addr = AllocPhysicalZero(memory, 64);
+  const rex::u32 in_addr = AllocPhysicalZero(memory, rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 out_addr = AllocPhysicalZero(memory, 24 * 256);
+  const rex::u32 in_phys = memory->GetPhysicalAddress(in_addr);
+  const rex::u32 out_phys = memory->GetPhysicalAddress(out_addr);
+  REQUIRE(in_phys != UINT32_MAX);
+  REQUIRE(out_phys != UINT32_MAX);
+
+  WriteSilentFrames(memory->TranslateVirtual<rex::u8*>(in_addr), 3);
+
+  auto ctx = std::make_unique<rex::kernel::XMAContext>();
+  REQUIRE(ctx->Setup(0, memory, ctx_addr) == 0);
+  ctx->SetAllocated(true);
+
+  rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+  init.input_buffer_0_ptr = in_phys;
+  init.input_buffer_0_packet_count = 1;
+  init.input_buffer_0_valid = 1;
+  init.input_buffer_read_offset = rex::kernel::XMAContext::kBitsPerPacketHeader;
+  init.output_buffer_ptr = out_phys;
+  init.output_buffer_block_count = 24;
+  init.output_buffer_valid = 1;
+  init.subframe_decode_count = 4;
+  init.sample_rate = 3;
+  init.is_stereo = 0;
+  init.Store(memory->TranslateVirtual(ctx_addr));
+
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+
+  const rex::kernel::XMA_CONTEXT_DATA after(memory->TranslateVirtual(ctx_addr));
+  CHECK(after.input_buffer_0_valid == 0);
+  CHECK(after.input_buffer_1_valid == 0);
+  // 3 mono frames * 4 subframes = 12 blocks (includes the flushed final carried frame).
+  CHECK(after.output_buffer_write_offset == 12);
+  CHECK(after.output_buffer_valid == 1);
+}
+
+REX_TEST_CASE("XMAContext::Work flushes a single-frame input buffer", "[kernel][xma]") {
+  rex::test::KernelFixture fixture;
+  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  const rex::u32 ctx_addr = AllocPhysicalZero(memory, 64);
+  const rex::u32 in_addr = AllocPhysicalZero(memory, rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 out_addr = AllocPhysicalZero(memory, 8 * 256);
+  const rex::u32 in_phys = memory->GetPhysicalAddress(in_addr);
+  const rex::u32 out_phys = memory->GetPhysicalAddress(out_addr);
+  REQUIRE(in_phys != UINT32_MAX);
+  REQUIRE(out_phys != UINT32_MAX);
+
+  WriteSilentFrames(memory->TranslateVirtual<rex::u8*>(in_addr), 1);
+
+  auto ctx = std::make_unique<rex::kernel::XMAContext>();
+  REQUIRE(ctx->Setup(0, memory, ctx_addr) == 0);
+  ctx->SetAllocated(true);
+
+  rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+  init.input_buffer_0_ptr = in_phys;
+  init.input_buffer_0_packet_count = 1;
+  init.input_buffer_0_valid = 1;
+  init.input_buffer_read_offset = rex::kernel::XMAContext::kBitsPerPacketHeader;
+  init.output_buffer_ptr = out_phys;
+  init.output_buffer_block_count = 8;
+  init.output_buffer_valid = 1;
+  init.subframe_decode_count = 4;
+  init.sample_rate = 3;
+  init.is_stereo = 0;
+  init.Store(memory->TranslateVirtual(ctx_addr));
+
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+
+  const rex::kernel::XMA_CONTEXT_DATA after(memory->TranslateVirtual(ctx_addr));
+  CHECK(after.input_buffer_0_valid == 0);
+  CHECK(after.output_buffer_write_offset == 4);
+  CHECK(after.output_buffer_valid == 1);
+}
+
+REX_TEST_CASE("XMAContext::Work flushes the carried frame on the next pass after a full ring",
+              "[kernel][xma][savepoint]") {
+  rex::test::KernelFixture fixture;
+  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  const rex::u32 ctx_addr = AllocPhysicalZero(memory, 64);
+  const rex::u32 in_addr = AllocPhysicalZero(memory, rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 out_addr = AllocPhysicalZero(memory, 4 * 256);
+  const rex::u32 in_phys = memory->GetPhysicalAddress(in_addr);
+  const rex::u32 out_phys = memory->GetPhysicalAddress(out_addr);
+  REQUIRE(in_phys != UINT32_MAX);
+  REQUIRE(out_phys != UINT32_MAX);
+
+  // 2 mono frames = 8 blocks; output ring holds 4 blocks, so pass 1 fills the ring with frame 0
+  // while exhausting input_buffer_0 and leaving frame 1 carried for pass 2.
+  WriteSilentFrames(memory->TranslateVirtual<rex::u8*>(in_addr), 2);
+
+  auto ctx = std::make_unique<rex::kernel::XMAContext>();
+  REQUIRE(ctx->Setup(0, memory, ctx_addr) == 0);
+  ctx->SetAllocated(true);
+
+  rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+  init.input_buffer_0_ptr = in_phys;
+  init.input_buffer_0_packet_count = 1;
+  init.input_buffer_0_valid = 1;
+  init.input_buffer_read_offset = rex::kernel::XMAContext::kBitsPerPacketHeader;
+  init.output_buffer_ptr = out_phys;
+  init.output_buffer_block_count = 4;
+  init.output_buffer_valid = 1;
+  init.subframe_decode_count = 1;
+  init.sample_rate = 3;
+  init.is_stereo = 0;
+  init.Store(memory->TranslateVirtual(ctx_addr));
+
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+
+  rex::kernel::XMA_CONTEXT_DATA mid(memory->TranslateVirtual(ctx_addr));
+  REQUIRE(mid.input_buffer_0_valid == 0);
+  REQUIRE(mid.output_buffer_write_offset == 0);
+  REQUIRE(mid.output_buffer_valid == 0);
+
+  // Round-trip through SavepointState before pass 2 to ensure pending carry flush survives restore.
+  rex::kernel::XMAContext::SavepointState saved{};
+  ctx->CaptureSavepoint(saved);
+  auto restored = std::make_unique<rex::kernel::XMAContext>();
+  REQUIRE(restored->Setup(0, memory, ctx_addr) == 0);
+  restored->RestoreSavepoint(saved);
+
+  mid.output_buffer_read_offset = 0;
+  mid.output_buffer_valid = 1;
+  mid.Store(memory->TranslateVirtual(ctx_addr));
+
+  restored->Enable();
+  REQUIRE(restored->Work());
+
+  rex::kernel::XMA_CONTEXT_DATA after(memory->TranslateVirtual(ctx_addr));
+  CHECK(after.output_buffer_write_offset == 0);
+  CHECK(after.output_buffer_valid == 0);
+
+  // A third pass with no new input must not flush again.
+  after.output_buffer_read_offset = 0;
+  after.output_buffer_valid = 1;
+  after.Store(memory->TranslateVirtual(ctx_addr));
+
+  restored->Enable();
+  REQUIRE(restored->Work());
+
+  const rex::kernel::XMA_CONTEXT_DATA idle(memory->TranslateVirtual(ctx_addr));
+  CHECK(idle.output_buffer_write_offset == 0);
+  CHECK(idle.output_buffer_valid == 1);
+}
+
+REX_TEST_CASE("XMAContext::Work flushes carried frame when double-buffered stream ends on tail packet",
+              "[kernel][xma]") {
+  rex::test::KernelFixture fixture;
+  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  const rex::u32 ctx_addr = AllocPhysicalZero(memory, 64);
+  const rex::u32 in0_addr = AllocPhysicalZero(memory, rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 in1_addr = AllocPhysicalZero(memory, rex::kernel::XMAContext::kBytesPerPacket);
+  const rex::u32 out_addr = AllocPhysicalZero(memory, 24 * 256);
+  const rex::u32 in0_phys = memory->GetPhysicalAddress(in0_addr);
+  const rex::u32 in1_phys = memory->GetPhysicalAddress(in1_addr);
+  const rex::u32 out_phys = memory->GetPhysicalAddress(out_addr);
+  REQUIRE(in0_phys != UINT32_MAX);
+  REQUIRE(in1_phys != UINT32_MAX);
+  REQUIRE(out_phys != UINT32_MAX);
+
+  WriteSilentFrames(memory->TranslateVirtual<rex::u8*>(in0_addr), 2);
+  // Buffer 1 has first_frame_offset = 0x4000 (> kMaxFrameSizeInBits): continuation-only tail packet.
+  auto* pkt1 = memory->TranslateVirtual<rex::u8*>(in1_addr);
+  pkt1[0] = 0x52;  // bits 1..0 = 0b10 -> (2 << 13) = 0x4000 = 16384; +32 = 16416 > 16352
+
+  auto ctx = std::make_unique<rex::kernel::XMAContext>();
+  REQUIRE(ctx->Setup(0, memory, ctx_addr) == 0);
+  ctx->SetAllocated(true);
+
+  rex::kernel::XMA_CONTEXT_DATA init(memory->TranslateVirtual(ctx_addr));
+  init.input_buffer_0_ptr = in0_phys;
+  init.input_buffer_0_packet_count = 1;
+  init.input_buffer_0_valid = 1;
+  init.input_buffer_1_ptr = in1_phys;
+  init.input_buffer_1_packet_count = 1;
+  init.input_buffer_1_valid = 1;
+  init.input_buffer_read_offset = rex::kernel::XMAContext::kBitsPerPacketHeader;
+  init.output_buffer_ptr = out_phys;
+  init.output_buffer_block_count = 24;
+  init.output_buffer_valid = 1;
+  init.subframe_decode_count = 4;
+  init.sample_rate = 3;
+  init.is_stereo = 0;
+  init.Store(memory->TranslateVirtual(ctx_addr));
+
+  ctx->Enable();
+  REQUIRE(ctx->Work());
+
+  const rex::kernel::XMA_CONTEXT_DATA after(memory->TranslateVirtual(ctx_addr));
+  CHECK(after.input_buffer_0_valid == 0);
+  CHECK(after.input_buffer_1_valid == 0);
+  // Both mono frames (8 subframes total) must be written into the output ring.
+  CHECK(after.output_buffer_write_offset == 8);
+  CHECK(after.output_buffer_valid == 1);
+}
