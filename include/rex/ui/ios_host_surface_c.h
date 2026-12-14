@@ -100,6 +100,13 @@ REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_take_pending_relaunch(char* out_modul
                                                                  char* out_args,
                                                                  size_t args_cap);
 
+/**
+ * Registers the active game dylib's rex::RegisterGame(rex::GameApi&) entrypoint in librexbase
+ * before invoking rex_ios_run_title(), preserving RTLD_LOCAL isolation for already-compiled
+ * game dylibs that do not call rex::SetGameRegistrar() themselves. Pass NULL to clear.
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_game_registrar(void* fn);
+
 #ifdef __cplusplus
 }
 #endif

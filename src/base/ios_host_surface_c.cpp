@@ -5,6 +5,7 @@
  */
 
 #include <rex/ui/ios_host_surface_c.h>
+#include <rex/game_info.h>
 #include <rex/launch_request.h>
 
 #include "base/app_state.h"
@@ -200,6 +201,10 @@ REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_take_pending_relaunch(char* out_modul
   CopyCString(module, out_module, cap);
   CopyCString(args, out_args, args_cap);
   return 1u;
+}
+
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_game_registrar(void* fn) {
+  rex::SetGameRegistrar(reinterpret_cast<rex::GameRegistrarFn>(fn));
 }
 
 }  // extern "C"

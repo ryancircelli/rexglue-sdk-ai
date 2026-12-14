@@ -357,3 +357,11 @@ REX_TEST_CASE("Two back-to-back in-process GameApp runs reset all singletons, me
   CHECK_FALSE(REX_SETTINGS().Find("guest.beta_hud").has_value());
   CHECK(rex::platform::detail::GetThreadCount() == baseline_threads);
 }
+
+TEST_CASE("C-ABI rex_ios_set_game_registrar binds and clears GameRegistrar",
+          "[app][inapp_switching][ios]") {
+  rex_ios_set_game_registrar(reinterpret_cast<void*>(&RegisterAlphaGame));
+  CHECK(rex::GetGameRegistrar() == &RegisterAlphaGame);
+  rex_ios_set_game_registrar(nullptr);
+  CHECK(rex::GetGameRegistrar() == nullptr);
+}
