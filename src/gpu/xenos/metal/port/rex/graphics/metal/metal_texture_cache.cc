@@ -19,6 +19,9 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <execinfo.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 namespace {
 // Trace-only (REX_METAL_DRAW_SKIP_TRACE=1): texture first-use events in frame CSV.
 bool TexTraceEnabled() {
@@ -1999,15 +2002,28 @@ MTL::PixelFormat MetalTextureCache::GetPixelFormatForKey(TextureKey key) const {
     case xenos::TextureFormat::k_8_8:
       return MTL::PixelFormatRG8Unorm;
     case xenos::TextureFormat::k_1_5_5_5:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      // MTLSimDevice aborts in MTLDebugValidateMTLPixelFormat for packed 16-bit formats (40..43).
+      return MTL::PixelFormatInvalid;
+#else
       // The load shader emits A in bit 15, R in 10:14, G in 5:9, B in 0:4.
       // Metal's A1BGR5 instead puts A in bit 0, corrupting both color and
       // opacity (especially visible in distant-tree billboard textures).
       return MTL::PixelFormatBGR5A1Unorm;
+#endif
     case xenos::TextureFormat::k_5_6_5:
     case xenos::TextureFormat::k_6_5_5:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      return MTL::PixelFormatInvalid;
+#else
       return MTL::PixelFormatB5G6R5Unorm;
+#endif
     case xenos::TextureFormat::k_4_4_4_4:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      return MTL::PixelFormatInvalid;
+#else
       return MTL::PixelFormatABGR4Unorm;
+#endif
     case xenos::TextureFormat::k_8_8_8_8:
       return MTL::PixelFormatRGBA8Unorm;
     case xenos::TextureFormat::k_2_10_10_10:
@@ -2063,7 +2079,11 @@ MTL::PixelFormat MetalTextureCache::GetPixelFormatForKey(TextureKey key) const {
     case xenos::TextureFormat::k_DXT5A:
       return MTL::PixelFormatR8Unorm;
     case xenos::TextureFormat::k_DXT3A_AS_1_1_1_1:
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      return MTL::PixelFormatInvalid;
+#else
       return MTL::PixelFormatABGR4Unorm;
+#endif
     case xenos::TextureFormat::k_CTX1:
       // CTX1 is always decoded via the texture load shader to RG8.
       return MTL::PixelFormatRG8Unorm;
@@ -5893,8 +5913,12 @@ std::unique_ptr<TextureCache::Texture> MetalTextureCache::CreateTexture(
 
   MTL::PixelFormat metal_format = GetPixelFormatForKey(key);
   if (metal_format == MTL::PixelFormatInvalid) {
-    REXLOG_ERROR("CreateTexture: Unsupported texture format {}",
-           static_cast<uint32_t>(key.format));
+    static std::atomic<uint64_t> logged_unsupported_formats{0};
+    const uint32_t fmt_idx = static_cast<uint32_t>(key.format);
+    const uint64_t bit = fmt_idx < 64 ? (uint64_t(1) << fmt_idx) : 0;
+    if (!bit || (logged_unsupported_formats.fetch_or(bit) & bit) == 0) {
+      REXLOG_ERROR("CreateTexture: Unsupported texture format {}", fmt_idx);
+    }
     return nullptr;
   }
 

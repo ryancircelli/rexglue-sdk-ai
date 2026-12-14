@@ -200,6 +200,16 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   // Whether 2x MSAA is supported on this device.
   bool msaa_2x_supported() const { return msaa_2x_supported_; }
 
+  // Maps a requested guest MSAA sample count to a device-supported host sample
+  // count (promoting 2x to 4x when the device does not support 2x MSAA, matching
+  // the transfer/dump/resolve shaders' msaa_2x_supported == false path).
+  uint32_t HostMSAASampleCount(uint32_t samples) const {
+    if (samples == 2 && !msaa_2x_supported_) {
+      return 4;
+    }
+    return samples ? samples : 1;
+  }
+
   // Minimum maxTotalThreadsPerThreadgroup() across initialized EDRAM dump
   // compute pipelines (0 if none are built).
   uint32_t GetMinEdramDumpMaxThreadsPerThreadgroup() const;

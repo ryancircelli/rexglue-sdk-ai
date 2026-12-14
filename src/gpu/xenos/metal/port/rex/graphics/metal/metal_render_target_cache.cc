@@ -3267,7 +3267,7 @@ RenderTargetCache::RenderTarget* MetalRenderTargetCache::CreateRenderTarget(
 
   // Create the texture based on format
   MTL::Texture* texture = nullptr;
-  uint32_t samples = 1 << uint32_t(key.msaa_samples);
+  uint32_t samples = HostMSAASampleCount(1u << uint32_t(key.msaa_samples));
 
   if (key.is_depth) {
     texture = CreateDepthTexture(width, height, key.GetDepthFormat(), samples);
@@ -3662,7 +3662,7 @@ bool MetalRenderTargetCache::RtShrinkGrow(MetalRenderTarget* rt,
   if (new_height <= old_height) {
     return true;
   }
-  const uint32_t samples = 1u << uint32_t(key.msaa_samples);
+  const uint32_t samples = HostMSAASampleCount(1u << uint32_t(key.msaa_samples));
   MTL::Texture* texture =
       key.is_depth
           ? CreateDepthTexture(width, new_height, key.GetDepthFormat(), samples)
@@ -4004,6 +4004,7 @@ MTL::Texture* MetalRenderTargetCache::CreateColorTexture(
     uint32_t width, uint32_t height, xenos::ColorRenderTargetFormat format,
     uint32_t samples, bool transient_render_target_only,
     bool allow_unpooled_fallback) {
+  samples = HostMSAASampleCount(samples);
   MTL::PixelFormat resource_format = GetColorResourcePixelFormat(format);
   MTL::PixelFormat draw_format = GetColorDrawPixelFormat(format);
   MTL::PixelFormat transfer_format =
@@ -4055,6 +4056,7 @@ MTL::Texture* MetalRenderTargetCache::CreateColorTexture(
 MTL::Texture* MetalRenderTargetCache::CreateDepthTexture(
     uint32_t width, uint32_t height, xenos::DepthRenderTargetFormat format,
     uint32_t samples) {
+  samples = HostMSAASampleCount(samples);
   MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
   desc->setWidth(width);
   desc->setHeight(height ? height : 720);  // Default height if not specified
@@ -4090,6 +4092,7 @@ MTL::Texture* MetalRenderTargetCache::CreateTransientDepthTexture(
   if (!device_) {
     return nullptr;
   }
+  samples = HostMSAASampleCount(samples);
 
   MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
   desc->setWidth(std::max(1u, width));
@@ -5206,6 +5209,7 @@ fragment EdramLoadOut edram_load_ps(
 
 MTL::RenderPipelineState* MetalRenderTargetCache::GetOrCreateEdramLoadPipeline(
     MTL::PixelFormat dest_format, uint32_t sample_count) {
+  sample_count = HostMSAASampleCount(sample_count);
   uint64_t key = uint64_t(dest_format) | (uint64_t(sample_count) << 32);
   auto it = edram_load_pipelines_.find(key);
   if (it != edram_load_pipelines_.end()) {
@@ -7115,7 +7119,7 @@ bool MetalRenderTargetCache::CanDrawDeferredClearInPass(
     const TransferAttachmentFormats& formats) {
   if (!rt || !REXCVAR_GET(metal_transfer_in_draw_pass)) return false;
   RenderTargetKey key = rt->key();
-  uint32_t samples = MSAASamplesToCount(key.msaa_samples);
+  uint32_t samples = HostMSAASampleCount(MSAASamplesToCount(key.msaa_samples));
   if (slot == 0) {
     if (!key.is_depth) return false;
     MTL::PixelFormat fmt = GetDepthPixelFormat(key.GetDepthFormat());
@@ -11495,7 +11499,7 @@ fragment TransferDepthOut transfer_ps(
   } else if (key.dest_msaa_samples == xenos::MSAASamples::k4X) {
     sample_count = 4;
   }
-  desc->setSampleCount(sample_count);
+  desc->setSampleCount(HostMSAASampleCount(sample_count));
 
   MTL::RenderPipelineState* pipeline =
       device_->newRenderPipelineState(desc, &error);
@@ -11920,7 +11924,7 @@ MetalRenderTargetCache::GetOrCreateTransferClearPipeline(
     MTL::PixelFormat depth_attachment_format,
     MTL::PixelFormat stencil_attachment_format) {
   TransferClearPipelineKey key = {};
-  key.sample_count = sample_count ? sample_count : 1;
+  key.sample_count = HostMSAASampleCount(sample_count);
   key.dest_is_uint = dest_is_uint ? 1u : 0u;
   key.is_depth = is_depth ? 1u : 0u;
   key.color_attachment_formats.fill(MTL::PixelFormatInvalid);
@@ -12049,6 +12053,7 @@ MTL::Texture* MetalRenderTargetCache::GetTransferDummyTexture(
   if (!device_) {
     return nullptr;
   }
+  sample_count = HostMSAASampleCount(sample_count);
   MTL::TextureDescriptor* desc = MTL::TextureDescriptor::alloc()->init();
   desc->setWidth(1);
   desc->setHeight(1);

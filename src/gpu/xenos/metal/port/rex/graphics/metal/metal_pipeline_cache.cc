@@ -2520,10 +2520,12 @@ void MetalPipelineCache::JoinPipelineBinaryArchiveSave() {
 // from (the inverse of BuildPipelineDescription for those fields).
 static void StoredPipelineTargets(
     const MetalPipelineCache::MetalPipelineDescription& desc,
+    bool msaa_2x_supported,
     PipelineAttachmentFormats& formats,
     PipelineRenderingKey& rendering) {
   formats = {};
-  formats.sample_count = desc.sample_count;
+  formats.sample_count =
+      (desc.sample_count == 2 && !msaa_2x_supported) ? 4u : desc.sample_count;
   formats.depth_format = static_cast<MTL::PixelFormat>(desc.depth_format);
   formats.stencil_format = static_cast<MTL::PixelFormat>(desc.stencil_format);
   for (uint32_t i = 0; i < 4; ++i) {
@@ -2630,7 +2632,8 @@ void MetalPipelineCache::PrewarmStoredPipelines(
 
     PipelineAttachmentFormats formats;
     PipelineRenderingKey rendering;
-    StoredPipelineTargets(desc, formats, rendering);
+    StoredPipelineTargets(desc, native_xlate_config_.msaa_2x_supported, formats,
+                          rendering);
 
     if (desc.kind == uint32_t(PipelineKind::kStandard)) {
       PipelineHandle* handle = GetOrCreatePipelineState(
@@ -2978,7 +2981,8 @@ void MetalPipelineCache::QueueShaderSeed(
     }
     PipelineAttachmentFormats formats;
     PipelineRenderingKey rendering;
-    StoredPipelineTargets(desc, formats, rendering);
+    StoredPipelineTargets(desc, native_xlate_config_.msaa_2x_supported, formats,
+                          rendering);
     PipelineHandle* handle = GetOrCreatePipelineState(
         vertex_translation, pixel_translation, formats, rendering, true);
     if (handle && handle->seeded) {
@@ -5598,7 +5602,11 @@ MTL::RenderPipelineState* MetalPipelineCache::CreatePipelineFromHandle(
   }
   desc->setDepthAttachmentPixelFormat(formats.depth_format);
   desc->setStencilAttachmentPixelFormat(formats.stencil_format);
-  desc->setSampleCount(formats.sample_count);
+  const uint32_t host_sample_count =
+      (formats.sample_count == 2 && !native_xlate_config_.msaa_2x_supported)
+          ? 4u
+          : std::max(1u, formats.sample_count);
+  desc->setSampleCount(host_sample_count);
   desc->setAlphaToCoverageEnabled(false);
 
   ApplyBlendStateToDescriptor(desc->colorAttachments(),
@@ -6609,7 +6617,10 @@ MetalPipelineCache::GetOrCreateGeometryPipelineState(
     }
     desc->setDepthAttachmentPixelFormat(depth_format);
     desc->setStencilAttachmentPixelFormat(stencil_format);
-    desc->setRasterSampleCount(sample_count);
+    desc->setRasterSampleCount(
+        (sample_count == 2 && !device->supportsTextureSampleCount(2))
+            ? 4u
+            : std::max(1u, sample_count));
     desc->setAlphaToCoverageEnabled(false);
     ApplyBlendStateToDescriptor(desc->colorAttachments(),
                                 normalized_color_mask, blendcontrol);
@@ -6847,7 +6858,12 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreateNativePointsPipeline(
     }
     mdesc->setDepthAttachmentPixelFormat(attachment_formats.depth_format);
     mdesc->setStencilAttachmentPixelFormat(attachment_formats.stencil_format);
-    mdesc->setRasterSampleCount(attachment_formats.sample_count);
+    const uint32_t host_sample_count =
+        (attachment_formats.sample_count == 2 &&
+         !native_xlate_config_.msaa_2x_supported)
+            ? 4u
+            : std::max(1u, attachment_formats.sample_count);
+    mdesc->setRasterSampleCount(host_sample_count);
     mdesc->setAlphaToCoverageEnabled(false);
     mdesc->setMaxTotalThreadsPerMeshThreadgroup(64);
     ApplyBlendStateToDescriptor(mdesc->colorAttachments(),
@@ -6893,7 +6909,12 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreateNativePointsPipeline(
   }
   desc->setDepthAttachmentPixelFormat(attachment_formats.depth_format);
   desc->setStencilAttachmentPixelFormat(attachment_formats.stencil_format);
-  desc->setSampleCount(attachment_formats.sample_count);
+  const uint32_t host_sample_count =
+      (attachment_formats.sample_count == 2 &&
+       !native_xlate_config_.msaa_2x_supported)
+          ? 4u
+          : std::max(1u, attachment_formats.sample_count);
+  desc->setSampleCount(host_sample_count);
   desc->setAlphaToCoverageEnabled(false);
   ApplyBlendStateToDescriptor(desc->colorAttachments(),
                               rendering_key.normalized_color_mask,
@@ -7060,7 +7081,12 @@ MTL::RenderPipelineState* MetalPipelineCache::GetOrCreateNativeTessPipeline(
   }
   desc->setDepthAttachmentPixelFormat(attachment_formats.depth_format);
   desc->setStencilAttachmentPixelFormat(attachment_formats.stencil_format);
-  desc->setSampleCount(attachment_formats.sample_count);
+  const uint32_t host_sample_count =
+      (attachment_formats.sample_count == 2 &&
+       !native_xlate_config_.msaa_2x_supported)
+          ? 4u
+          : std::max(1u, attachment_formats.sample_count);
+  desc->setSampleCount(host_sample_count);
   desc->setAlphaToCoverageEnabled(false);
   ApplyBlendStateToDescriptor(desc->colorAttachments(),
                               rendering_key.normalized_color_mask,
@@ -7478,7 +7504,10 @@ MetalPipelineCache::GetOrCreateTessellationPipelineState(
     }
     desc->setDepthAttachmentPixelFormat(depth_format);
     desc->setStencilAttachmentPixelFormat(stencil_format);
-    desc->setRasterSampleCount(sample_count);
+    desc->setRasterSampleCount(
+        (sample_count == 2 && !device->supportsTextureSampleCount(2))
+            ? 4u
+            : std::max(1u, sample_count));
     desc->setAlphaToCoverageEnabled(false);
     ApplyBlendStateToDescriptor(desc->colorAttachments(),
                                 normalized_color_mask, blendcontrol);
