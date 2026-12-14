@@ -287,6 +287,72 @@ REX_TEST_CASE_METHOD(Fixture, "Host update_root overrides M360 update slice when
   CHECK(ReadText(*Open("update:\\patch.ff").file) == "HOST_UPDATE");
 }
 
+REX_TEST_CASE_METHOD(Fixture, "M360 layers sibling sidecar archives lexicographically and unions mounts",
+                     "[filesystem][m360]") {
+  const auto dir = GetTemp() / "layered";
+  std::filesystem::create_directories(dir);
+
+  const auto base = WriteSyntheticM360(dir / "bo2.m360",
+                                       {
+                                           {"game", "default_mp.xex", "BASE_XEX"},
+                                           {"game", "common.ff", "BASE_COMMON"},
+                                           {"game", "base_only.txt", "FROM_BASE"},
+                                       });
+  // Unrelated sibling archive must be ignored.
+  WriteSyntheticM360(dir / "nfsmw.m360", {{"game", "base_only.txt", "WRONG_GAME"}});
+
+  // Dash sidecar (sorts before dot sidecar because '-' < '.' in ASCII):
+  // overrides common.ff and provides update: slice.
+  WriteSyntheticM360(dir / "bo2-01-tu2.m360",
+                     {
+                         {"game", "common.ff", "TU2_COMMON"},
+                         {"game", "override_me.txt", "FROM_TU2"},
+                         {"update", "default_mp.xexp", "TU2_XEXP"},
+                     });
+
+  // Dot sidecar (sorts after dash sidecar): overrides override_me.txt and adds content: DLC slice.
+  WriteSyntheticM360(
+      dir / "bo2.dlc1.m360",
+      {
+          {"game", "override_me.txt", "FROM_DLC1"},
+          {"content",
+           "0000000000000000/415608C3/00000002/303D76C31440625195B6B338D4F88241661B782E41/dlc1.ff",
+           "DLC1_BYTES"},
+      });
+
+  const auto sidecars = M360Archive::FindSidecarLayers(base);
+  REQUIRE(sidecars.size() == 2);
+  CHECK(sidecars[0].filename() == "bo2-01-tu2.m360");
+  CHECK(sidecars[1].filename() == "bo2.dlc1.m360");
+
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(base, {}, MountFlags::kNone));
+  CHECK(ReadText(*Open("game:\\default_mp.xex").file) == "BASE_XEX");
+  CHECK(ReadText(*Open("game:\\base_only.txt").file) == "FROM_BASE");
+  CHECK(ReadText(*Open("game:\\COMMON.FF").file) == "TU2_COMMON");
+  CHECK(ReadText(*Open("game:\\override_me.txt").file) == "FROM_DLC1");
+  CHECK(ReadText(*Open("update:\\default_mp.xexp").file) == "TU2_XEXP");
+  CHECK(ReadText(*Open("content:\\0000000000000000\\415608C3\\00000002\\"
+                       "303D76C31440625195B6B338D4F88241661B782E41\\dlc1.ff")
+                      .file) == "DLC1_BYTES");
+}
+
+REX_TEST_CASE_METHOD(Fixture, "M360 tolerates trailing bytes from interrupted tail-append merge",
+                     "[filesystem][m360]") {
+  const auto path = WriteSyntheticM360(GetTemp() / "crash_safe.m360",
+                                       {{"game", "default.xex", "INTACT_BASE"}});
+  // Simulate an interrupted tail-append merge that wrote extra payload bytes past old total_size
+  // before swapping the 64-byte header at offset 0.
+  {
+    std::ofstream append(path, std::ios::binary | std::ios::app);
+    REQUIRE(append.is_open());
+    const std::string garbage(8192, 'X');
+    append.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+    REQUIRE(append.good());
+  }
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(path, {}, MountFlags::kNone));
+  CHECK(ReadText(*Open("game:\\default.xex").file) == "INTACT_BASE");
+}
+
 REX_TEST_CASE_METHOD(Fixture, "Optional real M360 archive smoke verification via REX_TEST_M360_PATH",
                      "[filesystem][m360][m360-real]") {
   const char* env_path = std::getenv("REX_TEST_M360_PATH");

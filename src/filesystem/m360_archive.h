@@ -70,6 +70,13 @@ class M360Archive final : public NonCopyable {
   [[nodiscard]] static bool IsM360File(const std::filesystem::path& path);
 
   /**
+   * Discovers sibling sidecar overlay archives in the same directory matching `<stem>-*.m360`
+   * or `<stem>.*.m360`, sorted lexicographically (case-insensitive).
+   */
+  [[nodiscard]] static std::vector<std::filesystem::path> FindSidecarLayers(
+      const std::filesystem::path& base_path);
+
+  /**
    * Opens and validates an .m360 archive, verifying magic, total_size (truncation check),
    * TOC CRC32, JSON schema, and every entry's byte bounds.
    */

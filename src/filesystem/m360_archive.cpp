@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -472,6 +473,56 @@ bool M360Archive::IsM360File(const std::filesystem::path& path) {
          LoadLE16(prefix.data() + 4) == kM360Version;
 }
 
+std::vector<std::filesystem::path> M360Archive::FindSidecarLayers(
+    const std::filesystem::path& base_path) {
+  std::vector<std::filesystem::path> layers;
+  std::error_code ec;
+  const std::filesystem::path parent = base_path.parent_path();
+  if (parent.empty() || !std::filesystem::is_directory(parent, ec)) {
+    return layers;
+  }
+  const std::string base_name = string::PathToUTF8(base_path.filename());
+  const std::string stem = string::PathToUTF8(base_path.stem());
+  if (stem.empty()) {
+    return layers;
+  }
+  const std::string dash_prefix = stem + "-";
+  const std::string dot_prefix = stem + ".";
+
+  for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+    std::error_code entry_ec;
+    if (!entry.is_regular_file(entry_ec)) {
+      continue;
+    }
+    const std::string name = string::PathToUTF8(entry.path().filename());
+    if (name.empty() || name[0] == '.' || string::utf8_equal_case(name, base_name)) {
+      continue;
+    }
+    if (name.size() <= 5 ||
+        !string::utf8_equal_case(std::string_view(name).substr(name.size() - 5), ".m360")) {
+      continue;
+    }
+    if (string::utf8_starts_with_case(name, dash_prefix) ||
+        string::utf8_starts_with_case(name, dot_prefix)) {
+      layers.push_back(entry.path());
+    }
+  }
+
+  std::ranges::sort(layers, [](const std::filesystem::path& a, const std::filesystem::path& b) {
+    const std::string sa = string::PathToUTF8(a.filename());
+    const std::string sb = string::PathToUTF8(b.filename());
+    std::string la = sa;
+    std::string lb = sb;
+    std::ranges::transform(la, la.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::ranges::transform(lb, lb.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (la != lb) {
+      return la < lb;
+    }
+    return sa < sb;
+  });
+  return layers;
+}
+
 Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::path& path) {
   const std::string utf8_path = string::PathToUTF8(path);
   const auto corrupt = [&](std::string detail) {
@@ -532,18 +583,20 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
   if (payload_align == 0 || !std::has_single_bit(payload_align)) {
     return corrupt(std::format("invalid payload_align {} (must be power of two)", payload_align));
   }
-  if (total_size != actual_size) {
+  // Reject any truncated file (actual_size < total_size). Trailing bytes past total_size are
+  // tolerated so a crash mid tail-append merge leaves the previous header+TOC intact.
+  if (actual_size < total_size) {
     return corrupt(std::format(
-        "truncated or size mismatch: header expects {} bytes, file has {} bytes (incomplete download?)",
+        "truncated archive: header expects {} bytes, file has {} bytes (incomplete download?)",
         total_size, actual_size));
   }
-  if (toc_offset < kM360HeaderSize || toc_offset > actual_size) {
-    return corrupt(std::format("toc_offset {} out of bounds (file size {})", toc_offset, actual_size));
+  if (toc_offset < kM360HeaderSize || toc_offset > total_size) {
+    return corrupt(std::format("toc_offset {} out of bounds (total_size {})", toc_offset, total_size));
   }
   if (toc_size == 0 || toc_size > kM360MaxTocSize) {
     return corrupt(std::format("invalid toc_size {} (must be 1..{})", toc_size, kM360MaxTocSize));
   }
-  if (toc_size > actual_size - toc_offset || toc_offset + toc_size != total_size) {
+  if (toc_size > total_size - toc_offset || toc_offset + toc_size != total_size) {
     return corrupt(std::format("toc_offset ({}) + toc_size ({}) does not equal total_size ({})",
                                toc_offset, toc_size, total_size));
   }
