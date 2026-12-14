@@ -10,6 +10,7 @@
  */
 
 #include <bit>
+#include <cstdio>
 
 #include "kernel/xma/context.h"
 #include "kernel/xma/decoder.h"
@@ -26,12 +27,41 @@
 #include <rex/thread_audio.h>
 #include <rex/platform/sync.h>
 #include "kernel/settings_access.h"
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 
 extern "C" {
 #include "libavutil/log.h"
 }  // extern "C"
 
 namespace rex::kernel {
+
+namespace {
+
+class XmaSettings final : public SettingOwner {
+ public:
+  XmaSettings() : SettingOwner("xma") {}
+
+  REX_SETTING(bool, async_decode, true,
+              "Kicked XMA contexts decode on the XMA Decoder thread instead of the guest thread that "
+              "kicked them; off decodes inline on the kicking thread, for A/B runs on one build");
+};
+
+XmaSettings& GetXmaSettings() {
+  static XmaSettings& settings = [] -> XmaSettings& {
+    static XmaSettings owner;
+    if (auto registered = REX_SETTINGS().Register(owner); !registered) {
+      std::fprintf(stderr, "xma settings are not registered, %s\n",
+                   registered.error().message.c_str());
+    }
+    return owner;
+  }();
+  return settings;
+}
+
+[[maybe_unused]] const bool g_xma_settings_registered = (GetXmaSettings(), true);
+
+}  // namespace
 
 XMADecoder::XMADecoder(kernel::FunctionDispatcher* function_dispatcher)
     : memory_(function_dispatcher->GetAddressSpace()), function_dispatcher_(function_dispatcher) {}
@@ -92,6 +122,8 @@ X_STATUS XMADecoder::Setup() {
   work_event_ = rex::platform::Event::CreateAutoResetEvent(false);
   REX_ASSERT(work_event_ != nullptr);
   worker_exited_ = rex::platform::Event::CreateManualResetEvent(false);
+  // Set before the spawn: a kick right after Setup queues for the worker, which scans on start.
+  worker_loop_running_ = true;
   worker_ = rex::platform::Spawn("XMA Decoder", [this](const std::stop_token& stop) {
     WorkerThreadMain(stop);
     worker_exited_->Set();
@@ -103,30 +135,55 @@ X_STATUS XMADecoder::Setup() {
 void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
   REXAPU_INFO("XMA Decoder: {}", rex::thread::SetThreadAudioPriority(
                                      GetRuntimeSettings().audio_thread_policy.Get()));
-  worker_loop_running_ = true;
+  REXAPU_INFO("XMA Decoder: xma.async_decode = {}", GetXmaSettings().async_decode.Get());
   while (!stop.stop_requested()) {
-    bool did_work = false;
-    for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {
-      XMAContext& context = contexts_[n];
-      bool worked = context.Work();
-      if (worked) {
-        context.SignalWorkDone();
-        REX_PERF_INC("xma_frames_decoded");
+    for (u32 w = 0; w < pending_.size() && !stop.stop_requested(); ++w) {
+      for (u64 bits = pending_[w].exchange(0, std::memory_order_acq_rel); bits; bits &= bits - 1) {
+        WorkContext(contexts_[w * 64 + std::countr_zero(bits)]);
       }
-      did_work = did_work || worked;
     }
 
     if (paused_) {
       pause_fence_.Signal();
       resume_fence_.Wait();
+      // Kicks during the pause and a restore's enabled contexts set bits without a wake.
+      continue;
     }
 
-    if (did_work) {
+    // Pairs with MarkPending (seq_cst both sides): either this re-check sees the new bit or the
+    // kicker sees worker_idle_ and sets work_event_, so no kick is left asleep.
+    worker_idle_.store(true);
+    if (HasPending()) {
+      worker_idle_.store(false);
       continue;
     }
     rex::platform::Wait(work_event_.get(), false);
+    worker_idle_.store(false);
   }
   worker_loop_running_ = false;
+}
+
+void XMADecoder::WorkContext(XMAContext& context) {
+  if (context.Work()) {
+    context.SignalWorkDone();
+    REX_PERF_INC("xma_frames_decoded");
+  }
+}
+
+void XMADecoder::MarkPending(u32 kick_index, u32 bits) {
+  pending_[kick_index / 2].fetch_or(u64{bits} << (32 * (kick_index & 1)));
+  if (worker_idle_.exchange(false)) {
+    work_event_->Set();
+  }
+}
+
+bool XMADecoder::HasPending() const {
+  for (const auto& word : pending_) {
+    if (word.load()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void XMADecoder::Shutdown() {
@@ -197,7 +254,13 @@ bool XMADecoder::BlockOnContext(u32 context_ptr, bool poll) {
   }
 
   XMAContext& context = contexts_[context_id];
-  return context.WaitIdle(poll);
+  if (poll) {
+    // A kick the worker has not decoded yet keeps the context busy, as the hardware would.
+    return !(context.IsAllocated() && context.IsEnabled()) && context.WaitIdle(true);
+  }
+  // Decode a kick still pending here, so the caller sees the pass the kick asked for.
+  WorkContext(context);
+  return context.WaitIdle(false);
 }
 
 bool XMADecoder::SignalContext(u32 base_register, u32 context_physical_address) {
@@ -253,7 +316,8 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
 
   if (r >= XMARegister::Context0Kick && r <= XMARegister::Context9Kick) {
     // XMAEnableContext writes the kick registers.
-    u32 base_context_id = (r - XMARegister::Context0Kick) * 32;
+    const u32 kick_index = r - XMARegister::Context0Kick;
+    u32 base_context_id = kick_index * 32;
     u32 kicked_value = value;
     for (int i = 0; value && i < 32; ++i, value >>= 1) {
       if (value & 1) {
@@ -262,14 +326,16 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
         context.Enable();
       }
     }
-    // Decode inline, a worker sweep would stall the audio thread 50 to 100ms in kick bursts.
+    if (GetXmaSettings().async_decode.Get() && worker_loop_running_) {
+      // The XMA Decoder thread decodes it; lock, clear and a blocking wait decode a kick it has
+      // not reached yet, so each kick still gets exactly one pass before the guest touches it.
+      MarkPending(kick_index, kicked_value);
+      return;
+    }
+    // Inline: waiting on the worker instead stalled the audio thread 50 to 100ms in kick bursts.
     for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
       if (kicked_value & 1) {
-        u32 context_id = base_context_id + i;
-        auto& context = contexts_[context_id];
-        if (context.Work()) {
-          context.SignalWorkDone();
-        }
+        WorkContext(contexts_[base_context_id + i]);
       }
     }
     work_event_->Set();
@@ -280,6 +346,7 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
       if (value & 1) {
         u32 context_id = base_context_id + i;
         auto& context = contexts_[context_id];
+        WorkContext(context);
         context.Disable();
         // Block until an in flight decode finishes before the guest may modify the context.
         context.WaitIdle(false);
@@ -291,6 +358,7 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
       if (value & 1) {
         u32 context_id = base_context_id + i;
         XMAContext& context = contexts_[context_id];
+        WorkContext(context);
         context.Clear();
       }
     }
@@ -351,7 +419,12 @@ bool XMADecoder::RestoreSavepoint(const SavepointState& state) {
   }
   std::copy(state.registers.begin(), state.registers.end(), std::begin(register_file_.values));
   context_bitmap_.GetWords() = state.context_bitmap;
-  for (u32 i = 0; i < kContextCount; ++i) contexts_[i].RestoreSavepoint(state.contexts[i]);
+  for (auto& word : pending_) word.store(0);
+  for (u32 i = 0; i < kContextCount; ++i) {
+    contexts_[i].RestoreSavepoint(state.contexts[i]);
+    // A context saved enabled was kicked and not yet decoded: the worker owes it a pass.
+    if (contexts_[i].IsEnabled()) pending_[i / 64].fetch_or(u64{1} << (i % 64));
+  }
   return true;
 }
 

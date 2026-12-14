@@ -103,6 +103,11 @@ class XMADecoder {
 
  private:
   void WorkerThreadMain(const std::stop_token& stop);
+  /** Runs one decode pass of a kicked context; a context that is not enabled is left alone. */
+  static void WorkContext(XMAContext& context);
+  /** Queues kicked contexts (bits of one 32-context kick register) for the worker. */
+  void MarkPending(u32 kick_index, u32 bits);
+  bool HasPending() const;
 
   static u32 MMIOReadRegisterThunk(void* context, u32 addr) {
     return static_cast<XMADecoder*>(context)->ReadRegister(addr);
@@ -124,6 +129,10 @@ class XMADecoder {
   std::atomic<bool> worker_loop_running_ = false;
   rex::platform::Fence pause_fence_;  /**< Signaled when the worker paused */
   rex::platform::Fence resume_fence_; /**< Signaled when resume is requested */
+  /** Kicked contexts the worker has not visited yet, one bit per context. */
+  std::array<std::atomic<u64>, kContextCount / 64> pending_{};
+  /** The worker found no pending bit and is about to wait (or waits) on work_event_. */
+  std::atomic<bool> worker_idle_ = false;
 
   XMARegisterFile register_file_;
   rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_read_once_;

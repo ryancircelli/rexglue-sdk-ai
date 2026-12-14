@@ -89,6 +89,10 @@ bool XMAContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
+  // Another thread (worker, or a lock/clear/block on a pending kick) may have taken this kick.
+  if (!IsAllocated() || !IsEnabled()) {
+    return false;
+  }
   SetEnabled(false);
 
   auto context_ptr = GetAddressSpace()->TranslateVirtual(GetGuestPtr());
@@ -286,6 +290,7 @@ void XMAContext::Release() {
   REX_ASSERT(IsAllocated());
 
   SetAllocated(false);
+  SetEnabled(false);
   ResetDecoderState();
   auto context_ptr = GetAddressSpace()->TranslateVirtual(GetGuestPtr());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));

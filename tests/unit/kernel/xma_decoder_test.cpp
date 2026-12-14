@@ -29,6 +29,10 @@
 #include <rex/kernel/title_runtime.h>
 
 #include "../kernel/kernel_fixture.h"
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <pthread.h>
+#endif
 #include "kernel/title_state.h"
 
 using rex::kernel::X_STATUS;
@@ -1059,4 +1063,366 @@ REX_TEST_CASE("XMAContext::Work swaps a continuation-only packet entered on a do
   CHECK(after.input_buffer_1_valid == 0);
   CHECK(after.current_buffer == 0);
   CHECK(after.error_status == 0);
+}
+
+// Async decode (xma.async_decode): a kick queues the context for the XMA Decoder thread.
+namespace {
+
+constexpr rex::u32 kKickBase = 0x1940;
+constexpr rex::u32 kLockBase = 0x1A40;
+constexpr rex::u32 kClearBase = 0x1A80;
+// 3 silent mono frames, 4 subframes each, flushed carry included (see the carry flush test above).
+constexpr rex::u32 kSilentStreamBlocks = 12;
+
+struct AsyncXmaRig {
+  rex::test::KernelFixture fixture;
+  rex::kernel::GuestAddressSpace* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+  std::unique_ptr<rex::kernel::XMADecoder> decoder = MakeDecoder(fixture);
+
+  struct Voice {
+    rex::u32 ctx = 0;
+    rex::u32 in = 0;
+    rex::u32 out = 0;
+  };
+
+  Voice NewVoice() {
+    Voice v;
+    v.ctx = decoder->AllocateContext();
+    REQUIRE(v.ctx != 0);
+    v.in = AllocPhysicalZero(memory, XMAContext::kBytesPerPacket);
+    v.out = AllocPhysicalZero(memory, 24 * 256);
+    WriteSilentFrames(memory->TranslateVirtual<rex::u8*>(v.in), 3);
+    return v;
+  }
+  // The NFSMW carry flush stream: one packet, input runs dry, final carried frame must flush.
+  void Load(const Voice& v) {
+    const std::array<rex::u8, 64> zero{};
+    rex::kernel::XMA_CONTEXT_DATA init(zero.data());
+    init.input_buffer_0_ptr = memory->GetPhysicalAddress(v.in);
+    init.input_buffer_0_packet_count = 1;
+    init.input_buffer_0_valid = 1;
+    init.input_buffer_read_offset = XMAContext::kBitsPerPacketHeader;
+    init.output_buffer_ptr = memory->GetPhysicalAddress(v.out);
+    init.output_buffer_block_count = 24;
+    init.output_buffer_valid = 1;
+    init.subframe_decode_count = 4;
+    init.sample_rate = 3;
+    init.Store(memory->TranslateVirtual(v.ctx));
+  }
+  rex::kernel::XMA_CONTEXT_DATA Data(const Voice& v) {
+    return rex::kernel::XMA_CONTEXT_DATA(memory->TranslateVirtual(v.ctx));
+  }
+  bool Signal(rex::u32 base, const Voice& v) {
+    return decoder->SignalContext(base, memory->GetPhysicalAddress(v.ctx));
+  }
+  // Polls the guest-visible write offset like a title spinning after XMAEnableContext.
+  bool WaitWriteOffset(const Voice& v, rex::u32 blocks,
+                       std::chrono::milliseconds limit = std::chrono::milliseconds(2000)) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (Data(v).output_buffer_write_offset == blocks) return true;
+      std::this_thread::yield();
+    }
+    return false;
+  }
+};
+
+struct AsyncDecodeSetting {
+  explicit AsyncDecodeSetting(bool on) {
+    REQUIRE(REX_SETTINGS().SetText("xma.async_decode", on ? "true" : "false"));
+  }
+  ~AsyncDecodeSetting() { (void)REX_SETTINGS().SetText("xma.async_decode", "true"); }
+};
+
+// Context words without the buffer pointers (DWORDs 5 to 8), which differ between fixtures.
+std::array<rex::u8, 64> GuestWords(const rex::u8* context) {
+  std::array<rex::u8, 64> words{};
+  std::memcpy(words.data(), context, 64);
+  std::memset(words.data() + 20, 0, 16);
+  return words;
+}
+
+#if defined(__APPLE__)
+int CountThreadsNamed(const char* name) {
+  thread_act_array_t threads = nullptr;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return -1;
+  int named = 0;
+  for (mach_msg_type_number_t i = 0; i < count; ++i) {
+    char buffer[64] = {};
+    if (pthread_t thread = pthread_from_mach_thread_np(threads[i]);
+        thread && pthread_getname_np(thread, buffer, sizeof(buffer)) == 0 &&
+        std::strcmp(buffer, name) == 0) {
+      ++named;
+    }
+    mach_port_deallocate(mach_task_self(), threads[i]);
+  }
+  vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads),
+                count * sizeof(thread_act_t));
+  return named;
+}
+#endif
+
+template <typename F>
+bool FinishesWithin(std::chrono::seconds limit, F&& body) {
+  auto task = std::async(std::launch::async, std::forward<F>(body));
+  return task.wait_for(limit) == std::future_status::ready;
+}
+
+}  // namespace
+
+REX_TEST_CASE("An async XMA kick returns before the decode and the worker completes it",
+              "[kernel][xma][xma_async]") {
+  AsyncXmaRig rig;
+  AsyncDecodeSetting async(true);
+  const auto v = rig.NewVoice();
+  rig.Load(v);
+
+  // Park the worker: a kick that decoded on this thread would move the write offset right away.
+  rig.decoder->Pause();
+  REQUIRE(rig.Signal(kKickBase, v));
+  CHECK(rig.Data(v).output_buffer_write_offset == 0);
+  CHECK_FALSE(rig.decoder->BlockOnContext(v.ctx, true));  // the pending kick keeps it busy
+  rig.decoder->Resume();
+
+  CHECK(rig.WaitWriteOffset(v, kSilentStreamBlocks));
+  CHECK(rig.decoder->BlockOnContext(v.ctx, true));
+  const auto after = rig.Data(v);
+  CHECK(after.input_buffer_0_valid == 0);
+  CHECK(after.output_buffer_valid == 1);
+}
+
+REX_TEST_CASE("XMA kicks decode inline when xma.async_decode is off", "[kernel][xma][xma_async]") {
+  AsyncXmaRig rig;
+  AsyncDecodeSetting inline_decode(false);
+  const auto v = rig.NewVoice();
+  rig.Load(v);
+  rig.decoder->Pause();
+  REQUIRE(rig.Signal(kKickBase, v));
+  CHECK(rig.Data(v).output_buffer_write_offset == kSilentStreamBlocks);
+  rig.decoder->Resume();
+}
+
+REX_TEST_CASE("Lock, clear and a blocking wait decode an XMA kick the worker has not reached",
+              "[kernel][xma][xma_async]") {
+  AsyncXmaRig rig;
+  AsyncDecodeSetting async(true);
+  const auto v = rig.NewVoice();
+
+  rig.decoder->Pause();  // the worker cannot take the kick, so the caller must
+  rig.Load(v);
+  REQUIRE(rig.Signal(kKickBase, v));
+  REQUIRE(rig.Signal(kLockBase, v));
+  CHECK(rig.Data(v).output_buffer_write_offset == kSilentStreamBlocks);
+
+  REQUIRE(rig.Signal(kClearBase, v));
+  rig.Load(v);
+  REQUIRE(rig.Signal(kKickBase, v));
+  CHECK(rig.decoder->BlockOnContext(v.ctx, false));
+  CHECK(rig.Data(v).output_buffer_write_offset == kSilentStreamBlocks);
+
+  // A kick then clear decodes first, as the inline decoder did, then resets the context.
+  REQUIRE(rig.Signal(kClearBase, v));
+  rig.Load(v);
+  REQUIRE(rig.Signal(kKickBase, v));
+  REQUIRE(rig.Signal(kClearBase, v));
+  const auto cleared = rig.Data(v);
+  CHECK(cleared.output_buffer_write_offset == 0);
+  CHECK(cleared.input_buffer_0_valid == 0);
+  rig.decoder->Resume();
+}
+
+REX_TEST_CASE("The async XMA decode matches the inline decode on the NFSMW edge cases",
+              "[kernel][xma][xma_async]") {
+  // Same streams through the register path both ways; every guest-visible word must agree.
+  std::array<std::array<rex::u8, 64>, 2> contexts{};
+  std::array<std::vector<rex::u8>, 2> outputs;
+  for (int mode = 0; mode < 2; ++mode) {
+    AsyncXmaRig rig;
+    AsyncDecodeSetting setting(mode == 1);
+    const auto v = rig.NewVoice();
+    rig.Load(v);
+    REQUIRE(rig.Signal(kKickBase, v));
+    REQUIRE(rig.decoder->BlockOnContext(v.ctx, false));
+    // Second kick on the drained stream: the carry flush must not emit a second time.
+    REQUIRE(rig.Signal(kKickBase, v));
+    REQUIRE(rig.decoder->BlockOnContext(v.ctx, false));
+    contexts[mode] = GuestWords(rig.memory->TranslateVirtual<rex::u8*>(v.ctx));
+    const auto* out = rig.memory->TranslateVirtual<rex::u8*>(v.out);
+    outputs[mode].assign(out, out + 24 * 256);
+    CHECK(rig.Data(v).output_buffer_write_offset == kSilentStreamBlocks);
+  }
+  CHECK(contexts[0] == contexts[1]);
+  CHECK(outputs[0] == outputs[1]);
+}
+
+REX_TEST_CASE("A double-buffered XMA refill decodes the same async as inline",
+              "[kernel][xma][xma_async]") {
+  // 4fee6a1d: buffer 1 arriving after error_status 4 must clear it and fill the ring in one kick.
+  std::array<std::array<rex::u8, 64>, 2> contexts{};
+  for (int mode = 0; mode < 2; ++mode) {
+    AsyncXmaRig rig;
+    AsyncDecodeSetting setting(mode == 1);
+    const auto v = rig.NewVoice();
+    const rex::u32 in1 = AllocPhysicalZero(rig.memory, XMAContext::kBytesPerPacket);
+    WriteSilentFrames(rig.memory->TranslateVirtual<rex::u8*>(in1), 3);
+    rig.Load(v);
+    auto data = rig.Data(v);
+    data.input_buffer_1_ptr = rig.memory->GetPhysicalAddress(in1);
+    data.input_buffer_1_packet_count = 1;
+    data.Store(rig.memory->TranslateVirtual(v.ctx));
+    REQUIRE(rig.Signal(kKickBase, v));
+    REQUIRE(rig.decoder->BlockOnContext(v.ctx, false));
+    data = rig.Data(v);
+    data.input_buffer_1_valid = 1;
+    data.Store(rig.memory->TranslateVirtual(v.ctx));
+    REQUIRE(rig.Signal(kKickBase, v));
+    REQUIRE(rig.decoder->BlockOnContext(v.ctx, false));
+    contexts[mode] = GuestWords(rig.memory->TranslateVirtual<rex::u8*>(v.ctx));
+  }
+  const rex::kernel::XMA_CONTEXT_DATA inline_data(contexts[0].data());
+  const rex::kernel::XMA_CONTEXT_DATA async_data(contexts[1].data());
+  CHECK(async_data.error_status == inline_data.error_status);
+  CHECK(async_data.output_buffer_write_offset == inline_data.output_buffer_write_offset);
+  CHECK(contexts[0] == contexts[1]);
+}
+
+REX_TEST_CASE("Concurrent async XMA kicks, locks and clears lose no wake and never deadlock",
+              "[kernel][xma][xma_async]") {
+  AsyncXmaRig rig;
+  AsyncDecodeSetting async(true);
+  constexpr int kThreads = 6;
+  constexpr int kVoicesPerThread = 8;  // 48 contexts across all 10 kick registers' first words
+  constexpr int kRounds = 150;
+  std::vector<std::vector<AsyncXmaRig::Voice>> voices(kThreads);
+  for (auto& set : voices) {
+    for (int i = 0; i < kVoicesPerThread; ++i) set.push_back(rig.NewVoice());
+  }
+  std::atomic<int> lost{0}, wrong{0};
+  std::atomic<bool> done{false};
+
+  const bool finished = FinishesWithin(std::chrono::seconds(60), [&] {
+    // Savepoint-style quiesce racing the guest threads.
+    std::thread pauser([&] {
+      while (!done.load()) {
+        rig.decoder->Pause();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        rig.decoder->Resume();
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+      }
+    });
+    std::vector<std::thread> guests;
+    for (int t = 0; t < kThreads; ++t) {
+      guests.emplace_back([&, t] {
+        for (int round = 0; round < kRounds; ++round) {
+          for (const auto& v : voices[t]) {
+            rig.Signal(kClearBase, v);
+            rig.Load(v);
+            rig.Signal(kKickBase, v);
+          }
+          for (size_t i = 0; i < voices[t].size(); ++i) {
+            const auto& v = voices[t][i];
+            switch ((round + i) % 3) {
+              case 0:  // spin on the write offset with no XMA call: only the worker can finish it
+                if (!rig.WaitWriteOffset(v, kSilentStreamBlocks, std::chrono::seconds(5))) ++lost;
+                rig.decoder->BlockOnContext(v.ctx, false);
+                break;
+              case 1:  // XMADisableContext
+                rig.Signal(kLockBase, v);
+                rig.decoder->BlockOnContext(v.ctx, false);
+                break;
+              default:  // XMABlockWhileInUse
+                rig.decoder->BlockOnContext(v.ctx, false);
+                break;
+            }
+            if (rig.Data(v).output_buffer_write_offset != kSilentStreamBlocks) ++wrong;
+          }
+        }
+      });
+    }
+    for (auto& g : guests) g.join();
+    done = true;
+    pauser.join();
+  });
+  REQUIRE(finished);
+  CHECK(lost.load() == 0);
+  CHECK(wrong.load() == 0);
+}
+
+REX_TEST_CASE("An XMA savepoint restore decodes contexts saved with a pending kick",
+              "[kernel][xma][xma_async][savepoint]") {
+  // Before the rescan, a restored enabled context waited for an unrelated kick to wake the
+  // worker, and BO2's voice pool ran dry (sub_82589CC0). The restore itself must hand it to the
+  // worker.
+  for (const bool async_on : {true, false}) {
+    AsyncXmaRig rig;
+    AsyncDecodeSetting setting(async_on);
+    const auto v = rig.NewVoice();
+    rig.Load(v);
+    rig.decoder->Pause();
+    if (async_on) REQUIRE(rig.Signal(kKickBase, v));
+    rex::kernel::XMADecoder::SavepointState state;
+    REQUIRE(rig.decoder->CaptureSavepoint(state));
+    const rex::u32 index = (rig.memory->GetPhysicalAddress(v.ctx) -
+                            rig.decoder->GetContextArrayAddress()) / 64;
+    if (async_on) {
+      CHECK(state.contexts[index].enabled);
+    } else {
+      // A guest thread suspended between Enable and its inline pass leaves the context enabled.
+      state.contexts[index].enabled = true;
+    }
+    rig.decoder->Resume();
+    if (!async_on) REQUIRE(rig.Signal(kKickBase, v));
+    REQUIRE(rig.decoder->BlockOnContext(v.ctx, false));
+    REQUIRE(rig.Data(v).output_buffer_write_offset == kSilentStreamBlocks);
+
+    // Load the save point: guest RAM back to the capture, then the decoder state.
+    rig.Load(v);
+    REQUIRE(rex::kernel::savepoint::RestoreXmaSavepoint(*rig.decoder, state));
+    // No kick after the restore: the worker alone must decode the saved pending pass.
+    CHECK(rig.WaitWriteOffset(v, kSilentStreamBlocks));
+  }
+}
+
+REX_TEST_CASE("Shutdown with async XMA kicks in flight joins the worker and leaves no thread",
+              "[kernel][xma][xma_async]") {
+  rex::test::KernelFixture fixture;
+  auto* memory = StateOf(fixture.GetRuntime()).GetAddressSpace();
+#if defined(__APPLE__)
+  const int before = CountThreadsNamed("XMA Decoder");
+#endif
+  auto decoder = MakeDecoder(fixture);
+  AsyncDecodeSetting async(true);
+#if defined(__APPLE__)
+  for (int i = 0; i < 1000 && CountThreadsNamed("XMA Decoder") == before; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(CountThreadsNamed("XMA Decoder") == before + 1);
+#endif
+  const rex::u32 out = AllocPhysicalZero(memory, 24 * 256);
+  const rex::u32 in = AllocPhysicalZero(memory, XMAContext::kBytesPerPacket);
+  WriteSilentFrames(memory->TranslateVirtual<rex::u8*>(in), 3);
+  for (int i = 0; i < 64; ++i) {
+    const rex::u32 ctx = decoder->AllocateContext();
+    REQUIRE(ctx != 0);
+    const std::array<rex::u8, 64> zero{};
+    rex::kernel::XMA_CONTEXT_DATA init(zero.data());
+    init.input_buffer_0_ptr = memory->GetPhysicalAddress(in);
+    init.input_buffer_0_packet_count = 1;
+    init.input_buffer_0_valid = 1;
+    init.input_buffer_read_offset = XMAContext::kBitsPerPacketHeader;
+    init.output_buffer_ptr = memory->GetPhysicalAddress(out);
+    init.output_buffer_block_count = 24;
+    init.output_buffer_valid = 1;
+    init.subframe_decode_count = 4;
+    init.sample_rate = 3;
+    init.Store(memory->TranslateVirtual(ctx));
+    decoder->SignalContext(kKickBase, memory->GetPhysicalAddress(ctx));
+  }
+  REQUIRE(FinishesWithin(std::chrono::seconds(5), [&] { decoder->Shutdown(); }));
+#if defined(__APPLE__)
+  CHECK(CountThreadsNamed("XMA Decoder") == before);
+#endif
+  // In-app switching tears the APU down again through the destructor.
+  REQUIRE(FinishesWithin(std::chrono::seconds(5), [&] { decoder.reset(); }));
 }
