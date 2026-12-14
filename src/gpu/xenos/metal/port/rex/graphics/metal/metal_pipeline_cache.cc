@@ -43,6 +43,51 @@
 #include <utility>
 #include <vector>
 
+#if REX_PLATFORM_IOS
+namespace {
+void LogIosMslCompileError(const char* stage, uint64_t hash,
+                           uint64_t modification, NS::Error* error) {
+  static constexpr uint32_t kMaxLoggedErrors = 32;
+  static std::atomic<uint32_t> logged_count{0};
+  const uint32_t idx =
+      logged_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (idx > kMaxLoggedErrors) {
+    if (idx == kMaxLoggedErrors + 1) {
+      std::fprintf(stderr,
+                   "[ios-gpu] MSL compile error: further errors suppressed "
+                   "(limit=%u)\n",
+                   kMaxLoggedErrors);
+      std::fflush(stderr);
+    }
+    return;
+  }
+  const char* raw =
+      (error && error->localizedDescription())
+          ? error->localizedDescription()->utf8String()
+          : "unknown";
+  std::string compact;
+  compact.reserve(200);
+  for (const char* p = raw; p && *p && compact.size() < 200; ++p) {
+    const char c = *p;
+    if (c == '\n' || c == '\r' || c == '\t') {
+      if (!compact.empty() && compact.back() != ' ') {
+        compact.push_back(' ');
+      }
+    } else {
+      compact.push_back(c);
+    }
+  }
+  std::fprintf(stderr,
+               "[ios-gpu] MSL compile error #%u stage=%s hash=%016llx "
+               "mod=%llx err=%s\n",
+               idx, stage ? stage : "?",
+               static_cast<unsigned long long>(hash),
+               static_cast<unsigned long long>(modification), compact.c_str());
+  std::fflush(stderr);
+}
+}  // namespace
+#endif
+
 #include "third_party/metal-cpp/Foundation/NSProcessInfo.hpp"
 #include "third_party/metal-cpp/Foundation/NSURL.hpp"
 
@@ -3359,6 +3404,9 @@ bool MetalPipelineCache::EnsureDepthOnlyPixelShader() {
     REXLOG_WARN("[native-first] depth-only pixel shader: MSL compile failed "
                 "({}); converter",
                 error ? error->localizedDescription()->utf8String() : "?");
+#if REX_PLATFORM_IOS
+    LogIosMslCompileError("depth-only-PS", 0, 0, error);
+#endif
   }
   if (!shader_translator_ || !dxbc_to_dxil_converter_ ||
       !metal_shader_converter_) {
@@ -3971,6 +4019,10 @@ bool MetalPipelineCache::CompileNativeXlate(
                 vertex ? "VS" : "PS", hash, translation->modification(), n,
                 error ? error->localizedDescription()->utf8String()
                       : "no function");
+#if REX_PLATFORM_IOS
+    LogIosMslCompileError(vertex ? "VS" : "PS", hash,
+                          translation->modification(), error);
+#endif
     if (library) {
       library->release();
     }

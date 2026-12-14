@@ -28,6 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -520,10 +521,20 @@ bool MetalRenderTargetCache::TileResolveEnabled() {
   // MTLSimDevice does not support tile render pipelines; fall back cleanly to compute resolve.
   return false;
 #endif
-  // Default on since 2026-10-13 (docs/tile-resolve-20261013.md, follow-up);
-  // metal_tile_resolve=false is the kill switch.
+  // Default on on macOS since 2026-10-13 (docs/tile-resolve-20261013.md,
+  // follow-up); defaults off on iOS until Apple9 tile-stage behavior is
+  // verified (REX_CVAR_METAL_TILE_RESOLVE=true opts in).
   static const bool on = [] {
     const bool enabled = REXCVAR_GET(metal_tile_resolve);
+#if REX_PLATFORM_IOS
+    REXLOG_INFO(
+        "[ios-gpu] tile_resolve={} (default=off; override via "
+        "REX_CVAR_METAL_TILE_RESOLVE=true)",
+        enabled ? "on" : "off");
+    std::fprintf(stderr, "[ios-gpu] tile_resolve=%s\n",
+                 enabled ? "on" : "off");
+    std::fflush(stderr);
+#endif
     if (enabled) {
       REXLOG_INFO(
           "[tile-resolve] on (metal_tile_resolve=false turns it off): colour "
