@@ -763,6 +763,19 @@ if (APPLE AND REXGLUE_USE_METAL)
                         "-framework Metal" "-framework Foundation" "-framework QuartzCore")
   rexglue_link_host_allocator(metal_shader_prebuild_tests)
   add_test(NAME metal_shader_prebuild_tests COMMAND metal_shader_prebuild_tests)
+
+  # Cross-pass deferred encoder (render/compute/blit/event-wait and command-buffer-aware barriers).
+  add_executable(metal_deferred_encoder_tests gpu/metal_deferred_encoder_test.cpp
+                 ${_mp}/metal/metal_deferred_render_encoder.cc
+                 ${_mp}/metal/ir_runtime_impl.mm
+                 ${_mpm}/port/rex/ui/metal/metal_api.cc)
+  target_include_directories(metal_deferred_encoder_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(metal_deferred_encoder_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
+  target_compile_options(metal_deferred_encoder_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
+  target_link_libraries(metal_deferred_encoder_tests PRIVATE rex::base Catch2::Catch2WithMain
+                        "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+  rexglue_link_host_allocator(metal_deferred_encoder_tests)
+  add_test(NAME metal_deferred_encoder_tests COMMAND metal_deferred_encoder_tests)
 endif ()
 
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.

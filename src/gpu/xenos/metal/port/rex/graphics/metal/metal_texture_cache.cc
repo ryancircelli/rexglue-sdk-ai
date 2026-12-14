@@ -246,7 +246,8 @@ class ScopedAutoreleasePool {
   NS::AutoreleasePool* pool_;
 };
 
-void SetEncoderLabel(MTL::CommandEncoder* encoder, const char* label) {
+template <typename EncoderT>
+void SetEncoderLabel(EncoderT encoder, const char* label) {
   if (!encoder || !label || !EncoderDebugLabelsEnabled()) {
     return;
   }
@@ -527,16 +528,18 @@ class MetalTextureCache::UploadBufferPool
     }
   }
 
-  void ReleaseAfter(MTL::CommandBuffer* cmd, MTL::Buffer* buffer) {
+  void ReleaseAfter(MTL::CommandBuffer* cmd, MTL::Buffer* buffer,
+                    MetalCommandProcessor* command_processor = nullptr) {
     if (!buffer) {
       return;
     }
     MTL::Buffer* buffers[] = {buffer};
-    ReleaseAfterBatch(cmd, buffers, 1);
+    ReleaseAfterBatch(cmd, buffers, 1, command_processor);
   }
 
   void ReleaseAfterBatch(MTL::CommandBuffer* cmd, MTL::Buffer* const* buffers,
-                         size_t count) {
+                         size_t count,
+                         MetalCommandProcessor* command_processor = nullptr) {
     if (!buffers || !count) {
       return;
     }
@@ -567,10 +570,15 @@ class MetalTextureCache::UploadBufferPool
       }
     }
     if (add_handler) {
-      pass_trace::EncodeBarrier(cmd);
-      cmd->addCompletedHandler(^(MTL::CommandBuffer* completed_cmd) {
+      auto handler = [](MTL::CommandBuffer* completed_cmd) {
         UploadBufferPool::HandleCommandBufferCompleted(completed_cmd);
-      });
+      };
+      if (command_processor) {
+        command_processor->QueueOrAddCompletedHandler(cmd, handler);
+      } else {
+        pass_trace::EncodeBarrier(cmd);
+        cmd->addCompletedHandler(handler);
+      }
     }
   }
 
@@ -710,6 +718,7 @@ MetalTextureCache::MetalTextureCache(MetalCommandProcessor* command_processor,
                                      uint32_t draw_resolution_scale_y)
     : TextureCache(register_file, shared_memory, draw_resolution_scale_x,
                    draw_resolution_scale_y),
+      draw_prep_lite2_on_(DrawPrepLite2On()),
       command_processor_(command_processor) {}
 
 MetalTextureCache::~MetalTextureCache() { Shutdown(); }
@@ -864,11 +873,10 @@ bool MetalTextureCache::FlushDeferredUploadEncoderBatch() {
     return true;
   }
   if (deferred_upload_compute_encoder_) {
-    MTL::ComputeCommandEncoder* compute_encoder =
-        deferred_upload_compute_encoder_;
+    ComputeEncoderRef compute_encoder = deferred_upload_compute_encoder_;
     deferred_upload_compute_encoder_ = nullptr;
     if (deferred_upload_on_precommit_) {
-      command_processor_->PrecommitEncoderEnd(compute_encoder);
+      command_processor_->PrecommitEncoderEnd(compute_encoder.real());
     }
     compute_encoder->endEncoding();
     compute_encoder->release();
@@ -881,13 +889,16 @@ bool MetalTextureCache::FlushDeferredUploadEncoderBatch() {
           MetalCommandProcessor::SharedMemoryUploadEncoderEndReason::
               kTextureDeferredBlit);
     }
-    MTL::BlitCommandEncoder* blit = pass_trace::Blit(cmd, "tex_upload_blit");
+    BlitEncoderRef blit =
+        command_processor_
+            ? command_processor_->OpenBlitEncoderOrDefer(cmd, "tex_upload_blit")
+            : BlitEncoderRef(pass_trace::Blit(cmd, "tex_upload_blit"));
     if (!blit) {
       REXLOG_ERROR("Metal texture upload: failed to create deferred blit encoder");
       success = false;
     } else {
       if (deferred_upload_on_precommit_) {
-        command_processor_->PrecommitEncoderBegin(blit);
+        command_processor_->PrecommitEncoderBegin(blit.real());
       }
       for (const DeferredUploadCopy& copy : deferred_upload_copies_) {
         const uint32_t n = TexBlitEncodeCount(
@@ -902,7 +913,7 @@ bool MetalTextureCache::FlushDeferredUploadEncoderBatch() {
         }
       }
       if (deferred_upload_on_precommit_) {
-        command_processor_->PrecommitEncoderEnd(blit);
+        command_processor_->PrecommitEncoderEnd(blit.real());
       }
       blit->endEncoding();
     }
@@ -1200,7 +1211,7 @@ bool MetalTextureCache::RequestTextureDataRange(Texture&,
   return false;
 }
 
-MTL::ComputeCommandEncoder* MetalTextureCache::GetDeferredUploadComputeEncoder(
+ComputeEncoderRef MetalTextureCache::GetDeferredUploadComputeEncoder(
     MTL::CommandBuffer* command_buffer) {
   if (!deferred_upload_batch_depth_ || !command_buffer) {
     return nullptr;
@@ -1219,12 +1230,17 @@ MTL::ComputeCommandEncoder* MetalTextureCache::GetDeferredUploadComputeEncoder(
           MetalCommandProcessor::SharedMemoryUploadEncoderEndReason::
               kTextureCompute);
     }
-    deferred_upload_compute_encoder_ = pass_trace::Compute(command_buffer, "tex_upload_compute");
+    deferred_upload_compute_encoder_ =
+        command_processor_
+            ? command_processor_->OpenComputeEncoderOrDefer(
+                  command_buffer, "tex_upload_compute")
+            : ComputeEncoderRef(
+                  pass_trace::Compute(command_buffer, "tex_upload_compute"));
     deferred_upload_on_precommit_ =
         precommit_target_cb_ && command_buffer == precommit_target_cb_;
     if (deferred_upload_compute_encoder_ && deferred_upload_on_precommit_) {
       command_processor_->PrecommitEncoderBegin(
-          deferred_upload_compute_encoder_);
+          deferred_upload_compute_encoder_.real());
     }
     if (deferred_upload_compute_encoder_) {
       SetEncoderLabel(deferred_upload_compute_encoder_,
@@ -2421,13 +2437,16 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       return;
     }
     if (buffer_pool) {
-      buffer_pool->ReleaseAfter(cmd, buffer);
+      buffer_pool->ReleaseAfter(cmd, buffer, command_processor_);
       return;
     }
-    pass_trace::EncodeBarrier(cmd);
-    cmd->addCompletedHandler(^(MTL::CommandBuffer*) {
-      buffer->release();
-    });
+    auto handler = [buffer](MTL::CommandBuffer*) { buffer->release(); };
+    if (command_processor_) {
+      command_processor_->QueueOrAddCompletedHandler(cmd, handler);
+    } else {
+      pass_trace::EncodeBarrier(cmd);
+      cmd->addCompletedHandler(handler);
+    }
   };
 
   MTL::Buffer* dest_buffer = acquire_buffer(size_t(dest_buffer_size));
@@ -2563,7 +2582,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     cmd = upload_batch_command_buffer_;
     upload_command_buffer_mode = UploadCommandBufferMode::kUploadBatch;
   } else if (use_current_command_buffer) {
-    cmd = command_processor_->GetCurrentCommandBuffer();
+    cmd = command_processor_->PeekCurrentCommandBuffer();
     upload_command_buffer_mode = UploadCommandBufferMode::kCurrentSubmission;
   } else {
     cmd = command_processor_->CreateStandaloneTransferCommandBuffer(
@@ -3052,10 +3071,10 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       use_blit_upload &&
       (is_upload_batch() || is_current_submission() || is_precommit()) &&
       deferred_upload_batch_depth_ != 0;
-  MTL::ComputeCommandEncoder* encoder = nullptr;
+  ComputeEncoderRef encoder;
   if (can_defer_upload_blits) {
     encoder = GetDeferredUploadComputeEncoder(cmd);
-    using_deferred_upload_encoder = encoder != nullptr;
+    using_deferred_upload_encoder = bool(encoder);
   }
   if (!encoder) {
     if (command_processor_ &&
@@ -3064,9 +3083,12 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
           MetalCommandProcessor::SharedMemoryUploadEncoderEndReason::
               kTextureCompute);
     }
-    encoder = pass_trace::Compute(cmd, "tex_gpu_load");
+    encoder =
+        command_processor_
+            ? command_processor_->OpenComputeEncoderOrDefer(cmd, "tex_gpu_load")
+            : ComputeEncoderRef(pass_trace::Compute(cmd, "tex_gpu_load"));
     if (encoder && is_precommit()) {
-      command_processor_->PrecommitEncoderBegin(encoder);
+      command_processor_->PrecommitEncoderBegin(encoder.real());
     }
   }
   if (!encoder) {
@@ -3085,7 +3107,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       return;
     }
     if (is_precommit()) {
-      command_processor_->PrecommitEncoderEnd(encoder);
+      command_processor_->PrecommitEncoderEnd(encoder.real());
     }
     encoder->endEncoding();
     compute_encoder_open = false;
@@ -3456,14 +3478,18 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
               MetalCommandProcessor::SharedMemoryUploadEncoderEndReason::
                   kTextureBlit);
         }
-        MTL::BlitCommandEncoder* blit = pass_trace::Blit(cmd, "tex_gpu_load_blit");
+        BlitEncoderRef blit =
+            command_processor_
+                ? command_processor_->OpenBlitEncoderOrDefer(
+                      cmd, "tex_gpu_load_blit")
+                : BlitEncoderRef(pass_trace::Blit(cmd, "tex_gpu_load_blit"));
         if (!blit) {
           release_repack_staging_for_encoded_failure();
           handle_upload_failure(true);
           return false;
         }
         if (is_precommit()) {
-          command_processor_->PrecommitEncoderBegin(blit);
+          command_processor_->PrecommitEncoderBegin(blit.real());
         }
 
         for (const PendingDirectUpload& upload : direct_uploads) {
@@ -3491,7 +3517,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
         }
 
         if (is_precommit()) {
-          command_processor_->PrecommitEncoderEnd(blit);
+          command_processor_->PrecommitEncoderEnd(blit.real());
         }
         blit->endEncoding();
       }
@@ -3501,7 +3527,8 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     if (buffer_pool) {
       MTL::Buffer* buffers_to_release[3] = {transient_source_buffer,
                                             constants_buffer, dest_buffer};
-      buffer_pool->ReleaseAfterBatch(cmd, buffers_to_release, 3);
+      buffer_pool->ReleaseAfterBatch(cmd, buffers_to_release, 3,
+                                     command_processor_);
       transient_source_buffer = nullptr;
     } else {
       release_buffer_after(cmd, transient_source_buffer, transient_source_size);
@@ -5314,53 +5341,50 @@ static MetalTextureCache::SamplerParameters BuildSamplerParametersFromFetch(
   return parameters;
 }
 
+MetalTextureCache::SamplerParameters
+MetalTextureCache::GetSamplerParametersSlow(
+    const DxbcShader::SamplerBinding& binding, uint32_t slot, uint32_t request,
+    int32_t aniso_override, uint64_t slot_gen) const {
+  const auto& regs = register_file();
+  const uint32_t* dwords =
+      &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6];
+  uint64_t q0, q1, q2;
+  std::memcpy(&q0, dwords, sizeof(q0));
+  std::memcpy(&q1, dwords + 2, sizeof(q1));
+  std::memcpy(&q2, dwords + 4, sizeof(q2));
+  uint64_t h = (uint64_t(request) ^ q0) * UINT64_C(0x9E3779B97F4A7C15);
+  h = (h ^ q1) * UINT64_C(0x9E3779B97F4A7C15);
+  h = (h ^ q2) * UINT64_C(0x9E3779B97F4A7C15);
+  SamplerParamsMemoEntry& entry =
+      sampler_params_memo_[h >> (64 - kSamplerParamsMemoSizeLog2)];
+  SamplerParamsL1Entry& l1 = sampler_params_l1_[slot];
+  if (entry.valid && entry.request == request &&
+      entry.aniso_override == aniso_override) {
+    uint64_t eq0, eq1, eq2;
+    std::memcpy(&eq0, entry.dwords, sizeof(eq0));
+    std::memcpy(&eq1, entry.dwords + 2, sizeof(eq1));
+    std::memcpy(&eq2, entry.dwords + 4, sizeof(eq2));
+    if (((q0 ^ eq0) | (q1 ^ eq1) | (q2 ^ eq2)) == 0) {
+      l1 = {slot_gen, request, aniso_override, entry.parameters};
+      return entry.parameters;
+    }
+  }
+  entry.parameters = BuildSamplerParametersFromFetch(
+      regs, binding.fetch_constant, binding.mag_filter, binding.min_filter,
+      binding.mip_filter, binding.aniso_filter);
+  std::memcpy(entry.dwords, dwords, sizeof(entry.dwords));
+  entry.request = request;
+  entry.aniso_override = aniso_override;
+  entry.valid = true;
+  l1 = {slot_gen, request, aniso_override, entry.parameters};
+  return entry.parameters;
+}
+
 MetalTextureCache::SamplerParameters MetalTextureCache::GetSamplerParameters(
     const DxbcShader::SamplerBinding& binding) const {
-  if (DrawPrepLite2On()) {
-    const uint32_t slot = binding.fetch_constant & 31u;
-    const uint32_t request = uint32_t(binding.mag_filter) |
-                             (uint32_t(binding.min_filter) << 8) |
-                             (uint32_t(binding.mip_filter) << 16) |
-                             (uint32_t(binding.aniso_filter) << 24);
+  if (draw_prep_lite2_on_) {
     const int32_t aniso_override = int32_t(REXCVAR_GET(anisotropic_override));
-    const uint64_t slot_gen = fetch_slot_generation(slot);
-    SamplerParamsL1Entry& l1 = sampler_params_l1_[slot];
-    if (l1.slot_gen == slot_gen && l1.request == request &&
-        l1.aniso_override == aniso_override) {
-      return l1.parameters;
-    }
-    const auto& regs = register_file();
-    const uint32_t* dwords =
-        &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6];
-    uint64_t q0, q1, q2;
-    std::memcpy(&q0, dwords, sizeof(q0));
-    std::memcpy(&q1, dwords + 2, sizeof(q1));
-    std::memcpy(&q2, dwords + 4, sizeof(q2));
-    uint64_t h = (uint64_t(request) ^ q0) * UINT64_C(0x9E3779B97F4A7C15);
-    h = (h ^ q1) * UINT64_C(0x9E3779B97F4A7C15);
-    h = (h ^ q2) * UINT64_C(0x9E3779B97F4A7C15);
-    SamplerParamsMemoEntry& entry =
-        sampler_params_memo_[h >> (64 - kSamplerParamsMemoSizeLog2)];
-    if (entry.valid && entry.request == request &&
-        entry.aniso_override == aniso_override) {
-      uint64_t eq0, eq1, eq2;
-      std::memcpy(&eq0, entry.dwords, sizeof(eq0));
-      std::memcpy(&eq1, entry.dwords + 2, sizeof(eq1));
-      std::memcpy(&eq2, entry.dwords + 4, sizeof(eq2));
-      if (((q0 ^ eq0) | (q1 ^ eq1) | (q2 ^ eq2)) == 0) {
-        l1 = {slot_gen, request, aniso_override, entry.parameters};
-        return entry.parameters;
-      }
-    }
-    entry.parameters = BuildSamplerParametersFromFetch(
-        regs, binding.fetch_constant, binding.mag_filter, binding.min_filter,
-        binding.mip_filter, binding.aniso_filter);
-    std::memcpy(entry.dwords, dwords, sizeof(entry.dwords));
-    entry.request = request;
-    entry.aniso_override = aniso_override;
-    entry.valid = true;
-    l1 = {slot_gen, request, aniso_override, entry.parameters};
-    return entry.parameters;
+    return GetSamplerParametersWithAniso(binding, aniso_override);
   }
   return BuildSamplerParametersFromFetch(
       register_file(), binding.fetch_constant, binding.mag_filter,

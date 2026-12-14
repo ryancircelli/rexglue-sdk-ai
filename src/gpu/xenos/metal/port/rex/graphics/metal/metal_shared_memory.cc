@@ -284,6 +284,9 @@ void MetalSharedMemory::ApplyCompletedMemexportReadbacks(
   uint64_t cpu_skip_bytes = 0;
   std::vector<size_t> rebase_pending;
   std::vector<size_t> rebase_preserved;
+  std::vector<size_t> overlap_snap_pending;
+  static uint32_t logged_merge = 0;
+  static uint32_t logged = 0;
   for (size_t i = 0; i < done; ++i) {
     const PendingReadback& e = pending_readbacks_[i];
     const uint32_t len = e.end - e.start;
@@ -299,8 +302,29 @@ void MetalSharedMemory::ApplyCompletedMemexportReadbacks(
     if (superseded) {
       continue;
     }
-    const uint64_t guest_hash_now = XXH3_64bits(guest + e.start, len);
-    const bool cpu_wrote = guest_hash_now != e.guest_hash;
+    const bool want_log = (logged < 24) || (logged_merge < 24);
+    bool has_same_range_overlap = false;
+    bool has_any_pending_overlap = false;
+    bool has_any_preserved_overlap = false;
+    overlap_snap_pending.clear();
+    for (size_t j = i + 1; j < pending_readbacks_.size(); ++j) {
+      const PendingReadback& l = pending_readbacks_[j];
+      if (l.end <= e.start || l.start >= e.end) continue;
+      has_any_pending_overlap = true;
+      if (l.start == e.start && l.end == e.end) has_same_range_overlap = true;
+      if (!l.snapshot.empty()) overlap_snap_pending.push_back(j);
+    }
+    for (size_t j = 0; j < preserved_exports_.size(); ++j) {
+      const PreservedExport& p = preserved_exports_[j];
+      if (p.end <= e.start || p.start >= e.end) continue;
+      has_any_preserved_overlap = true;
+      if (p.start == e.start && p.end == e.end) has_same_range_overlap = true;
+    }
+    const bool need_pre_hash =
+        e.snapshot.empty() || has_same_range_overlap || want_log;
+    const uint64_t guest_hash_now =
+        need_pre_hash ? XXH3_64bits(guest + e.start, len) : 0;
+    const bool cpu_wrote = need_pre_hash && (guest_hash_now != e.guest_hash);
     if (cpu_wrote && e.snapshot.empty()) {
       // The CPU wrote into the export range after the export: its data wins
       // (that write also invalidated the page, so it gets re-uploaded).
@@ -312,25 +336,38 @@ void MetalSharedMemory::ApplyCompletedMemexportReadbacks(
     // write to them.
     rebase_pending.clear();
     rebase_preserved.clear();
-    for (size_t j = i + 1; j < pending_readbacks_.size(); ++j) {
-      const PendingReadback& l = pending_readbacks_[j];
-      if (l.end <= e.start || l.start >= e.end) continue;
-      const uint64_t h = (l.start == e.start && l.end == e.end)
-                             ? guest_hash_now
-                             : XXH3_64bits(guest + l.start, l.end - l.start);
-      if (h == l.guest_hash) rebase_pending.push_back(j);
+    if (has_any_pending_overlap) {
+      for (size_t j = i + 1; j < pending_readbacks_.size(); ++j) {
+        const PendingReadback& l = pending_readbacks_[j];
+        if (l.end <= e.start || l.start >= e.end) continue;
+        const uint64_t h = (l.start == e.start && l.end == e.end)
+                               ? guest_hash_now
+                               : XXH3_64bits(guest + l.start, l.end - l.start);
+        if (h == l.guest_hash) rebase_pending.push_back(j);
+      }
     }
-    for (size_t j = 0; j < preserved_exports_.size(); ++j) {
-      const PreservedExport& p = preserved_exports_[j];
-      if (p.end <= e.start || p.start >= e.end) continue;
-      const uint64_t h = (p.start == e.start && p.end == e.end)
-                             ? guest_hash_now
-                             : XXH3_64bits(guest + p.start, p.end - p.start);
-      if (h == p.guest_hash) rebase_preserved.push_back(j);
+    if (has_any_preserved_overlap) {
+      for (size_t j = 0; j < preserved_exports_.size(); ++j) {
+        const PreservedExport& p = preserved_exports_[j];
+        if (p.end <= e.start || p.start >= e.end) continue;
+        const uint64_t h = (p.start == e.start && p.end == e.end)
+                               ? guest_hash_now
+                               : XXH3_64bits(guest + p.start, p.end - p.start);
+        if (h == p.guest_hash) rebase_preserved.push_back(j);
+      }
     }
     uint32_t cpu_kept = 0;
     if (e.snapshot.empty()) {
       std::memcpy(guest + e.start, gpu + e.start, len);
+    } else if (overlap_snap_pending.empty()) {
+      // Fast path: no later pending readback overlaps this export range.
+      cpu_kept = rex::graphics::metal::MergeMemexportReadback(
+          reinterpret_cast<uint32_t*>(guest + e.start),
+          reinterpret_cast<const uint32_t*>(gpu + e.start),
+          e.snapshot.data(),
+          e.gpu_snapshot.empty() ? nullptr : e.gpu_snapshot.data(),
+          e.snapshot.size(), [](size_t, uint32_t, uint32_t) {});
+      cpu_skip_bytes += cpu_kept * 4;
     } else {
       // Also when the hash says the CPU did not write: a whole-range copy
       // reverts any guest write made after the upload or during the copy
@@ -343,16 +380,19 @@ void MetalSharedMemory::ApplyCompletedMemexportReadbacks(
           e.snapshot.size(), [&](size_t d, uint32_t old_value, uint32_t v) {
             // Later snapshots that held the old guest value follow the write.
             const uint32_t addr = e.start + uint32_t(d << 2);
-            for (size_t j = i + 1; j < pending_readbacks_.size(); ++j) {
+            for (size_t j : overlap_snap_pending) {
               PendingReadback& l = pending_readbacks_[j];
-              if (addr < l.start || addr >= l.end || l.snapshot.empty()) continue;
+              if (addr < l.start || addr >= l.end) continue;
               uint32_t& snap = l.snapshot[(addr - l.start) >> 2];
               if (snap == old_value) snap = v;
             }
           });
       cpu_skip_bytes += cpu_kept * 4;
     }
-    const uint64_t new_hash = XXH3_64bits(guest + e.start, len);
+    const bool need_post_hash =
+        !rebase_pending.empty() || !rebase_preserved.empty() || want_log;
+    const uint64_t new_hash =
+        need_post_hash ? XXH3_64bits(guest + e.start, len) : 0;
     for (size_t j : rebase_pending) {
       PendingReadback& l = pending_readbacks_[j];
       l.guest_hash = (l.start == e.start && l.end == e.end)
@@ -367,14 +407,12 @@ void MetalSharedMemory::ApplyCompletedMemexportReadbacks(
     }
     bytes += len;
     ++ranges;
-    static uint32_t logged_merge = 0;
     if (cpu_wrote && logged_merge < 24) {
       ++logged_merge;
       REXLOG_INFO("[memexport-readback] merged 0x{:08X} len={}: kept {} "
                   "CPU-written dword(s), changed={}",
                   e.start, len, cpu_kept, new_hash != guest_hash_now ? 1 : 0);
     }
-    static uint32_t logged = 0;
     if (logged < 24) {
       ++logged;
       REXLOG_INFO(
@@ -908,8 +946,8 @@ bool MetalSharedMemory::UploadRanges(
         command_processor_.GetCompletedSubmission());
   }
 
-  MTL::BlitCommandEncoder* blit_encoder = nullptr;
-  auto get_blit_encoder = [&]() -> MTL::BlitCommandEncoder* {
+  BlitEncoderRef blit_encoder;
+  auto get_blit_encoder = [&]() -> BlitEncoderRef {
     if (!blit_encoder) {
       blit_encoder = command_processor_.GetSharedMemoryUploadBlitEncoder();
     }
@@ -1134,7 +1172,7 @@ bool MetalSharedMemory::UploadRanges(
                                     : PageAccess::kCompleted,
             !precommit_allowed || precommit_fell_back);
       }
-      MTL::BlitCommandEncoder* encoder = get_blit_encoder();
+      BlitEncoderRef encoder = get_blit_encoder();
       if (!encoder) {
         REXLOG_ERROR("MetalSharedMemory::UploadRanges: failed to get blit encoder");
         return false;

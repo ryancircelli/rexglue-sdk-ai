@@ -1346,6 +1346,8 @@ void MergeFetchConstantDwordMask(
 
 }  // namespace
 
+static DeferredRenderEncoder* g_xpass_recorder = nullptr;
+
 MetalCommandProcessor::MetalCommandProcessor(
     MetalGraphicsSystem* graphics_system, const TitleInfo& info,
     IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
@@ -1356,6 +1358,7 @@ MetalCommandProcessor::MetalCommandProcessor(
   std::fprintf(stderr, "[warn] [cmdcost] all=%s\n",
                cmdcost_all_active_ ? "on" : "off");
   encode_nosync_active_ = EncodeNosyncRequested();
+  xpass_defer_encoders_active_ = REXCVAR_GET(metal_xpass_defer_encoders);
   std::fprintf(stderr, "[warn] [encode-nosync] %s\n",
                encode_nosync_active_ ? "on" : "off");
   type0_register_batching_active_ = Type0BatchingRequested();
@@ -1411,8 +1414,14 @@ MetalCommandProcessor::~MetalCommandProcessor() {
   current_render_pass_has_stencil_attachment_ = false;
   current_depth_stencil_key_valid_ = false;
   if (current_command_buffer_) {
+    render_encoder_recorder_.Barrier();
+    pending_current_cb_completed_handlers_.clear();
     current_command_buffer_->release();
     current_command_buffer_ = nullptr;
+  }
+  if (g_xpass_recorder == &render_encoder_recorder_) {
+    pass_trace::SetEncodeBarrier(nullptr);
+    g_xpass_recorder = nullptr;
   }
   WaitForPendingCompletionHandlers();
 
@@ -1755,7 +1764,13 @@ void MetalCommandProcessor::EncodePrecommitWait(MTL::CommandBuffer* cmd) {
     return;
   }
   if (cmd == current_command_buffer_) {
-    render_encoder_recorder_.Barrier();
+    if (xpass_defer_encoders_active_ &&
+        render_encoder_recorder_.TryDeferEncodeWaitEvent(
+            cmd, precommit_event_, precommit_event_value_)) {
+      precommit_waited_value_ = precommit_event_value_;
+      return;
+    }
+    render_encoder_recorder_.Barrier(cmd);
   }
   cmd->encodeWait(precommit_event_, precommit_event_value_);
   precommit_waited_value_ = precommit_event_value_;
@@ -1778,7 +1793,13 @@ void MetalCommandProcessor::EncodeMainCommandBufferEnd() {
   if (!current_command_buffer_) {
     return;
   }
-  render_encoder_recorder_.Barrier();
+  render_encoder_recorder_.Barrier(current_command_buffer_);
+  if (!pending_current_cb_completed_handlers_.empty()) {
+    for (auto& handler : pending_current_cb_completed_handlers_) {
+      current_command_buffer_->addCompletedHandler(handler);
+    }
+    pending_current_cb_completed_handlers_.clear();
+  }
   CommitSharedMemoryPrecommit();
   // Also keeps the current command buffer's completion (and the release of
   // the pre-commit staging buffers tagged with its submission) after the
@@ -2421,7 +2442,7 @@ void MetalCommandProcessor::FlushCommandBufferAndWait(uint64_t timeout_ns,
   hitch::Scope hitch_scope(hitch::kSync);
   // Phase 1: commit the active command buffer and wait for it.
   if (current_command_buffer_) {
-    render_encoder_recorder_.Barrier();
+    render_encoder_recorder_.Barrier(current_command_buffer_);
     ++UploadTrace().cbend_wait;
     EndSharedMemoryUploadBlitEncoder(
         SharedMemoryUploadEncoderEndReason::kCommandBufferEnd);
@@ -2629,8 +2650,14 @@ void MetalCommandProcessor::ShutdownContext() {
   current_render_pass_has_stencil_attachment_ = false;
   current_depth_stencil_key_valid_ = false;
   if (current_command_buffer_) {
+    render_encoder_recorder_.Barrier();
+    pending_current_cb_completed_handlers_.clear();
     current_command_buffer_->release();
     current_command_buffer_ = nullptr;
+  }
+  if (g_xpass_recorder == &render_encoder_recorder_) {
+    pass_trace::SetEncodeBarrier(nullptr);
+    g_xpass_recorder = nullptr;
   }
   DrainCommandBufferAutoreleasePool();
   ShutdownResidencySet();
@@ -3142,6 +3169,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     std::fprintf(stderr, "[encode-nosync] %s\n",
                  encode_nosync_active_ ? "on" : "off");
   }
+  xpass_defer_encoders_active_ = REXCVAR_GET(metal_xpass_defer_encoders);
   const bool type0_requested = Type0BatchingRequested();
   if (type0_register_batching_active_ != type0_requested) {
     type0_register_batching_active_ = type0_requested;
@@ -3439,7 +3467,7 @@ bool MetalCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(
 }
 
 void MetalCommandProcessor::MarkSharedMemoryComputeWritePending(
-    uint32_t address, uint32_t length, MTL::ComputeCommandEncoder* encoder) {
+    uint32_t address, uint32_t length, ComputeEncoderRef encoder) {
   if (!length) {
     return;
   }
@@ -3523,7 +3551,7 @@ bool MetalCommandProcessor::PrepareSharedMemoryComputeReadDependency(
 }
 
 bool MetalCommandProcessor::EncodeSharedMemoryComputeReadDependency(
-    MTL::ComputeCommandEncoder* encoder,
+    ComputeEncoderRef encoder,
     const SharedMemoryReadDependency& dependency,
     const SharedMemoryRange* ranges, uint32_t range_count) {
   if (!dependency.needs_fence_wait) {
@@ -3944,7 +3972,7 @@ bool MetalCommandProcessor::EncodeSharedMemoryRenderReadDependencies(
 }
 
 bool MetalCommandProcessor::EncodeSharedMemoryBlitReadDependency(
-    MTL::BlitCommandEncoder* encoder, uint32_t start, uint32_t length) {
+    BlitEncoderRef encoder, uint32_t start, uint32_t length) {
   if (!encoder || !length ||
       !PendingSharedMemoryWritesOverlapRange(start, length)) {
     return true;
@@ -7553,32 +7581,52 @@ bool MetalCommandProcessor::PrepareDrawConstants(
     // bindings: the parameters computed last time are still valid.
     const int32_t aniso_override_vertex =
         int32_t(REXCVAR_GET(anisotropic_override));
-    const bool sampler_fast_hit_vertex =
+    const bool sampler_same_layout_vertex =
         draw_fastpath && sampler_fast_vertex_.valid &&
-        (sampler_fast_dirty_fetch_mask_vertex_ &
-         sampler_fast_vertex_.used_fetch_mask) == 0 &&
         sampler_fast_vertex_.bindings == sampler_bindings_vertex.data() &&
         sampler_fast_vertex_.count == sampler_count_vertex &&
         sampler_fast_vertex_.layout_uid == sampler_layout_uid_vertex &&
         sampler_fast_vertex_.aniso_override == aniso_override_vertex;
-    if (!sampler_fast_hit_vertex) {
-      uint32_t used_fetch_mask = 0;
-      for (size_t i = 0; i < sampler_count_vertex; ++i) {
-        used_fetch_mask |=
-            UINT32_C(1) << (sampler_bindings_vertex[i].fetch_constant & 31u);
-        auto parameters =
-            texture_cache_->GetSamplerParameters(sampler_bindings_vertex[i]);
-        if (current_samplers_vertex_[i] != parameters) {
-          current_samplers_vertex_[i] = parameters;
-          cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
+    const uint32_t dirty_vertex_mask =
+        sampler_same_layout_vertex
+            ? (sampler_fast_dirty_fetch_mask_vertex_ &
+               sampler_fast_vertex_.used_fetch_mask)
+            : UINT32_MAX;
+    if (dirty_vertex_mask) {
+      if (sampler_same_layout_vertex) {
+        for (size_t i = 0; i < sampler_count_vertex; ++i) {
+          const uint32_t bit =
+              UINT32_C(1) << (sampler_bindings_vertex[i].fetch_constant & 31u);
+          if (!(dirty_vertex_mask & bit)) {
+            continue;
+          }
+          auto parameters = texture_cache_->GetSamplerParametersWithAniso(
+              sampler_bindings_vertex[i], aniso_override_vertex);
+          if (current_samplers_vertex_[i] != parameters) {
+            current_samplers_vertex_[i] = parameters;
+            cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
+          }
         }
-      }
-      if (draw_fastpath) {
-        sampler_fast_vertex_ = {
-            true, used_fetch_mask, sampler_bindings_vertex.data(),
-            sampler_count_vertex, sampler_layout_uid_vertex,
-            aniso_override_vertex};
         sampler_fast_dirty_fetch_mask_vertex_ = 0;
+      } else {
+        uint32_t used_fetch_mask = 0;
+        for (size_t i = 0; i < sampler_count_vertex; ++i) {
+          used_fetch_mask |=
+              UINT32_C(1) << (sampler_bindings_vertex[i].fetch_constant & 31u);
+          auto parameters = texture_cache_->GetSamplerParametersWithAniso(
+              sampler_bindings_vertex[i], aniso_override_vertex);
+          if (current_samplers_vertex_[i] != parameters) {
+            current_samplers_vertex_[i] = parameters;
+            cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
+          }
+        }
+        if (draw_fastpath) {
+          sampler_fast_vertex_ = {
+              true, used_fetch_mask, sampler_bindings_vertex.data(),
+              sampler_count_vertex, sampler_layout_uid_vertex,
+              aniso_override_vertex};
+          sampler_fast_dirty_fetch_mask_vertex_ = 0;
+        }
       }
     }
   } else if (current_sampler_layout_uid_vertex_ != sampler_layout_uid_vertex) {
@@ -7666,32 +7714,52 @@ bool MetalCommandProcessor::PrepareDrawConstants(
       // [draw-fastpath] see the vertex stage above.
       const int32_t aniso_override_pixel =
           int32_t(REXCVAR_GET(anisotropic_override));
-      const bool sampler_fast_hit_pixel =
+      const bool sampler_same_layout_pixel =
           draw_fastpath && sampler_fast_pixel_.valid &&
-          (sampler_fast_dirty_fetch_mask_pixel_ &
-           sampler_fast_pixel_.used_fetch_mask) == 0 &&
           sampler_fast_pixel_.bindings == sampler_bindings_pixel.data() &&
           sampler_fast_pixel_.count == sampler_count_pixel &&
           sampler_fast_pixel_.layout_uid == sampler_layout_uid_pixel &&
           sampler_fast_pixel_.aniso_override == aniso_override_pixel;
-      if (!sampler_fast_hit_pixel) {
-        uint32_t used_fetch_mask = 0;
-        for (size_t i = 0; i < sampler_count_pixel; ++i) {
-          used_fetch_mask |=
-              UINT32_C(1) << (sampler_bindings_pixel[i].fetch_constant & 31u);
-          auto parameters =
-              texture_cache_->GetSamplerParameters(sampler_bindings_pixel[i]);
-          if (current_samplers_pixel_[i] != parameters) {
-            current_samplers_pixel_[i] = parameters;
-            cbuffer_binding_descriptor_indices_pixel_.up_to_date = false;
+      const uint32_t dirty_pixel_mask =
+          sampler_same_layout_pixel
+              ? (sampler_fast_dirty_fetch_mask_pixel_ &
+                 sampler_fast_pixel_.used_fetch_mask)
+              : UINT32_MAX;
+      if (dirty_pixel_mask) {
+        if (sampler_same_layout_pixel) {
+          for (size_t i = 0; i < sampler_count_pixel; ++i) {
+            const uint32_t bit =
+                UINT32_C(1) << (sampler_bindings_pixel[i].fetch_constant & 31u);
+            if (!(dirty_pixel_mask & bit)) {
+              continue;
+            }
+            auto parameters = texture_cache_->GetSamplerParametersWithAniso(
+                sampler_bindings_pixel[i], aniso_override_pixel);
+            if (current_samplers_pixel_[i] != parameters) {
+              current_samplers_pixel_[i] = parameters;
+              cbuffer_binding_descriptor_indices_pixel_.up_to_date = false;
+            }
           }
-        }
-        if (draw_fastpath) {
-          sampler_fast_pixel_ = {
-              true, used_fetch_mask, sampler_bindings_pixel.data(),
-              sampler_count_pixel, sampler_layout_uid_pixel,
-              aniso_override_pixel};
           sampler_fast_dirty_fetch_mask_pixel_ = 0;
+        } else {
+          uint32_t used_fetch_mask = 0;
+          for (size_t i = 0; i < sampler_count_pixel; ++i) {
+            used_fetch_mask |=
+                UINT32_C(1) << (sampler_bindings_pixel[i].fetch_constant & 31u);
+            auto parameters = texture_cache_->GetSamplerParametersWithAniso(
+                sampler_bindings_pixel[i], aniso_override_pixel);
+            if (current_samplers_pixel_[i] != parameters) {
+              current_samplers_pixel_[i] = parameters;
+              cbuffer_binding_descriptor_indices_pixel_.up_to_date = false;
+            }
+          }
+          if (draw_fastpath) {
+            sampler_fast_pixel_ = {
+                true, used_fetch_mask, sampler_bindings_pixel.data(),
+                sampler_count_pixel, sampler_layout_uid_pixel,
+                aniso_override_pixel};
+            sampler_fast_dirty_fetch_mask_pixel_ = 0;
+          }
         }
       }
     } else if (current_sampler_layout_uid_pixel_ != sampler_layout_uid_pixel) {
@@ -9046,7 +9114,8 @@ bool MetalCommandProcessor::PrepareGuestDMAIndexBufferForMemexport(
     scratch_offset = 0;
   }
 
-  MTL::BlitCommandEncoder* blit_encoder = pass_trace::Blit(command_buffer, "memexport_dma_index");
+  BlitEncoderRef blit_encoder =
+      OpenBlitEncoderOrDefer(command_buffer, "memexport_dma_index");
   if (!blit_encoder) {
     if (direct_scratch_buffer) {
       direct_scratch_buffer->release();
@@ -11463,8 +11532,8 @@ bool MetalCommandProcessor::MorphReadbackScaled(uint32_t written_address,
   if (!texture_cache_->FlushPendingUploadEncodersForCommandEncoderBoundary()) {
     REXLOG_ERROR("[res-scale] morph readback: texture upload flush failed");
   }
-  MTL::ComputeCommandEncoder* encoder =
-      pass_trace::Compute(cmd, "morph_downscale");
+  ComputeEncoderRef encoder =
+      OpenComputeEncoderOrDefer(cmd, "morph_downscale");
   if (!encoder) return false;
   struct {
     uint32_t scale_x;
@@ -12049,7 +12118,77 @@ void MetalCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
-static DeferredRenderEncoder* g_xpass_recorder = nullptr;
+void MetalCommandProcessor::InstallXpassEncodeBarrier() {
+  if (g_xpass_recorder != &render_encoder_recorder_) {
+    g_xpass_recorder = &render_encoder_recorder_;
+    pass_trace::SetEncodeBarrier([](MTL::CommandBuffer* cmd) {
+      if (g_xpass_recorder) g_xpass_recorder->Barrier(cmd);
+    });
+  }
+}
+
+bool MetalCommandProcessor::CanDeferXpassAuxiliaryEncoder(
+    MTL::CommandBuffer* cmd, bool allow_pass_trace) const {
+  return encode_thread_active_ && cmdcost_all_active_ &&
+         xpass_defer_encoders_active_ && cmd &&
+         cmd == current_command_buffer_ && !current_render_encoder_ &&
+         !render_encoder_recorder_.pass_open() &&
+         (allow_pass_trace || !pass_trace::Enabled());
+}
+
+RenderEncoderRef MetalCommandProcessor::OpenRenderPassOrDefer(
+    MTL::CommandBuffer* cmd, MTL::RenderPassDescriptor* desc) {
+  if (!cmd || !desc) {
+    return nullptr;
+  }
+  if (CanDeferXpassAuxiliaryEncoder(cmd, /*allow_pass_trace=*/true)) {
+    InstallXpassEncodeBarrier();
+    return RenderEncoderRef(
+        render_encoder_recorder_.OpenXpass(cmd, desc, /*auxiliary=*/true));
+  }
+  pass_trace::EncodeBarrier(cmd);
+  return RenderEncoderRef(cmd->renderCommandEncoder(desc));
+}
+
+ComputeEncoderRef MetalCommandProcessor::OpenComputeEncoderOrDefer(
+    MTL::CommandBuffer* cmd, const char* trace_site, const char* trace_key) {
+  if (!cmd) {
+    return nullptr;
+  }
+  if (CanDeferXpassAuxiliaryEncoder(cmd)) {
+    InstallXpassEncodeBarrier();
+    return ComputeEncoderRef(render_encoder_recorder_.OpenXpassCompute(cmd));
+  }
+  return ComputeEncoderRef(
+      trace_key ? pass_trace::Compute(cmd, trace_site, trace_key)
+                : pass_trace::Compute(cmd, trace_site));
+}
+
+BlitEncoderRef MetalCommandProcessor::OpenBlitEncoderOrDefer(
+    MTL::CommandBuffer* cmd, const char* trace_site) {
+  if (!cmd) {
+    return nullptr;
+  }
+  if (CanDeferXpassAuxiliaryEncoder(cmd)) {
+    InstallXpassEncodeBarrier();
+    return BlitEncoderRef(render_encoder_recorder_.OpenXpassBlit(cmd));
+  }
+  return BlitEncoderRef(pass_trace::Blit(cmd, trace_site));
+}
+
+void MetalCommandProcessor::QueueOrAddCompletedHandler(
+    MTL::CommandBuffer* cmd, MTL::HandlerFunction handler) {
+  if (!cmd) {
+    return;
+  }
+  if (cmd == current_command_buffer_ && encode_thread_active_ &&
+      cmdcost_all_active_) {
+    pending_current_cb_completed_handlers_.push_back(std::move(handler));
+    return;
+  }
+  pass_trace::EncodeBarrier(cmd);
+  cmd->addCompletedHandler(handler);
+}
 
 MTL::CommandBuffer* MetalCommandProcessor::EnsureCommandBuffer() {
   ProcessCompletedSubmissions();
@@ -13188,8 +13327,7 @@ void MetalCommandProcessor::RecordSharedMemoryUploadEncoderCopy() {
   ++backend_telemetry_.shared_memory_upload_encoder_copies;
 }
 
-MTL::BlitCommandEncoder*
-MetalCommandProcessor::GetSharedMemoryUploadBlitEncoder() {
+BlitEncoderRef MetalCommandProcessor::GetSharedMemoryUploadBlitEncoder() {
   if (shared_memory_upload_blit_encoder_) {
     ++backend_telemetry_.shared_memory_upload_encoder_reuses;
     return shared_memory_upload_blit_encoder_;
@@ -13201,7 +13339,8 @@ MetalCommandProcessor::GetSharedMemoryUploadBlitEncoder() {
     return nullptr;
   }
 
-  shared_memory_upload_blit_encoder_ = pass_trace::Blit(command_buffer, "shmem_upload");
+  shared_memory_upload_blit_encoder_ =
+      OpenBlitEncoderOrDefer(command_buffer, "shmem_upload");
   if (!shared_memory_upload_blit_encoder_) {
     REXLOG_ERROR("Metal: failed to create shared-memory upload blit encoder");
     return nullptr;
@@ -14628,10 +14767,7 @@ bool MetalCommandProcessor::BeginRenderEncoderForDraw(
           pass_trace::BeginRender(current_command_buffer_, pass_descriptor, "draw");
       if (encode_thread_active_ && cmdcost_all_active_) {
         // Cross-pass encode thread: the worker creates the encoder.
-        pass_trace::SetEncodeBarrier([](MTL::CommandBuffer*) {
-          if (g_xpass_recorder) g_xpass_recorder->Barrier();
-        });
-        g_xpass_recorder = &render_encoder_recorder_;
+        InstallXpassEncodeBarrier();
         current_render_encoder_ = render_encoder_recorder_.OpenXpass(
             current_command_buffer_, pass_descriptor);
       } else if (MTL::RenderCommandEncoder* real_encoder =

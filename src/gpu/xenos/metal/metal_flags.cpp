@@ -49,6 +49,11 @@ DEFINE_bool(metal_encode_nosync, true,
             "the drained frame boundary). Default on; env "
             "REX_METAL_ENCODE_NOSYNC=0/1 overrides.",
             "Metal");
+DEFINE_bool(metal_xpass_defer_encoders, true,
+            "With the cross-pass encode thread: record auxiliary render, "
+            "compute, and blit passes plus command-buffer event waits on the "
+            "encode thread instead of draining between passes.",
+            "Metal");
 DEFINE_bool(metal_pipeline_binary_archive, true,
             "Use MTLBinaryArchive for Metal pipeline compilation caching. "
             "Requires store_shaders and a compatible OS/driver.",

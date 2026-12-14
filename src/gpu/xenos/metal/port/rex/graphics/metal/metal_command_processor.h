@@ -112,12 +112,27 @@ class MetalCommandProcessor final : public CommandProcessor {
   // Callers may encode into the returned buffer, so wait for the encode
   // thread (cross-pass mode) first. Use PeekCurrentCommandBuffer to compare.
   MTL::CommandBuffer* GetCurrentCommandBuffer() const {
-    render_encoder_recorder_.Barrier();
+    render_encoder_recorder_.Barrier(current_command_buffer_);
     return current_command_buffer_;
   }
   MTL::CommandBuffer* PeekCurrentCommandBuffer() const {
     return current_command_buffer_;
   }
+  // Cross-pass deferred auxiliary encoder helpers: when cross-pass encoding is
+  // active on cmd (the current command buffer) and no encoder is currently
+  // open, record auxiliary render/compute/blit passes onto the encode thread
+  // instead of draining it.
+  bool CanDeferXpassAuxiliaryEncoder(MTL::CommandBuffer* cmd,
+                                     bool allow_pass_trace = false) const;
+  RenderEncoderRef OpenRenderPassOrDefer(MTL::CommandBuffer* cmd,
+                                         MTL::RenderPassDescriptor* desc);
+  ComputeEncoderRef OpenComputeEncoderOrDefer(MTL::CommandBuffer* cmd,
+                                              const char* trace_site,
+                                              const char* trace_key = nullptr);
+  BlitEncoderRef OpenBlitEncoderOrDefer(MTL::CommandBuffer* cmd,
+                                        const char* trace_site);
+  void QueueOrAddCompletedHandler(MTL::CommandBuffer* cmd,
+                                  MTL::HandlerFunction handler);
 
   // Submission coordination helpers — callers use these to query or obtain
   // command buffers for transfer/upload work without reaching into internal
@@ -253,7 +268,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   static void CoalesceSharedMemoryRangesInPlace(
       std::vector<SharedMemory::Range>& ranges);
   void RecordSharedMemoryRequestOutcome(SharedMemoryRequestOutcome outcome);
-  MTL::BlitCommandEncoder* GetSharedMemoryUploadBlitEncoder();
+  BlitEncoderRef GetSharedMemoryUploadBlitEncoder();
   void EndSharedMemoryUploadBlitEncoder(
       SharedMemoryUploadEncoderEndReason reason =
           SharedMemoryUploadEncoderEndReason::kUnknown);
@@ -443,7 +458,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   };
 
   void MarkSharedMemoryComputeWritePending(uint32_t address, uint32_t length,
-                                           MTL::ComputeCommandEncoder* encoder);
+                                           ComputeEncoderRef encoder);
   void MarkSharedMemoryRenderWritePending(uint32_t address, uint32_t length,
                                           MTL::RenderStages stages);
   bool PrepareSharedMemoryComputeReadDependency(
@@ -451,7 +466,7 @@ class MetalCommandProcessor final : public CommandProcessor {
       bool consumer_can_join_current_submission,
       SharedMemoryReadDependency* dependency_out);
   bool EncodeSharedMemoryComputeReadDependency(
-      MTL::ComputeCommandEncoder* encoder,
+      ComputeEncoderRef encoder,
       const SharedMemoryReadDependency& dependency,
       const SharedMemoryRange* ranges, uint32_t range_count);
 
@@ -1219,7 +1234,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool EncodeSharedMemoryRenderReadDependencies(
       const SharedMemoryRange* ranges, uint32_t range_count,
       MTL::RenderStages consumer_stages);
-  bool EncodeSharedMemoryBlitReadDependency(MTL::BlitCommandEncoder* encoder,
+  bool EncodeSharedMemoryBlitReadDependency(BlitEncoderRef encoder,
                                             uint32_t start, uint32_t length);
 
   // Fixed-function depth/stencil state (mirrors Vulkan/D3D12 dynamic state).
@@ -1371,6 +1386,9 @@ class MetalCommandProcessor final : public CommandProcessor {
   // a deferred encoder, tile resolves and draw-pass transfers record into it
   // instead of draining it (TileResolveRenderEncoder, transfers call site).
   bool encode_nosync_active_ = false;
+  bool xpass_defer_encoders_active_ = false;
+  void InstallXpassEncodeBarrier();
+  std::vector<MTL::HandlerFunction> pending_current_cb_completed_handlers_;
   // Attachment formats of the render target cache's descriptor generation
   // attachment_formats_gen_ (0 = not cached).
   PipelineAttachmentFormats attachment_formats_ = {};
@@ -1455,7 +1473,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   void EncodeMainCommandBufferEnd();
   int pending_upload_break_cause_ = 0;  // UploadBreakCause in the .cc
   void CountUploadBreak(int cause, bool prepare_path);
-  MTL::BlitCommandEncoder* shared_memory_upload_blit_encoder_ = nullptr;
+  BlitEncoderRef shared_memory_upload_blit_encoder_;
   MTL::RenderPassDescriptor* current_render_pass_descriptor_ = nullptr;
   bool current_render_encoder_has_zpd_visibility_ = false;
 

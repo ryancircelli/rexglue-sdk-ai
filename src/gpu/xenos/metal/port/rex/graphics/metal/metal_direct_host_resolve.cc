@@ -294,7 +294,8 @@ size_t DirectHostResolveMsaaIndex(xenos::MSAASamples msaa_samples) {
   }
 }
 
-void SetEncoderLabel(MTL::CommandEncoder* encoder, const char* label) {
+template <typename EncoderT>
+void SetEncoderLabel(EncoderT encoder, const char* label) {
   if (!encoder || !label || !EncoderDebugLabelsEnabled()) {
     return;
   }
@@ -310,7 +311,8 @@ void EndSharedMemoryUploadBlitEncoderForCommandBuffer(
   }
 }
 
-void PushEncoderDebugGroup(MTL::CommandEncoder* encoder,
+template <typename EncoderT>
+void PushEncoderDebugGroup(EncoderT encoder,
                            const std::string& label) {
   if (!encoder || label.empty() || !EncoderDebugLabelsEnabled()) {
     return;
@@ -1216,8 +1218,8 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
                                        : sources[0].key.msaa_samples),
         shader_kind, rtt_fused ? rtt_plan.params.count : 0u, sources.size());
   }
-  MTL::ComputeCommandEncoder* encoder =
-      rex::gpu::v10::metal::pass_trace::Compute(
+  ComputeEncoderRef encoder =
+      command_processor_.OpenComputeEncoderOrDefer(
           cmd, "direct_host_resolve",
           build_trace_key ? trace_key.c_str() : nullptr);
   {

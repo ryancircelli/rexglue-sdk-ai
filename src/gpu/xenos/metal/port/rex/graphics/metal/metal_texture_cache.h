@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "rex/graphics/metal/metal_deferred_render_encoder.h"
 #include "rex/graphics/pipeline/shader/dxbc.h"
 #include "rex/graphics/register_file.h"
 #include "rex/graphics/pipeline/texture/cache.h"
@@ -194,6 +195,30 @@ class MetalTextureCache : public TextureCache {
 
   SamplerParameters GetSamplerParameters(
       const DxbcShader::SamplerBinding& binding) const;
+  SamplerParameters GetSamplerParametersWithAniso(
+      const DxbcShader::SamplerBinding& binding,
+      int32_t aniso_override) const {
+    if (draw_prep_lite2_on_) {
+      const uint32_t slot = binding.fetch_constant & 31u;
+      const uint32_t request = uint32_t(binding.mag_filter) |
+                               (uint32_t(binding.min_filter) << 8) |
+                               (uint32_t(binding.mip_filter) << 16) |
+                               (uint32_t(binding.aniso_filter) << 24);
+      const uint64_t slot_gen = fetch_slot_generation(slot);
+      const SamplerParamsL1Entry& l1 = sampler_params_l1_[slot];
+      if (l1.slot_gen == slot_gen && l1.request == request &&
+          l1.aniso_override == aniso_override) {
+        return l1.parameters;
+      }
+      return GetSamplerParametersSlow(binding, slot, request, aniso_override,
+                                      slot_gen);
+    }
+    return GetSamplerParameters(binding);
+  }
+  SamplerParameters GetSamplerParametersSlow(
+      const DxbcShader::SamplerBinding& binding, uint32_t slot,
+      uint32_t request, int32_t aniso_override, uint64_t slot_gen) const;
+  bool draw_prep_lite2_on_ = true;
   // [draw-prep-lite2] GetSamplerParameters is a pure function of the six fetch
   // constant dwords, the binding's four requested filters and the
   // anisotropic_override cvar: memoized by all of them (direct-mapped, command
@@ -399,7 +424,7 @@ class MetalTextureCache : public TextureCache {
   bool HasPendingUploadWork() const {
     // Parked pre-commit work is not pending for these decisions: it lives in the pre-commit
     // command buffer and is closed before any other pre-commit encoder opens.
-    return (!deferred_upload_parked_ && (deferred_upload_compute_encoder_ != nullptr ||
+    return (!deferred_upload_parked_ && (bool(deferred_upload_compute_encoder_) ||
                                          !deferred_upload_copies_.empty())) ||
            upload_batch_command_buffer_ != nullptr;
   }
@@ -433,7 +458,7 @@ class MetalTextureCache : public TextureCache {
   bool EndDeferredUploadEncoderBatch();
   bool FlushDeferredUploadEncoderBatch();
   class UploadBatchScope;
-  MTL::ComputeCommandEncoder* GetDeferredUploadComputeEncoder(
+  ComputeEncoderRef GetDeferredUploadComputeEncoder(
       MTL::CommandBuffer* command_buffer);
   void QueueDeferredUploadCopy(MTL::Buffer* source_buffer,
                                size_t source_offset_bytes,
@@ -964,7 +989,7 @@ class MetalTextureCache : public TextureCache {
       upload_batch_command_buffer_shared_memory_ranges_;
   uint32_t upload_batch_depth_ = 0;
   MTL::CommandBuffer* deferred_upload_command_buffer_ = nullptr;
-  MTL::ComputeCommandEncoder* deferred_upload_compute_encoder_ = nullptr;
+  ComputeEncoderRef deferred_upload_compute_encoder_;
   std::vector<DeferredUploadCopy> deferred_upload_copies_;
   // [tex-load-direct] REX_METAL_TEX_LOAD_DIRECT_VERIFY=1 (diagnostic): each
   // direct load also runs the staging-buffer shader into `ref`; the deferred
@@ -1107,7 +1132,7 @@ class MetalTextureCache : public TextureCache {
   void TexRenameClearPending(MetalTexture& texture, bool load_base,
                              bool load_mips);
   void TexRenameSettleOne(MetalTexture& texture, MTL::CommandBuffer* cmd,
-                          MTL::BlitCommandEncoder*& blit);
+                          BlitEncoderRef& blit);
   void TexRenameRetire(MTL::Texture* texture,
                        std::vector<MTL::Texture*>&& views);
   void TexRenameCompleted(uint64_t completed_submission);

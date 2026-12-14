@@ -65,12 +65,26 @@ class DeferredRenderEncoder {
   // boundaries. The front end must call Barrier() before it touches the
   // command buffer itself (other encoders, encodeWait/Signal, commit).
   DeferredRenderEncoder* OpenXpass(MTL::CommandBuffer* cmd,
-                                   const MTL::RenderPassDescriptor* desc);
-  // Drains when the worker may still own an ended-or-open encoder of the
-  // command buffer. Cheap no-op when nothing was recorded since the last one
-  // and while the front end still has a pass open (mid-pass callers).
-  void Barrier();
+                                   const MTL::RenderPassDescriptor* desc,
+                                   bool auxiliary = false);
+  // Cross-pass auxiliary compute/blit encoders recorded onto the same stream
+  // so non-draw passes on the active command buffer do not force a barrier
+  // drain. Caller must ensure no pass is currently open on this recorder.
+  DeferredRenderEncoder* OpenXpassCompute(MTL::CommandBuffer* cmd);
+  DeferredRenderEncoder* OpenXpassBlit(MTL::CommandBuffer* cmd);
+  // Record cmd->encodeWait(event, value) onto the stream when the worker still
+  // owns undrained work on cmd. Returns true if deferred, false if the caller
+  // should encode directly (after Barrier if needed).
+  bool TryDeferEncodeWaitEvent(MTL::CommandBuffer* cmd,
+                               const MTL::Event* event, uint64_t value);
+  // Drains when the worker may still own an ended-or-open encoder of cmd (or
+  // any command buffer when cmd is nullptr). Cheap no-op when nothing was
+  // recorded since the last drain, while a pass is open, or when cmd is a
+  // different command buffer from the one the worker is encoding into.
+  void Barrier(MTL::CommandBuffer* cmd = nullptr);
   bool xpass() const { return xpass_; }
+  bool pass_open() const { return open_kind_ != OpenKind::kNone; }
+  MTL::CommandBuffer* xpass_cmd() const { return xpass_cmd_; }
   void LogXpassStats();
 
   // Drains and returns the real encoder. caller only splits the counters.
@@ -181,6 +195,54 @@ class DeferredRenderEncoder {
                                uint64_t index_offset, uint64_t instances,
                                int64_t base_vertex, uint64_t base_instance);
 
+  // Deferred compute encoder methods (valid while open_kind_ == kCompute).
+  void computeSetLabel(NS::String* label);
+  void computePushDebugGroup(NS::String* string);
+  void computePopDebugGroup();
+  void computeSetComputePipelineState(const MTL::ComputePipelineState* state);
+  void computeSetBuffer(const MTL::Buffer* buffer, NS::UInteger offset,
+                        NS::UInteger index);
+  void computeSetBytes(const void* bytes, NS::UInteger length,
+                       NS::UInteger index);
+  void computeSetTexture(const MTL::Texture* texture, NS::UInteger index);
+  void computeUseResource(const MTL::Resource* resource,
+                          MTL::ResourceUsage usage);
+  void computeMemoryBarrier(MTL::BarrierScope scope);
+  void computeWaitForFence(const MTL::Fence* fence);
+  void computeUpdateFence(const MTL::Fence* fence);
+  void computeDispatchThreadgroups(MTL::Size threadgroups,
+                                   MTL::Size threads_per_group);
+  void computeEndEncoding();
+
+  // Deferred blit encoder methods (valid while open_kind_ == kBlit).
+  void blitSetLabel(NS::String* label);
+  void blitCopyFromBuffer(const MTL::Buffer* source_buffer,
+                          NS::UInteger source_offset,
+                          const MTL::Buffer* destination_buffer,
+                          NS::UInteger destination_offset, NS::UInteger size);
+  void blitCopyFromBuffer(const MTL::Buffer* source_buffer,
+                          NS::UInteger source_offset,
+                          NS::UInteger source_bytes_per_row,
+                          NS::UInteger source_bytes_per_image,
+                          MTL::Size source_size,
+                          const MTL::Texture* destination_texture,
+                          NS::UInteger destination_slice,
+                          NS::UInteger destination_level,
+                          MTL::Origin destination_origin);
+  void blitCopyFromTexture(const MTL::Texture* source_texture,
+                           NS::UInteger source_slice,
+                           NS::UInteger source_level, MTL::Origin source_origin,
+                           MTL::Size source_size,
+                           const MTL::Texture* destination_texture,
+                           NS::UInteger destination_slice,
+                           NS::UInteger destination_level,
+                           MTL::Origin destination_origin);
+  void blitCopyFromTexture(const MTL::Texture* source_texture,
+                           const MTL::Texture* destination_texture);
+  void blitWaitForFence(const MTL::Fence* fence);
+  void blitUpdateFence(const MTL::Fence* fence);
+  void blitEndEncoding();
+
   struct Stats {
     uint64_t chunks = 0;
     uint64_t commands = 0;
@@ -189,6 +251,11 @@ class DeferredRenderEncoder {
     uint64_t xpass_passes = 0;
     uint64_t xpass_barrier_calls = 0;
     uint64_t xpass_barrier_drains = 0;
+    uint64_t xpass_barrier_other_cb_skips = 0;
+    uint64_t xpass_deferred_aux_renders = 0;
+    uint64_t xpass_deferred_compute = 0;
+    uint64_t xpass_deferred_blit = 0;
+    uint64_t xpass_deferred_event_waits = 0;
     uint64_t xpass_sync_drains = 0;
     // [encode-nosync] Per SyncCaller: Sync() calls on a deferred encoder,
     // microseconds they waited, and uses recorded instead (NoteNosync).
@@ -200,15 +267,20 @@ class DeferredRenderEncoder {
 
  private:
   enum class Op : uint16_t;
+  enum class OpenKind : uint8_t { kNone, kRender, kCompute, kBlit };
   struct Chunk {
-    std::vector<uint8_t> bytes;
+    std::unique_ptr<uint8_t[]> data;
+    size_t size = 0;
+    size_t capacity = 0;
     std::vector<const NS::Object*> retained;
     uint32_t draws = 0;
+    void EnsureCapacity(size_t needed);
   };
 
   template <typename T>
   T* Record(Op op, size_t extra_bytes = 0);
   void Retain(const NS::Object* object);
+  void RetainOwned(const NS::Object* object);
   void RetainBuffer(const NS::Object* buffer);
   void PublishChunk();
   // Returns the microseconds spent waiting (0 when nothing was pending).
@@ -218,13 +290,18 @@ class DeferredRenderEncoder {
   void Replay(Chunk& chunk);
 
   MTL::RenderCommandEncoder* real_ = nullptr;
+  MTL::ComputeCommandEncoder* real_compute_ = nullptr;
+  MTL::BlitCommandEncoder* real_blit_ = nullptr;
   bool deferred_ = false;
   bool xpass_ = false;
-  bool pass_open_ = false;       // Front end view: Begin recorded, no End yet.
-  bool ended_undrained_ = false; // An End was queued since the last drain.
+  OpenKind open_kind_ = OpenKind::kNone;
+  MTL::CommandBuffer* xpass_cmd_ = nullptr;
+  bool ended_undrained_ = false;  // An End/Event was queued since the last drain.
   Stats stats_;
 
   bool worker_waiting_ = false;  // Guarded by mutex_.
+  bool drain_waiting_ = false;   // Guarded by mutex_.
+  std::atomic<bool> worker_idle_{true};
   std::unique_ptr<Chunk> current_;
   const NS::Object* recent_buffers_[8] = {};
   uint32_t recent_buffer_next_ = 0;
@@ -270,6 +347,7 @@ class RenderEncoderRef {
       real_->method args;                            \
     }                                                \
   }
+  REX_ENCODER_REF_FORWARD(setLabel, (NS::String* label), (label))
   REX_ENCODER_REF_FORWARD(setRenderPipelineState,
                           (const MTL::RenderPipelineState* state), (state))
   REX_ENCODER_REF_FORWARD(setDepthStencilState,
@@ -334,6 +412,251 @@ class RenderEncoderRef {
 
  private:
   MTL::RenderCommandEncoder* real_ = nullptr;
+  DeferredRenderEncoder* deferred_ = nullptr;
+};
+
+// Lightweight handle for a compute command encoder that may be either a real
+// MTL::ComputeCommandEncoder or recorded onto the cross-pass encode thread.
+class ComputeEncoderRef {
+ public:
+  ComputeEncoderRef() = default;
+  ComputeEncoderRef(std::nullptr_t) {}
+  ComputeEncoderRef(MTL::ComputeCommandEncoder* real) : real_(real) {}
+  ComputeEncoderRef(DeferredRenderEncoder* deferred) : deferred_(deferred) {}
+
+  explicit operator bool() const { return real_ || deferred_; }
+  const ComputeEncoderRef* operator->() const { return this; }
+  bool operator==(const ComputeEncoderRef& o) const {
+    return real_ == o.real_ && deferred_ == o.deferred_;
+  }
+  bool operator!=(const ComputeEncoderRef& o) const { return !(*this == o); }
+  MTL::ComputeCommandEncoder* real() const { return real_; }
+  DeferredRenderEncoder* deferred() const { return deferred_; }
+
+  void retain() const {
+    if (real_) real_->retain();
+  }
+  void release() const {
+    if (real_) real_->release();
+  }
+  void setLabel(NS::String* label) const {
+    if (deferred_) {
+      deferred_->computeSetLabel(label);
+    } else {
+      real_->setLabel(label);
+    }
+  }
+  void pushDebugGroup(NS::String* string) const {
+    if (deferred_) {
+      deferred_->computePushDebugGroup(string);
+    } else {
+      real_->pushDebugGroup(string);
+    }
+  }
+  void popDebugGroup() const {
+    if (deferred_) {
+      deferred_->computePopDebugGroup();
+    } else {
+      real_->popDebugGroup();
+    }
+  }
+  void setComputePipelineState(const MTL::ComputePipelineState* state) const {
+    if (deferred_) {
+      deferred_->computeSetComputePipelineState(state);
+    } else {
+      real_->setComputePipelineState(state);
+    }
+  }
+  void setBuffer(const MTL::Buffer* buffer, NS::UInteger offset,
+                 NS::UInteger index) const {
+    if (deferred_) {
+      deferred_->computeSetBuffer(buffer, offset, index);
+    } else {
+      real_->setBuffer(buffer, offset, index);
+    }
+  }
+  void setBytes(const void* bytes, NS::UInteger length,
+                NS::UInteger index) const {
+    if (deferred_) {
+      deferred_->computeSetBytes(bytes, length, index);
+    } else {
+      real_->setBytes(bytes, length, index);
+    }
+  }
+  void setTexture(const MTL::Texture* texture, NS::UInteger index) const {
+    if (deferred_) {
+      deferred_->computeSetTexture(texture, index);
+    } else {
+      real_->setTexture(texture, index);
+    }
+  }
+  void useResource(const MTL::Resource* resource,
+                   MTL::ResourceUsage usage) const {
+    if (deferred_) {
+      deferred_->computeUseResource(resource, usage);
+    } else {
+      real_->useResource(resource, usage);
+    }
+  }
+  void memoryBarrier(MTL::BarrierScope scope) const {
+    if (deferred_) {
+      deferred_->computeMemoryBarrier(scope);
+    } else {
+      real_->memoryBarrier(scope);
+    }
+  }
+  void waitForFence(const MTL::Fence* fence) const {
+    if (deferred_) {
+      deferred_->computeWaitForFence(fence);
+    } else {
+      real_->waitForFence(fence);
+    }
+  }
+  void updateFence(const MTL::Fence* fence) const {
+    if (deferred_) {
+      deferred_->computeUpdateFence(fence);
+    } else {
+      real_->updateFence(fence);
+    }
+  }
+  void dispatchThreadgroups(MTL::Size threadgroups,
+                            MTL::Size threads_per_group) const {
+    if (deferred_) {
+      deferred_->computeDispatchThreadgroups(threadgroups, threads_per_group);
+    } else {
+      real_->dispatchThreadgroups(threadgroups, threads_per_group);
+    }
+  }
+  void endEncoding() const {
+    if (deferred_) {
+      deferred_->computeEndEncoding();
+    } else {
+      real_->endEncoding();
+    }
+  }
+
+ private:
+  MTL::ComputeCommandEncoder* real_ = nullptr;
+  DeferredRenderEncoder* deferred_ = nullptr;
+};
+
+// Lightweight handle for a blit command encoder that may be either a real
+// MTL::BlitCommandEncoder or recorded onto the cross-pass encode thread.
+class BlitEncoderRef {
+ public:
+  BlitEncoderRef() = default;
+  BlitEncoderRef(std::nullptr_t) {}
+  BlitEncoderRef(MTL::BlitCommandEncoder* real) : real_(real) {}
+  BlitEncoderRef(DeferredRenderEncoder* deferred) : deferred_(deferred) {}
+
+  explicit operator bool() const { return real_ || deferred_; }
+  const BlitEncoderRef* operator->() const { return this; }
+  bool operator==(const BlitEncoderRef& o) const {
+    return real_ == o.real_ && deferred_ == o.deferred_;
+  }
+  bool operator!=(const BlitEncoderRef& o) const { return !(*this == o); }
+  MTL::BlitCommandEncoder* real() const { return real_; }
+  DeferredRenderEncoder* deferred() const { return deferred_; }
+
+  void retain() const {
+    if (real_) real_->retain();
+  }
+  void release() const {
+    if (real_) real_->release();
+  }
+  void setLabel(NS::String* label) const {
+    if (deferred_) {
+      deferred_->blitSetLabel(label);
+    } else {
+      real_->setLabel(label);
+    }
+  }
+  void copyFromBuffer(const MTL::Buffer* source_buffer,
+                      NS::UInteger source_offset,
+                      const MTL::Buffer* destination_buffer,
+                      NS::UInteger destination_offset,
+                      NS::UInteger size) const {
+    if (deferred_) {
+      deferred_->blitCopyFromBuffer(source_buffer, source_offset,
+                                    destination_buffer, destination_offset,
+                                    size);
+    } else {
+      real_->copyFromBuffer(source_buffer, source_offset, destination_buffer,
+                            destination_offset, size);
+    }
+  }
+  void copyFromBuffer(const MTL::Buffer* source_buffer,
+                      NS::UInteger source_offset,
+                      NS::UInteger source_bytes_per_row,
+                      NS::UInteger source_bytes_per_image,
+                      MTL::Size source_size,
+                      const MTL::Texture* destination_texture,
+                      NS::UInteger destination_slice,
+                      NS::UInteger destination_level,
+                      MTL::Origin destination_origin) const {
+    if (deferred_) {
+      deferred_->blitCopyFromBuffer(
+          source_buffer, source_offset, source_bytes_per_row,
+          source_bytes_per_image, source_size, destination_texture,
+          destination_slice, destination_level, destination_origin);
+    } else {
+      real_->copyFromBuffer(
+          source_buffer, source_offset, source_bytes_per_row,
+          source_bytes_per_image, source_size, destination_texture,
+          destination_slice, destination_level, destination_origin);
+    }
+  }
+  void copyFromTexture(const MTL::Texture* source_texture,
+                       NS::UInteger source_slice, NS::UInteger source_level,
+                       MTL::Origin source_origin, MTL::Size source_size,
+                       const MTL::Texture* destination_texture,
+                       NS::UInteger destination_slice,
+                       NS::UInteger destination_level,
+                       MTL::Origin destination_origin) const {
+    if (deferred_) {
+      deferred_->blitCopyFromTexture(
+          source_texture, source_slice, source_level, source_origin,
+          source_size, destination_texture, destination_slice,
+          destination_level, destination_origin);
+    } else {
+      real_->copyFromTexture(
+          source_texture, source_slice, source_level, source_origin,
+          source_size, destination_texture, destination_slice,
+          destination_level, destination_origin);
+    }
+  }
+  void copyFromTexture(const MTL::Texture* source_texture,
+                       const MTL::Texture* destination_texture) const {
+    if (deferred_) {
+      deferred_->blitCopyFromTexture(source_texture, destination_texture);
+    } else {
+      real_->copyFromTexture(source_texture, destination_texture);
+    }
+  }
+  void waitForFence(const MTL::Fence* fence) const {
+    if (deferred_) {
+      deferred_->blitWaitForFence(fence);
+    } else {
+      real_->waitForFence(fence);
+    }
+  }
+  void updateFence(const MTL::Fence* fence) const {
+    if (deferred_) {
+      deferred_->blitUpdateFence(fence);
+    } else {
+      real_->updateFence(fence);
+    }
+  }
+  void endEncoding() const {
+    if (deferred_) {
+      deferred_->blitEndEncoding();
+    } else {
+      real_->endEncoding();
+    }
+  }
+
+ private:
+  MTL::BlitCommandEncoder* real_ = nullptr;
   DeferredRenderEncoder* deferred_ = nullptr;
 };
 

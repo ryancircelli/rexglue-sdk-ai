@@ -379,7 +379,8 @@ void SetAttachmentLoadStoreActions(
   attachment->setStoreAction(actions.store);
 }
 
-void SetEncoderLabel(MTL::CommandEncoder* encoder, const char* label) {
+template <typename EncoderT>
+void SetEncoderLabel(EncoderT encoder, const char* label) {
   if (!encoder || !label || !EncoderDebugLabelsEnabled()) {
     return;
   }
@@ -395,7 +396,8 @@ void EndSharedMemoryUploadBlitEncoderForCommandBuffer(
   }
 }
 
-void PushEncoderDebugGroup(MTL::CommandEncoder* encoder,
+template <typename EncoderT>
+void PushEncoderDebugGroup(EncoderT encoder,
                            const std::string& label) {
   if (!encoder || label.empty() || !EncoderDebugLabelsEnabled()) {
     return;
@@ -3715,13 +3717,14 @@ bool MetalRenderTargetCache::RtShrinkGrow(MetalRenderTarget* rt,
         color->setStoreAction(MTL::StoreActionStore);
         color->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 0.0));
       }
-      MTL::RenderCommandEncoder* clear_encoder =
-          (pass_trace::EncodeBarrier(cmd), cmd)->renderCommandEncoder(desc);
+      RenderEncoderRef clear_encoder =
+          command_processor_.OpenRenderPassOrDefer(cmd, desc);
       if (clear_encoder) {
         clear_encoder->endEncoding();
       }
     }
-    MTL::BlitCommandEncoder* blit = pass_trace::Blit(cmd, "rt_shrink_grow");
+    BlitEncoderRef blit =
+        command_processor_.OpenBlitEncoderOrDefer(cmd, "rt_shrink_grow");
     if (!blit) {
       texture->release();
       REXLOG_ERROR("[rt-shrink] no blit encoder to grow {}",
@@ -6246,7 +6249,7 @@ MTL::Texture* MetalRenderTargetCache::GetConstantClearColorTexture(
   a0->setLoadAction(MTL::LoadActionClear);
   a0->setStoreAction(MTL::StoreActionStore);
   a0->setClearColor(color);
-  MTL::RenderCommandEncoder* enc = (pass_trace::EncodeBarrier(cmd), cmd)->renderCommandEncoder(rpd);
+  RenderEncoderRef enc = command_processor_.OpenRenderPassOrDefer(cmd, rpd);
   rpd->release();
   if (!enc) {
     t->release();
@@ -7431,8 +7434,9 @@ bool MetalRenderTargetCache::Resolve(rex::memory::Memory& memory, uint32_t& writ
             if (cmd) {
               EndSharedMemoryUploadBlitEncoderForCommandBuffer(
                   command_processor_, cmd);
-              MTL::ComputeCommandEncoder* encoder =
-                  pass_trace::Compute(cmd, "rt_resolve");
+              ComputeEncoderRef encoder =
+                  command_processor_.OpenComputeEncoderOrDefer(cmd,
+                                                               "rt_resolve");
               if (!encoder) {
                 REXLOG_ERROR(
                     "MetalRenderTargetCache::Resolve: failed to get compute "
@@ -7719,7 +7723,7 @@ bool MetalRenderTargetCache::EncodeSelfHostDepthStore(
   HostDepthStoreRenderTargetConstant render_target_constant =
       GetHostDepthStoreRenderTargetConstant(dest_key.pitch_tiles_at_32bpp,
                                             msaa_2x_supported_);
-  MTL::ComputeCommandEncoder* depth_store_encoder = nullptr;
+  ComputeEncoderRef depth_store_encoder;
   for (const TransferRectanglePlan& transfer_plan : transfer_rectangles) {
     if (transfer_plan.transfer_index >= transfers.size()) {
       continue;
@@ -7730,7 +7734,8 @@ bool MetalRenderTargetCache::EncodeSelfHostDepthStore(
     }
     if (!depth_store_encoder) {
       EndSharedMemoryUploadBlitEncoderForCommandBuffer(command_processor_, cmd);
-      depth_store_encoder = pass_trace::Compute(cmd, "rt_depth_store");
+      depth_store_encoder = command_processor_.OpenComputeEncoderOrDefer(
+          cmd, "rt_depth_store");
       if (!depth_store_encoder) {
         REXLOG_ERROR(
             "MetalRenderTargetCache: failed to create host depth store "
@@ -8000,7 +8005,7 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
 
   MTL::CommandBuffer* cmd = command_buffer;
   if (use_active_render_encoder) {
-    cmd = command_processor_.GetCurrentCommandBuffer();
+    cmd = command_processor_.PeekCurrentCommandBuffer();
   } else if (!cmd) {
     // RequestTransferCommandBuffer ends any active render encoder and ensures
     // transfer work has a command buffer. It does not require a standalone
@@ -8199,12 +8204,13 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
     }
     std::vector<uint32_t> filtered_transfer_plan_indices;
     bool used_blit = false;
-    MTL::BlitCommandEncoder* blit_encoder = nullptr;
-    auto ensure_blit_encoder = [&]() -> MTL::BlitCommandEncoder* {
+    BlitEncoderRef blit_encoder;
+    auto ensure_blit_encoder = [&]() -> BlitEncoderRef {
       if (!blit_encoder) {
         EndSharedMemoryUploadBlitEncoderForCommandBuffer(command_processor_,
                                                          cmd);
-        blit_encoder = pass_trace::Blit(cmd, "rt_transfer_blit");
+        blit_encoder = command_processor_.OpenBlitEncoderOrDefer(
+            cmd, "rt_transfer_blit");
         if (blit_encoder) {
           SetEncoderLabel(blit_encoder, "XeniaRTTransferBlitEncoder");
         }
@@ -8266,7 +8272,7 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
           return false;
         }
 
-        MTL::BlitCommandEncoder* blit = ensure_blit_encoder();
+        BlitEncoderRef blit = ensure_blit_encoder();
         if (!blit) {
           return false;
         }
@@ -8500,10 +8506,10 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
       }
       const bool pass_traced =
           bool(pass_trace::BeginRender(cmd, rp, transfer_pass_site));
-      transfer_encoder = (pass_trace::EncodeBarrier(cmd), cmd)->renderCommandEncoder(rp);
+      transfer_encoder = command_processor_.OpenRenderPassOrDefer(cmd, rp);
       if (pass_traced) pass_trace::ClearRender(rp);
       if (transfer_encoder) {
-        SetEncoderLabel(transfer_encoder.real(), "XeniaTransferEncoder");
+        SetEncoderLabel(transfer_encoder, "XeniaTransferEncoder");
       }
       return transfer_encoder;
     };

@@ -581,9 +581,14 @@ bool MetalTextureCache::TexRenameNeedsSettle(
 
 void MetalTextureCache::TexRenameSettleOne(MetalTexture& texture,
                                            MTL::CommandBuffer* cmd,
-                                           MTL::BlitCommandEncoder*& blit) {
+                                           BlitEncoderRef& blit) {
   if (!texture.rename_pending_ || !texture.rename_src_) return;
-  if (!blit) blit = pass_trace::Blit(cmd, "tex_rename_settle");
+  if (!blit) {
+    blit = command_processor_
+               ? command_processor_->OpenBlitEncoderOrDefer(cmd,
+                                                            "tex_rename_settle")
+               : BlitEncoderRef(pass_trace::Blit(cmd, "tex_rename_settle"));
+  }
   if (blit) {
     blit->copyFromTexture(texture.rename_src_, texture.metal_texture());
   }
@@ -610,13 +615,18 @@ void MetalTextureCache::TexRenameSettleEncode(
   }
   if (renamed.empty()) return;
   if (cmd) FlushPendingUploadEncodersForCommandEncoderBoundary();
-  MTL::BlitCommandEncoder* blit = nullptr;
+  BlitEncoderRef settle_blit;
   for (auto& [t, load] : renamed) {
     if (t->rename_pending_ && cmd) {
       ++UploadTrace().trn_settle;
-      TexRenameSettleOne(*t, cmd, blit);
+      TexRenameSettleOne(*t, cmd, settle_blit);
     }
   }
+  if (settle_blit) {
+    settle_blit->endEncoding();
+    settle_blit = nullptr;
+  }
+  MTL::BlitCommandEncoder* blit = nullptr;
   if (TexRenameVerify() && cmd) {
     MTL::Device* device = command_processor_->GetMetalDevice();
     struct Pair {
@@ -779,7 +789,7 @@ void MetalTextureCache::TexRenameSettleOrphans(MTL::CommandBuffer* cmd) {
   if (rename_pending_list_.empty()) return;
   bool any_pending = false;
   for (MetalTexture* t : rename_pending_list_) any_pending |= t->rename_pending_;
-  MTL::BlitCommandEncoder* blit = nullptr;
+  BlitEncoderRef blit;
   if (any_pending && cmd) {
     FlushPendingUploadEncodersForCommandEncoderBoundary();
   }
