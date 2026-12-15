@@ -12,9 +12,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <span>
+#include <stdexcept>
+#include <thread>
 
 #include <rex/ppc/hook.h>
 #include <rex/memory/endian.h>
@@ -22,6 +27,7 @@
 #include <rex/ppc/call.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/thread_state.h>
+#include <rex/kernel/types/thread.h>
 #include <rex/kernel/heap.h>
 
 #include "../kernel/kernel_fixture.h"
@@ -895,3 +901,432 @@ REX_TEST_CASE("A thread entry runs in a call frame under a zeroed root frame",
 }
 
 }  // namespace thread_frame_tests
+
+extern "C" void __imp__KeTlsGetValue(PPCContext& ctx, rex::u8* base);
+extern "C" void __imp__KeGetCurrentProcessType(PPCContext& ctx, rex::u8* base);
+extern "C" void __imp__RtlEnterCriticalSection(PPCContext& ctx, rex::u8* base);
+extern "C" void __imp__RtlLeaveCriticalSection(PPCContext& ctx, rex::u8* base);
+
+namespace trampoline_tests {
+
+using rex::be_u32;
+using rex::f32;
+using rex::f64;
+using rex::i32;
+using rex::u32;
+using rex::u64;
+using rex::u8;
+
+struct SmallPair {
+  be_u32 lo;
+  be_u32 hi;
+};
+
+static u32 g_body_calls = 0;
+static u32 g_seen_host_depth = 0;
+static std::atomic<bool>* g_stop_to_set = nullptr;
+
+static u32 CountAndReportDepth(u32 v) {
+  ++g_body_calls;
+#if !REX_PLATFORM_WIN32
+  g_seen_host_depth = rex::platform::GetSEHThreadState().host_depth;
+#endif
+  return v + 1;
+}
+
+static u32 TriggerStopInsideBody(u32 v) {
+  ++g_body_calls;
+  if (g_stop_to_set) {
+    g_stop_to_set->store(true, std::memory_order_release);
+  }
+  return v ^ 0x5A5A;
+}
+
+static u32 ThrowInsideBody(u32) {
+  ++g_body_calls;
+  throw std::runtime_error("simulated host failure");
+}
+
+static u32 NestedDepthOuter(PPCContext* nested_ctx, u8* nested_base);
+
+static u32 NestedDepthInner(u32 x) {
+#if !REX_PLATFORM_WIN32
+  return rex::platform::GetSEHThreadState().host_depth * 100 + x;
+#else
+  return x;
+#endif
+}
+
+static u32 NestedDepthOuter(PPCContext* nested_ctx, u8* nested_base) {
+#if !REX_PLATFORM_WIN32
+  const u32 outer_depth = rex::platform::GetSEHThreadState().host_depth;
+#else
+  const u32 outer_depth = 0;
+#endif
+  nested_ctx->r3.u64 = 7;
+  rex::ppc::GuestToHostThunk<&NestedDepthInner>(*nested_ctx, nested_base);
+  return outer_depth * 1000 + nested_ctx->r3.u32;
+}
+
+static i32 MixedTypesExport(u32 a, i32 b, u64 c, void* raw_ptr, MappedU32 mapped_u32,
+                            MappedString mapped_str, f32 f, f64 d) {
+  u32 sum = a + static_cast<u32>(b) + static_cast<u32>(c) + static_cast<u32>(c >> 32);
+  if (raw_ptr) {
+    sum += static_cast<u32>(*reinterpret_cast<be_u32*>(raw_ptr));
+  }
+  if (mapped_u32) {
+    sum += static_cast<u32>(*mapped_u32) + mapped_u32.GetGuestAddress();
+  }
+  if (mapped_str) {
+    sum += static_cast<u32>(mapped_str.GetValue().size());
+  }
+  sum += static_cast<u32>(f * 4.0f) + static_cast<u32>(d * 2.0);
+  return -static_cast<i32>(sum);
+}
+
+static u32 StackArgsExport(u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8,
+                           u64 a9) {
+  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + static_cast<u32>(a9) +
+         static_cast<u32>(a9 >> 32);
+}
+
+static f64 FloatAndByValueExport(f32 a, f64 b, rex::ppc::ByValue<SmallPair> pair) {
+  return static_cast<f64>(a) + b + static_cast<f64>(static_cast<u32>(pair.value.lo)) +
+         static_cast<f64>(static_cast<u32>(pair.value.hi));
+}
+
+static u32 g_bench_sink = 0;
+
+static void BenchVoidTarget() {
+  asm volatile("" ::: "memory");
+}
+
+static u32 BenchIntTarget(u32 x) {
+  return x + 1;
+}
+
+static u32 BenchPtrStructTarget(GuestPtrT<SmallPair> p, u32 idx) {
+  if (!p) {
+    return 0;
+  }
+  return static_cast<u32>(p->lo) + static_cast<u32>(p->hi) + idx;
+}
+
+static f64 BenchFloatTarget(f32 a, f64 b, f32 c, f64 d) {
+  return static_cast<f64>(a + c) + b + d;
+}
+
+REX_HOOK(test_bench_void_hook, BenchVoidTarget)
+REX_HOOK(test_bench_int_hook, BenchIntTarget)
+REX_HOOK(test_bench_ptr_struct_hook, BenchPtrStructTarget)
+REX_HOOK(test_bench_float_hook, BenchFloatTarget)
+REX_STUB_RETURN(test_bench_stub_return, 0x1234u)
+
+}  // namespace trampoline_tests
+
+REX_TEST_CASE("GuestToHostThunk enforces StopAtEntry, exit stop checks, and host_depth unwind",
+              "[kernel][call]") {
+  using namespace trampoline_tests;
+  GuestThread thread;
+  PPCContext& ctx = *thread.state.GetContext();
+  u8* base = thread.memory.GetVirtualMembase();
+
+  std::atomic<bool> stop{false};
+  ctx.stop_requested = &stop;
+
+#if !REX_PLATFORM_WIN32
+  const u32 initial_depth = rex::platform::GetSEHThreadState().host_depth;
+#endif
+
+  // Normal call increments host_depth inside body and restores it on return.
+  g_body_calls = 0;
+  g_seen_host_depth = 0;
+  ctx.r3.u64 = 41;
+  rex::ppc::GuestToHostThunk<&CountAndReportDepth>(ctx, base);
+  CHECK(g_body_calls == 1);
+  CHECK(ctx.r3.u64 == 42);
+#if !REX_PLATFORM_WIN32
+  CHECK(g_seen_host_depth == initial_depth + 1);
+  CHECK(rex::platform::GetSEHThreadState().host_depth == initial_depth);
+#endif
+
+  // StopAtEntry = true throws before body runs and keeps host_depth intact.
+  stop.store(true, std::memory_order_release);
+  g_body_calls = 0;
+  ctx.r3.u64 = 99;
+  CHECK_THROWS_AS((rex::ppc::GuestToHostThunk<&CountAndReportDepth, true>(ctx, base)),
+                  rex::ThreadStop);
+  CHECK(g_body_calls == 0);
+  CHECK(ctx.r3.u64 == 99);
+#if !REX_PLATFORM_WIN32
+  CHECK(rex::platform::GetSEHThreadState().host_depth == initial_depth);
+#endif
+
+  // StopAtEntry = false runs the body (e.g. lock release) and then throws at exit.
+  g_body_calls = 0;
+  ctx.r3.u64 = 10;
+  CHECK_THROWS_AS((rex::ppc::GuestToHostThunk<&CountAndReportDepth, false>(ctx, base)),
+                  rex::ThreadStop);
+  CHECK(g_body_calls == 1);
+  CHECK(ctx.r3.u64 == 11);
+#if !REX_PLATFORM_WIN32
+  CHECK(rex::platform::GetSEHThreadState().host_depth == initial_depth);
+#endif
+
+  // Stop requested mid-body completes body, writes result, then throws at exit.
+  stop.store(false, std::memory_order_release);
+  g_stop_to_set = &stop;
+  g_body_calls = 0;
+  ctx.r3.u64 = 0x1000;
+  CHECK_THROWS_AS((rex::ppc::GuestToHostThunk<&TriggerStopInsideBody>(ctx, base)), rex::ThreadStop);
+  CHECK(g_body_calls == 1);
+  CHECK(ctx.r3.u64 == (0x1000 ^ 0x5A5A));
+#if !REX_PLATFORM_WIN32
+  CHECK(rex::platform::GetSEHThreadState().host_depth == initial_depth);
+#endif
+  g_stop_to_set = nullptr;
+
+  // Body exception unwinds host_depth cleanly.
+  stop.store(false, std::memory_order_release);
+  g_body_calls = 0;
+  CHECK_THROWS_AS((rex::ppc::GuestToHostThunk<&ThrowInsideBody>(ctx, base)), std::runtime_error);
+  CHECK(g_body_calls == 1);
+#if !REX_PLATFORM_WIN32
+  CHECK(rex::platform::GetSEHThreadState().host_depth == initial_depth);
+#endif
+
+  // Nested GuestToHostThunk tracks host_depth across multiple levels.
+  PPCContext inner_ctx{};
+  inner_ctx.stop_requested = &stop;
+  const u32 nested = NestedDepthOuter(&inner_ctx, base);
+#if !REX_PLATFORM_WIN32
+  CHECK(nested == initial_depth * 1000 + (initial_depth + 1) * 100 + 7);
+  CHECK(rex::platform::GetSEHThreadState().host_depth == initial_depth);
+#else
+  CHECK(nested == 7);
+#endif
+
+  // Fresh OS thread initializes its thread-local host_depth tracking cleanly.
+  u32 worker_seen_depth = 0;
+  u32 worker_after_depth = 999;
+  std::thread worker([&] {
+    PPCContext wctx{};
+    std::atomic<bool> wstop{false};
+    wctx.stop_requested = &wstop;
+    wctx.r3.u64 = 5;
+    rex::ppc::GuestToHostThunk<&CountAndReportDepth>(wctx, base);
+    worker_seen_depth = g_seen_host_depth;
+#if !REX_PLATFORM_WIN32
+    worker_after_depth = rex::platform::GetSEHThreadState().host_depth;
+#else
+    worker_after_depth = 0;
+#endif
+    CHECK(wctx.r3.u64 == 6);
+  });
+  worker.join();
+#if !REX_PLATFORM_WIN32
+  CHECK(worker_seen_depth == 1);
+  CHECK(worker_after_depth == 0);
+#endif
+}
+
+REX_TEST_CASE("GuestToHostThunk marshals mixed pointers, strings, floats, structs, and stack args",
+              "[kernel][call]") {
+  using namespace trampoline_tests;
+  GuestThread thread;
+  PPCContext& ctx = *thread.state.GetContext();
+  u8* base = thread.memory.GetVirtualMembase();
+  std::atomic<bool> stop{false};
+  ctx.stop_requested = &stop;
+
+  const u32 raw_addr = thread.stack + 0x200;
+  const u32 mapped_addr = thread.stack + 0x210;
+  const u32 str_addr = thread.stack + 0x220;
+  rex::memory::store<be_u32>(base + raw_addr, 0x10);
+  rex::memory::store<be_u32>(base + mapped_addr, 0x20);
+  std::memcpy(base + str_addr, "hello", 6);
+
+  // Mixed integer, signed, 64-bit, raw ptr, MappedU32, MappedString, f32, f64 + signed return.
+  ctx.r3.u64 = 1;
+  ctx.r4.u64 = static_cast<u64>(static_cast<i64>(-2));
+  ctx.r5.u64 = (u64{3} << 32) | 4u;
+  ctx.r6.u64 = raw_addr;
+  ctx.r7.u64 = mapped_addr;
+  ctx.r8.u64 = str_addr;
+  ctx.f1.f64 = 1.5;   // slot 6 (r9)
+  ctx.f2.f64 = 2.5;   // slot 7 (r10)
+  rex::ppc::GuestToHostThunk<&MixedTypesExport>(ctx, base);
+  const u32 expected_sum =
+      1u + static_cast<u32>(-2) + 4u + 3u + 0x10u + 0x20u + mapped_addr + 5u + 6u + 5u;
+  const i32 expected_ret = -static_cast<i32>(expected_sum);
+  CHECK(ctx.r3.u64 == static_cast<u64>(static_cast<i64>(expected_ret)));
+
+  // Null pointers marshal to null safely.
+  ctx.r3.u64 = 10;
+  ctx.r4.u64 = 0;
+  ctx.r5.u64 = 0;
+  ctx.r6.u64 = 0;
+  ctx.r7.u64 = 0;
+  ctx.r8.u64 = 0;
+  ctx.f1.f64 = 0.0;
+  ctx.f2.f64 = 0.0;
+  rex::ppc::GuestToHostThunk<&MixedTypesExport>(ctx, base);
+  CHECK(ctx.r3.u64 == static_cast<u64>(static_cast<i64>(-10)));
+
+  // Stack arguments past r10 (slot 8 = u32, slot 9 = u64).
+  ctx.r1.u32 = thread.stack + 0x1000;
+  ctx.r3.u64 = 1;
+  ctx.r4.u64 = 2;
+  ctx.r5.u64 = 3;
+  ctx.r6.u64 = 4;
+  ctx.r7.u64 = 5;
+  ctx.r8.u64 = 6;
+  ctx.r9.u64 = 7;
+  ctx.r10.u64 = 8;
+  rex::memory::store<be_u32>(base + ctx.r1.u32 + 0x54, 9);
+  rex::memory::store<rex::be_u64>(base + ctx.r1.u32 + 0x58, (u64{10} << 32) | 11u);
+  rex::ppc::GuestToHostThunk<&StackArgsExport>(ctx, base);
+  CHECK(ctx.r3.u64 == 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11);
+
+  // Float + double + ByValue struct return as f64 in f1.
+  ctx.f1.f64 = 1.25;
+  ctx.f2.f64 = 2.75;
+  ctx.r5.u64 = (u64{10} << 32) | 20u;
+  rex::ppc::GuestToHostThunk<&FloatAndByValueExport>(ctx, base);
+  CHECK(ctx.f1.f64 == 34.0);
+
+  // REX_STUB_RETURN returns the value on first and repeat calls.
+  ctx.r3.u64 = 0;
+  test_bench_stub_return(ctx, base);
+  CHECK(ctx.r3.u64 == 0x1234u);
+  ctx.r3.u64 = 0;
+  test_bench_stub_return(ctx, base);
+  CHECK(ctx.r3.u64 == 0x1234u);
+}
+
+REX_TEST_CASE("Guest-to-host trampoline microbenchmark", "[kernel][call][bench]") {
+  using namespace trampoline_tests;
+  rex::test::KernelFixture fixture;
+
+  u64 iters = 200'000;
+  if (const char* env = std::getenv("REX_CALL_BENCH_ITERS"); env && *env) {
+    iters = std::strtoull(env, nullptr, 10);
+    if (iters < 1000) {
+      iters = 1000;
+    }
+  }
+
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto& state = StateOf(c.GetRuntime());
+    auto* process =
+        state.GetAddressSpace()->TranslateVirtual<rex::kernel::X_KPROCESS*>(state.GetTitleProcess());
+    process->tls_slot_size = static_cast<rex::u16>(4 * 16);
+    process->tls_slot_bitmap[0] = ~0u << 16;
+  });
+
+  fixture.RunOnGuestThread([iters](rex::test::Caller& c) {
+    PPCContext& ctx = c.GetContext();
+    u8* base = c.GetBase();
+    CHECKED_ELSE(ctx.stop_requested != nullptr) {
+      FAIL_CHECK("guest thread context must have stop_requested");
+      return;
+    }
+
+    const u32 tls_slot = c.Kernel("KeTlsAlloc", {});
+    CHECKED_ELSE(tls_slot != 0xFFFFFFFFu) {
+      FAIL_CHECK("KeTlsAlloc failed");
+      return;
+    }
+    CHECK(c.Kernel("KeTlsSetValue", {tls_slot, 0xCAFEBABEu}) == 1);
+
+    // Prepare an initialized critical section for RtlEnter/LeaveCriticalSection.
+    const u32 cs_addr = c.Alloc(0x20);
+    c.Kernel("RtlInitializeCriticalSection", {cs_addr});
+
+    // Prepare a SmallPair struct in guest memory.
+    const u32 pair_addr = c.Alloc(0x10);
+    rex::memory::store<be_u32>(base + pair_addr, 0x11);
+    rex::memory::store<be_u32>(base + pair_addr + 4, 0x22);
+
+    auto measure = [&](const char* name, auto&& setup, PPCFunc* fn) -> double {
+      PPCFunc* volatile vfn = fn;
+      // Warmup
+      for (u64 i = 0; i < 10'000; ++i) {
+        setup(ctx, i);
+        vfn(ctx, base);
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      for (u64 i = 0; i < iters; ++i) {
+        setup(ctx, i);
+        vfn(ctx, base);
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      const double ns =
+          std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(iters);
+      g_bench_sink ^= ctx.r3.u32;
+      std::printf("CALL_BENCH %-32s %7.2f ns/call (%llu iters)\n", name, ns,
+                  static_cast<unsigned long long>(iters));
+      return ns;
+    };
+
+    const double void_ns = measure("REX_HOOK void()", [](PPCContext&, u64) {}, &test_bench_void_hook);
+    const double int_ns = measure(
+        "REX_HOOK u32(u32)", [](PPCContext& x, u64 i) { x.r3.u64 = i; }, &test_bench_int_hook);
+    const double ptr_ns = measure(
+        "REX_HOOK MappedPtr<Struct>+u32",
+        [pair_addr](PPCContext& x, u64 i) {
+          x.r3.u64 = pair_addr;
+          x.r4.u64 = i;
+        },
+        &test_bench_ptr_struct_hook);
+    const double fp_ns = measure(
+        "REX_HOOK f64(f32,f64,f32,f64)",
+        [](PPCContext& x, u64) {
+          x.f1.f64 = 1.25;
+          x.f2.f64 = 2.5;
+          x.f3.f64 = 3.75;
+          x.f4.f64 = 4.0;
+        },
+        &test_bench_float_hook);
+    const double stub_ns =
+        measure("REX_STUB_RETURN repeat", [](PPCContext&, u64) {}, &test_bench_stub_return);
+    const double tls_ns = measure(
+        "__imp__KeTlsGetValue", [tls_slot](PPCContext& x, u64) { x.r3.u64 = tls_slot; },
+        &__imp__KeTlsGetValue);
+    CHECK(ctx.r3.u32 == 0xCAFEBABEu);
+    const double proc_ns = measure(
+        "__imp__KeGetCurrentProcessType", [](PPCContext&, u64) {}, &__imp__KeGetCurrentProcessType);
+
+    // Measure RtlEnterCriticalSection + RtlLeaveCriticalSection pair.
+    PPCFunc* volatile venter = &__imp__RtlEnterCriticalSection;
+    PPCFunc* volatile vleave = &__imp__RtlLeaveCriticalSection;
+    for (u64 i = 0; i < 10'000; ++i) {
+      ctx.r3.u64 = cs_addr;
+      venter(ctx, base);
+      ctx.r3.u64 = cs_addr;
+      vleave(ctx, base);
+    }
+    const auto cs_t0 = std::chrono::steady_clock::now();
+    for (u64 i = 0; i < iters; ++i) {
+      ctx.r3.u64 = cs_addr;
+      venter(ctx, base);
+      ctx.r3.u64 = cs_addr;
+      vleave(ctx, base);
+    }
+    const auto cs_t1 = std::chrono::steady_clock::now();
+    const double cs_pair_ns =
+        std::chrono::duration<double, std::nano>(cs_t1 - cs_t0).count() / static_cast<double>(iters);
+    std::printf("CALL_BENCH %-32s %7.2f ns/pair (%.2f ns/call, %llu iters)\n",
+                "__imp__RtlEnter+LeaveCS", cs_pair_ns, cs_pair_ns * 0.5,
+                static_cast<unsigned long long>(iters));
+
+    CHECK(void_ns > 0.0);
+    CHECK(int_ns > 0.0);
+    CHECK(ptr_ns > 0.0);
+    CHECK(fp_ns > 0.0);
+    CHECK(stub_ns > 0.0);
+    CHECK(tls_ns > 0.0);
+    CHECK(proc_ns > 0.0);
+    CHECK(cs_pair_ns > 0.0);
+  });
+}

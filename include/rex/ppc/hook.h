@@ -31,6 +31,21 @@
 #include <rex/ppc/image.h>
 #include <rex/utility.h>
 
+namespace rex::ppc::detail {
+
+REX_NOINLINE REX_COLD inline void WriteStubSlow(std::atomic_flag& seen, std::string_view name,
+                                                std::string_view detail) {
+  ::rex::log::detail::WriteStub(::rex::log::cpu, seen, name, detail);
+}
+
+REX_NOINLINE REX_COLD inline void WriteStubReturnSlow(std::atomic_flag& seen, std::string_view name,
+                                                      u32 value) {
+  ::rex::log::detail::WriteStub(::rex::log::cpu, seen, name,
+                                ::std::format("returning {:#x}", value));
+}
+
+}  // namespace rex::ppc::detail
+
 /**
  * Hooks a recompiled function with a native C++ function that takes plain types.
  *
@@ -46,12 +61,12 @@
 #define REX_HOOK(subroutine, function)                           \
   extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {      \
     ZoneNamedN(___tracy_hook_zone, #subroutine, TracyIsStarted); \
-    rex::ppc::GuestToHostThunk<function>(ctx, base);             \
+    rex::ppc::detail::GuestToHostThunkImpl<function>(ctx, base); \
   }
 #else
-#define REX_HOOK(subroutine, function)                      \
-  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) { \
-    rex::ppc::GuestToHostThunk<function>(ctx, base);        \
+#define REX_HOOK(subroutine, function)                           \
+  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {      \
+    rex::ppc::detail::GuestToHostThunkImpl<function>(ctx, base); \
   }
 #endif
 
@@ -77,10 +92,13 @@
  * REX_STUB(ExampleFunction);
  * @endcode
  */
-#define REX_STUB(subroutine)                                                         \
-  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                          \
-    static constinit ::std::atomic_flag rex_stub_seen_;                              \
-    ::rex::log::detail::WriteStub(::rex::log::cpu, rex_stub_seen_, #subroutine, {}); \
+#define REX_STUB(subroutine)                                                    \
+  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                     \
+    static constinit ::std::atomic_flag rex_stub_seen_;                         \
+    if (!rex_stub_seen_.test(::std::memory_order_relaxed) ||                    \
+        ::rex::log::cpu.IsEnabled(::rex::log::Level::kDev)) [[unlikely]] {      \
+      ::rex::ppc::detail::WriteStubSlow(rex_stub_seen_, #subroutine, {});       \
+    }                                                                           \
   }
 
 /**
@@ -93,10 +111,13 @@
  * REX_STUB_LOG(ExampleFunction, "skips the save");
  * @endcode
  */
-#define REX_STUB_LOG(subroutine, msg)                                                 \
-  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                           \
-    static constinit ::std::atomic_flag rex_stub_seen_;                               \
-    ::rex::log::detail::WriteStub(::rex::log::cpu, rex_stub_seen_, #subroutine, msg); \
+#define REX_STUB_LOG(subroutine, msg)                                           \
+  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                     \
+    static constinit ::std::atomic_flag rex_stub_seen_;                         \
+    if (!rex_stub_seen_.test(::std::memory_order_relaxed) ||                    \
+        ::rex::log::cpu.IsEnabled(::rex::log::Level::kDev)) [[unlikely]] {      \
+      ::rex::ppc::detail::WriteStubSlow(rex_stub_seen_, #subroutine, msg);      \
+    }                                                                           \
   }
 
 /**
@@ -109,14 +130,16 @@
  * REX_STUB_RETURN(ExampleFunction, 0);
  * @endcode
  */
-#define REX_STUB_RETURN(subroutine, value)                                           \
-  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                          \
-    static constinit ::std::atomic_flag rex_stub_seen_;                              \
-    const auto rex_stub_value_ = (value);                                            \
-    ::rex::log::detail::WriteStub(                                                   \
-        ::rex::log::cpu, rex_stub_seen_, #subroutine,                                \
-        ::std::format("returning {:#x}", static_cast<::rex::u32>(rex_stub_value_))); \
-    ctx.r3.u64 = rex_stub_value_;                                                    \
+#define REX_STUB_RETURN(subroutine, value)                                                    \
+  extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                                   \
+    static constinit ::std::atomic_flag rex_stub_seen_;                                       \
+    const auto rex_stub_value_ = (value);                                                     \
+    if (!rex_stub_seen_.test(::std::memory_order_relaxed) ||                                  \
+        ::rex::log::cpu.IsEnabled(::rex::log::Level::kDev)) [[unlikely]] {                    \
+      ::rex::ppc::detail::WriteStubReturnSlow(rex_stub_seen_, #subroutine,                    \
+                                              static_cast<::rex::u32>(rex_stub_value_));      \
+    }                                                                                         \
+    ctx.r3.u64 = rex_stub_value_;                                                             \
   }
 
 /**
@@ -408,81 +431,80 @@ struct DetourOriginal<R(PPCContext&, Args...)> {
  * @param host The hook, as the image maps it.
  */
 template <auto Body>
-__attribute__((noinline)) void RunDetour(PPCContext& ctx, u8* base, const char* name,
-                                         [[maybe_unused]] PPCFunc* host) {
+REX_NOINLINE void RunDetour(PPCContext& REX_RESTRICT ctx, u8* base, const char* name,
+                            [[maybe_unused]] PPCFunc* host) {
   using Traits = detail::DetourBody<decltype(Body)>;
   using R = Traits::Result;
   static_assert(!HiddenReturnType<R>, "A detour cannot return a structure by value");
 
   detail::CheckHookContext(ctx, name);
-  if (ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) {
-    throw rex::ThreadStop{};
-  }
+  detail::CheckStopRequested(ctx.stop_requested);
+  {
+    const rex::platform::HostCodeScope host_code;
 #if !REX_PLATFORM_WIN32
-  const rex::platform::HostCallDepth host_call_depth;
+    const detail::HostCallDepthGuard host_call_depth;
 #endif
-  const rex::platform::HostCodeScope host_code;
-  typename Traits::Args args;
-  detail::ReadDetourArgs<typename Traits::Guest>(
-      ctx, base, args, std::make_index_sequence<std::tuple_size_v<typename Traits::Args>>());
+    constexpr auto kPlaces = PlaceSignatureArgs(static_cast<typename Traits::Guest*>(nullptr));
 
 #ifndef NDEBUG
-  static constinit std::atomic_flag warned;
-  static constinit std::atomic_flag arguments_checked;
-  const PPCContext at_entry = ctx;
-  if (!arguments_checked.test_and_set()) {
-    constexpr detail::DeclaredArguments kDeclared =
-        detail::GetDeclaredArguments<typename Traits::Guest>();
-    detail::CheckBoundDetourArguments(name, host, kDeclared.gpr_mask, kDeclared.fpr_mask);
-  }
+    static constinit std::atomic_flag warned;
+    static constinit std::atomic_flag arguments_checked;
+    const PPCContext at_entry = ctx;
+    if (!arguments_checked.test_and_set()) {
+      constexpr detail::DeclaredArguments kDeclared =
+          detail::GetDeclaredArguments<typename Traits::Guest>();
+      detail::CheckBoundDetourArguments(name, host, kDeclared.gpr_mask, kDeclared.fpr_mask);
+    }
 #endif
-  detail::DetourScope scope(ctx, base, !Traits::kContext);
+    detail::DetourScope scope(ctx, base, !Traits::kContext);
 
-  auto invoke = [&]() -> R {
-    if constexpr (Traits::kContext) {
-      return std::apply([&](auto&... values) -> R { return Body(ctx, values...); }, args);
-    } else {
-      return std::apply(Body, args);
-    }
-  };
-  auto check_exit = [&] {
+    auto invoke = [&]<size_t... I>(std::index_sequence<I...>) -> R {
+      if constexpr (Traits::kContext) {
+        return Body(ctx, ArgTranslator::GetValue<std::tuple_element_t<I, typename Traits::Args>>(
+                             ctx, base, kPlaces[I])...);
+      } else {
+        return Body(ArgTranslator::GetValue<std::tuple_element_t<I, typename Traits::Args>>(
+            ctx, base, kPlaces[I])...);
+      }
+    };
+    auto check_exit = [&] {
 #ifndef NDEBUG
-    const detail::DetourFrame& frame = scope.GetFrame();
-    if (!frame.ran_original) {
-      REXCPU_ERROR("REX_DETOUR {} returned without running its original", name);
-    }
-    REX_ASSERT(frame.ran_original, "REX_DETOUR returned without running its original");
-    if (ctx.r1.u32 != frame.entry_r1) {
-      REXCPU_ERROR("REX_DETOUR {} left a StackFrame open, r1 is {:#x} and was {:#x}", name,
-                   ctx.r1.u32, frame.entry_r1);
-    }
-    REX_ASSERT(ctx.r1.u32 == frame.entry_r1, "REX_DETOUR left a StackFrame open");
-    if (ctx.r2.u64 != at_entry.r2.u64) {
-      REXCPU_ERROR("REX_DETOUR {} changed r2", name);
-    }
-    REX_ASSERT(ctx.r2.u64 == at_entry.r2.u64, "REX_DETOUR changed r2");
-    if (ctx.r13.u64 != at_entry.r13.u64) {
-      REXCPU_ERROR("REX_DETOUR {} changed r13", name);
-    }
-    REX_ASSERT(ctx.r13.u64 == at_entry.r13.u64, "REX_DETOUR changed r13");
-    detail::CheckBoundDetourLocalWrites(name, at_entry, ctx, warned);
+      const detail::DetourFrame& frame = scope.GetFrame();
+      if (!frame.ran_original) {
+        REXCPU_ERROR("REX_DETOUR {} returned without running its original", name);
+      }
+      REX_ASSERT(frame.ran_original, "REX_DETOUR returned without running its original");
+      if (ctx.r1.u32 != frame.entry_r1) {
+        REXCPU_ERROR("REX_DETOUR {} left a StackFrame open, r1 is {:#x} and was {:#x}", name,
+                     ctx.r1.u32, frame.entry_r1);
+      }
+      REX_ASSERT(ctx.r1.u32 == frame.entry_r1, "REX_DETOUR left a StackFrame open");
+      if (ctx.r2.u64 != at_entry.r2.u64) {
+        REXCPU_ERROR("REX_DETOUR {} changed r2", name);
+      }
+      REX_ASSERT(ctx.r2.u64 == at_entry.r2.u64, "REX_DETOUR changed r2");
+      if (ctx.r13.u64 != at_entry.r13.u64) {
+        REXCPU_ERROR("REX_DETOUR {} changed r13", name);
+      }
+      REX_ASSERT(ctx.r13.u64 == at_entry.r13.u64, "REX_DETOUR changed r13");
+      detail::CheckBoundDetourLocalWrites(name, at_entry, ctx, warned);
 #else
-    (void)name;
+      (void)name;
 #endif
-  };
-  if constexpr (std::is_void_v<R>) {
-    invoke();
-    asm volatile("" ::: "memory");
-    check_exit();
-  } else {
-    auto result = invoke();
-    asm volatile("" ::: "memory");
-    check_exit();
-    StoreHostResult(ctx, base, 0, result);
+    };
+    constexpr auto kIndices = std::make_index_sequence<std::tuple_size_v<typename Traits::Args>>{};
+    if constexpr (std::is_void_v<R>) {
+      invoke(kIndices);
+      asm volatile("" ::: "memory");
+      check_exit();
+    } else {
+      auto result = invoke(kIndices);
+      asm volatile("" ::: "memory");
+      check_exit();
+      StoreHostResult(ctx, base, 0, result);
+    }
   }
-  if (ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) {
-    throw rex::ThreadStop{};
-  }
+  detail::CheckStopRequested(ctx.stop_requested);
 }
 
 }  // namespace rex::ppc

@@ -140,7 +140,8 @@ struct ArgTranslator {
    *
    * @param slot The slot, under kIntegerRegisters.
    */
-  static constexpr PPCRegister& GetIntegerRegister(PPCContext& ctx, size_t slot) noexcept {
+  static REX_ALWAYS_INLINE constexpr PPCRegister& GetIntegerRegister(PPCContext& ctx,
+                                                                     size_t slot) noexcept {
     switch (slot) {
       case 0:
         return ctx.r3;
@@ -165,7 +166,8 @@ struct ArgTranslator {
    * @param ordinal The float argument index, under kFloatRegisters.
    * @return f1 for index 0 through f13 for index 12.
    */
-  static constexpr PPCRegister& GetFloatRegister(PPCContext& ctx, size_t ordinal) noexcept {
+  static REX_ALWAYS_INLINE constexpr PPCRegister& GetFloatRegister(PPCContext& ctx,
+                                                                   size_t ordinal) noexcept {
     switch (ordinal) {
       case 0:
         return ctx.f1;
@@ -200,10 +202,36 @@ struct ArgTranslator {
    * @param ordinal The vector argument index, under kVectorRegisters.
    * @return v1 for index 0 through v13 for index 12.
    */
-  static constexpr PPCVRegister& GetVectorRegister(PPCContext& ctx, size_t ordinal) noexcept {
-    PPCVRegister* registers[] = {&ctx.v1, &ctx.v2, &ctx.v3,  &ctx.v4,  &ctx.v5,  &ctx.v6, &ctx.v7,
-                                 &ctx.v8, &ctx.v9, &ctx.v10, &ctx.v11, &ctx.v12, &ctx.v13};
-    return *registers[ordinal];
+  static REX_ALWAYS_INLINE constexpr PPCVRegister& GetVectorRegister(PPCContext& ctx,
+                                                                     size_t ordinal) noexcept {
+    switch (ordinal) {
+      case 0:
+        return ctx.v1;
+      case 1:
+        return ctx.v2;
+      case 2:
+        return ctx.v3;
+      case 3:
+        return ctx.v4;
+      case 4:
+        return ctx.v5;
+      case 5:
+        return ctx.v6;
+      case 6:
+        return ctx.v7;
+      case 7:
+        return ctx.v8;
+      case 8:
+        return ctx.v9;
+      case 9:
+        return ctx.v10;
+      case 10:
+        return ctx.v11;
+      case 11:
+        return ctx.v12;
+      default:
+        return ctx.v13;
+    }
   }
 
   /**
@@ -212,7 +240,8 @@ struct ArgTranslator {
    * @param ctx The register file at the callee's entry.
    * @param slot The slot, at least kIntegerRegisters.
    */
-  static constexpr u32 GetStackSlotAddress(const PPCContext& ctx, size_t slot) noexcept {
+  static REX_ALWAYS_INLINE constexpr u32 GetStackSlotAddress(const PPCContext& ctx,
+                                                             size_t slot) noexcept {
     return ctx.r1.u32 + 0x50 + static_cast<u32>((slot - kIntegerRegisters) * 8);
   }
 
@@ -223,8 +252,8 @@ struct ArgTranslator {
    * @return The argument, zero extended.
    */
   template <size_t Bytes = sizeof(u32)>
-  static constexpr u64 GetIntegerArgumentValue(const PPCContext& ctx, u8* base,
-                                               size_t slot) noexcept {
+  static REX_ALWAYS_INLINE constexpr u64 GetIntegerArgumentValue(const PPCContext& ctx, u8* base,
+                                                                 size_t slot) noexcept {
     if constexpr (Bytes == sizeof(u64)) {
       if (slot < kIntegerRegisters) {
         return GetIntegerRegister(const_cast<PPCContext&>(ctx), slot).u64;
@@ -244,8 +273,8 @@ struct ArgTranslator {
    * @param single True when the argument is a 4 byte float.
    * @return The argument widened to a double.
    */
-  static f64 GetFloatArgumentValue(const PPCContext& ctx, u8* base, const ArgPlace& arg,
-                                   bool single) noexcept {
+  static REX_ALWAYS_INLINE f64 GetFloatArgumentValue(const PPCContext& ctx, u8* base,
+                                                     const ArgPlace& arg, bool single) noexcept {
     if (arg.fpr >= 0) {
       return GetFloatRegister(const_cast<PPCContext&>(ctx), static_cast<size_t>(arg.fpr)).f64;
     }
@@ -264,8 +293,8 @@ struct ArgTranslator {
    * @param value Value to write. A 4 byte value goes to the low word of a stack slot.
    */
   template <size_t Bytes = sizeof(u32)>
-  static constexpr void SetIntegerArgumentValue(PPCContext& ctx, u8* base, size_t slot,
-                                                u64 value) noexcept {
+  static REX_ALWAYS_INLINE constexpr void SetIntegerArgumentValue(PPCContext& ctx, u8* base,
+                                                                  size_t slot, u64 value) noexcept {
     if (slot < kIntegerRegisters) {
       GetIntegerRegister(ctx, slot).u64 = value;
       return;
@@ -283,8 +312,9 @@ struct ArgTranslator {
    *
    * @param single True when the argument is a 4 byte float.
    */
-  static void SetFloatArgumentValue(PPCContext& ctx, u8* base, const ArgPlace& arg, f64 value,
-                                    bool single) noexcept {
+  static REX_ALWAYS_INLINE void SetFloatArgumentValue(PPCContext& ctx, u8* base,
+                                                      const ArgPlace& arg, f64 value,
+                                                      bool single) noexcept {
     if (arg.fpr >= 0) {
       GetFloatRegister(ctx, static_cast<size_t>(arg.fpr)).f64 = value;
       if (!arg.stack) {
@@ -305,16 +335,18 @@ struct ArgTranslator {
    *
    * @return The vector. Its stack image is the byte reversed register.
    */
-  static PPCVRegister GetVectorArgumentValue(const PPCContext& ctx, u8* base,
-                                             const ArgPlace& arg) noexcept {
+  static REX_ALWAYS_INLINE PPCVRegister GetVectorArgumentValue(const PPCContext& ctx, u8* base,
+                                                               const ArgPlace& arg) noexcept {
     if (arg.vr >= 0) {
       return GetVectorRegister(const_cast<PPCContext&>(ctx), static_cast<size_t>(arg.vr));
     }
     PPCVRegister result{};
     const u8* image = rex::memory::GuestPtr<const u8*>(base, GetStackSlotAddress(ctx, arg.slot));
-    for (size_t i = 0; i < sizeof(PPCVRegister); ++i) {
-      result.u8[i] = image[sizeof(PPCVRegister) - 1 - i];
-    }
+    u64 hi, lo;
+    std::memcpy(&hi, image, sizeof(u64));
+    std::memcpy(&lo, image + sizeof(u64), sizeof(u64));
+    result.u64[0] = std::byteswap(lo);
+    result.u64[1] = std::byteswap(hi);
     return result;
   }
 
@@ -323,21 +355,23 @@ struct ArgTranslator {
    *
    * @param value The vector, stored byte reversed in the stack image.
    */
-  static void SetVectorArgumentValue(PPCContext& ctx, u8* base, const ArgPlace& arg,
-                                     const PPCVRegister& value) noexcept {
+  static REX_ALWAYS_INLINE void SetVectorArgumentValue(PPCContext& ctx, u8* base,
+                                                       const ArgPlace& arg,
+                                                       const PPCVRegister& value) noexcept {
     if (arg.vr >= 0) {
       GetVectorRegister(ctx, static_cast<size_t>(arg.vr)) = value;
       return;
     }
     u8* image = rex::memory::GuestPtr<u8*>(base, GetStackSlotAddress(ctx, arg.slot));
-    for (size_t i = 0; i < sizeof(PPCVRegister); ++i) {
-      image[sizeof(PPCVRegister) - 1 - i] = value.u8[i];
-    }
+    const u64 hi = std::byteswap(value.u64[1]);
+    const u64 lo = std::byteswap(value.u64[0]);
+    std::memcpy(image, &hi, sizeof(u64));
+    std::memcpy(image + sizeof(u64), &lo, sizeof(u64));
   }
 
   /** Reads a structure argument from its registers and stack slots. */
   template <ByValueType T>
-  static T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
+  static REX_ALWAYS_INLINE T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
     constexpr size_t kSize = kByValueSize<T>;
     u8 image[ByValueSlots(kSize) * sizeof(u64)]{};
     for (u32 k = 0; k < arg.slots; ++k) {
@@ -345,9 +379,9 @@ struct ArgTranslator {
       const u64 word = slot < kIntegerRegisters ? GetIntegerRegister(ctx, slot).u64
                                                 : static_cast<u64>(*rex::memory::GuestPtr<be_u64*>(
                                                       base, GetStackSlotAddress(ctx, slot)));
-      for (size_t b = 0; b < sizeof(u64); ++b) {
-        image[k * sizeof(u64) + b] = static_cast<u8>(word >> (56 - 8 * b));
-      }
+      const u64 be_word =
+          (std::endian::native == std::endian::little) ? std::byteswap(word) : word;
+      std::memcpy(image + k * sizeof(u64), &be_word, sizeof(u64));
     }
     T result{};
     std::memcpy(&result.value, image + (IsRightJustified(kSize) ? sizeof(u64) - kSize : 0), kSize);
@@ -356,16 +390,17 @@ struct ArgTranslator {
 
   /** Writes a structure argument to its registers and stack slots. */
   template <ByValueType T>
-  static void SetByValueArgumentValue(PPCContext& ctx, u8* base, const ArgPlace& arg,
-                                      const T& value) noexcept {
+  static REX_ALWAYS_INLINE void SetByValueArgumentValue(PPCContext& ctx, u8* base,
+                                                        const ArgPlace& arg,
+                                                        const T& value) noexcept {
     constexpr size_t kSize = kByValueSize<T>;
     u8 image[ByValueSlots(kSize) * sizeof(u64)]{};
     std::memcpy(image + (IsRightJustified(kSize) ? sizeof(u64) - kSize : 0), &value.value, kSize);
     for (u32 k = 0; k < arg.slots; ++k) {
-      u64 word = 0;
-      for (size_t b = 0; b < sizeof(u64); ++b) {
-        word = (word << 8) | image[k * sizeof(u64) + b];
-      }
+      u64 be_word = 0;
+      std::memcpy(&be_word, image + k * sizeof(u64), sizeof(u64));
+      const u64 word =
+          (std::endian::native == std::endian::little) ? std::byteswap(be_word) : be_word;
       const size_t slot = arg.slot + k;
       if (slot < kIntegerRegisters) {
         GetIntegerRegister(ctx, slot).u64 = word;
@@ -377,7 +412,8 @@ struct ArgTranslator {
 
   /** Reads a big endian argument. */
   template <BigEndianType T>
-  static constexpr T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
+  static REX_ALWAYS_INLINE constexpr T GetValue(PPCContext& ctx, u8* base,
+                                                const ArgPlace& arg) noexcept {
     T result;
     result.value = static_cast<decltype(result.value)>(
         GetIntegerArgumentValue<sizeof(result.value)>(ctx, base, arg.slot));
@@ -390,7 +426,7 @@ struct ArgTranslator {
    * @return The mapped pointer, null when the argument is 0.
    */
   template <MappedPtrType T>
-  static T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
+  static REX_ALWAYS_INLINE T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
     return GetMappedPointerValue<T>(GetIntegerArgumentValue(ctx, base, arg.slot), base);
   }
 
@@ -401,7 +437,7 @@ struct ArgTranslator {
    * @return The mapped pointer, null when the address is 0.
    */
   template <MappedPtrType T>
-  static T GetMappedPointerValue(u64 value, u8* base) noexcept {
+  static REX_ALWAYS_INLINE T GetMappedPointerValue(u64 value, u8* base) noexcept {
     using InnerT = memory::MappedPtrInnerType<T>::type;
     const u32 guest_addr = static_cast<u32>(value);
     if (guest_addr == 0) {
@@ -411,13 +447,14 @@ struct ArgTranslator {
   }
 
   template <VectorType T>
-  static T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
+  static REX_ALWAYS_INLINE T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
     return GetVectorArgumentValue(ctx, base, arg);
   }
 
   /** Reads an integer or float argument. */
   template <PlainType T>
-  static constexpr T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
+  static REX_ALWAYS_INLINE constexpr T GetValue(PPCContext& ctx, u8* base,
+                                                const ArgPlace& arg) noexcept {
     if constexpr (is_float_v<T>) {
       return static_cast<T>(GetFloatArgumentValue(ctx, base, arg, std::is_same_v<T, f32>));
     } else {
@@ -432,7 +469,8 @@ struct ArgTranslator {
    */
   template <typename T>
     requires std::is_pointer_v<T>
-  static constexpr T GetValue(PPCContext& ctx, u8* base, const ArgPlace& arg) noexcept {
+  static REX_ALWAYS_INLINE constexpr T GetValue(PPCContext& ctx, u8* base,
+                                                const ArgPlace& arg) noexcept {
     return GetPointerValue<T>(GetIntegerArgumentValue(ctx, base, arg.slot), base);
   }
 
@@ -444,7 +482,7 @@ struct ArgTranslator {
    */
   template <typename T>
     requires std::is_pointer_v<T>
-  static constexpr T GetPointerValue(u64 value, u8* base) noexcept {
+  static REX_ALWAYS_INLINE constexpr T GetPointerValue(u64 value, u8* base) noexcept {
     const u32 guest_addr = static_cast<u32>(value);
     if (guest_addr == 0) {
       return nullptr;
@@ -454,7 +492,8 @@ struct ArgTranslator {
 
   /** Writes an argument of any supported type. */
   template <typename T>
-  static constexpr void SetValue(PPCContext& ctx, u8* base, const ArgPlace& arg, T value) noexcept {
+  static REX_ALWAYS_INLINE constexpr void SetValue(PPCContext& ctx, u8* base, const ArgPlace& arg,
+                                                   T value) noexcept {
     if constexpr (is_float_v<T>) {
       SetFloatArgumentValue(ctx, base, arg, value, std::is_same_v<T, f32>);
     } else if constexpr (VectorType<T>) {
@@ -590,6 +629,15 @@ void TranslateArgsToHost(PPCContext& ctx, u8* base, std::tuple<TArgs...>& tpl) n
   TranslateArgsToHost<Func, I + 1>(ctx, base, tpl);
 }
 
+/** Writes every argument from a tuple into the register file and stack image. */
+template <typename... TArgs, size_t... I>
+REX_ALWAYS_INLINE void TranslateArgsToGuestIndexed(PPCContext& ctx, u8* base,
+                                                   const std::tuple<TArgs...>& tpl,
+                                                   std::index_sequence<I...>) noexcept {
+  constexpr auto kPlaces = PlaceArgs<TArgs...>();
+  (ArgTranslator::SetValue<TArgs>(ctx, base, kPlaces[I], std::get<I>(tpl)), ...);
+}
+
 /** Ends the recursion over the arguments written as guest values. */
 template <int I = 0, typename... TArgs>
   requires(I >= sizeof...(TArgs))
@@ -600,19 +648,24 @@ void TranslateArgsToGuest([[maybe_unused]] PPCContext& ctx, [[maybe_unused]] u8*
 template <int I = 0, typename... TArgs>
   requires(I < sizeof...(TArgs))
 void TranslateArgsToGuest(PPCContext& ctx, u8* base, std::tuple<TArgs...>& tpl) noexcept {
-  using T = std::tuple_element_t<I, std::remove_reference_t<decltype(tpl)>>;
-  ArgTranslator::SetValue<T>(ctx, base, PlaceArgs<TArgs...>()[I], std::get<I>(tpl));
-  TranslateArgsToGuest<I + 1>(ctx, base, tpl);
+  if constexpr (I == 0) {
+    TranslateArgsToGuestIndexed(ctx, base, tpl, std::index_sequence_for<TArgs...>{});
+  } else {
+    using T = std::tuple_element_t<I, std::remove_reference_t<decltype(tpl)>>;
+    ArgTranslator::SetValue<T>(ctx, base, PlaceArgs<TArgs...>()[I], std::get<I>(tpl));
+    TranslateArgsToGuest<I + 1>(ctx, base, tpl);
+  }
 }
 
 /** Writes a structure to guest memory in guest layout, a vector byte reversed. */
 template <ByValueType T>
-void StoreByValue(u8* base, u32 address, const T& value) {
+REX_ALWAYS_INLINE void StoreByValue(u8* base, u32 address, const T& value) {
   u8* destination = rex::memory::GuestPtr<u8*>(base, address);
   if constexpr (std::is_same_v<std::remove_cvref_t<decltype(value.value)>, PPCVRegister>) {
-    for (size_t i = 0; i < sizeof(PPCVRegister); ++i) {
-      destination[sizeof(PPCVRegister) - 1 - i] = value.value.u8[i];
-    }
+    const u64 hi = std::byteswap(value.value.u64[1]);
+    const u64 lo = std::byteswap(value.value.u64[0]);
+    std::memcpy(destination, &hi, sizeof(u64));
+    std::memcpy(destination + sizeof(u64), &lo, sizeof(u64));
   } else {
     std::memcpy(destination, &value.value, sizeof(value.value));
   }
@@ -625,25 +678,22 @@ void StoreByValue(u8* base, u32 address, const T& value) {
  *         justified.
  */
 template <ByValueType T>
-u64 ByValueToWord(const T& value) {
+REX_ALWAYS_INLINE u64 ByValueToWord(const T& value) {
   constexpr size_t kSize = kByValueSize<T>;
   u8 image[sizeof(u64)]{};
   std::memcpy(image + (IsRightJustified(kSize) ? sizeof(u64) - kSize : 0), &value.value, kSize);
-  u64 word = 0;
-  for (const u8 byte : image) {
-    word = (word << 8) | byte;
-  }
-  return word;
+  u64 be_word = 0;
+  std::memcpy(&be_word, image, sizeof(u64));
+  return (std::endian::native == std::endian::little) ? std::byteswap(be_word) : be_word;
 }
 
 /** Unpacks a structure of at most 8 bytes from the register image a function returns in r3. */
 template <ByValueType T>
-T ByValueFromWord(u64 word) {
+REX_ALWAYS_INLINE T ByValueFromWord(u64 word) {
   constexpr size_t kSize = kByValueSize<T>;
-  u8 image[sizeof(u64)]{};
-  for (size_t b = 0; b < sizeof(u64); ++b) {
-    image[b] = static_cast<u8>(word >> (56 - 8 * b));
-  }
+  const u64 be_word = (std::endian::native == std::endian::little) ? std::byteswap(word) : word;
+  u8 image[sizeof(u64)];
+  std::memcpy(image, &be_word, sizeof(u64));
   T result{};
   std::memcpy(&result.value, image + (IsRightJustified(kSize) ? sizeof(u64) - kSize : 0), kSize);
   return result;
@@ -651,13 +701,15 @@ T ByValueFromWord(u64 word) {
 
 /** Reads a structure from guest memory in guest layout, a vector byte reversed. */
 template <ByValueType T>
-T LoadByValue(u8* base, u32 address) {
+REX_ALWAYS_INLINE T LoadByValue(u8* base, u32 address) {
   const u8* source = rex::memory::GuestPtr<const u8*>(base, address);
   T result{};
   if constexpr (std::is_same_v<std::remove_cvref_t<decltype(result.value)>, PPCVRegister>) {
-    for (size_t i = 0; i < sizeof(PPCVRegister); ++i) {
-      result.value.u8[i] = source[sizeof(PPCVRegister) - 1 - i];
-    }
+    u64 hi, lo;
+    std::memcpy(&hi, source, sizeof(u64));
+    std::memcpy(&lo, source + sizeof(u64), sizeof(u64));
+    result.value.u64[0] = std::byteswap(lo);
+    result.value.u64[1] = std::byteswap(hi);
   } else {
     std::memcpy(&result.value, source, sizeof(result.value));
   }
@@ -670,7 +722,8 @@ T LoadByValue(u8* base, u32 address) {
  * @param hidden_pointer The result pointer the caller passed in r3, used by a hidden return.
  */
 template <typename RetT>
-void StoreHostResult(PPCContext& ctx, u8* base, u32 hidden_pointer, const RetT& value) {
+REX_ALWAYS_INLINE void StoreHostResult(PPCContext& ctx, u8* base, u32 hidden_pointer,
+                                       const RetT& value) {
   if constexpr (std::is_pointer<RetT>()) {
     ctx.r3.u64 = rex::memory::HostPtrToGuest(base, reinterpret_cast<const void*>(value));
   } else if constexpr (is_float_v<RetT>) {
@@ -687,6 +740,107 @@ void StoreHostResult(PPCContext& ctx, u8* base, u32 hidden_pointer, const RetT& 
   }
 }
 
+namespace detail {
+
+/** Out-of-line cold throw path for thread stop requests so hot thunks stay compact. */
+[[noreturn]] REX_NOINLINE REX_COLD inline void ThrowThreadStop() {
+  std::atomic_thread_fence(std::memory_order_acquire);
+  throw rex::ThreadStop{};
+}
+
+/** Fast stop check: relaxed load on the hot unstopped path, acquire fence before throwing. */
+REX_ALWAYS_INLINE void CheckStopRequested(const std::atomic<bool>* stop) {
+  if (stop && stop->load(std::memory_order_relaxed)) [[unlikely]] {
+    ThrowThreadStop();
+  }
+}
+
+#if !REX_PLATFORM_WIN32
+#if defined(__clang__) || defined(__GNUC__)
+#define REX_DETAIL_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define REX_DETAIL_HIDDEN
+#endif
+
+REX_NOINLINE REX_COLD REX_PRESERVE_ALL REX_DETAIL_HIDDEN inline u32* InitSEHHostDepthPtr() noexcept {
+  return &rex::platform::GetSEHThreadState().host_depth;
+}
+
+REX_ALWAYS_INLINE REX_DETAIL_HIDDEN u32* GetCachedSEHHostDepthPtr() noexcept {
+  static thread_local u32* cached = nullptr;
+  u32* ptr = cached;
+  if (!ptr) [[unlikely]] {
+    ptr = InitSEHHostDepthPtr();
+    cached = ptr;
+  }
+  return ptr;
+}
+#undef REX_DETAIL_HIDDEN
+
+/**
+ * Counts a host frame on POSIX using a single per-thread cached pointer across entry and exit,
+ * avoiding two cross-library GetSEHThreadState() calls per guest-to-host call.
+ */
+class HostCallDepthGuard : public rex::NonCopyable {
+ public:
+  REX_ALWAYS_INLINE HostCallDepthGuard() noexcept : host_depth_(GetCachedSEHHostDepthPtr()) {
+    ++(*host_depth_);
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+  }
+
+  REX_ALWAYS_INLINE ~HostCallDepthGuard() noexcept {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    --(*host_depth_);
+  }
+
+ private:
+  u32* host_depth_;
+};
+#endif
+
+template <auto Func, typename... TArgs, size_t... I>
+REX_ALWAYS_INLINE decltype(auto) InvokeHostFunction(PPCContext& REX_RESTRICT ctx, u8* base,
+                                                    std::tuple<TArgs...>*,
+                                                    std::index_sequence<I...>) {
+  constexpr auto kPlaces = PlaceFunctionArgs<Func>();
+  return Func(ArgTranslator::GetValue<TArgs>(ctx, base, kPlaces[I])...);
+}
+
+template <auto Func, bool StopAtEntry = true>
+REX_ALWAYS_INLINE void GuestToHostThunkImpl(PPCContext& REX_RESTRICT ctx, u8* base) {
+  using ArgsTuple = decltype(FunctionArgs(Func));
+  using RetT = decltype(std::apply(Func, FunctionArgs(Func)));
+
+  CheckHookContext(ctx, __PRETTY_FUNCTION__);
+  if constexpr (StopAtEntry) {
+    CheckStopRequested(ctx.stop_requested);
+  }
+  {
+    const rex::platform::HostCodeScope host_code;
+#if !REX_PLATFORM_WIN32
+    const HostCallDepthGuard host_call_depth;
+#endif
+    if constexpr (std::is_same_v<RetT, void>) {
+      InvokeHostFunction<Func>(ctx, base, static_cast<ArgsTuple*>(nullptr),
+                               std::make_index_sequence<std::tuple_size_v<ArgsTuple>>{});
+    } else if constexpr (HiddenReturnType<RetT>) {
+      const u32 hidden_pointer = ctx.r3.u32;
+      auto v = InvokeHostFunction<Func>(ctx, base, static_cast<ArgsTuple*>(nullptr),
+                                        std::make_index_sequence<std::tuple_size_v<ArgsTuple>>{});
+      asm volatile("" ::: "memory");
+      StoreHostResult(ctx, base, hidden_pointer, v);
+    } else {
+      auto v = InvokeHostFunction<Func>(ctx, base, static_cast<ArgsTuple*>(nullptr),
+                                        std::make_index_sequence<std::tuple_size_v<ArgsTuple>>{});
+      asm volatile("" ::: "memory");
+      StoreHostResult(ctx, base, 0, v);
+    }
+  }
+  CheckStopRequested(ctx.stop_requested);
+}
+
+}  // namespace detail
+
 /**
  * Calls a native function with arguments read from the register file.
  *
@@ -694,33 +848,8 @@ void StoreHostResult(PPCContext& ctx, u8* base, u32 hidden_pointer, const RetT& 
  *         finish.
  */
 template <auto Func, bool StopAtEntry = true>
-__attribute__((noinline)) void GuestToHostThunk(PPCContext& ctx, u8* base) {
-  using RetT = decltype(std::apply(Func, FunctionArgs(Func)));
-
-  detail::CheckHookContext(ctx, __PRETTY_FUNCTION__);
-  if (StopAtEntry && ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) {
-    throw rex::ThreadStop{};
-  }
-#if !REX_PLATFORM_WIN32
-  const rex::platform::HostCallDepth host_call_depth;
-#endif
-  const rex::platform::HostCodeScope host_code;
-  const u32 hidden_pointer = ctx.r3.u32;
-  auto args = FunctionArgs(Func);
-  TranslateArgsToHost<Func>(ctx, base, args);
-
-  if constexpr (std::is_same_v<RetT, void>) {
-    std::apply(Func, args);
-  } else {
-    auto v = std::apply(Func, args);
-
-    asm volatile("" ::: "memory");
-
-    StoreHostResult(ctx, base, hidden_pointer, v);
-  }
-  if (ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) {
-    throw rex::ThreadStop{};
-  }
+REX_NOINLINE void GuestToHostThunk(PPCContext& REX_RESTRICT ctx, u8* base) {
+  detail::GuestToHostThunkImpl<Func, StopAtEntry>(ctx, base);
 }
 
 /** Bytes under r1 a leaf guest function may use without moving r1. */
