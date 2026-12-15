@@ -166,9 +166,8 @@ std::filesystem::path ContentManager::ResolvePackagePath(
   return rex::platform::ResolveEntryCase(package_root, data.GetFileName());
 }
 
-std::filesystem::path ContentManager::ResolvePackageHeaderPath(
-    const std::string_view file_name, u64 xuid, u32 title_id,
-    rex::kernel::XContentType content_type) const {
+std::filesystem::path ContentManager::ResolvePackageHeaderDir(
+    u64 xuid, u32 title_id, rex::kernel::XContentType content_type) const {
   if (title_id == kernel::kRunningTitleID) {
     title_id = this->GetTitleID();
   }
@@ -177,14 +176,17 @@ std::filesystem::path ContentManager::ResolvePackageHeaderPath(
     xuid = 0;
   }
 
-  auto xuid_str = std::format("{:016X}", xuid);
-  auto title_id_str = std::format("{:08X}", title_id);
-  auto content_type_str = std::format("{:08X}", static_cast<u32>(content_type));
-  std::string final_name = std::string(file_name) + ".header";
+  // Layout is content_root/xuid/title_id/Headers/content_type/
+  return detail::ResolveChain(root_path_, std::format("{:016X}", xuid),
+                              std::format("{:08X}", title_id), detail::kGameContentHeaderDirName,
+                              std::format("{:08X}", static_cast<u32>(content_type)));
+}
 
-  // Layout is content_root/xuid/title_id/Headers/content_type/filename.header
-  return detail::ResolveChain(root_path_, xuid_str, title_id_str, detail::kGameContentHeaderDirName,
-                              content_type_str, final_name);
+std::filesystem::path ContentManager::ResolvePackageHeaderPath(
+    const std::string_view file_name, u64 xuid, u32 title_id,
+    rex::kernel::XContentType content_type) const {
+  return rex::platform::ResolveEntryCase(ResolvePackageHeaderDir(xuid, title_id, content_type),
+                                         std::string(file_name) + ".header");
 }
 
 std::filesystem::path ContentManager::ResolveHeaderPathFor(
@@ -247,33 +249,44 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
     title_id = this->GetTitleID();
   }
 
-  auto package_root = ResolvePackageRoot(xuid, content_type, title_id);
+  // Resolved once: looking it up per entry rescans the title folder whenever Headers is missing.
+  const auto header_dir = ResolvePackageHeaderDir(xuid, title_id, content_type);
+
+  // Adds one package, from its header when it has one, else from its folder name.
+  const auto add = [&](const std::string& name_utf8) {
+    seen_names.push_back(name_utf8);
+    const auto header_path = rex::platform::ResolveEntryCase(header_dir, name_utf8 + ".header");
+    if (auto header = ReadContentHeaderAt(header_path, name_utf8, xuid, title_id, content_type)) {
+      if (header->device_id == 0) {
+        header->device_id = device_id;
+      }
+      result.emplace_back(*header);
+      return;
+    }
+    kernel::XCONTENT_AGGREGATE_DATA content_data{};
+    content_data.device_id = device_id;
+    content_data.content_type = content_type;
+    content_data.SetDisplayName(rex::string::ToUTF16(name_utf8));
+    content_data.SetFileName(name_utf8);
+    content_data.title_id = title_id;
+    content_data.xuid = xuid;
+    result.emplace_back(content_data);
+  };
+  // Skips temporary staging or backup folders from interrupted saves.
+  const auto is_listed = [&](const std::string& name_utf8) {
+    return !name_utf8.ends_with(".staging") && !name_utf8.ends_with(".old") &&
+           IsContentEnabled(title_id, content_type, name_utf8);
+  };
+
   std::error_code ec;
-  for (const auto& child : std::filesystem::directory_iterator(package_root, ec)) {
+  for (const auto& child : std::filesystem::directory_iterator(
+           ResolvePackageRoot(xuid, content_type, title_id), ec)) {
     if (!child.is_directory(ec)) {
       continue;
     }
-    const std::filesystem::path name = child.path().filename();
-    const std::string name_utf8 = rex::string::PathToUTF8(name);
-    if (name_utf8.ends_with(".staging") || name_utf8.ends_with(".old")) {
-      continue;  // Skip temporary staging or backup folders from interrupted saves.
-    }
-    if (!IsContentEnabled(title_id, content_type, name_utf8)) {
-      continue;
-    }
-    seen_names.push_back(name_utf8);
-
-    kernel::XCONTENT_AGGREGATE_DATA content_data{};
-    if (auto header = ReadContentHeaderFile(name_utf8, xuid, title_id, content_type)) {
-      result.emplace_back(*header);
-    } else {
-      content_data.device_id = device_id;
-      content_data.content_type = content_type;
-      content_data.SetDisplayName(rex::string::PathToUTF16(name));
-      content_data.SetFileName(name_utf8);
-      content_data.title_id = title_id;
-      content_data.xuid = xuid;
-      result.emplace_back(content_data);
+    if (const std::string name_utf8 = rex::string::PathToUTF8(child.path().filename());
+        is_listed(name_utf8)) {
+      add(name_utf8);
     }
   }
 
@@ -283,34 +296,13 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
         if (!filesystem::HasFlags(entry->attributes, filesystem::FileAttributes::kDirectory)) {
           continue;
         }
-        const std::string& name_utf8 = entry->name;
-        if (name_utf8.ends_with(".staging") || name_utf8.ends_with(".old")) {
-          continue;
-        }
         if (std::ranges::any_of(seen_names, [&](const std::string& existing) {
-              return rex::string::utf8_equal_case(existing, name_utf8);
+              return rex::string::utf8_equal_case(existing, entry->name);
             })) {
           continue;
         }
-        if (!IsContentEnabled(title_id, content_type, name_utf8)) {
-          continue;
-        }
-        seen_names.push_back(name_utf8);
-
-        if (auto header = ReadContentHeaderFile(name_utf8, xuid, title_id, content_type)) {
-          if (header->device_id == 0) {
-            header->device_id = device_id;
-          }
-          result.emplace_back(*header);
-        } else {
-          kernel::XCONTENT_AGGREGATE_DATA content_data{};
-          content_data.device_id = device_id;
-          content_data.content_type = content_type;
-          content_data.SetDisplayName(rex::string::ToUTF16(name_utf8));
-          content_data.SetFileName(name_utf8);
-          content_data.title_id = title_id;
-          content_data.xuid = xuid;
-          result.emplace_back(content_data);
+        if (is_listed(entry->name)) {
+          add(entry->name);
         }
       }
     }
@@ -369,14 +361,7 @@ Result<void> ContentManager::WriteContentHeaderFile(u64 xuid, kernel::XCONTENT_A
   if (data.xuid == static_cast<u64>(-1)) {
     data.xuid = xuid;
   }
-  auto header_path = ResolveHeaderPathFor(xuid, data);
-  auto parent_path = header_path.parent_path();
-
-  if (!std::filesystem::exists(parent_path)) {
-    if (!std::filesystem::create_directories(parent_path)) {
-      return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
-    }
-  }
+  const auto header_path = ResolveHeaderPathFor(xuid, data);
 
   std::vector<u8> header(sizeof(kernel::XCONTENT_AGGREGATE_DATA) +
                          (license_mask != 0 ? sizeof(license_mask) : 0));
@@ -385,8 +370,9 @@ Result<void> ContentManager::WriteContentHeaderFile(u64 xuid, kernel::XCONTENT_A
     std::memcpy(header.data() + sizeof(kernel::XCONTENT_AGGREGATE_DATA), &license_mask,
                 sizeof(license_mask));
   }
+  // Written to a temporary file and renamed, so a kill mid-write leaves the old header whole.
   if (!platform::WriteHostFile(header_path, header)) {
-    return Err(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+    return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
   }
   return Ok();
 }
@@ -394,25 +380,23 @@ Result<void> ContentManager::WriteContentHeaderFile(u64 xuid, kernel::XCONTENT_A
 Result<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ReadContentHeaderFile(
     const std::string_view file_name, u64 xuid, u32 title_id,
     rex::kernel::XContentType content_type) const {
-  auto header_file_path = ResolvePackageHeaderPath(file_name, xuid, title_id, content_type);
+  return ReadContentHeaderAt(ResolvePackageHeaderPath(file_name, xuid, title_id, content_type),
+                             file_name, xuid, title_id, content_type);
+}
+
+Result<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ReadContentHeaderAt(
+    const std::filesystem::path& host_header, const std::string_view file_name, u64 xuid,
+    u32 title_id, rex::kernel::XContentType content_type) const {
   constexpr u32 kHeaderSize = sizeof(kernel::XCONTENT_AGGREGATE_DATA);
 
-  if (std::filesystem::exists(header_file_path)) {
-    std::ifstream file(header_file_path, std::ios::binary);
-    if (!file) {
-      return Err<kernel::XCONTENT_AGGREGATE_DATA>(
-          kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
-    }
-
+  // Opened directly: an exists() check first costs a second stat and can race a replacing write.
+  if (std::ifstream file(host_header, std::ios::binary); file) {
     std::array<u8, kHeaderSize> buffer;
-    if (!file.read(reinterpret_cast<char*>(buffer.data()), kHeaderSize)) {
-      return Err<kernel::XCONTENT_AGGREGATE_DATA>(
-          kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+    if (file.read(reinterpret_cast<char*>(buffer.data()), kHeaderSize)) {
+      kernel::XCONTENT_AGGREGATE_DATA data;
+      std::memcpy(&data, buffer.data(), buffer.size());
+      return data;
     }
-
-    kernel::XCONTENT_AGGREGATE_DATA data;
-    std::memcpy(&data, buffer.data(), buffer.size());
-    return data;
   }
 
   if (const auto virtual_header = ResolveVirtualHeaderPath(file_name, xuid, title_id, content_type)) {

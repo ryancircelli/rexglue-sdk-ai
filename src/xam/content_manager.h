@@ -160,9 +160,15 @@ class ContentManager final : public rex::xam::IContentManager {
                                            const kernel::XCONTENT_AGGREGATE_DATA& data) const;
   std::filesystem::path ResolveHeaderPathFor(u64 xuid,
                                              const kernel::XCONTENT_AGGREGATE_DATA& data) const;
+  std::filesystem::path ResolvePackageHeaderDir(u64 xuid, u32 title_id,
+                                                rex::kernel::XContentType content_type) const;
   std::filesystem::path ResolvePackageHeaderPath(const std::string_view file_name, u64 xuid,
                                                  u32 title_id,
                                                  rex::kernel::XContentType content_type) const;
+  // Reads the header at host_header, else the one in the virtual content root.
+  Result<kernel::XCONTENT_AGGREGATE_DATA> ReadContentHeaderAt(
+      const std::filesystem::path& host_header, std::string_view file_name, u64 xuid, u32 title_id,
+      rex::kernel::XContentType content_type) const;
   std::optional<std::string> ResolveVirtualPackageRoot(u64 xuid,
                                                        rex::kernel::XContentType content_type,
                                                        u32 title_id = 0xFFFFFFFF) const;
