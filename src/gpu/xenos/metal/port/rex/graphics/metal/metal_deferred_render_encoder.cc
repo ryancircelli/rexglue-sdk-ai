@@ -294,6 +294,9 @@ void DeferredRenderEncoder::ResetPassState() {
   pass_state_.inline_bytes_valid_mask.fill(0);
   pass_state_.texture_valid_mask.fill(0);
   pass_state_.sampler_valid_mask.fill(0);
+  compute_state_.pipeline = nullptr;
+  compute_state_.buffer_valid_mask = 0;
+  compute_state_.texture_valid_mask = 0;
 }
 
 DeferredRenderEncoder* DeferredRenderEncoder::Open(
@@ -1534,6 +1537,11 @@ void DeferredRenderEncoder::computePopDebugGroup() {
 
 void DeferredRenderEncoder::computeSetComputePipelineState(
     const MTL::ComputePipelineState* state) {
+  if (compute_state_.pipeline == state) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  compute_state_.pipeline = state;
   Record<PtrArg>(Op::kComputeSetPipelineState)->object = state;
   Retain(state);
 }
@@ -1541,6 +1549,17 @@ void DeferredRenderEncoder::computeSetComputePipelineState(
 void DeferredRenderEncoder::computeSetBuffer(const MTL::Buffer* buffer,
                                              NS::UInteger offset,
                                              NS::UInteger index) {
+  if (index < kMaxCachedBufferSlots) {
+    const uint32_t bit = uint32_t(1) << index;
+    BufferSlotState& slot = compute_state_.buffers[index];
+    if ((compute_state_.buffer_valid_mask & bit) && slot.buffer == buffer &&
+        slot.offset == offset) {
+      ++stats_.redundant_state_skips;
+      return;
+    }
+    slot = BufferSlotState{buffer, offset};
+    compute_state_.buffer_valid_mask |= bit;
+  }
   *Record<BufferArg>(Op::kComputeSetBuffer) = BufferArg{buffer, offset, index};
   RetainBuffer(buffer);
 }
@@ -1548,6 +1567,9 @@ void DeferredRenderEncoder::computeSetBuffer(const MTL::Buffer* buffer,
 void DeferredRenderEncoder::computeSetBytes(const void* bytes,
                                             NS::UInteger length,
                                             NS::UInteger index) {
+  if (index < kMaxCachedBufferSlots) {
+    compute_state_.buffer_valid_mask &= ~(uint32_t(1) << index);
+  }
   auto* arg = Record<BytesArg>(Op::kComputeSetBytes, length);
   arg->length = length;
   arg->index = index;
@@ -1559,6 +1581,16 @@ void DeferredRenderEncoder::computeSetBytes(const void* bytes,
 
 void DeferredRenderEncoder::computeSetTexture(const MTL::Texture* texture,
                                               NS::UInteger index) {
+  if (index < kMaxCachedTextureSlots) {
+    const uint32_t bit = uint32_t(1) << index;
+    if ((compute_state_.texture_valid_mask & bit) &&
+        compute_state_.textures[index] == texture) {
+      ++stats_.redundant_state_skips;
+      return;
+    }
+    compute_state_.textures[index] = texture;
+    compute_state_.texture_valid_mask |= bit;
+  }
   *Record<TextureArg>(Op::kComputeSetTexture) = TextureArg{texture, index};
   Retain(texture);
 }
@@ -1594,6 +1626,7 @@ void DeferredRenderEncoder::computeDispatchThreadgroups(
 }
 
 void DeferredRenderEncoder::computeEndEncoding() {
+  ResetPassState();
   Record<EmptyArg>(Op::kEndCompute);
   open_kind_ = OpenKind::kNone;
   ended_undrained_ = true;

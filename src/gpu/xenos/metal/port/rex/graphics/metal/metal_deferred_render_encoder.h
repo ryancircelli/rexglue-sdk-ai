@@ -398,6 +398,16 @@ class DeferredRenderEncoder {
         samplers = {};
   };
 
+  // Per-compute-encoder binding cache. Compute dispatches in one encoder keep
+  // their pipeline and resource bindings, so repeats can be dropped.
+  struct ComputeState {
+    const MTL::ComputePipelineState* pipeline = nullptr;
+    uint32_t buffer_valid_mask = 0;
+    uint32_t texture_valid_mask = 0;
+    std::array<BufferSlotState, kMaxCachedBufferSlots> buffers = {};
+    std::array<const MTL::Texture*, kMaxCachedTextureSlots> textures = {};
+  };
+
   void EmitBufferBind(BufferStage stage, Op bind_op, Op offset_op,
                       const MTL::Buffer* buffer, NS::UInteger offset,
                       NS::UInteger index);
@@ -420,6 +430,7 @@ class DeferredRenderEncoder {
   bool ended_undrained_ = false;  // An End/Event was queued since the last drain.
   Stats stats_;
   PassState pass_state_;
+  ComputeState compute_state_;
   std::unique_ptr<InlineBytesCache> inline_bytes_cache_;
 
   bool worker_waiting_ = false;  // Guarded by mutex_.

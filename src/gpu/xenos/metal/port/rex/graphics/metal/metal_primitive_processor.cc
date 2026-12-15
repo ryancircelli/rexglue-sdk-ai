@@ -161,15 +161,16 @@ void* MetalPrimitiveProcessor::RequestHostConvertedIndexBufferForCurrentFrame(
   }
 
   if (coalign_for_simd) {
-    ptrdiff_t coalignment_offset =
+    const ptrdiff_t coalignment_offset =
         GetSimdCoalignmentOffset(mapping, coalignment_original_address);
     mapping += coalignment_offset;
-    gpu_address += uint64_t(coalignment_offset);
+    offset += size_t(coalignment_offset);
   }
 
   backend_handle_out = converted_index_buffers_.size();
-  converted_index_buffers_.push_back(
-      {buffer, gpu_address - buffer->gpuAddress()});
+  // The pool already reports the offset, so skip the per-request
+  // buffer->gpuAddress() call used to derive it.
+  converted_index_buffers_.push_back({buffer, uint64_t(offset)});
 
   return mapping;
 }

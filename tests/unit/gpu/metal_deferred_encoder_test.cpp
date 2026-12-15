@@ -3,7 +3,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -960,6 +962,198 @@ TEST_CASE(
   REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
 
   ibuf->release();
+  cbuf->release();
+  vbuf->release();
+  rt->release();
+  res.Release();
+  queue->release();
+  device->release();
+  pool->release();
+}
+
+TEST_CASE(
+    "DeferredRenderEncoder deduplicates compute bindings within one encoder "
+    "and rebinds after a new encoder, setBytes, or a changed offset",
+    "[gpu][metal_state_dedup]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  const char* kMslSource = R"(
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void add_const(device const uint* src [[buffer(0)]],
+                          device uint* dst [[buffer(1)]],
+                          constant uint& k [[buffer(2)]],
+                          uint id [[thread_position_in_grid]]) {
+      dst[id] = src[id] + k;
+    }
+  )";
+  NS::Error* error = nullptr;
+  MTL::Library* lib = device->newLibrary(
+      NS::String::string(kMslSource, NS::UTF8StringEncoding), nullptr, &error);
+  REQUIRE(lib != nullptr);
+  MTL::Function* fn = lib->newFunction(
+      NS::String::string("add_const", NS::UTF8StringEncoding));
+  MTL::ComputePipelineState* pso = device->newComputePipelineState(fn, &error);
+  REQUIRE(pso != nullptr);
+
+  constexpr uint32_t kCount = 64;
+  constexpr size_t kBytes = kCount * sizeof(uint32_t);
+  MTL::Buffer* src = device->newBuffer(kBytes, MTL::ResourceStorageModeShared);
+  MTL::Buffer* dst = device->newBuffer(kBytes, MTL::ResourceStorageModeShared);
+  for (uint32_t i = 0; i < kCount; ++i) {
+    static_cast<uint32_t*>(src->contents())[i] = i;
+  }
+  std::memset(dst->contents(), 0, kBytes);
+
+  MTL::CommandBuffer* cb = queue->commandBuffer();
+  DeferredRenderEncoder rec;
+  const uint32_t k1 = 5, k2 = 9;
+  const auto dispatch = [](ComputeEncoderRef& c) {
+    c->dispatchThreadgroups(MTL::Size::Make(kCount / 32, 1, 1),
+                            MTL::Size::Make(32, 1, 1));
+  };
+
+  ComputeEncoderRef c1(rec.OpenXpassCompute(cb));
+  c1->setComputePipelineState(pso);
+  c1->setBuffer(src, 0, 0);
+  c1->setBuffer(dst, 0, 1);
+  c1->setBytes(&k1, sizeof(k1), 2);
+  dispatch(c1);
+  REQUIRE(rec.stats().redundant_state_skips == 0);
+  // Identical pipeline and buffer binds are dropped; setBytes is not cached.
+  c1->setComputePipelineState(pso);
+  c1->setBuffer(src, 0, 0);
+  c1->setBuffer(dst, 0, 1);
+  REQUIRE(rec.stats().redundant_state_skips == 3);
+  // Same buffer at a different offset must still be bound.
+  c1->setBuffer(src, 4, 0);
+  REQUIRE(rec.stats().redundant_state_skips == 3);
+  c1->setBuffer(src, 0, 0);
+  REQUIRE(rec.stats().redundant_state_skips == 3);
+  // setBytes on a buffer slot invalidates it, so the next setBuffer re-binds.
+  c1->setBytes(&k2, sizeof(k2), 0);
+  c1->setBuffer(src, 0, 0);
+  REQUIRE(rec.stats().redundant_state_skips == 3);
+  c1->setBuffer(src, 0, 0);
+  REQUIRE(rec.stats().redundant_state_skips == 4);
+  c1->setBytes(&k2, sizeof(k2), 2);
+  dispatch(c1);
+  c1->endEncoding();
+
+  // A new compute encoder starts with an empty cache: everything re-binds.
+  ComputeEncoderRef c2(rec.OpenXpassCompute(cb));
+  const uint64_t skips_before = rec.stats().redundant_state_skips;
+  c2->setComputePipelineState(pso);
+  c2->setBuffer(src, 0, 0);
+  c2->setBuffer(dst, 0, 1);
+  c2->setBytes(&k1, sizeof(k1), 2);
+  dispatch(c2);
+  c2->endEncoding();
+  REQUIRE(rec.stats().redundant_state_skips == skips_before);
+
+  rec.Barrier(cb);
+  cb->commit();
+  cb->waitUntilCompleted();
+  REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
+  // The last dispatch ran with k1 against a freshly rebound pipeline.
+  for (uint32_t i = 0; i < kCount; ++i) {
+    REQUIRE(static_cast<const uint32_t*>(dst->contents())[i] == i + k1);
+  }
+
+  dst->release();
+  src->release();
+  pso->release();
+  fn->release();
+  lib->release();
+  queue->release();
+  device->release();
+  pool->release();
+}
+
+TEST_CASE(
+    "DeferredRenderEncoder 10000-draw encode and replay with redundant state "
+    "elided versus changing state",
+    "[gpu][metal_state_dedup][metal_throughput]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  StateTestResources res = CreateStateTestResources(device);
+  MTL::Texture* rt = CreateRenderTarget16x16(device);
+  const QuadVert quad[6] = {
+      {-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 1.0f, 0.0f},
+      {-1.0f, 1.0f, 0.0f, 1.0f},  {1.0f, -1.0f, 1.0f, 0.0f},
+      {1.0f, 1.0f, 1.0f, 1.0f},   {-1.0f, 1.0f, 0.0f, 1.0f},
+  };
+  MTL::Buffer* vbuf = device->newBuffer(quad, sizeof(quad),
+                                        MTL::ResourceStorageModeShared);
+  MTL::Buffer* cbuf = device->newBuffer(64, MTL::ResourceStorageModeShared);
+  std::memset(cbuf->contents(), 0, 64);
+  const float push_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+  constexpr uint32_t kDraws = 10000;
+  struct Result {
+    double ms;
+    uint64_t emitted;
+    uint64_t skipped;
+  };
+  const auto run = [&](bool changing_state) {
+    MTL::CommandBuffer* cb = queue->commandBuffer();
+    DeferredRenderEncoder rec;
+    const auto start = std::chrono::steady_clock::now();
+    MTL::RenderPassDescriptor* rpd = CreateClearRpd(rt, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = rec.OpenXpass(cb, rpd);
+    for (uint32_t i = 0; i < kDraws; ++i) {
+      const bool odd = changing_state && (i & 1);
+      enc->setRenderPipelineState(res.pso_buf);
+      enc->setDepthStencilState(res.dss);
+      enc->setStencilReferenceValue(0);
+      enc->setViewport(MTL::Viewport{0.0, 0.0, odd ? 15.0 : 16.0, 16.0, 0.0, 1.0});
+      enc->setScissorRect(MTL::ScissorRect{0, 0, 16, 16});
+      enc->setVertexBuffer(vbuf, 0, 0);
+      enc->setVertexTexture(res.sample_tex, 0);
+      enc->setVertexSamplerState(res.sampler, 0);
+      enc->setVertexBytes(push_tint, sizeof(push_tint), 1);
+      enc->setFragmentBuffer(cbuf, odd ? 16 : 0, 0);
+      enc->setFragmentBytes(push_tint, sizeof(push_tint), 1);
+      enc->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 6, 1);
+    }
+    enc->endEncoding();
+    rec.Barrier(cb);
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - start)
+                          .count();
+    rpd->release();
+    cb->commit();
+    cb->waitUntilCompleted();
+    REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
+    REQUIRE(rec.stats().draw_calls == kDraws);
+    return Result{ms, rec.stats().encoder_cmds_emitted,
+                  rec.stats().redundant_state_skips};
+  };
+
+  const Result steady = run(false);
+  const Result changing = run(true);
+  std::printf(
+      "[metal_throughput] %u draws: redundant state %.2f ms (%llu cmds, %llu "
+      "skipped); changing state %.2f ms (%llu cmds, %llu skipped)\n",
+      kDraws, steady.ms, (unsigned long long)steady.emitted,
+      (unsigned long long)steady.skipped, changing.ms,
+      (unsigned long long)changing.emitted,
+      (unsigned long long)changing.skipped);
+
+  // Steady state: 11 state binds emitted once, then only the 10000 draws.
+  REQUIRE(steady.emitted == 11 + kDraws);
+  REQUIRE(steady.skipped == 11ull * (kDraws - 1));
+  // Changing state: viewport + fragment offset re-emit on every odd/even flip
+  // (the first fragment bind is a full bind, later ones are offset updates).
+  REQUIRE(changing.emitted == 11 + kDraws + 2ull * (kDraws - 1));
+  REQUIRE(changing.skipped == 9ull * (kDraws - 1));
+
   cbuf->release();
   vbuf->release();
   rt->release();
