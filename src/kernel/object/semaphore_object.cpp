@@ -22,6 +22,7 @@ namespace rex::kernel {
 SemaphoreObject::SemaphoreObject(i32 initial_count, i32 maximum_count_in)
     : maximum_count(static_cast<u32>(maximum_count_in)) {
   semaphore = rex::platform::Semaphore::Create(initial_count, maximum_count_in);
+  sync_state.store(initial_count > 0 ? kMaybePositive : 0u, std::memory_order_relaxed);
 }
 
 SemaphoreObject::SemaphoreObject(const X_KSEMAPHORE& header) {
@@ -30,11 +31,15 @@ SemaphoreObject::SemaphoreObject(const X_KSEMAPHORE& header) {
   const u32 count = std::min(u32{header.header.signal_state}, limit);
   maximum_count = limit;
   semaphore = rex::platform::Semaphore::Create(static_cast<i32>(count), static_cast<i32>(limit));
+  sync_state.store(count > 0 ? kMaybePositive : 0u, std::memory_order_relaxed);
 }
 
 bool SemaphoreObject::Release(i32 release_count, i32* out_previous_count) {
   if (rex::thread::OnAudioDispatchThread()) {
     signalled_from_audio.store(true, std::memory_order_relaxed);
+  }
+  if (release_count > 0) {
+    NoteExternalRelease();
   }
   i32 previous_count = 0;
   const bool success = semaphore->Release(release_count, &previous_count);

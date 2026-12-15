@@ -58,6 +58,7 @@ add_executable(
   kernel/xam_input_test.cpp
   kernel/object_table_test.cpp
   kernel/savepoint_objects_test.cpp
+  kernel/savepoint_c_test.cpp
   kernel/savepoint_frames_test.cpp
   kernel/shim_crt_test.cpp
   kernel/shim_debug_test.cpp

@@ -1178,4 +1178,154 @@ REX_TEST_CASE("KeSetEvent and NtSetEvent from other threads run safely during a 
   });
 }
 
+REX_TEST_CASE("events: NtPulseEvent clears with no waiters and wakes blocked waiters",
+              "[kernel][events]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    // 0-waiter pulse on a signaled manual-reset event must clear it; repeated pulses stay clear.
+    const u32 manual = CreateNt(c, "NtCreateEvent", 0, 0, 1);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {manual, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtPulseEvent", {manual, 0}) == 0);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {manual, 1, 0, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(c.Kernel("NtPulseEvent", {manual, 0}) == 0);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {manual, 1, 0, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+
+    // Pulse on an auto-reset event with a blocked waiter must wake it and leave the event clear.
+    const u32 auto_ev = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    auto woken = std::make_shared<std::atomic<int>>(0);
+    const u32 waiter = c.Spawn([auto_ev, woken](Caller& w) {
+      if (w.Kernel("NtWaitForSingleObjectEx", {auto_ev, 1, 0, w.AllocQuad(-50000000)}) == 0) {
+        woken->fetch_add(1);
+      }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (woken->load() == 0 && std::chrono::steady_clock::now() < deadline) {
+      c.Kernel("NtPulseEvent", {auto_ev, 0});
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(WaitHandleFor(c, waiter, -50000000) == 0);
+    CHECK(woken->load() == 1);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {auto_ev, 1, 0, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+
+    c.Kernel("NtClose", {waiter});
+    c.Kernel("NtClose", {auto_ev});
+    c.Kernel("NtClose", {manual});
+  });
+}
+
+REX_TEST_CASE("waits: fast-path Wait and WaitMultiple throughput on signaled and unsignaled events",
+              "[kernel][events][kernel_bench]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 signaled = CreateNt(c, "NtCreateEvent", 0, 0, 1);
+    const u32 unsignaled = CreateNt(c, "NtCreateEvent", 0, 0, 0);
+    const u32 handles = c.Alloc(8);
+    c.Store32(handles, unsignaled);
+    c.Store32(handles + 4, signaled);
+    const u32 zero = c.AllocQuad(0);
+
+    constexpr int kIters = 50'000;
+    const auto wait_start = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+      REQUIRE(c.Kernel("NtWaitForSingleObjectEx", {signaled, 1, 0, 0}) == 0);
+    }
+    const auto single_end = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+      REQUIRE(c.Kernel("NtWaitForMultipleObjectsEx", {2, handles, 1, 1, 0, zero}) == 1);
+    }
+    const auto multi_end = std::chrono::steady_clock::now();
+    const double single_ms =
+        std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(single_end - wait_start)
+            .count();
+    const double multi_ms =
+        std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(multi_end - single_end)
+            .count();
+    std::fprintf(stderr,
+                 "[kernel_bench] NtWaitForSingleObjectEx (signaled): %.2f Mops/s (%.2f ms) | "
+                 "NtWaitForMultipleObjectsEx (WaitAny signaled): %.2f Mops/s (%.2f ms)\n",
+                 (kIters / 1e6) / (single_ms / 1e3), single_ms, (kIters / 1e6) / (multi_ms / 1e3),
+                 multi_ms);
+
+    c.Kernel("NtClose", {signaled});
+    c.Kernel("NtClose", {unsignaled});
+  });
+}
+
+REX_TEST_CASE("events: auto-reset ping-pong with concurrent Set never loses a wake",
+              "[kernel][events]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 ping = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    const u32 pong = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    constexpr int kRounds = 10'000;
+    auto consumer_ok = std::make_shared<std::atomic<bool>>(true);
+    const u32 consumer = c.Spawn([ping, pong, consumer_ok](Caller& w) {
+      const u32 timeout_5s = w.AllocQuad(-50'000'000);
+      for (int i = 0; i < kRounds; ++i) {
+        if (w.Kernel("NtWaitForSingleObjectEx", {ping, 1, 0, timeout_5s}) != 0) {
+          consumer_ok->store(false);
+          return;
+        }
+        w.Kernel("NtSetEvent", {pong, 0});
+      }
+    });
+    const u32 timeout_5s = c.AllocQuad(-50'000'000);
+    for (int i = 0; i < kRounds; ++i) {
+      c.Kernel("NtSetEvent", {ping, 0});
+      REQUIRE(c.Kernel("NtWaitForSingleObjectEx", {pong, 1, 0, timeout_5s}) == 0);
+    }
+    CHECK(WaitHandleFor(c, consumer, -50'000'000) == 0);
+    CHECK(consumer_ok->load());
+    c.Kernel("NtClose", {consumer});
+    c.Kernel("NtClose", {ping});
+    c.Kernel("NtClose", {pong});
+
+    // Also race redundant double-Set against an auto-reset consumer draining a shared queue.
+    const u32 work_ev = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    auto pending = std::make_shared<std::atomic<int>>(0);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto drained = std::make_shared<std::atomic<int>>(0);
+    auto worker_ok = std::make_shared<std::atomic<bool>>(true);
+    const u32 worker = c.Spawn([work_ev, pending, done, drained, worker_ok](Caller& w) {
+      const u32 timeout_5s_w = w.AllocQuad(-50'000'000);
+      while (true) {
+        const int take = pending->exchange(0, std::memory_order_acq_rel);
+        if (take > 0) {
+          drained->fetch_add(take, std::memory_order_relaxed);
+          continue;
+        }
+        if (done->load(std::memory_order_acquire)) {
+          const int tail = pending->exchange(0, std::memory_order_acq_rel);
+          if (tail > 0) {
+            drained->fetch_add(tail, std::memory_order_relaxed);
+          }
+          return;
+        }
+        if (w.Kernel("NtWaitForSingleObjectEx", {work_ev, 1, 0, timeout_5s_w}) != 0) {
+          worker_ok->store(false);
+          return;
+        }
+      }
+    });
+    constexpr int kItems = 10'000;
+    for (int i = 0; i < kItems; ++i) {
+      pending->fetch_add(1, std::memory_order_release);
+      c.Kernel("NtSetEvent", {work_ev, 0});
+      if ((i & 3) == 0) {
+        c.Kernel("NtSetEvent", {work_ev, 0});
+      }
+    }
+    done->store(true, std::memory_order_release);
+    c.Kernel("NtSetEvent", {work_ev, 0});
+    CHECK(WaitHandleFor(c, worker, -50'000'000) == 0);
+    CHECK(worker_ok->load());
+    CHECK(drained->load() == kItems);
+    c.Kernel("NtClose", {worker});
+    c.Kernel("NtClose", {work_ev});
+  });
+}
+
 }  // namespace reinit_tests

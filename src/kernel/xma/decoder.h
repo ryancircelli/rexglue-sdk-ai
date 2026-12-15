@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <array>
+#include <condition_variable>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -102,11 +103,14 @@ class XMADecoder {
   int GetContextID(u32 context_ptr) const;
 
  private:
-  void WorkerThreadMain(const std::stop_token& stop);
+  void WorkerThreadMain(const std::stop_token& stop, u32 worker_index);
   /** Runs one decode pass of a kicked context; a context that is not enabled is left alone. */
   static void WorkContext(XMAContext& context);
-  /** Queues kicked contexts (bits of one 32-context kick register) for the worker. */
+  /** Atomically claims one pending context bit for a worker, or returns -1 when none is set. */
+  int ClaimPendingContext(u32& hint_word);
+  /** Queues kicked contexts (bits of one 32-context kick register) for the worker pool. */
   void MarkPending(u32 kick_index, u32 bits);
+  void WakeWorkers(u32 count);
   bool HasPending() const;
 
   static u32 MMIOReadRegisterThunk(void* context, u32 addr) {
@@ -120,19 +124,21 @@ class XMADecoder {
   GuestAddressSpace* memory_ = nullptr;
   FunctionDispatcher* function_dispatcher_ = nullptr;
 
-  std::unique_ptr<rex::platform::Event> work_event_ = nullptr;
-  std::unique_ptr<rex::platform::Event> worker_exited_ = nullptr;
-  std::jthread worker_;
+  std::mutex wake_mutex_;
+  std::condition_variable wake_cv_;
+  std::condition_variable pause_cv_;
+  std::vector<std::jthread> workers_;
+  u32 worker_count_ = 0;
+  u32 active_workers_ = 0;
+  u32 paused_workers_ = 0;
 
   std::atomic<bool> paused_ = false;
-  /** WorkerThreadMain is inside its loop: only then can it park for Pause(). */
+  /** At least one worker is inside its loop: only then can Pause() park the pool. */
   std::atomic<bool> worker_loop_running_ = false;
-  rex::platform::Fence pause_fence_;  /**< Signaled when the worker paused */
-  rex::platform::Fence resume_fence_; /**< Signaled when resume is requested */
-  /** Kicked contexts the worker has not visited yet, one bit per context. */
+  /** Kicked contexts not yet claimed by any worker, one bit per context. */
   std::array<std::atomic<u64>, kContextCount / 64> pending_{};
-  /** The worker found no pending bit and is about to wait (or waits) on work_event_. */
-  std::atomic<bool> worker_idle_ = false;
+  /** Number of workers currently idle or entering wait on wake_cv_. */
+  std::atomic<u32> idle_workers_{0};
 
   XMARegisterFile register_file_;
   rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_read_once_;

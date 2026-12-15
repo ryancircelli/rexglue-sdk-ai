@@ -63,6 +63,40 @@ struct SemaphoreObject {
    * @return True when the release stayed within the maximum count.
    */
   REX_KERNEL_API bool Release(i32 release_count, i32* out_previous_count);
+
+  static constexpr u32 kMaybePositive = 1u << 0;
+  static constexpr u32 kSyncEpochStep = 1u << 1;
+
+  /** Packed fast-path state: bit 0 = maybe count > 0, bits 1..31 = release epoch. */
+  std::atomic<u32> sync_state{0};
+
+  void NoteExternalRelease() noexcept {
+    u32 cur = sync_state.load(std::memory_order_relaxed);
+    u32 next = 0;
+    do {
+      next = ((cur + kSyncEpochStep) & ~kMaybePositive) | kMaybePositive;
+    } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
+                                               std::memory_order_relaxed));
+  }
+
+  void NoteWaitTimedOut(u32 observed_before) noexcept {
+    if ((observed_before & kMaybePositive) == 0) {
+      return;
+    }
+    u32 expected = observed_before;
+    sync_state.compare_exchange_strong(expected, observed_before & ~kMaybePositive,
+                                       std::memory_order_seq_cst, std::memory_order_relaxed);
+  }
+
+  void SetHostPositiveKnown(bool positive) noexcept {
+    u32 cur = sync_state.load(std::memory_order_relaxed);
+    u32 next = 0;
+    do {
+      const u32 base = (cur + kSyncEpochStep) & ~kMaybePositive;
+      next = positive ? (base | kMaybePositive) : base;
+    } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
+                                               std::memory_order_relaxed));
+  }
 };
 
 }  // namespace rex::kernel

@@ -172,5 +172,7 @@ else ()
   list(APPEND REXKERNEL_SOURCES savepoint/savepoint_stub.cpp)
 endif ()
 
+list(APPEND REXKERNEL_SOURCES savepoint_c.cpp)
+
 list(TRANSFORM REXKERNEL_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 target_sources(rexkernel-objects PRIVATE ${REXKERNEL_SOURCES})

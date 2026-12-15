@@ -90,10 +90,14 @@ void PublishHostState(ObjectData& live, ObjectData& fresh) {
     auto& other = std::get<EventObject>(fresh);
     event->manual_reset.store(other.manual_reset.load());
     event->event.Replace(other.event.Take());
+    event->SetHostStateKnown((other.sync_state.load(std::memory_order_acquire) &
+                              EventObject::kMaybeSignaled) != 0);
   } else if (auto* semaphore = std::get_if<SemaphoreObject>(&live)) {
     auto& other = std::get<SemaphoreObject>(fresh);
     semaphore->maximum_count = other.maximum_count;
     semaphore->semaphore.Replace(other.semaphore.Take());
+    semaphore->SetHostPositiveKnown((other.sync_state.load(std::memory_order_acquire) &
+                                     SemaphoreObject::kMaybePositive) != 0);
   } else if (auto* mutant = std::get_if<MutantObject>(&live)) {
     auto& other = std::get<MutantObject>(fresh);
     mutant->Adopt(other);
@@ -117,6 +121,11 @@ void RebuildHostState(KernelObject& object, u32 address, i32 as_type, X_DISPATCH
 
 }  // namespace
 
+// Keep EventObject and SemaphoreObject smaller than MutantObject so ObjectData / KernelObject
+// layout stays ABI-compatible across shared-library boundaries.
+static_assert(sizeof(EventObject) <= sizeof(MutantObject));
+static_assert(sizeof(SemaphoreObject) <= sizeof(MutantObject));
+
 KernelObject::~KernelObject() {
   if (owns_guest_block && memory != nullptr) {
     FreeObjectBlock(memory, guest_ptr, workspace);
@@ -132,14 +141,14 @@ ObjectTable::~ObjectTable() {
 void ObjectTable::Reset() {
   std::vector<KernelObject*> retired;
   {
-    std::unique_lock lock(mutex_);
+    WriteGuard lock(*this);
     std::lock_guard name_lock(name_mutex_);
     for (auto& [raw, owned] : objects_) {
       retired.push_back(owned.release());
     }
     objects_.clear();
     names_.clear();
-    block_objects_.clear();
+    block_objects_.Clear();
     slots_.clear();
     last_free_slot_ = 0;
   }
@@ -209,14 +218,14 @@ KernelObject* ObjectTable::Register(std::unique_ptr<KernelObject> object,
   object->workspace = options.block.workspace;
   KernelObject* raw = object.get();
   if (options.block.address) {
-    block_objects_.insert_or_assign(options.block.address, raw);
+    block_objects_.InsertOrAssign(options.block.address, raw);
   }
   objects_.emplace(raw, std::move(object));
   return raw;
 }
 
 Result<X_HANDLE> ObjectTable::Add(std::unique_ptr<KernelObject> object, const AddOptions& options) {
-  std::unique_lock lock(mutex_);
+  WriteGuard lock(*this);
   KernelObject* raw = Register(std::move(object), options);
   const X_HANDLE handle = AddSlot(raw);
   if (!options.name.empty() && AddName(options.name, handle)) {
@@ -275,7 +284,7 @@ Result<X_HANDLE> ObjectTable::AddWithBlock(std::unique_ptr<KernelObject> object,
 
 Result<X_HANDLE> ObjectTable::Duplicate(X_HANDLE handle) {
   handle = Translate(handle);
-  std::unique_lock lock(mutex_);
+  WriteGuard lock(*this);
   Slot* source = FindSlot(handle);
   if (!source) {
     return Err<X_HANDLE>(StatusError(X_STATUS_INVALID_HANDLE));
@@ -284,7 +293,7 @@ Result<X_HANDLE> ObjectTable::Duplicate(X_HANDLE handle) {
 }
 
 Result<X_HANDLE> ObjectTable::Open(const ObjectPin& object) {
-  std::unique_lock lock(mutex_);
+  WriteGuard lock(*this);
   KernelObject* raw = &object.GetKernelObject();
   if (!objects_.contains(raw)) {
     return Err<X_HANDLE>(StatusError(X_STATUS_INVALID_HANDLE));
@@ -296,10 +305,7 @@ KernelObject* ObjectTable::Settle(KernelObject* object) {
   if (!object->handles.empty() || object->pointer_refs > 0 || object->header_hold) {
     return nullptr;
   }
-  if (auto block = block_objects_.find(object->guest_ptr);
-      block != block_objects_.end() && block->second == object) {
-    block_objects_.erase(block);
-  }
+  block_objects_.EraseIfMatch(object->guest_ptr, object);
   auto owned = objects_.find(object);
   KernelObject* released = owned->second.release();
   objects_.erase(owned);
@@ -330,7 +336,7 @@ Result<void> ObjectTable::Close(X_HANDLE handle) {
   }
   KernelObject* retired = nullptr;
   {
-    std::unique_lock lock(mutex_);
+    WriteGuard lock(*this);
     Slot* slot = FindSlot(handle);
     if (!slot) {
       return Err(StatusError(X_STATUS_INVALID_HANDLE));
@@ -344,7 +350,7 @@ Result<void> ObjectTable::Close(X_HANDLE handle) {
 }
 
 Result<void> ObjectTable::Reference(const ObjectPin& object) {
-  std::unique_lock lock(mutex_);
+  WriteGuard lock(*this);
   KernelObject* raw = &object.GetKernelObject();
   if (!objects_.contains(raw)) {
     return Err(StatusError(X_STATUS_INVALID_HANDLE));
@@ -356,7 +362,7 @@ Result<void> ObjectTable::Reference(const ObjectPin& object) {
 Result<void> ObjectTable::Dereference(const ObjectPin& object) {
   KernelObject* retired = nullptr;
   {
-    std::unique_lock lock(mutex_);
+    WriteGuard lock(*this);
     KernelObject* raw = &object.GetKernelObject();
     if (!objects_.contains(raw)) {
       return Err(StatusError(X_STATUS_INVALID_HANDLE));
@@ -374,13 +380,13 @@ Result<void> ObjectTable::Dereference(const ObjectPin& object) {
 }
 
 ObjectPin ObjectTable::GetByAddress(u32 address) {
-  std::shared_lock lock(mutex_);
-  auto block = block_objects_.find(address);
-  if (block == block_objects_.end()) {
+  ReadGuard lock(*this);
+  KernelObject* found = block_objects_.Find(address);
+  if (!found) {
     return {};
   }
-  block->second->pins.Pin();
-  return ObjectPin(block->second, 0);
+  found->pins.Pin();
+  return ObjectPin(found, 0);
 }
 
 ObjectPin ObjectTable::Get(X_HANDLE handle) {
@@ -388,7 +394,7 @@ ObjectPin ObjectTable::Get(X_HANDLE handle) {
   if (!handle) {
     return {};
   }
-  std::shared_lock lock(mutex_);
+  ReadGuard lock(*this);
   Slot* slot = FindSlot(handle);
   if (!slot) {
     return {};
@@ -399,7 +405,7 @@ ObjectPin ObjectTable::Get(X_HANDLE handle) {
 
 std::vector<ObjectPin> ObjectTable::GetAll() {
   std::vector<ObjectPin> results;
-  std::shared_lock lock(mutex_);
+  ReadGuard lock(*this);
   results.reserve(objects_.size());
   for (auto& [raw, owned] : objects_) {
     raw->pins.Pin();
@@ -418,7 +424,7 @@ Result<void> ObjectTable::AddName(std::string_view name, X_HANDLE handle) {
 }
 
 Result<X_HANDLE> ObjectTable::OpenByName(std::string_view name) {
-  std::unique_lock lock(mutex_);
+  WriteGuard lock(*this);
   X_HANDLE handle = kXInvalidHandleValue;
   {
     std::lock_guard name_lock(name_mutex_);
@@ -444,13 +450,13 @@ void ObjectTable::ForgetAddress(u32 address) {
   }
   KernelObject* retired = nullptr;
   {
-    std::unique_lock lock(mutex_);
+    WriteGuard lock(*this);
     KernelObject* raw = &object.GetKernelObject();
     if (!objects_.contains(raw)) {
       return;
     }
     if (raw->owns_guest_block) {
-      raw->reinit_pending.store(true);
+      raw->reinit_pending.store(true, std::memory_order_release);
       return;
     }
     if (!raw->header_hold) {
@@ -469,29 +475,52 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
   if (address == 0) {
     return {};
   }
-  std::lock_guard lock(identity_mutex_);
   void* native_ptr = memory_->TranslateVirtual(address);
   auto* header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+  // Lock-free read fast path: hits an already-registered object without acquiring identity_mutex_.
+  {
+    KernelObject* fast_hit = nullptr;
+    {
+      ReadGuard table_lock(*this);
+      if (KernelObject* found = block_objects_.Find(address)) {
+        const bool matches =
+            found->owns_guest_block || TypeMatchesHeader(found->GetType(), header->type);
+        if (matches &&
+            !(found->owns_guest_block && found->reinit_pending.load(std::memory_order_acquire))) {
+          found->pins.Pin();
+          fast_hit = found;
+        }
+      }
+    }
+    if (fast_hit) {
+      if (auto* event = std::get_if<EventObject>(&fast_hit->data)) {
+        event->FollowGuestHeader();
+      }
+      return ObjectPin(fast_hit, 0);
+    }
+  }
+  std::lock_guard lock(identity_mutex_);
   if (as_type == -1) {
     as_type = header->type;
   }
   bool stale = false;
   KernelObject* hit = nullptr;
   {
-    std::shared_lock table_lock(mutex_);
-    if (auto block = block_objects_.find(address); block != block_objects_.end()) {
-      if (block->second->owns_guest_block ||
-          TypeMatchesHeader(block->second->GetType(), header->type)) {
-        block->second->pins.Pin();
-        hit = block->second;
+    ReadGuard table_lock(*this);
+    if (KernelObject* found = block_objects_.Find(address)) {
+      if (found->owns_guest_block || TypeMatchesHeader(found->GetType(), header->type)) {
+        found->pins.Pin();
+        hit = found;
       } else {
         stale = true;
       }
     }
   }
   if (hit) {
-    if (hit->owns_guest_block && hit->reinit_pending.exchange(false)) {
+    if (hit->owns_guest_block && hit->reinit_pending.load(std::memory_order_acquire)) {
       RebuildHostState(*hit, address, as_type, header, native_ptr);
+      // Clear reinit_pending with release AFTER RebuildHostState publishes the new host primitive.
+      hit->reinit_pending.store(false, std::memory_order_release);
     }
     if (auto* event = std::get_if<EventObject>(&hit->data)) {
       event->FollowGuestHeader();
@@ -505,7 +534,7 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
   if (!object) {
     return {};
   }
-  std::unique_lock table_lock(mutex_);
+  WriteGuard table_lock(*this);
   KernelObject* raw = Register(std::move(object), AddOptions{{}, ObjectBlock{address}});
   raw->header_hold = true;
   raw->pins.Pin();

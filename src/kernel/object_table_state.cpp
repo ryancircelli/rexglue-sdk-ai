@@ -230,6 +230,7 @@ bool ApplyOwned(KernelObject& object, Reader in, std::vector<PendingTimer>& time
           }
           if (apply) {
             signaled ? o.event->Set() : o.event->Reset();
+            o.SetHostStateKnown(signaled);
           }
         } else if constexpr (std::is_same_v<T, SemaphoreObject>) {
           const i32 count = in.Get<i32>();
@@ -243,6 +244,7 @@ bool ApplyOwned(KernelObject& object, Reader in, std::vector<PendingTimer>& time
             if (count) {
               o.semaphore->Release(count, nullptr);
             }
+            o.SetHostPositiveKnown(count > 0);
           }
         } else if constexpr (std::is_same_v<T, TimerObject>) {
           const u32 type = in.Get<u32>();
@@ -335,12 +337,14 @@ std::string ObjectTable::SaveState(Writer& out, const StateHooks& hooks) {
   u32 capacity = 0;
   u32 last_free = 0;
   {
-    std::shared_lock lock(mutex_);
+    ReadGuard lock(*this);
     std::lock_guard name_lock(name_mutex_);
     for (const auto& [key, handle] : names_) {
       names.emplace_back(std::string(key.GetView()), handle);
     }
-    blocks.assign(block_objects_.begin(), block_objects_.end());
+    block_objects_.ForEach([&](u32 address, KernelObject* object) {
+      blocks.emplace_back(address, object);
+    });
     capacity = static_cast<u32>(slots_.size());
     last_free = last_free_slot_;
   }
@@ -438,8 +442,8 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
   // Callers hold mutex_.
   const auto find_live = [&](const Record& record) -> KernelObject* {
     if (record.guest_ptr) {
-      if (const auto it = block_objects_.find(record.guest_ptr); it != block_objects_.end()) {
-        return it->second;
+      if (KernelObject* found = block_objects_.Find(record.guest_ptr)) {
+        return found;
       }
     }
     Slot* slot = record.handles.empty() ? nullptr : FindSlot(record.handles.front());
@@ -477,7 +481,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
       return "object record is damaged";
     }
     if (reuse_owned && OwnedType(type)) {
-      std::shared_lock lock(mutex_);
+      ReadGuard lock(*this);
       KernelObject* live = find_live(record);
       // Handles that were aliases in the live title can describe separate saved objects.
       if (live && live->GetType() == type && !kept_objects.contains(live) &&
@@ -495,7 +499,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
       KernelObject* live = hooks.keep ? hooks.keep(type, state) : nullptr;
       if (!live && state.ok) {
         // Objects without a saved identity must already exist at the saved handle.
-        std::shared_lock lock(mutex_);
+        ReadGuard lock(*this);
         live = find_live(record);
       }
       if (live && live->GetType() == type && kept_objects.insert(live).second) {
@@ -544,7 +548,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
   // released through Dereference before the table swap makes those objects unreachable.
   std::vector<KernelObject*> kept_list;
   {
-    std::shared_lock lock(mutex_);
+    ReadGuard lock(*this);
     for (const Record& record : records) {
       if (!record.kept) {
         continue;
@@ -563,7 +567,7 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
   std::vector<KernelObject*> retired;
   std::vector<KernelObject*> restored;
   {
-    std::unique_lock lock(mutex_);
+    WriteGuard lock(*this);
     std::lock_guard name_lock(name_mutex_);
     std::unordered_map<KernelObject*, std::unique_ptr<KernelObject>> objects;
     for (const Record& record : records) {
@@ -623,10 +627,10 @@ std::string ObjectTable::RestoreState(Reader& in, const StateHooks& hooks, bool 
         names_.insert({string::StringKeyIgnoreCase::Create(name), handle});
       }
     }
-    block_objects_.clear();
+    block_objects_.Clear();
     for (const auto& [address, record] : blocks) {
       if (by_record[record]) {
-        block_objects_.insert_or_assign(address, by_record[record]);
+        block_objects_.InsertOrAssign(address, by_record[record]);
       }
     }
   }

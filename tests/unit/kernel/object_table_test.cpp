@@ -11,9 +11,12 @@
 #include "rex_test.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/object/xam_object.h>
@@ -320,4 +323,185 @@ REX_TEST_CASE("ObjectTable Reset closes everything", "[kernel][object_table]") {
   const rex::kernel::X_HANDLE handle = AddEvent(table);
   table.Reset();
   CHECK_FALSE(table.Get(handle));
+}
+
+REX_TEST_CASE("ObjectTable BlockMap handles growth, collisions, and backward-shift erasures",
+              "[kernel][object_table]") {
+  ObjectTable table(nullptr);
+  constexpr int kCount = 512;
+  std::vector<X_HANDLE> handles;
+  handles.reserve(kCount);
+  for (int i = 0; i < kCount; ++i) {
+    const rex::u32 addr = 0x82000000u + static_cast<rex::u32>(i * 0x20);
+    auto added = table.Emplace<EventObject>(AddOptions{{}, rex::kernel::ObjectBlock{addr}}, true, false);
+    REQUIRE(added.has_value());
+    handles.push_back(*added);
+  }
+  // Remove every odd entry to trigger backward-shift deletions across probe chains.
+  for (int i = 1; i < kCount; i += 2) {
+    REQUIRE(ToXStatus(table.Close(handles[i])) == rex::kernel::X_STATUS_SUCCESS);
+  }
+  for (int i = 0; i < kCount; ++i) {
+    const rex::u32 addr = 0x82000000u + static_cast<rex::u32>(i * 0x20);
+    auto pin = table.GetByAddress(addr);
+    if (i % 2 == 0) {
+      REQUIRE(pin);
+    } else {
+      CHECK_FALSE(pin);
+    }
+  }
+  // Re-insert odd entries at fresh addresses and verify all entries remain reachable.
+  for (int i = 1; i < kCount; i += 2) {
+    const rex::u32 addr = 0x83000000u + static_cast<rex::u32>(i * 0x20);
+    auto added = table.Emplace<EventObject>(AddOptions{{}, rex::kernel::ObjectBlock{addr}}, false, false);
+    REQUIRE(added.has_value());
+    handles[i] = *added;
+  }
+  for (int i = 0; i < kCount; ++i) {
+    const rex::u32 addr =
+        (i % 2 == 0 ? 0x82000000u : 0x83000000u) + static_cast<rex::u32>(i * 0x20);
+    CHECK(table.GetByAddress(addr));
+  }
+}
+
+REX_TEST_CASE("ObjectTable concurrent lookups race Add, Duplicate, and Close without UAF",
+              "[kernel][object_table][pin]") {
+  ObjectTable table(nullptr);
+  constexpr int kHotHandles = 32;
+  std::vector<X_HANDLE> stable_handles;
+  for (int i = 0; i < kHotHandles; ++i) {
+    const rex::u32 addr = 0x84000000u + static_cast<rex::u32>(i * 0x20);
+    auto added = table.Emplace<EventObject>(AddOptions{{}, rex::kernel::ObjectBlock{addr}}, true, true);
+    REQUIRE(added.has_value());
+    stable_handles.push_back(*added);
+  }
+  std::atomic<X_HANDLE> churn_handle{0};
+  std::atomic<bool> stop{false};
+  std::atomic<rex::u64> hits{0};
+
+  std::vector<std::thread> reader_threads;
+  reader_threads.reserve(6);
+  for (int r = 0; r < 6; ++r) {
+    reader_threads.emplace_back([&, r] {
+      rex::u64 local_hits = 0;
+      for (int i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+        if (auto pin = table.Get<EventObject>(stable_handles[(i + r) % kHotHandles])) {
+          ++local_hits;
+        }
+        const rex::u32 addr = 0x84000000u + static_cast<rex::u32>(((i + r) % kHotHandles) * 0x20);
+        if (auto pin = table.GetByAddress(addr)) {
+          ++local_hits;
+        }
+        if (const X_HANDLE h = churn_handle.load(std::memory_order_acquire)) {
+          if (auto pin = table.Get<EventObject>(h)) {
+            (void)pin->Set();
+            ++local_hits;
+          }
+        }
+      }
+      hits.fetch_add(local_hits, std::memory_order_relaxed);
+    });
+  }
+
+  std::vector<std::thread> writers;
+  for (int w = 0; w < 2; ++w) {
+    writers.emplace_back([&, w] {
+      for (int iter = 0; iter < 400; ++iter) {
+        const rex::u32 addr = 0x85000000u + static_cast<rex::u32>((w * 1024 + iter) * 0x20);
+        auto added =
+            table.Emplace<EventObject>(AddOptions{{}, rex::kernel::ObjectBlock{addr}}, false, false);
+        REQUIRE(added.has_value());
+        churn_handle.store(*added, std::memory_order_release);
+        auto dup = table.Duplicate(*added);
+        REQUIRE(dup.has_value());
+        REQUIRE(ToXStatus(table.Close(*added)) == rex::kernel::X_STATUS_SUCCESS);
+        REQUIRE(ToXStatus(table.Close(*dup)) == rex::kernel::X_STATUS_SUCCESS);
+      }
+    });
+  }
+
+  for (auto& w : writers) w.join();
+  stop.store(true, std::memory_order_relaxed);
+  for (auto& r : reader_threads) r.join();
+
+  CHECK(hits.load() > 0);
+  for (X_HANDLE h : stable_handles) {
+    CHECK(table.Get<EventObject>(h));
+  }
+}
+
+REX_TEST_CASE("ObjectTable and EventObject fast-path throughput microbenchmark",
+              "[kernel][object_table][kernel_bench]") {
+  ObjectTable table(nullptr);
+  constexpr int kHandles = 16;
+  std::vector<X_HANDLE> handles;
+  std::vector<rex::u32> addrs;
+  for (int i = 0; i < kHandles; ++i) {
+    const rex::u32 addr = 0x86000000u + static_cast<rex::u32>(i * 0x20);
+    auto added =
+        table.Emplace<EventObject>(AddOptions{{}, rex::kernel::ObjectBlock{addr}}, true, true);
+    REQUIRE(added.has_value());
+    handles.push_back(*added);
+    addrs.push_back(addr);
+  }
+
+  constexpr int kThreads = 6;
+  constexpr int kItersPerThread = 200'000;
+  std::atomic<rex::u64> sink{0};
+  const auto lookup_start = std::chrono::steady_clock::now();
+  {
+    std::vector<std::thread> lookup_threads;
+    lookup_threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      lookup_threads.emplace_back([&, t] {
+        rex::u64 count = 0;
+        for (int i = 0; i < kItersPerThread; ++i) {
+          auto pin = table.Get<EventObject>(handles[(i + t) & (kHandles - 1)]);
+          count += pin ? 1u : 0u;
+        }
+        sink.fetch_add(count, std::memory_order_relaxed);
+      });
+    }
+    for (auto& w : lookup_threads) w.join();
+  }
+  const auto lookup_end = std::chrono::steady_clock::now();
+  const double lookup_ms =
+      std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(lookup_end - lookup_start)
+          .count();
+  const double lookup_mops = (static_cast<double>(kThreads * kItersPerThread) / 1e6) / (lookup_ms / 1e3);
+  CHECK(sink.load() == static_cast<rex::u64>(kThreads * kItersPerThread));
+
+  // Uncontended EventObject::Pulse (0 waiters) & redundant Set throughput.
+  auto ev_pin = table.Get<EventObject>(handles[0]);
+  REQUIRE(ev_pin);
+  ev_pin->Reset();
+  constexpr int kPulseIters = 500'000;
+  const auto p0 = std::chrono::steady_clock::now();
+  rex::i64 pulse_sum = 0;
+  for (int i = 0; i < kPulseIters; ++i) {
+    pulse_sum += ev_pin->Pulse();
+  }
+  const auto p1 = std::chrono::steady_clock::now();
+  const double pulse_ms =
+      std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(p1 - p0).count();
+  const double pulse_mops = (static_cast<double>(kPulseIters) / 1e6) / (pulse_ms / 1e3);
+  CHECK(pulse_sum == kPulseIters);
+
+  ev_pin->Set();
+  const auto s0 = std::chrono::steady_clock::now();
+  rex::i64 set_sum = 0;
+  for (int i = 0; i < kPulseIters; ++i) {
+    set_sum += ev_pin->Set();
+  }
+  const auto s1 = std::chrono::steady_clock::now();
+  const double set_ms =
+      std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(s1 - s0).count();
+  const double set_mops = (static_cast<double>(kPulseIters) / 1e6) / (set_ms / 1e3);
+  CHECK(set_sum == kPulseIters);
+
+  std::fprintf(stderr,
+               "[kernel_bench] ObjectTable::Get (6T): %.2f Mops/s (%.2f ms) | "
+               "Event::Pulse (0 waiters): %.2f Mops/s (%.2f ms) | "
+               "Event::Set (redundant): %.2f Mops/s (%.2f ms)\n",
+               lookup_mops, lookup_ms, pulse_mops, pulse_ms, set_mops, set_ms);
 }

@@ -35,17 +35,23 @@ extern "C" {
 
 namespace rex::kernel {
 
+namespace {
+// FFmpeg's wmapro/xmaframes decoder does not declare FF_CODEC_CAP_INIT_THREADSAFE and populates
+// shared static VLC tables during codec init. Serialize cold open/close across pool workers.
+std::mutex g_xma_codec_init_mutex;
+}  // namespace
+
 const u32 XMAContext::kBitsPerPacketHeader;
 const u32 XMAContext::kOutputMaxSizeBytes;
 
-XMAContext::XMAContext()
-    : work_completion_event_(rex::platform::Event::CreateAutoResetEvent(false)) {}
+XMAContext::XMAContext() = default;
 
 XMAContext::~XMAContext() {
   if (av_packet_) {
     av_packet_free(&av_packet_);
   }
   if (av_context_) {
+    std::lock_guard<std::mutex> init_lock(g_xma_codec_init_mutex);
     avcodec_free_context(&av_context_);
   }
   if (av_frame_) {
@@ -561,6 +567,7 @@ int XMAContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
       av_context_->channels != static_cast<int>(channels)) {
     REXAPU_DEV("XMAContext {}: Codec reinit, rate {} to {}, channels {} to {}", GetID(),
                av_context_->sample_rate, sample_rate, av_context_->channels, channels);
+    std::lock_guard<std::mutex> init_lock(g_xma_codec_init_mutex);
     avcodec_free_context(&av_context_);
     av_context_ = avcodec_alloc_context3(av_codec_);
 

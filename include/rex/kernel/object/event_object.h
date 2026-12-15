@@ -105,6 +105,102 @@ struct EventObject : IGuestEvent {
    * title does when it initialises an event in place without KeInitializeEvent.
    */
   REX_KERNEL_API void FollowGuestHeader();
+
+  static constexpr u64 kMaybeSignaled = 1ull << 0;
+  static constexpr u64 kDefSignaled = 1ull << 1;
+  static constexpr u64 kWaiterOne = 1ull << 2;
+  static constexpr u64 kWaiterMask = 0xFFFFull << 2;
+  static constexpr u64 kSyncEpochStep = 1ull << 18;
+
+  /**
+   * Single-word atomic fast-path state (bit 0 = maybe signaled, bit 1 = definitely signaled,
+   * bits 2..17 = active waiter count, bits 18..63 = mutation epoch). Packing waiters and signal
+   * bits into one 64-bit word eliminates TOCTOU/ABA races between Set/Reset/Pulse and Wait.
+   */
+  std::atomic<u64> sync_state{0};
+
+  u64 BeginSignalTransition() noexcept {
+    u64 cur = sync_state.load(std::memory_order_relaxed);
+    u64 next = 0;
+    do {
+      const u64 waiters = cur & kWaiterMask;
+      const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
+      next = epoch | waiters | kMaybeSignaled;
+    } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
+                                               std::memory_order_relaxed));
+    return next;
+  }
+
+  void FinishSignalTransition(u64 started) noexcept {
+    if ((started & kWaiterMask) == 0) {
+      u64 expected = started;
+      sync_state.compare_exchange_strong(expected, started | kDefSignaled,
+                                         std::memory_order_seq_cst, std::memory_order_relaxed);
+    }
+  }
+
+  u64 BeginClearTransition() noexcept {
+    u64 cur = sync_state.load(std::memory_order_relaxed);
+    u64 next = 0;
+    do {
+      const u64 waiters = cur & kWaiterMask;
+      const u64 maybe = cur & kMaybeSignaled;
+      const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
+      next = epoch | waiters | maybe;
+    } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
+                                               std::memory_order_relaxed));
+    return next;
+  }
+
+  void FinishClearTransition(u64 started) noexcept {
+    u64 expected = started;
+    sync_state.compare_exchange_strong(expected, started & ~kMaybeSignaled,
+                                       std::memory_order_seq_cst, std::memory_order_relaxed);
+  }
+
+  u64 EnterWait(bool is_manual_reset) noexcept {
+    u64 cur = sync_state.load(std::memory_order_relaxed);
+    u64 next = 0;
+    do {
+      if (is_manual_reset) {
+        next = cur + kWaiterOne;
+      } else {
+        const u64 waiters = ((cur & kWaiterMask) + kWaiterOne) & kWaiterMask;
+        const u64 maybe = cur & kMaybeSignaled;
+        const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
+        next = epoch | waiters | maybe;
+      }
+    } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
+                                               std::memory_order_relaxed));
+    return next;
+  }
+
+  void LeaveWait() noexcept { sync_state.fetch_sub(kWaiterOne, std::memory_order_seq_cst); }
+
+  void NoteWaitUnsignaled(u64 observed_before) noexcept {
+    if ((observed_before & (kMaybeSignaled | kDefSignaled)) == 0) {
+      return;
+    }
+    u64 expected = observed_before;
+    sync_state.compare_exchange_strong(expected,
+                                       observed_before & ~(kMaybeSignaled | kDefSignaled),
+                                       std::memory_order_seq_cst, std::memory_order_relaxed);
+  }
+
+  void NoteExternalSignal() noexcept { (void)BeginSignalTransition(); }
+
+  void SetHostStateKnown(bool signaled) noexcept {
+    u64 cur = sync_state.load(std::memory_order_relaxed);
+    u64 next = 0;
+    do {
+      const u64 waiters = cur & kWaiterMask;
+      const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
+      const u64 flags =
+          signaled ? (waiters == 0 ? (kMaybeSignaled | kDefSignaled) : kMaybeSignaled) : 0ull;
+      next = epoch | waiters | flags;
+    } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
+                                               std::memory_order_relaxed));
+  }
 };
 
 }  // namespace rex::kernel

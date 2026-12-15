@@ -10,12 +10,14 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -969,21 +971,31 @@ u32 KeWaitForMultipleObjects_entry(u32 count, MappedU32 objects_ptr, u32 wait_ty
                                    [[maybe_unused]] MappedVoid wait_block_array_ptr) {
   REX_ASSERT(wait_type <= 1);
 
-  std::vector<ObjectPin> objects;
-  objects.reserve(count);
+  constexpr u32 kInlineCount = 16;
+  std::array<ObjectPin, kInlineCount> inline_objects;
+  std::vector<ObjectPin> heap_objects;
+  auto& table = kernel::GetCurrent().GetObjectTable();
+  if (count > kInlineCount) {
+    heap_objects.reserve(count);
+  }
   for (u32 n = 0; n < count; n++) {
-    ObjectPin object =
-        kernel::GetCurrent().GetObjectTable().ResolveObject(static_cast<u32>(objects_ptr[n]), -1);
+    ObjectPin object = table.ResolveObject(static_cast<u32>(objects_ptr[n]), -1);
     if (!object) {
       return X_STATUS_INVALID_PARAMETER;
     }
-
-    objects.push_back(std::move(object));
+    if (count <= kInlineCount) {
+      inline_objects[n] = std::move(object);
+    } else {
+      heap_objects.push_back(std::move(object));
+    }
   }
 
+  std::span<const ObjectPin> span = count <= kInlineCount
+                                        ? std::span<const ObjectPin>(inline_objects.data(), count)
+                                        : std::span<const ObjectPin>(heap_objects);
   u64 timeout = timeout_ptr ? static_cast<u64>(*timeout_ptr) : 0u;
-  X_STATUS result = WaitMultiple(kernel::GetCurrent(), objects, wait_type, wait_reason,
-                                 processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
+  X_STATUS result = WaitMultiple(kernel::GetCurrent(), span, wait_type, wait_reason, processor_mode,
+                                 alertable, timeout_ptr ? &timeout : nullptr);
   if (alertable && result == X_STATUS_USER_APC) {
     KernelThread::GetCallingThread()->DeliverAPCs();
   }
@@ -994,14 +1006,30 @@ u32 NtWaitForMultipleObjectsEx(u32 count, be_u32* handles, u32 wait_type, u32 wa
                                u32 alertable, u64* timeout_ptr) {
   REX_ASSERT(wait_type <= 1);
 
-  std::vector<X_HANDLE> object_handles(handles, handles + count);
-  auto objects = kernel::GetCurrent().GetObjectTable().GetEach(object_handles);
-  if (!objects) {
-    return X_STATUS_INVALID_PARAMETER;
+  constexpr u32 kInlineCount = 16;
+  std::array<ObjectPin, kInlineCount> inline_objects;
+  std::vector<ObjectPin> heap_objects;
+  auto& table = kernel::GetCurrent().GetObjectTable();
+  if (count > kInlineCount) {
+    heap_objects.reserve(count);
+  }
+  for (u32 n = 0; n < count; ++n) {
+    ObjectPin pin = table.Get(static_cast<X_HANDLE>(handles[n]));
+    if (!pin) {
+      return X_STATUS_INVALID_PARAMETER;
+    }
+    if (count <= kInlineCount) {
+      inline_objects[n] = std::move(pin);
+    } else {
+      heap_objects.push_back(std::move(pin));
+    }
   }
 
+  std::span<const ObjectPin> span = count <= kInlineCount
+                                        ? std::span<const ObjectPin>(inline_objects.data(), count)
+                                        : std::span<const ObjectPin>(heap_objects);
   auto result =
-      WaitMultiple(kernel::GetCurrent(), *objects, wait_type, 6, wait_mode, alertable, timeout_ptr);
+      WaitMultiple(kernel::GetCurrent(), span, wait_type, 6, wait_mode, alertable, timeout_ptr);
   if (alertable && result == X_STATUS_USER_APC) {
     KernelThread::GetCallingThread()->DeliverAPCs();
   }

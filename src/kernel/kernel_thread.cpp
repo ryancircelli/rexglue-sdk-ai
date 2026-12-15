@@ -640,13 +640,32 @@ void KernelThread::Abandon() {
   WriteExitState(X_STATUS_PROCESS_IS_TERMINATING);
 }
 
+namespace {
+void WriteKernelTimeNow(KernelThread* self) {
+  self->GetGuestObject<X_KTHREAD>()->kernel_time =
+      static_cast<u32>(rex::platform::GetCurrentThreadCPUTime().count());
+}
+}  // namespace
+
 void KernelThread::WriteKernelTime() {
   KernelThread* self = GetBoundCurrentThread();
   if (!self || !self->guest_object_ptr_) {
     return;
   }
-  self->GetGuestObject<X_KTHREAD>()->kernel_time =
-      static_cast<u32>(rex::platform::GetCurrentThreadCPUTime().count());
+  // X_KTHREAD::kernel_time has 1 ms resolution, so querying host CPU time more than once per ms
+  // per thread cannot advance it and only burns Mach thread_info() traps on hot waits and yields.
+  constexpr i64 kRefreshIntervalNs = 1'000'000;
+  thread_local KernelThread* t_last_thread = nullptr;
+  thread_local i64 t_last_write_ns = 0;
+  const i64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  if (t_last_thread == self && now_ns - t_last_write_ns < kRefreshIntervalNs) {
+    return;
+  }
+  t_last_thread = self;
+  t_last_write_ns = now_ns;
+  WriteKernelTimeNow(self);
 }
 
 void KernelThread::WriteExitState(u32 exit_code) {
@@ -654,7 +673,7 @@ void KernelThread::WriteExitState(u32 exit_code) {
   thread->terminated = 1;
   thread->thread_state = kKThreadStateTerminated;
   if (IsInThread(this)) {
-    WriteKernelTime();
+    WriteKernelTimeNow(this);
   }
   thread->exit_time = Clock::QueryGuestSystemTime();
   thread->exit_status = exit_code;

@@ -220,12 +220,6 @@ class XMAContext {
   void CaptureSavepoint(SavepointState& state);
   void RestoreSavepoint(const SavepointState& state);
 
-  void SignalWorkDone() {
-    if (work_completion_event_) {
-      work_completion_event_->Set();
-    }
-  }
-
  private:
   static void SwapInputBuffer(XMA_CONTEXT_DATA* data);
   static int GetSampleRate(int id);
@@ -275,7 +269,6 @@ class XMAContext {
   static void ConvertFrame(const u8** samples, bool is_two_channel, u8* output_buffer);
 
   kernel::GuestAddressSpace* memory_ = nullptr;
-  std::unique_ptr<rex::platform::Event> work_completion_event_;
 
   u32 id_ = 0;
   u32 guest_ptr_ = 0;

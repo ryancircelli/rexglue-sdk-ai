@@ -1134,6 +1134,13 @@ struct AsyncDecodeSetting {
   ~AsyncDecodeSetting() { (void)REX_SETTINGS().SetText("xma.async_decode", "true"); }
 };
 
+struct WorkerThreadsSetting {
+  explicit WorkerThreadsSetting(rex::u32 count) {
+    REQUIRE(REX_SETTINGS().SetText("xma.worker_threads", std::to_string(count)));
+  }
+  ~WorkerThreadsSetting() { (void)REX_SETTINGS().SetText("xma.worker_threads", "2"); }
+};
+
 // Context words without the buffer pointers (DWORDs 5 to 8), which differ between fixtures.
 std::array<rex::u8, 64> GuestWords(const rex::u8* context) {
   std::array<rex::u8, 64> words{};
@@ -1394,10 +1401,10 @@ REX_TEST_CASE("Shutdown with async XMA kicks in flight joins the worker and leav
   auto decoder = MakeDecoder(fixture);
   AsyncDecodeSetting async(true);
 #if defined(__APPLE__)
-  for (int i = 0; i < 1000 && CountThreadsNamed("XMA Decoder") == before; ++i) {
+  for (int i = 0; i < 1000 && CountThreadsNamed("XMA Decoder") < before + 2; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  CHECK(CountThreadsNamed("XMA Decoder") == before + 1);
+  CHECK(CountThreadsNamed("XMA Decoder") == before + 2);
 #endif
   const rex::u32 out = AllocPhysicalZero(memory, 24 * 256);
   const rex::u32 in = AllocPhysicalZero(memory, XMAContext::kBytesPerPacket);
@@ -1425,4 +1432,154 @@ REX_TEST_CASE("Shutdown with async XMA kicks in flight joins the worker and leav
 #endif
   // In-app switching tears the APU down again through the destructor.
   REQUIRE(FinishesWithin(std::chrono::seconds(5), [&] { decoder.reset(); }));
+}
+
+REX_TEST_CASE("Two-worker async XMA decode is byte-identical to 1-worker and inline",
+              "[kernel][xma][xma_async]") {
+  // Modes: 0 = inline, 1 = 1-worker async, 2 = 2-worker async.
+  constexpr int kVoices = 16;
+  std::array<std::vector<std::array<rex::u8, 64>>, 3> contexts;
+  std::array<std::vector<std::vector<rex::u8>>, 3> outputs;
+  for (int mode = 0; mode < 3; ++mode) {
+    AsyncDecodeSetting async_setting(mode != 0);
+    WorkerThreadsSetting workers_setting(mode == 2 ? 2u : 1u);
+    AsyncXmaRig rig;
+    std::vector<AsyncXmaRig::Voice> voices;
+    voices.reserve(kVoices);
+    for (int i = 0; i < kVoices; ++i) {
+      voices.push_back(rig.NewVoice());
+      rig.Load(voices.back());
+    }
+    // Kick all 16 voices as a single burst across one kick register.
+    rex::u32 mask = 0;
+    for (int i = 0; i < kVoices; ++i) {
+      const rex::u32 hw_index =
+          (rig.memory->GetPhysicalAddress(voices[i].ctx) - rig.decoder->GetContextArrayAddress()) /
+          64;
+      REQUIRE(hw_index < 32);
+      mask |= (1u << hw_index);
+    }
+    rig.decoder->WriteRegister(kKickBase, std::byteswap(mask));
+    contexts[mode].resize(kVoices);
+    outputs[mode].resize(kVoices);
+    for (int i = 0; i < kVoices; ++i) {
+      REQUIRE(rig.WaitWriteOffset(voices[i], kSilentStreamBlocks));
+      REQUIRE(rig.decoder->BlockOnContext(voices[i].ctx, false));
+      contexts[mode][i] = GuestWords(rig.memory->TranslateVirtual<rex::u8*>(voices[i].ctx));
+      const auto* out = rig.memory->TranslateVirtual<rex::u8*>(voices[i].out);
+      outputs[mode][i].assign(out, out + 24 * 256);
+    }
+  }
+  CHECK(contexts[1] == contexts[0]);
+  CHECK(outputs[1] == outputs[0]);
+  CHECK(contexts[2] == contexts[0]);
+  CHECK(outputs[2] == outputs[0]);
+}
+
+REX_TEST_CASE("Multi-worker XMA stress: 6 kickers x 64 contexts x 2 workers racing Pause/Resume and Shutdown",
+              "[kernel][xma][xma_async]") {
+  AsyncDecodeSetting async_setting(true);
+  WorkerThreadsSetting workers_setting(2);
+#if defined(__APPLE__)
+  const int before = CountThreadsNamed("XMA Decoder");
+#endif
+  AsyncXmaRig rig;
+#if defined(__APPLE__)
+  for (int i = 0; i < 1000 && CountThreadsNamed("XMA Decoder") < before + 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(CountThreadsNamed("XMA Decoder") == before + 2);
+#endif
+  constexpr int kThreads = 6;
+  constexpr int kTotalVoices = 64;
+  constexpr int kRounds = 80;
+  std::vector<std::vector<AsyncXmaRig::Voice>> voices(kThreads);
+  for (int i = 0; i < kTotalVoices; ++i) {
+    voices[i % kThreads].push_back(rig.NewVoice());
+  }
+  std::atomic<int> lost{0}, wrong{0};
+  std::atomic<bool> done{false};
+
+  const bool finished = FinishesWithin(std::chrono::seconds(60), [&] {
+    std::thread pauser([&] {
+      while (!done.load(std::memory_order_acquire)) {
+        rig.decoder->Pause();
+        std::this_thread::sleep_for(std::chrono::microseconds(150));
+        rig.decoder->Resume();
+        std::this_thread::sleep_for(std::chrono::microseconds(400));
+      }
+    });
+    std::vector<std::thread> guests;
+    for (int t = 0; t < kThreads; ++t) {
+      guests.emplace_back([&, t] {
+        for (int round = 0; round < kRounds; ++round) {
+          for (const auto& v : voices[t]) {
+            rig.Signal(kClearBase, v);
+            rig.Load(v);
+            rig.Signal(kKickBase, v);
+          }
+          for (size_t i = 0; i < voices[t].size(); ++i) {
+            const auto& v = voices[t][i];
+            switch ((round + i) % 3) {
+              case 0:
+                if (!rig.WaitWriteOffset(v, kSilentStreamBlocks, std::chrono::seconds(5))) ++lost;
+                rig.decoder->BlockOnContext(v.ctx, false);
+                break;
+              case 1:
+                rig.Signal(kLockBase, v);
+                rig.decoder->BlockOnContext(v.ctx, false);
+                break;
+              default:
+                rig.decoder->BlockOnContext(v.ctx, false);
+                break;
+            }
+            if (rig.Data(v).output_buffer_write_offset != kSilentStreamBlocks) ++wrong;
+          }
+        }
+      });
+    }
+    for (auto& g : guests) g.join();
+    done.store(true, std::memory_order_release);
+    pauser.join();
+  });
+  REQUIRE(finished);
+  CHECK(lost.load() == 0);
+  CHECK(wrong.load() == 0);
+
+  // Kick all 64 contexts one more time and immediately Shutdown while work is in flight.
+  for (const auto& set : voices) {
+    for (const auto& v : set) {
+      rig.Signal(kClearBase, v);
+      rig.Load(v);
+      rig.Signal(kKickBase, v);
+    }
+  }
+  REQUIRE(FinishesWithin(std::chrono::seconds(5), [&] { rig.decoder->Shutdown(); }));
+#if defined(__APPLE__)
+  CHECK(CountThreadsNamed("XMA Decoder") == before);
+#endif
+}
+
+REX_TEST_CASE("xma.worker_threads = 1 spawns a single worker and exits cleanly",
+              "[kernel][xma][xma_async]") {
+  AsyncDecodeSetting async_setting(true);
+  WorkerThreadsSetting workers_setting(1);
+#if defined(__APPLE__)
+  const int before = CountThreadsNamed("XMA Decoder");
+#endif
+  AsyncXmaRig rig;
+#if defined(__APPLE__)
+  for (int i = 0; i < 1000 && CountThreadsNamed("XMA Decoder") == before; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(CountThreadsNamed("XMA Decoder") == before + 1);
+#endif
+  const auto v = rig.NewVoice();
+  rig.Load(v);
+  REQUIRE(rig.Signal(kKickBase, v));
+  CHECK(rig.WaitWriteOffset(v, kSilentStreamBlocks));
+  REQUIRE(FinishesWithin(std::chrono::seconds(5), [&] { rig.decoder->Shutdown(); }));
+#if defined(__APPLE__)
+  CHECK(CountThreadsNamed("XMA Decoder") == before);
+#endif
 }
