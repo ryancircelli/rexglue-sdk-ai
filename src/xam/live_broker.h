@@ -7,6 +7,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -92,10 +94,17 @@ struct Property {
 using Transport = std::optional<HttpResponse> (*)(std::string_view, const std::string&,
                                                   const std::string&, int);
 
+// Title exit never waits on the broker longer than this, even offline.
+constexpr int kTeardownBudgetMs = 500;
+
 class REX_XAM_API Broker {
  public:
   Broker(Config config, uint32_t title_id, int timeout_ms = 5000,
          Transport transport = HttpRequest);
+  // Runs Teardown, so a broker that goes away takes its hosted sessions with it.
+  ~Broker();
+  Broker(const Broker&) = delete;
+  Broker& operator=(const Broker&) = delete;
 
   // Publishes a hosted session. False when the broker refused it or could not be reached.
   bool Create(const Session& session, const std::vector<Context>& contexts,
@@ -106,22 +115,34 @@ class REX_XAM_API Broker {
   // Sends the slot counts, flags and host address, plus `state` when it is not empty.
   bool Update(const Session& session, std::string_view state);
   bool Delete(const uint8_t xnkid[8]);
+  // Deletes the sessions this console still hosts (created or last updated here and not deleted),
+  // all within `budget_ms`, so other players stop seeing a lobby whose host has left. A session
+  // the broker now shows on another host (it migrated away) stays up.
+  void Teardown(int budget_ms = kTeardownBudgetMs);
 
   const Config& config() const { return config_; }
 
  private:
   std::string SessionsUrl() const;
+  std::string SessionUrl(const uint8_t xnkid[8]) const;
+  // timeout_ms < 0 = the broker's own timeout.
   std::optional<HttpResponse> Send(std::string_view method, const std::string& url,
-                                   const std::string& body);
+                                   const std::string& body, int timeout_ms = -1);
+  void Remember(const Session& session);
 
   Config config_;
   uint32_t title_id_;
   int timeout_ms_;
   Transport transport_;
+  std::mutex hosted_mutex_;
+  std::map<std::string, Session> hosted_;  // by XNKID hex: the host fields this console last sent
 };
 
 // The broker for the running title, or nullptr while offline.
 REX_XAM_API Broker* ActiveBroker(uint32_t title_id);
+// Title exit: tears down the active broker's hosted sessions (bounded by kTeardownBudgetMs).
+// The broker itself stays, since a guest thread may still hold it.
+REX_XAM_API void ShutdownBroker();
 
 std::string Hex(const uint8_t* bytes, size_t size);
 // Fills `out` from exactly 2*size hex digits.

@@ -355,7 +355,7 @@ std::optional<HttpResponse> PosixHttpRequest(std::string_view method, const std:
       sent += size_t(n);
   }
 
-  std::string data;
+  std::string data, headers;  // headers: lower-cased, through the blank line
   size_t header_end = std::string::npos, content_length = std::string::npos;
   while (true) {
     if (header_end != std::string::npos && content_length != std::string::npos &&
@@ -377,7 +377,7 @@ std::optional<HttpResponse> PosixHttpRequest(std::string_view method, const std:
     if (header_end == std::string::npos &&
         (header_end = data.find("\r\n\r\n")) != std::string::npos) {
       header_end += 4;
-      std::string headers = data.substr(0, header_end);
+      headers = data.substr(0, header_end);
       std::transform(headers.begin(), headers.end(), headers.begin(),
                      [](unsigned char c) { return char(std::tolower(c)); });
       if (size_t at = headers.find("\r\ncontent-length:"); at != std::string::npos) {
@@ -392,9 +392,6 @@ std::optional<HttpResponse> PosixHttpRequest(std::string_view method, const std:
   if (std::sscanf(data.c_str(), "HTTP/%*d.%*d %d", &response.status) != 1)
     return std::nullopt;
   std::string_view payload = std::string_view(data).substr(header_end);
-  std::string headers = data.substr(0, header_end);
-  std::transform(headers.begin(), headers.end(), headers.begin(),
-                 [](unsigned char c) { return char(std::tolower(c)); });
   if (headers.find("transfer-encoding: chunked") != std::string::npos) {
     auto joined = Unchunk(payload);
     if (!joined)
@@ -415,15 +412,23 @@ Broker::Broker(Config config, uint32_t title_id, int timeout_ms, Transport trans
       timeout_ms_(timeout_ms),
       transport_(transport) {}
 
+Broker::~Broker() {
+  Teardown();
+}
+
 std::string Broker::SessionsUrl() const {
   char title[9];
   std::snprintf(title, sizeof(title), "%08X", title_id_);
   return config_.api_url + "/v1/titles/" + title + "/sessions";
 }
 
+std::string Broker::SessionUrl(const uint8_t xnkid[8]) const {
+  return SessionsUrl() + "/" + Hex(xnkid, 8);
+}
+
 std::optional<HttpResponse> Broker::Send(std::string_view method, const std::string& url,
-                                         const std::string& body) {
-  auto response = transport_(method, url, body, timeout_ms_);
+                                         const std::string& body, int timeout_ms) {
+  auto response = transport_(method, url, body, timeout_ms < 0 ? timeout_ms_ : timeout_ms);
   if (!response) {
     REXXAM_WARN("[live] {} {} failed: broker unreachable or timed out", method, url);
   } else if (response->status < 200 || response->status >= 300) {
@@ -452,6 +457,7 @@ bool Broker::Create(const Session& session, const std::vector<Context>& contexts
   auto response = Send("POST", SessionsUrl(), body.dump());
   if (!Ok(response))
     return false;
+  Remember(session);
   REXXAM_INFO("[live] published session {} ({} public, {} private slots)", Hex(session.xnkid, 8),
               session.max_public, session.max_private);
   return true;
@@ -476,29 +482,85 @@ std::vector<Session> Broker::Search(uint32_t max_results, uint32_t proc_index) {
 }
 
 std::optional<Session> Broker::Get(const uint8_t xnkid[8]) {
-  return ParseSession(ParseBody(Send("GET", SessionsUrl() + "/" + Hex(xnkid, 8), {})));
+  return ParseSession(ParseBody(Send("GET", SessionUrl(xnkid), {})));
 }
 
 bool Broker::Update(const Session& session, std::string_view state) {
   json body = SessionFields(session);
   if (!state.empty())
     body["state"] = state;
-  return Ok(Send("PATCH", SessionsUrl() + "/" + Hex(session.xnkid, 8), body.dump()));
+  if (!Ok(Send("PATCH", SessionUrl(session.xnkid), body.dump())))
+    return false;
+  Remember(session);  // only hosts write the record, so this console hosts it now (migration)
+  return true;
 }
 
 bool Broker::Delete(const uint8_t xnkid[8]) {
-  return Ok(Send("DELETE", SessionsUrl() + "/" + Hex(xnkid, 8), {}));
+  {
+    std::lock_guard lock(hosted_mutex_);
+    hosted_.erase(Hex(xnkid, 8));
+  }
+  return Ok(Send("DELETE", SessionUrl(xnkid), {}));
 }
+
+void Broker::Remember(const Session& session) {
+  std::lock_guard lock(hosted_mutex_);
+  hosted_[Hex(session.xnkid, 8)] = session;
+}
+
+void Broker::Teardown(int budget_ms) {
+  std::map<std::string, Session> hosted;
+  {
+    std::lock_guard lock(hosted_mutex_);
+    hosted.swap(hosted_);
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+  auto ms_left = [&] {
+    return int(std::chrono::duration_cast<std::chrono::milliseconds>(
+                   deadline - std::chrono::steady_clock::now())
+                   .count());
+  };
+  for (const auto& [id, mine] : hosted) {
+    if (ms_left() <= 0) {
+      REXXAM_WARN("[live] no time left to delete session {}; the broker expires it", id);
+      continue;
+    }
+    // Unreadable (offline, gone) counts as ours: the DELETE is harmless then.
+    auto current = ParseSession(ParseBody(Send("GET", SessionUrl(mine.xnkid), {}, ms_left())));
+    if (current && (std::memcmp(current->host_ip, mine.host_ip, 4) != 0 ||
+                    current->host_port != mine.host_port)) {
+      continue;  // migrated to another host
+    }
+    if (ms_left() > 0 && Ok(Send("DELETE", SessionUrl(mine.xnkid), {}, ms_left()))) {
+      REXXAM_INFO("[live] deleted session {} on exit", id);
+    }
+  }
+}
+
+namespace {
+std::mutex active_broker_mutex;
+// Never freed: guest threads hold the pointer, and a static destructor would run after logging
+// and NSURLSession are gone.
+Broker* active_broker = nullptr;
+}  // namespace
 
 Broker* ActiveBroker(uint32_t title_id) {
   if (!ActiveConfig().enabled())
     return nullptr;
-  static std::mutex mutex;
-  static std::unique_ptr<Broker> broker;
-  std::lock_guard lock(mutex);
-  if (!broker)
-    broker = std::make_unique<Broker>(ActiveConfig(), title_id);
-  return broker.get();
+  std::lock_guard lock(active_broker_mutex);
+  if (!active_broker)
+    active_broker = new Broker(ActiveConfig(), title_id);
+  return active_broker;
+}
+
+void ShutdownBroker() {
+  Broker* broker;
+  {
+    std::lock_guard lock(active_broker_mutex);
+    broker = active_broker;
+  }
+  if (broker)
+    broker->Teardown();
 }
 
 void BuildXnAddr(const uint8_t host_ip[4], uint16_t host_port, uint8_t out[kXnAddrSize]) {

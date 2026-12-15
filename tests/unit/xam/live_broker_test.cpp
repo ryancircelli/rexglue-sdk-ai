@@ -22,6 +22,7 @@
 #include <inja/third_party/include/nlohmann/json.hpp>
 
 #include "xam/live_broker.h"
+#include "xam/system_link_tunnel.h"
 
 using namespace rex::xam::live;
 using rex::xam::kSessionInfoSize;
@@ -205,6 +206,29 @@ Session HostSession(uint8_t seed) {
 }
 
 constexpr uint32_t kTitle = 0x415608C3;
+
+// Accepts every create without a network call, so a session is hosted; the rest goes to `Real`.
+template <Transport Real>
+std::optional<HttpResponse> AcceptCreates(std::string_view method, const std::string& url,
+                                          const std::string& body, int timeout_ms) {
+  if (method == "POST" && url.size() > 9 && url.compare(url.size() - 9, 9, "/sessions") == 0)
+    return HttpResponse{201, "{}"};
+  return Real(method, url, body, timeout_ms);
+}
+
+std::vector<std::pair<const char*, Transport>> CreateAcceptingTransports() {
+  std::vector<std::pair<const char*, Transport>> list = {
+      {"posix", AcceptCreates<PosixHttpRequest>}};
+#if defined(__APPLE__)
+  list.push_back({"nsurlsession", AcceptCreates<AppleHttpRequest>});
+#endif
+  return list;
+}
+
+using Millis = std::chrono::milliseconds;
+Millis ElapsedSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<Millis>(std::chrono::steady_clock::now() - start);
+}
 
 }  // namespace
 
@@ -413,4 +437,146 @@ REX_TEST_CASE("A Live player holds every privilege; a local profile only local p
     CHECK_FALSE(PrivilegeGranted(local, privilege, true));
   }
   CHECK_FALSE(PrivilegeGranted(0, 247, true));
+}
+
+REX_TEST_CASE("Teardown deletes the sessions this console still hosts and no others",
+              "[xam][live_broker]") {
+  LoopbackBroker server;
+  for (auto [name, transport] : Transports()) {
+    INFO(name);
+    Broker host(BrokerConfig(server.url(), ""), kTitle, 2000, transport);
+    Broker other(BrokerConfig(server.url(), ""), kTitle, 2000, transport);
+    Session hosted = HostSession(1), deleted = HostSession(2), migrated = HostSession(3);
+    REQUIRE(host.Create(hosted, {}, {}));
+    REQUIRE(host.Create(deleted, {}, {}));
+    REQUIRE(host.Create(migrated, {}, {}));
+    REQUIRE(host.Delete(deleted.xnkid));
+    // The other console takes the third session over and writes its own address.
+    Session taken = migrated;
+    taken.host_ip[3] = 99;
+    REQUIRE(other.Update(taken, "migrated"));
+
+    auto start = std::chrono::steady_clock::now();
+    host.Teardown();
+    CHECK(ElapsedSince(start) < Millis(kTeardownBudgetMs + 200));
+    CHECK_FALSE(host.Get(hosted.xnkid));
+    auto still_up = host.Get(migrated.xnkid);
+    REQUIRE(still_up);
+    CHECK(still_up->host_ip[3] == 99);
+
+    // Nothing left to delete: a second teardown sends nothing.
+    size_t requests = server.Requests().size();
+    host.Teardown();
+    CHECK(server.Requests().size() == requests);
+  }  // `other` now hosts the migrated session; its destructor deletes it
+}
+
+REX_TEST_CASE("Teardown and the destructor end within the budget when the broker never answers",
+              "[xam][live_broker]") {
+  // The kernel accepts the connection but nobody ever answers: the worst offline case.
+  uint16_t silent_port = 0;
+  int silent_fd = ListenLoopback(&silent_port);
+  const std::string silent_url = "http://127.0.0.1:" + std::to_string(silent_port);
+  for (auto [name, transport] : CreateAcceptingTransports()) {
+    INFO(name);
+    {
+      Broker broker(BrokerConfig(silent_url, ""), kTitle, 5000, transport);
+      REQUIRE(broker.Create(HostSession(4), {}, {}));
+      REQUIRE(broker.Create(HostSession(5), {}, {}));
+      auto start = std::chrono::steady_clock::now();
+      broker.Teardown();
+      CHECK(ElapsedSince(start) < Millis(kTeardownBudgetMs + 300));
+    }
+    auto start = std::chrono::steady_clock::now();
+    {
+      Broker broker(BrokerConfig(silent_url, ""), kTitle, 5000, transport);
+      REQUIRE(broker.Create(HostSession(6), {}, {}));
+      start = std::chrono::steady_clock::now();
+    }  // ~Broker tears down
+    CHECK(ElapsedSince(start) < Millis(kTeardownBudgetMs + 300));
+  }
+  close(silent_fd);
+  // Title exit with no broker configured is a no-op.
+  ShutdownBroker();
+}
+
+namespace sl = rex::xam::system_link;
+
+REX_TEST_CASE("Relay reconnect delays double from 250 ms to an 8 s cap with 20% jitter",
+              "[xam][live_broker][tunnel]") {
+  CHECK(sl::ReconnectDelay(0, 20) == Millis(250));
+  CHECK(sl::ReconnectDelay(0, 0) == Millis(200));
+  CHECK(sl::ReconnectDelay(0, 40) == Millis(300));
+  CHECK(sl::ReconnectDelay(1, 20) == Millis(500));
+  CHECK(sl::ReconnectDelay(5, 20) == Millis(8000));
+  CHECK(sl::ReconnectDelay(6, 20) == Millis(8000));
+  CHECK(sl::ReconnectDelay(1000, 20) == Millis(8000));
+  Millis worst{0};
+  for (uint32_t attempt = 0; attempt < sl::kMaxRelayReconnects + 30; ++attempt) {
+    for (uint32_t random : {0u, 7u, 20u, 40u, 41u, 0xFFFFFFFFu}) {
+      const Millis delay = sl::ReconnectDelay(attempt, random);
+      CHECK(delay >= Millis(200));
+      CHECK(delay <= Millis(9600));
+      if (attempt)
+        CHECK(delay >= sl::ReconnectDelay(attempt - 1, random));
+    }
+    if (attempt < sl::kMaxRelayReconnects)
+      worst += sl::ReconnectDelay(attempt, 40);
+  }
+  // The whole bounded run gives up within about a minute and a half.
+  CHECK(worst < std::chrono::seconds(90));
+}
+
+REX_TEST_CASE("A tunnel whose relay sends fail keeps reconnecting and stops in under 200 ms",
+              "[xam][live_broker][tunnel]") {
+  // Sends to 255.255.255.255 without SO_BROADCAST fail, as on a dropped network.
+  sl::Tunnel::Options options;
+  options.relay = sl::HostEndpoint{0xFFFFFFFFu, 9};
+  options.room_hash = sl::RoomHash("RECONNECT");
+  options.node_id = 0x1234;
+  for (Millis stop_after : {Millis(0), Millis(100), Millis(450), Millis(800)}) {
+    INFO(stop_after.count());
+    auto tunnel = std::make_unique<sl::Tunnel>(options);
+    REQUIRE(tunnel->relayed());
+    auto deadline = std::chrono::steady_clock::now() + Millis(1000);
+    while (tunnel->relay_up() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(Millis(5));
+    CHECK_FALSE(tunnel->relay_up());
+    // A title send fails too, quickly, and stays failed while the relay is down.
+    const uint8_t payload[4] = {1, 2, 3, 4};
+    CHECK_FALSE(tunnel->FanOut(3074, 3074, payload, sizeof(payload), {}));
+    std::this_thread::sleep_for(stop_after);  // inside the first, second or third backoff wait
+    auto start = std::chrono::steady_clock::now();
+    tunnel.reset();
+    CHECK(ElapsedSince(start) < Millis(200));
+  }
+}
+
+REX_TEST_CASE("A tunnel with a reachable relay stays up and sends its keepalive",
+              "[xam][live_broker][tunnel]") {
+  int relay = socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  REQUIRE(bind(relay, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  socklen_t length = sizeof(addr);
+  getsockname(relay, reinterpret_cast<sockaddr*>(&addr), &length);
+
+  sl::Tunnel::Options options;
+  options.relay = sl::HostEndpoint{INADDR_LOOPBACK, ntohs(addr.sin_port)};
+  options.room_hash = sl::RoomHash("KEEPALIVE");
+  {
+    sl::Tunnel tunnel(options);
+    pollfd p{relay, POLLIN, 0};
+    REQUIRE(poll(&p, 1, 2000) == 1);
+    uint8_t frame[64];
+    ssize_t got = recv(relay, frame, sizeof(frame), 0);
+    REQUIRE(got == ssize_t(sl::kFrameHeaderSize));
+    auto header = sl::ReadFrame(frame, size_t(got));
+    REQUIRE(header);
+    CHECK(header->flags == sl::kFrameHello);
+    CHECK(header->room_hash == options.room_hash);
+    CHECK(tunnel.relay_up());
+  }
+  close(relay);
 }

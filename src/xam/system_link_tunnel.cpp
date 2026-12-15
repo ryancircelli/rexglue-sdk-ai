@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "xam/system_link_tunnel.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 
 #include <rex/platform.h>
 #include "xam/categories.h"
+#include "xam/live_broker.h"
 #include "xam/system_link.h"
 
 #if REX_PLATFORM_WIN32
@@ -93,6 +95,12 @@ uint16_t RandomNodeId() {
 }
 
 }  // namespace
+
+std::chrono::milliseconds ReconnectDelay(uint32_t attempt, uint32_t random) {
+  const auto doubled = kReconnectBase * (int64_t(1) << std::min<uint32_t>(attempt, 16));
+  const auto capped = std::min<std::chrono::milliseconds>(doubled, kReconnectCap);
+  return capped * (80 + int64_t(random % 41)) / 100;
+}
 
 size_t WriteFrame(const FrameHeader& header, const uint8_t* payload, size_t length, uint8_t* out,
                   size_t capacity) {
@@ -237,15 +245,10 @@ Tunnel::Tunnel(Options options)
                 node_id_);
     return;
   }
-  relay_socket_ = rex::platform::Socket::Create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   relay_event_ = rex::platform::Event::CreateManualResetEvent(false);
   wake_ = rex::platform::Event::CreateManualResetEvent(false);
-  const sockaddr_in any = ToSockaddr(INADDR_ANY, 0);
-  if (!relay_socket_.IsValid() || !relay_event_ || !wake_ ||
-      relay_socket_.Bind(reinterpret_cast<const sockaddr*>(&any), sizeof(any)) != 0 ||
-      relay_socket_.Prepare(relay_event_.get()) != 0) {
+  if (!relay_event_ || !wake_ || !OpenRelaySocket()) {
     REXXAM_ERROR("[system-link] relay socket failed; System Link stays local");
-    relay_socket_ = {};
     return;
   }
   REXXAM_INFO("[system-link] peer tunnel enabled: relay {}, room {:08x}, node {:04x}",
@@ -411,16 +414,35 @@ bool Tunnel::XnAddrOfStandIn(uint32_t address, uint8_t out[kXnAddrBytes]) const 
   return true;
 }
 
+bool Tunnel::OpenRelaySocket() {
+  rex::platform::Socket socket = rex::platform::Socket::Create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  const sockaddr_in any = ToSockaddr(INADDR_ANY, 0);
+  if (!socket.IsValid() || socket.Bind(reinterpret_cast<const sockaddr*>(&any), sizeof(any)) != 0 ||
+      socket.Prepare(relay_event_.get()) != 0) {
+    return false;
+  }
+  std::lock_guard lock(mutex_);
+  relay_socket_ = std::move(socket);
+  return true;
+}
+
 int Tunnel::SendFrame(const FrameHeader& header, const uint8_t* data, size_t length) {
-  if (!relay_socket_.IsValid() || length > kMaxPayload)
+  if (length > kMaxPayload)
     return -1;
   std::vector<uint8_t> frame(kFrameHeaderSize + length);
   WriteFrame(header, data, length, frame.data(), frame.size());
   const sockaddr_in to = ToSockaddr(relay_->address, relay_->port);
-  const int sent = relay_socket_.SendTo(frame.data(), int(frame.size()), 0,
-                                        reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+  int sent = -1;
+  {
+    std::lock_guard lock(mutex_);
+    if (relay_socket_.IsValid()) {
+      sent = relay_socket_.SendTo(frame.data(), int(frame.size()), 0,
+                                  reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+    }
+  }
   if (sent < 0) {
-    if (MayWarn())
+    // The relay thread reopens the socket.
+    if (!relay_broken_.exchange(true, std::memory_order_relaxed) || MayWarn())
       REXXAM_WARN("[system-link] send to relay {} failed", Text(*relay_));
     return -1;
   }
@@ -456,15 +478,37 @@ void Tunnel::Deliver(const FrameHeader& header, const uint8_t* payload, size_t l
 }
 
 void Tunnel::RelayLoop(const std::stop_token& stop) {
-  const std::array waits{rex::platform::SocketWait{relay_socket_.GetHandle(), relay_event_.get(),
-                                                   rex::platform::SocketReady::kRead},
-                         rex::platform::SocketWait{relay_socket_.GetHandle(), wake_.get(),
-                                                   rex::platform::SocketReady::kNone}};
   std::vector<uint8_t> buffer(65536);
   auto next_hello = std::chrono::steady_clock::now();
+  std::minstd_rand jitter(std::random_device{}());
+  uint32_t attempt = 0;
   while (!stop.stop_requested()) {
+    if (relay_broken_.load(std::memory_order_relaxed)) {
+      if (attempt == kMaxRelayReconnects) {
+        REXXAM_ERROR(
+            "[system-link] relay {} unreachable after {} reconnects; System Link stays "
+            "local until the title restarts",
+            Text(*relay_), attempt);
+        rex::platform::Wait(wake_.get(), false, std::chrono::milliseconds::max());
+        return;
+      }
+      const auto delay = ReconnectDelay(attempt++, uint32_t(jitter()));
+      REXXAM_INFO("[system-link] reconnecting to relay {} in {} ms (attempt {}/{})", Text(*relay_),
+                  delay.count(), attempt, kMaxRelayReconnects);
+      // wake_ is set only to stop.
+      if (rex::platform::Wait(wake_.get(), false, delay) == rex::platform::WaitResult::kSuccess)
+        return;
+      if (!OpenRelaySocket())
+        continue;
+      relay_broken_.store(false, std::memory_order_relaxed);
+      next_hello = std::chrono::steady_clock::now();  // the hello tests the new socket
+    }
     if (std::chrono::steady_clock::now() >= next_hello) {
-      SendFrame({0, 0, 0, kFrameHello, room_hash_}, nullptr, 0);
+      // The hello is also the keepalive that holds the NAT mapping and the relay's member slot.
+      if (SendFrame({0, 0, 0, kFrameHello, room_hash_}, nullptr, 0) >= 0 && attempt) {
+        REXXAM_INFO("[system-link] relay {} reconnected", Text(*relay_));
+        attempt = 0;
+      }
       next_hello = std::chrono::steady_clock::now() + kHelloInterval;
     }
     sockaddr_in from{};
@@ -472,6 +516,15 @@ void Tunnel::RelayLoop(const std::stop_token& stop) {
     const int got = relay_socket_.RecvFrom(buffer.data(), int(buffer.size()), 0,
                                            reinterpret_cast<sockaddr*>(&from), &from_len);
     if (got < 0) {
+      if (!rex::platform::IsSocketWouldBlock())
+        relay_broken_.store(true, std::memory_order_relaxed);
+      if (relay_broken_.load(std::memory_order_relaxed))
+        continue;  // straight to the backoff
+      const std::array waits{
+          rex::platform::SocketWait{relay_socket_.GetHandle(), relay_event_.get(),
+                                    rex::platform::SocketReady::kRead},
+          rex::platform::SocketWait{relay_socket_.GetHandle(), wake_.get(),
+                                    rex::platform::SocketReady::kNone}};
       rex::platform::WaitSockets(waits, false, std::chrono::milliseconds(1000));
       continue;
     }
@@ -512,6 +565,7 @@ std::shared_ptr<Tunnel> ActiveTunnel() {
 }
 
 void ShutdownTunnel() {
+  live::ShutdownBroker();
   std::shared_ptr<Tunnel> closing;
   {
     std::lock_guard lock(active_mutex);

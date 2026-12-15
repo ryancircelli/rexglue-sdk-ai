@@ -16,6 +16,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -72,6 +74,14 @@ std::optional<HostEndpoint> ParseEndpoint(std::string_view text, uint16_t defaul
 
 constexpr size_t kXnAddrBytes = 36;
 
+// Relay socket reconnects after a failed send (network change, a socket the OS closed while the
+// app slept): 250 ms doubling to 8 s, each +-20% jitter, at most kMaxRelayReconnects in a row.
+constexpr std::chrono::milliseconds kReconnectBase{250};
+constexpr std::chrono::milliseconds kReconnectCap{8000};
+constexpr uint32_t kMaxRelayReconnects = 10;
+// Wait before reconnect `attempt` (0-based); `random` picks the jitter.
+std::chrono::milliseconds ReconnectDelay(uint32_t attempt, uint32_t random);
+
 class Tunnel {
  public:
   struct Options {
@@ -94,6 +104,8 @@ class Tunnel {
   Tunnel& operator=(const Tunnel&) = delete;
 
   bool relayed() const { return relay_.has_value(); }
+  // Mode B: false from a failed relay send until a new socket sends again.
+  bool relay_up() const { return relay_ && !relay_broken_.load(std::memory_order_relaxed); }
   uint16_t node_id() const { return node_id_; }
   // 127.2.hi.lo: this node's title address.
   uint32_t NodeAddress() const;
@@ -126,6 +138,7 @@ class Tunnel {
   };
   std::optional<uint8_t> SlotOf(uint32_t address) const;         // needs mutex_
   void Learn(uint8_t slot, const uint8_t* data, size_t length);  // needs mutex_
+  bool OpenRelaySocket();
   int SendFrame(const FrameHeader& header, const uint8_t* data, size_t length);
   void Deliver(const FrameHeader& header, const uint8_t* payload, size_t length);
   void RelayLoop(const std::stop_token& stop);
@@ -141,7 +154,8 @@ class Tunnel {
   std::map<uint32_t, rex::platform::Socket> inject_;  // key slot << 16 | src port
   std::map<uint16_t, uint32_t> inject_ports_;         // its local port -> key
 
-  rex::platform::Socket relay_socket_;
+  rex::platform::Socket relay_socket_;  // replaced by the relay thread, under mutex_
+  std::atomic<bool> relay_broken_{false};
   std::unique_ptr<rex::platform::Event> relay_event_, wake_;
   std::jthread relay_thread_;
 };
@@ -149,7 +163,7 @@ class Tunnel {
 // The process's tunnel, made from the environment on first use; null when System Link stays local.
 std::shared_ptr<Tunnel> ActiveTunnel();
 // Closes it (title exit, so an in-app game switch starts clean); the next ActiveTunnel reads the
-// environment again.
+// environment again. Also ends this console's Live sessions (live::ShutdownBroker).
 void ShutdownTunnel();
 
 }  // namespace rex::xam::system_link
