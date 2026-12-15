@@ -1078,6 +1078,32 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
     if (!suspensions.Suspend(pk->port)) {
       return LoadError(std::format("thread {:08X} did not suspend", rec.handle));
     }
+    if (rec.blocked == ThreadBlockedKind::kVmImport) {
+      // No host frames: the VM calls the import again and runs on from its return address. The
+      // entry returns to the landing with the park frame's fp, as an oldest game frame does.
+      const VmResumeFn resume = VmResume();
+      if (!resume) {
+        return LoadError(std::format("thread {:08X} ran in the VM, which this title does not use",
+                                     rec.handle));
+      }
+      arm_thread_state64_t gp{};
+      gp.__x[0] = reinterpret_cast<u64>(ctx);
+      gp.__x[1] = membase;
+      gp.__x[2] = u32(rec.gp.__x[2]);
+      gp.__x[3] = u32(rec.gp.__x[3]);
+      arm_thread_state64_set_sp(gp, new_top);
+      arm_thread_state64_set_fp(gp, pk->fp);
+      arm_thread_state64_set_lr_fptr(gp, reinterpret_cast<void*>(landing));
+      arm_thread_state64_set_pc_fptr(gp, reinterpret_cast<void*>(resume));
+      arm_neon_state64_t neon{};
+      neon.__fpcr = rec.neon.__fpcr;
+      neon.__fpsr = rec.neon.__fpsr;
+      if (!suspensions.Install(gp, neon)) {
+        return LoadError(std::format("thread {:08X} state was refused", rec.handle));
+      }
+      ++resumed;
+      continue;
+    }
     u8* dst = reinterpret_cast<u8*>(new_top - rec.band.size());
     std::memcpy(dst, rec.band.data(), rec.band.size());
     std::vector<bool> moved(rec.band.size() / 8);  // a moved data pointer can land in a text window

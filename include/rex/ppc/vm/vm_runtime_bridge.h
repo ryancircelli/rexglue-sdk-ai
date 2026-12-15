@@ -105,6 +105,8 @@ class RuntimeBridge {
   // Entry slot side, public so the slot handler in vm_runtime_bridge.cpp needs no friend list.
   void EnterGuest(uint32_t pc, PPCContext& ctx, uint8_t* base);
   void CallImport(uint32_t slot, PPCContext& ctx, uint8_t* base);
+  /** A thread a save point load restored: calls the import at import_pc again, then runs on. */
+  void ResumeAtImport(uint32_t import_pc, uint32_t return_pc, PPCContext& ctx, uint8_t* base);
 
  private:
   struct State;

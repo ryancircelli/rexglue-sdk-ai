@@ -130,6 +130,19 @@ bool IsAtVdSwapSafePoint(X_HANDLE thread_handle);
     bounded park cannot expire between the check and the hold. */
 bool TryHoldVdSwapSafePoint();
 
+/** Holds guest threads running in the VM at their next import (VmParkPoint) until released. */
+void RequestVmPark();
+void ReleaseVmPark();
+/** The VM mark of the thread with this Mach port (null: none). False when another thread holds the
+    registry lock, which a suspended thread may: the caller tries again. */
+bool FindVmThreadMark(u32 port, VmThreadMark*& out);
+/** Why the capture must wait: a thread the save does not keep (an engine thread running a DPC,
+    timer or interrupt callback) is in guest code in the VM, half way through its guest memory
+    writes. Empty when none is; guest_ports are the threads the save keeps. */
+std::string VmEngineThreadInGuestCode(const std::vector<u32>& guest_ports);
+/** Set while a title runs in the VM. */
+VmResumeFn VmResume();
+
 /** With the title parked: no parked thread holds a lock the capture needs (probe thread, 25 ms). */
 bool ParkedLocksFree();
 

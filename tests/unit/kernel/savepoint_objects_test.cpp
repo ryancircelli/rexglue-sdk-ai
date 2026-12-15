@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -50,6 +52,7 @@
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <pthread.h>
 #include "kernel/savepoint/restored_thread_suspensions_mac.h"
 #endif
 
@@ -1282,9 +1285,11 @@ REX_TEST_CASE("ThreadBlockedKind enum wire values and GetRec validation", "[kern
   CHECK(static_cast<u32>(ThreadBlockedKind::kUnstarted) == 3);
   CHECK(static_cast<u32>(ThreadBlockedKind::kImportEntry) == 4);
   CHECK(static_cast<u32>(ThreadBlockedKind::kGuestPoll) == 5);
+  CHECK(static_cast<u32>(ThreadBlockedKind::kVmImport) == 6);
   CHECK(savepoint::IsValidThreadBlockedKind(0));
   CHECK(savepoint::IsValidThreadBlockedKind(5));
-  CHECK_FALSE(savepoint::IsValidThreadBlockedKind(6));
+  CHECK(savepoint::IsValidThreadBlockedKind(6));
+  CHECK_FALSE(savepoint::IsValidThreadBlockedKind(7));
   CHECK_FALSE(savepoint::IsValidThreadBlockedKind(0xFFFFFFFFu));
 
   // Unstarted thread round-trip through PutRec / GetRec.
@@ -1310,6 +1315,102 @@ REX_TEST_CASE("ThreadBlockedKind enum wire values and GetRec validation", "[kern
   Reader bad_in{bad.bytes};
   (void)savepoint::GetRec(bad_in);
   CHECK_FALSE(bad_in.ok);
+}
+
+REX_TEST_CASE("VM thread marks: registry by Mach port, and what a capture accepts",
+              "[kernel][savepoint][vm]") {
+  using savepoint::ThreadBlockedKind;
+  using savepoint::VmThreadMark;
+
+  // A thread's mark is found by its port while it lives, and gone once it ends.
+  std::mutex m;
+  std::condition_variable cv;
+  bool registered = false, finish = false;
+  u32 port = 0;
+  VmThreadMark* seen = nullptr;
+  std::thread worker([&] {
+    VmThreadMark& mark = savepoint::CurrentVmThreadMark();
+    CHECK(&mark == &savepoint::CurrentVmThreadMark());
+    mark.depth = 1;
+    // Not a guest thread: the park point never holds it, even while a capture asks.
+    savepoint::RequestVmPark();
+    savepoint::VmParkPoint(mark);
+    savepoint::ReleaseVmPark();
+    CHECK(mark.parked == 0);
+    std::unique_lock lock(m);
+    port = pthread_mach_thread_np(pthread_self());
+    seen = &mark;
+    registered = true;
+    cv.notify_all();
+    cv.wait(lock, [&] { return finish; });
+  });
+  {
+    std::unique_lock lock(m);
+    cv.wait(lock, [&] { return registered; });
+  }
+  VmThreadMark* found = nullptr;
+  REQUIRE(savepoint::FindVmThreadMark(port, found));
+  CHECK(found == seen);
+  // A thread in guest code that the save does not keep holds the capture back; one it keeps does not.
+  CHECK(savepoint::VmEngineThreadInGuestCode({}).starts_with("engine thread"));
+  CHECK(savepoint::VmEngineThreadInGuestCode({port}).empty());
+  {
+    std::lock_guard lock(m);
+    finish = true;
+  }
+  cv.notify_all();
+  worker.join();
+  REQUIRE(savepoint::FindVmThreadMark(port, found));
+  CHECK(found == nullptr);
+
+  // The analysis: only an import at the first VM level that has not run yet (or waits) is saved.
+  PPCContext ctx{};
+  ctx.r3.u64 = 0x1234;
+  arm_thread_state64_t gp{};
+  arm_neon_state64_t neon{};
+  neon.__fpcr = 0x00C00000;  // round toward zero: guest FPSCR rounding lives in the host FPCR
+  // A pc whose previous word is no svc: a running thread, not a wait.
+  arm_thread_state64_set_pc_fptr(gp, reinterpret_cast<void*>(&savepoint::RequestVmPark));
+  const mach_port_t self = pthread_mach_thread_np(pthread_self());
+  VmThreadMark mark;
+  auto analyze = [&](savepoint::ThreadRec& rec) {
+    return savepoint::AnalyzeVmThread(0, self, gp, neon, mark, &ctx, rec);
+  };
+  savepoint::ThreadRec rec;
+  CHECK(analyze(rec) == "not running guest code in the VM");
+  mark.depth = 2;
+  mark.import_pc = 0x82000100;
+  CHECK(analyze(rec).starts_with("in guest code a host call entered"));
+  mark.depth = 1;
+  mark.import_pc = 0;
+  CHECK(analyze(rec) == "running guest code in the VM");
+  mark.import_pc = 0x82000100;
+  mark.return_pc = 0x82345678;
+  CHECK(analyze(rec).starts_with("VM import 82000100 in transit"));
+  mark.parked = 1;
+  REQUIRE(analyze(rec).empty());
+  CHECK(rec.blocked == ThreadBlockedKind::kVmImport);
+  CHECK(rec.gp.__x[2] == 0x82000100);
+  CHECK(rec.gp.__x[3] == 0x82345678);
+  CHECK(rec.neon.__fpcr == 0x00C00000);
+  CHECK(rec.ctx == reinterpret_cast<u64>(&ctx));
+  REQUIRE(rec.ctx_bytes.size() == sizeof(PPCContext));
+  CHECK(std::memcmp(rec.ctx_bytes.data(), &ctx, sizeof(PPCContext)) == 0);
+
+  // The record goes through the file format unchanged.
+  rec.handle = 0x80000200u;
+  rec.thread_id = 7;
+  Writer out;
+  savepoint::PutRec(out, rec);
+  Reader in{out.bytes};
+  const savepoint::ThreadRec decoded = savepoint::GetRec(in);
+  REQUIRE(in.ok);
+  CHECK(in.AtEnd());
+  CHECK(decoded.blocked == ThreadBlockedKind::kVmImport);
+  CHECK(decoded.gp.__x[2] == 0x82000100);
+  CHECK(decoded.gp.__x[3] == 0x82345678);
+  CHECK(decoded.neon.__fpcr == 0x00C00000);
+  CHECK(decoded.ctx_bytes == rec.ctx_bytes);
 }
 
 REX_TEST_CASE("Tagged savepoint sections parse GVAR, skip unknown optional tags, and reject truncation",

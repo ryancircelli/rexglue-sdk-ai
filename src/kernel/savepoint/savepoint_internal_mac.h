@@ -60,6 +60,7 @@ enum class ThreadBlockedKind : u32 {
   kUnstarted = 3,    /**< Created suspended, with no guest call stack yet. */
   kImportEntry = 4,  /**< Import re-entered with its caller's frame. */
   kGuestPoll = 5,    /**< Parked in rex_guest_poll, resumed right after the call. */
+  kVmImport = 6,     /**< Zero-JIT VM thread at an import: no host stack, the VM calls it again. */
 };
 
 static_assert(static_cast<u32>(ThreadBlockedKind::kRunning) == 0);
@@ -68,10 +69,11 @@ static_assert(static_cast<u32>(ThreadBlockedKind::kNativeWait) == 2);
 static_assert(static_cast<u32>(ThreadBlockedKind::kUnstarted) == 3);
 static_assert(static_cast<u32>(ThreadBlockedKind::kImportEntry) == 4);
 static_assert(static_cast<u32>(ThreadBlockedKind::kGuestPoll) == 5);
+static_assert(static_cast<u32>(ThreadBlockedKind::kVmImport) == 6);
 static_assert(sizeof(ThreadBlockedKind) == sizeof(u32));
 
 constexpr bool IsValidThreadBlockedKind(u32 raw) noexcept {
-  return raw <= static_cast<u32>(ThreadBlockedKind::kGuestPoll);
+  return raw <= static_cast<u32>(ThreadBlockedKind::kVmImport);
 }
 
 // --- Tagged section framing ----------------------------------------------------------------------
@@ -185,6 +187,11 @@ bool StillWaiting(mach_port_t port, const arm_thread_state64_t& gp);
 std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_state64_t& gp,
                           const arm_neon_state64_t& neon, void* ctx,
                           const std::vector<NativeImage>& images, ThreadRec& rec);
+/** A thread running guest code in the VM. Settled only at an import of its first VM level, held at
+    VmParkPoint or waiting; then rec is a kVmImport record (x2 import pc, x3 return pc). */
+std::string AnalyzeVmThread(X_HANDLE handle, mach_port_t port, const arm_thread_state64_t& gp,
+                            const arm_neon_state64_t& neon, const VmThreadMark& mark, void* ctx,
+                            ThreadRec& rec);
 bool ValidCacheRelativePath(const std::filesystem::path& path);
 u64 LandingAddress();
 std::vector<BaseHeap*> AllHeaps();

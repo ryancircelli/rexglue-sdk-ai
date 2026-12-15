@@ -314,9 +314,15 @@ ObjectTable::StateHooks FileSaveHooks() {
 
 
 std::string WriteFile(const std::string& path, u32 frame) {
+  // A title in the VM keeps no guest state in host frames: its threads are held at their next
+  // import, which a load calls again.
+  const bool vm = VmResume() != nullptr;
   struct VdSwapCaptureGuard {
     VdSwapCaptureGuard() { HoldVdSwapSafePoint(); }
-    ~VdSwapCaptureGuard() { ReleaseVdSwapSafePoint(); }
+    ~VdSwapCaptureGuard() {
+      ReleaseVmPark();
+      ReleaseVdSwapSafePoint();
+    }
   } vd_swap_capture_guard;
   auto& registry = static_cast<ModuleRegistry&>(State().GetModuleRegistry());
   if (!registry.TryBeginSavepoint()) {
@@ -347,6 +353,8 @@ std::string WriteFile(const std::string& path, u32 frame) {
   if (apu && !apu_was_paused && !apu->SetPaused(true)) {
     return "error busy (the audio worker stayed in a game callback; try again)";
   }
+  // Only now: the audio callback may wait on a guest lock that a parked thread holds.
+  if (vm) RequestVmPark();
   auto analyze = [&]() -> std::string {
     recs.clear();
     kernel = {};
@@ -355,6 +363,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       return "the title made fibers of its own (not saved yet)";
     }
     constexpr const char* kAbandoned = "busy (the analysis ran out of time; try again)";
+    std::vector<u32> guest_ports;  // VM: the threads this save keeps
     for (ThreadPin& pin : Registry().All()) {
       KernelThread& thread = *pin;
       if (!thread.IsGuestThread() || thread.IsExiting()) {
@@ -375,6 +384,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
         return std::format("guest thread {:08X} has not started", thread.GetHandle());
       }
       const mach_port_t port = mach_port_t(thread.GetThread()->GetSystemID());
+      guest_ports.push_back(port);
       arm_thread_state64_t gp{};
       arm_neon_state64_t neon{};
       mach_msg_type_number_t gp_count = ARM_THREAD_STATE64_COUNT;
@@ -386,8 +396,19 @@ std::string WriteFile(const std::string& path, u32 frame) {
         return std::format("thread {:08X}: no register state", thread.GetHandle());
       }
       ThreadRec rec;
-      std::string error = AnalyzeThread(thread.GetHandle(), port, gp, neon,
-                                        thread.GetThreadState()->GetContext(), images, rec);
+      std::string error;
+      if (vm) {
+        VmThreadMark* mark = nullptr;
+        if (!FindVmThreadMark(port, mark)) {
+          return "busy (a VM thread was stopped while it registered; try again)";
+        }
+        error = mark ? AnalyzeVmThread(thread.GetHandle(), port, gp, neon, *mark,
+                                       thread.GetThreadState()->GetContext(), rec)
+                     : "not running guest code in the VM";
+      } else {
+        error = AnalyzeThread(thread.GetHandle(), port, gp, neon,
+                              thread.GetThreadState()->GetContext(), images, rec);
+      }
       // A thread busy in engine code the game called directly (an MMIO write that decodes audio)
       // runs alone a little at a time until it is back in game code or waiting.
       for (int nudge = 0; nudge < 100 && error.starts_with("inside engine code"); ++nudge) {
@@ -415,6 +436,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       const bool settled = rec.blocked == ThreadBlockedKind::kImportBl ||
                            rec.blocked == ThreadBlockedKind::kImportEntry ||
                            rec.blocked == ThreadBlockedKind::kGuestPoll ||
+                           rec.blocked == ThreadBlockedKind::kVmImport ||
                            (rec.blocked == ThreadBlockedKind::kNativeWait && StillWaiting(port, gp));
       if (error.empty() && !settled && tries < 75 &&
           Clock::now() - retry_start < std::chrono::seconds(15)) {
@@ -422,7 +444,8 @@ std::string WriteFile(const std::string& path, u32 frame) {
       }
       if (error.empty() && thread.IsSelfSuspendWaiting()) {
         rec.self_suspend = 1;
-        if (rec.blocked != ThreadBlockedKind::kImportBl && rec.blocked != ThreadBlockedKind::kImportEntry) {
+        if (rec.blocked != ThreadBlockedKind::kImportBl && rec.blocked != ThreadBlockedKind::kImportEntry &&
+            rec.blocked != ThreadBlockedKind::kVmImport) {
           error = "suspended itself outside an import call";
         }
       }
@@ -447,6 +470,9 @@ std::string WriteFile(const std::string& path, u32 frame) {
       recs.push_back(std::move(rec));
     }
     if (AnalysisAbandoned()) return kAbandoned;
+    if (vm) {
+      if (std::string busy = VmEngineThreadInGuestCode(guest_ports); !busy.empty()) return busy;
+    }
     if (nudged && !ParkedLocksFree()) {
       return "busy (a thread that ran alone took a host lock)";
     }
@@ -525,8 +551,15 @@ std::string WriteFile(const std::string& path, u32 frame) {
   // A thread caught between a wake-up and its return is in transit for microseconds: try again,
   // up to 20 s (the analysis accepts running threads after 15 s). At least one try runs after the
   // 15 s mark: a process stopped from outside (SIGSTOP) can jump past 20 s between two tries.
+  // A VM title is never saved running: its threads reach the park within a frame, so it gives up
+  // after 2 s instead of holding the game.
   bool tried_late = false;
-  for (tries = 1; Clock::now() - retry_start < std::chrono::seconds(20) || !tried_late; ++tries) {
+  const auto more = [&] {
+    const auto elapsed = Clock::now() - retry_start;
+    return vm ? elapsed < std::chrono::seconds(2)
+              : elapsed < std::chrono::seconds(20) || !tried_late;
+  };
+  for (tries = 1; tries == 1 || more(); ++tries) {
     tried_late = Clock::now() - retry_start >= std::chrono::seconds(15);
     forced = 0;
     st = CaptureInProcess(analyze);
@@ -537,7 +570,7 @@ std::string WriteFile(const std::string& path, u32 frame) {
       }
     }
     last_error = st.error;
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    std::this_thread::sleep_for(std::chrono::milliseconds(vm ? 5 : 30));
   }
   if (apu && !apu_was_paused) apu->SetPaused(false);
   if (!st.ok) {

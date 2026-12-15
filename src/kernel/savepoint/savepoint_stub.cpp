@@ -24,6 +24,15 @@ void VdSwapSafePoint(X_HANDLE) {}
 
 void NoteGuestThreadStart(u32) {}
 
+VmThreadMark& CurrentVmThreadMark() {
+  thread_local VmThreadMark mark;
+  return mark;
+}
+
+void VmParkPoint(VmThreadMark&) {}
+
+void SetVmResume(VmResumeFn) {}
+
 bool LoadAtLaunch(const std::string&) {
   return false;
 }

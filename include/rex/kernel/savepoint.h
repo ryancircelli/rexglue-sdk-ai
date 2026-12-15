@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,7 +19,35 @@
 #include <rex/platform.h>
 #include <rex/types.h>
 
+struct PPCContext;
+
 namespace rex::kernel::savepoint {
+
+/**
+ * What a thread running guest code in the zero-JIT VM is doing, written by that thread and read by
+ * a capture that has suspended it. A VM thread's state is all in PPCContext and guest memory, so a
+ * capture needs only the guest import it is in: a load calls that import again and continues
+ * the guest code at return_pc.
+ */
+struct VmThreadMark {
+  std::atomic<u32> depth{0};      /**< VM entries from host code now running on the thread. */
+  std::atomic<u32> import_pc{0};  /**< Guest import the innermost entry is calling; 0 = none. */
+  std::atomic<u32> return_pc{0};  /**< Guest address the code continues at after that import. */
+  std::atomic<u32> parked{0};     /**< Held at VmParkPoint, before the import ran. */
+};
+
+/** The calling thread's mark (made on first use, dropped when the thread ends). */
+REX_KERNEL_API VmThreadMark& CurrentVmThreadMark();
+
+/** The VM calls this before every import. A guest thread waits here while a save is captured. */
+REX_KERNEL_API void VmParkPoint(VmThreadMark& mark);
+
+/**
+ * Enters a restored VM thread: calls the guest import at import_pc with ctx, then runs guest code
+ * from return_pc until the thread's guest code returns. The VM sets it when it runs a title.
+ */
+using VmResumeFn = void (*)(PPCContext* ctx, u8* base, u32 import_pc, u32 return_pc);
+REX_KERNEL_API void SetVmResume(VmResumeFn fn);
 
 /**
  * The GPU part of a save point, set by the graphics backend that supports it (Metal). op 0 saves

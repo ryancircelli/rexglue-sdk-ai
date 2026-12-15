@@ -15,6 +15,7 @@
 #include <rex/kernel/module.h>
 #include <rex/kernel/object/module_object.h>
 #include <rex/kernel/object/object_table.h>
+#include <rex/kernel/savepoint.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/image.h>
@@ -52,6 +53,45 @@ PPCFunc* ImportSlot(uint32_t i) {
   return EntrySlot(kGuestEntrySlots + i);
 }
 
+using kernel::savepoint::VmThreadMark;
+
+// Marks the thread's VM level for a save point: entering clears the import of the level below,
+// leaving puts it back. Fields go before depth on entry and after it on exit, so a suspended
+// thread never shows depth 1 with an inner level's import.
+struct VmLevel {
+  VmThreadMark& mark = kernel::savepoint::CurrentVmThreadMark();
+  const uint32_t import_pc = mark.import_pc.load(std::memory_order_relaxed);
+  const uint32_t return_pc = mark.return_pc.load(std::memory_order_relaxed);
+  VmLevel() {
+    mark.import_pc.store(0, std::memory_order_relaxed);
+    mark.depth.fetch_add(1, std::memory_order_release);
+  }
+  ~VmLevel() {
+    mark.depth.fetch_sub(1, std::memory_order_release);
+    mark.return_pc.store(return_pc, std::memory_order_relaxed);
+    mark.import_pc.store(import_pc, std::memory_order_release);
+  }
+};
+
+// The import a level is calling; return_pc first so a set import_pc always has its return.
+struct InImport {
+  VmThreadMark& mark = kernel::savepoint::CurrentVmThreadMark();
+  const uint32_t import_pc = mark.import_pc.load(std::memory_order_relaxed);
+  const uint32_t return_pc = mark.return_pc.load(std::memory_order_relaxed);
+  InImport(uint32_t pc, uint32_t ret) {
+    mark.return_pc.store(ret, std::memory_order_relaxed);
+    mark.import_pc.store(pc, std::memory_order_release);
+  }
+  ~InImport() {
+    mark.import_pc.store(import_pc, std::memory_order_release);
+    mark.return_pc.store(return_pc, std::memory_order_relaxed);
+  }
+};
+
+void ResumeVmThread(PPCContext* ctx, uint8_t* base, uint32_t import_pc, uint32_t return_pc) {
+  g_bridge.load(std::memory_order_acquire)->ResumeAtImport(import_pc, return_pc, *ctx, base);
+}
+
 uint32_t LoadBE32(const uint8_t* base, uint32_t ea) {
   uint32_t v;
   std::memcpy(&v, base + ea, 4);
@@ -87,7 +127,8 @@ RuntimeBridge::RuntimeBridge(VmOptions options) : vm_(options), state_(std::make
 
 RuntimeBridge::~RuntimeBridge() {
   RuntimeBridge* self = this;
-  g_bridge.compare_exchange_strong(self, nullptr);
+  if (g_bridge.compare_exchange_strong(self, nullptr))
+    kernel::savepoint::SetVmResume(nullptr);
 }
 
 Result<void> RuntimeBridge::Install(kernel::TitleRuntime& runtime) {
@@ -95,6 +136,7 @@ Result<void> RuntimeBridge::Install(kernel::TitleRuntime& runtime) {
   if (!g_bridge.compare_exchange_strong(expected, this))
     return Err(ErrorCategory::kRuntime, "another VM bridge is installed");
   SetEntrySlotHandler(&EnterSlot);
+  kernel::savepoint::SetVmResume(&ResumeVmThread);
 
   const auto exe = runtime.GetModuleRegistry().GetExecutable();
   if (!exe)
@@ -382,6 +424,7 @@ void RuntimeBridge::EnterGuest(uint32_t pc, PPCContext& ctx, uint8_t* base) {
     if (state_->entered_set.insert(pc).second)
       state_->entered.push_back(pc);
   }
+  VmLevel level;
   if (!vm_.Call(ctx, base, pc)) {
     std::fprintf(stderr,
                  "[ppc-vm] guest code entered at 0x%08X stopped at unimplemented opcode 0x%08X "
@@ -397,6 +440,9 @@ void RuntimeBridge::CallImport(uint32_t slot, PPCContext& ctx, uint8_t* base) {
     s.first[slot].store(s.call_order.fetch_add(1, std::memory_order_relaxed) + 1,
                         std::memory_order_relaxed);
   RegisterCodePointers(ctx);
+  // The VM set lr to the guest return address (HostCall) or the caller's (a tail call's bctr).
+  InImport in_import(imp.thunk, static_cast<uint32_t>(ctx.lr));
+  kernel::savepoint::VmParkPoint(in_import.mark);
   if (imp.fn) {
     imp.fn(ctx, base);
     return;
@@ -408,6 +454,31 @@ void RuntimeBridge::CallImport(uint32_t slot, PPCContext& ctx, uint8_t* base) {
                    imp.name.c_str());
   }
   ctx.r3.u64 = 0;
+}
+
+void RuntimeBridge::ResumeAtImport(uint32_t import_pc, uint32_t return_pc, PPCContext& ctx,
+                                   uint8_t* base) {
+  uint32_t slot = UINT32_MAX;
+  {
+    std::lock_guard lock(state_->mutex);
+    for (size_t i = 0; i < state_->imports.size(); ++i)
+      if (state_->imports[i].thunk == import_pc)
+        slot = static_cast<uint32_t>(i);
+  }
+  if (slot == UINT32_MAX) {
+    std::fprintf(stderr, "[ppc-vm] restored thread waits in unknown import 0x%08X\n", import_pc);
+    return;
+  }
+  std::fprintf(stderr, "[ppc-vm] restored thread calls %s again (0x%08X, r3 0x%08X), then 0x%08X\n",
+               state_->imports[slot].name.c_str(), import_pc, ctx.r3.u32, return_pc);
+  {
+    VmLevel level;
+    ctx.lr = return_pc;
+    CallImport(slot, ctx, base);
+  }
+  // A return to the exit address ends the thread, as the guest function's own return would.
+  if (return_pc != kVmExitAddress)
+    EnterGuest(return_pc, ctx, base);
 }
 
 std::vector<BridgeImport> RuntimeBridge::Imports() const {

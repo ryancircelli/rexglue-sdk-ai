@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -211,6 +212,98 @@ void VdSwapSafePoint(X_HANDLE thread_handle) {
                          [&] { return released() || g_vdswap_held; });
   if (g_vdswap_held) g_vdswap_cv.wait(lock, released);
   g_vdswap_parked.erase(thread_handle);
+}
+
+// --- Zero-JIT VM threads -------------------------------------------------------------------------
+
+namespace {
+std::mutex g_vm_marks_mutex;
+std::unordered_map<u32, VmThreadMark*> g_vm_marks;  // Mach port -> that thread's mark
+std::atomic<bool> g_vm_park{false};
+std::mutex g_vm_park_mutex;
+std::condition_variable g_vm_park_cv;
+std::atomic<VmResumeFn> g_vm_resume{nullptr};
+
+struct VmMarkSlot {
+  VmThreadMark mark;
+  const u32 port = pthread_mach_thread_np(pthread_self());
+  VmMarkSlot() {
+    std::lock_guard lock(g_vm_marks_mutex);
+    g_vm_marks[port] = &mark;
+  }
+  ~VmMarkSlot() {
+    std::lock_guard lock(g_vm_marks_mutex);
+    if (auto it = g_vm_marks.find(port); it != g_vm_marks.end() && it->second == &mark) {
+      g_vm_marks.erase(it);
+    }
+  }
+};
+}  // namespace
+
+VmThreadMark& CurrentVmThreadMark() {
+  thread_local VmMarkSlot slot;
+  return slot.mark;
+}
+
+void VmParkPoint(VmThreadMark& mark) {
+  if (!g_vm_park.load(std::memory_order_acquire) || mark.depth.load(std::memory_order_relaxed) != 1) {
+    return;  // a nested entry runs on until it is back at its first level
+  }
+  KernelThread* self = KernelThread::GetCallingThread();
+  if (!self || !self->IsGuestThread()) {
+    return;  // an engine thread running a guest callback is not saved
+  }
+  std::unique_lock lock(g_vm_park_mutex);
+  mark.parked.store(1, std::memory_order_release);
+  // Bounded as a safety net: the capture releases it within its 2 s budget.
+  g_vm_park_cv.wait_for(lock, std::chrono::seconds(5),
+                        [] { return !g_vm_park.load(std::memory_order_acquire); });
+  mark.parked.store(0, std::memory_order_release);
+}
+
+void RequestVmPark() {
+  g_vm_park.store(true, std::memory_order_release);
+}
+
+void ReleaseVmPark() {
+  {
+    std::lock_guard lock(g_vm_park_mutex);
+    g_vm_park.store(false, std::memory_order_release);
+  }
+  g_vm_park_cv.notify_all();
+}
+
+bool FindVmThreadMark(u32 port, VmThreadMark*& out) {
+  std::unique_lock lock(g_vm_marks_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  const auto it = g_vm_marks.find(port);
+  out = it == g_vm_marks.end() ? nullptr : it->second;
+  return true;
+}
+
+std::string VmEngineThreadInGuestCode(const std::vector<u32>& guest_ports) {
+  std::unique_lock lock(g_vm_marks_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return "a VM thread was stopped while it registered";
+  }
+  for (const auto& [port, mark] : g_vm_marks) {
+    if (mark->depth.load(std::memory_order_acquire) && std::ranges::find(guest_ports, port) == guest_ports.end()) {
+      char name[64] = {};
+      if (pthread_t pt = pthread_from_mach_thread_np(port)) pthread_getname_np(pt, name, sizeof(name));
+      return std::format("engine thread '{}' is running guest code in the VM", name);
+    }
+  }
+  return {};
+}
+
+void SetVmResume(VmResumeFn fn) {
+  g_vm_resume.store(fn, std::memory_order_release);
+}
+
+VmResumeFn VmResume() {
+  return g_vm_resume.load(std::memory_order_acquire);
 }
 
 void RequestVdSwapSafePoint(std::chrono::milliseconds bound) {

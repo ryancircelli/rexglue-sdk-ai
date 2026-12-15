@@ -573,6 +573,44 @@ std::string AnalyzeThread(X_HANDLE handle, mach_port_t port, const arm_thread_st
   return {};
 }
 
+std::string AnalyzeVmThread(X_HANDLE handle, mach_port_t port, const arm_thread_state64_t& gp,
+                            const arm_neon_state64_t& neon, const VmThreadMark& mark, void* ctx,
+                            ThreadRec& rec) {
+  const u32 depth = mark.depth.load(std::memory_order_acquire);
+  const u32 import_pc = mark.import_pc.load(std::memory_order_acquire);
+  if (depth == 0) {
+    return "not running guest code in the VM";
+  }
+  if (depth > 1) {
+    return std::format("in guest code a host call entered (VM depth {})", depth);
+  }
+  if (!import_pc) {
+    return "running guest code in the VM";
+  }
+  // The import is called again from its start, so it must not have run yet (held at the park
+  // point) or only be waiting, as for an import call the recompiled path restarts at its bl.
+  if (!mark.parked.load(std::memory_order_acquire) && !IsAtVdSwapSafePoint(handle) &&
+      !StillWaiting(port, gp)) {
+    return std::format("VM import {:08X} in transit at {}", import_pc,
+                       Sym(arm_thread_state64_get_pc(gp)));
+  }
+  rec.blocked = ThreadBlockedKind::kVmImport;
+  rec.gp = {};
+  rec.gp.__x[2] = import_pc;
+  rec.gp.__x[3] = mark.return_pc.load(std::memory_order_acquire);
+  rec.neon = {};
+  rec.neon.__fpcr = neon.__fpcr;
+  rec.neon.__fpsr = neon.__fpsr;
+  // No host stack is saved; one empty frame record keeps the file's band checks.
+  rec.band.assign(16, 0);
+  rec.band_lo = rec.record = 16;
+  rec.band_top = 32;
+  rec.ctx = reinterpret_cast<u64>(ctx);
+  rec.ctx_bytes.assign(static_cast<const u8*>(ctx),
+                       static_cast<const u8*>(ctx) + sizeof(PPCContext));
+  return {};
+}
+
 
 bool ValidCacheRelativePath(const std::filesystem::path& path) {
   if (path.empty() || path.is_absolute()) return false;
