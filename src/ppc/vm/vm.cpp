@@ -1531,9 +1531,10 @@ VM_HANDLER(FpMem) {
 }
 
 /** lvx/stvx and their 128 forms. Registers hold the byte reversed vector, as in AOT code. */
-template <bool IsStore, bool Ra0>
-VM_HANDLER(VecMem) {
-  const uint32_t ea = EffectiveAddress<Ea::kX, Ra0, kFwNone>(ctx, ip, fwd) & ~0xFu;
+/** lvx/stvx body: rd VR, ra and rb GPR slots. I is VmInsn or a VecSlot of a fused pair. */
+template <bool IsStore, bool Ra0, typename I>
+VM_INLINE void VecMemRun(PPCContext* ctx, uint8_t* base, const I* ip) {
+  const uint32_t ea = ((Ra0 ? 0u : R(ctx, ip->ra).u32) + R(ctx, ip->rb).u32) & ~0xFu;
 #if defined(__aarch64__)
   uint8_t* v = V(ctx, ip->rd).u8;
   uint8_t* m = Host(base, ea);
@@ -1553,6 +1554,11 @@ VM_HANDLER(VecMem) {
   else
     simde_mm_store_si128(v, simde_mm_shuffle_epi8(simde_mm_load_si128(m), mask));
 #endif
+}
+
+template <bool IsStore, bool Ra0>
+VM_HANDLER(VecMem) {
+  VecMemRun<IsStore, Ra0>(ctx, base, ip);
   VM_NEXT();
 }
 
@@ -1834,8 +1840,8 @@ VM_INLINE void SetVi(PPCContext* c, unsigned n, simde__m128i v) {
 enum class Vec { kAdd, kSub, kMul, kMadd, kNmsub, kDot4, kAnd, kAndc, kOr, kNor, kXor, kPerm };
 
 /** d = op(a, b, c). The madd forms compute a * b + c, the dot form dot(a, b). */
-template <Vec Op>
-VM_HANDLER(VecArith) {
+template <Vec Op, typename I>
+VM_INLINE void VecArithRun(PPCContext* ctx, const I* ip) {
   const bool nj = ctx->vscr.nj;
   if constexpr (Op <= Vec::kDot4)
     ctx->fpscr.SetFlushMode(nj);
@@ -1869,6 +1875,11 @@ VM_HANDLER(VecArith) {
   if constexpr (Op == Vec::kPerm)
     SetVi(ctx, ip->rd,
           rex::ppc::simd::PermuteBytes(Vi(ctx, ip->ra), Vi(ctx, ip->rb), Vi(ctx, ip->rc)));
+}
+
+template <Vec Op>
+VM_HANDLER(VecArith) {
+  VecArithRun<Op>(ctx, ip);
   VM_NEXT();
 }
 
@@ -2085,8 +2096,8 @@ VM_INLINE void UnpackD3D(PPCVRegister& t, const PPCVRegister& s, uint32_t format
   }
 }
 
-template <VOp K, bool Rc = false>
-VM_HANDLER(VecOp) {
+template <VOp K, bool Rc, typename I>
+VM_INLINE void VecOpRun(PPCContext* ctx, const I* ip) {
   namespace simd = rex::ppc::simd;
   if constexpr (IsVecFp(K))
     ctx->fpscr.SetFlushMode(ctx->vscr.nj);
@@ -2451,6 +2462,87 @@ VM_HANDLER(VecOp) {
       cr6.SetFromMask(simde_mm_castsi128_ps(r), 0xF);
     }
   }
+}
+
+template <VOp K, bool Rc = false>
+VM_HANDLER(VecOp) {
+  VecOpRun<K, Rc>(ctx, ip);
+  VM_NEXT();
+}
+
+/**
+ * Vector ops a VecPair runs back to back: the hot integer, permute, multiply-add and quadword
+ * memory forms of game IDCT, skinning and blend loops.
+ */
+enum class VK : uint8_t {
+  kAddUhm,
+  kSubUhm,
+  kAddShs,
+  kSubShs,
+  kSlh,
+  kSrah,
+  kPkshus,
+  kSplat16,
+  kMrghh,
+  kMrglh,
+  kPerm,
+  kOr,
+  kMadd,
+  kLvx,
+  kLvx0,  // rA = 0
+  kStvx,
+  kStvx0,
+  kCount
+};
+
+/** One op of a VecPair: register fields as in its own record; imm is the c byte sign extended. */
+struct VecSlot {
+  uint8_t rd, ra, rb, rc;
+  uint32_t imm;
+};
+
+template <VK K>
+VM_INLINE void VecKindRun(PPCContext* ctx, uint8_t* base, uint32_t f) {
+  const VecSlot s{static_cast<uint8_t>(f), static_cast<uint8_t>(f >> 8),
+                  static_cast<uint8_t>(f >> 16), static_cast<uint8_t>(f >> 24),
+                  static_cast<uint32_t>(int32_t{static_cast<int8_t>(f >> 24)})};
+  if constexpr (K == VK::kAddUhm)
+    VecOpRun<VOp::kAddUhm, false>(ctx, &s);
+  if constexpr (K == VK::kSubUhm)
+    VecOpRun<VOp::kSubUhm, false>(ctx, &s);
+  if constexpr (K == VK::kAddShs)
+    VecOpRun<VOp::kAddShs, false>(ctx, &s);
+  if constexpr (K == VK::kSubShs)
+    VecOpRun<VOp::kSubShs, false>(ctx, &s);
+  if constexpr (K == VK::kSlh)
+    VecOpRun<VOp::kSlh, false>(ctx, &s);
+  if constexpr (K == VK::kSrah)
+    VecOpRun<VOp::kSrah, false>(ctx, &s);
+  if constexpr (K == VK::kPkshus)
+    VecOpRun<VOp::kPkshus, false>(ctx, &s);
+  if constexpr (K == VK::kSplat16)
+    VecOpRun<VOp::kSplat16, false>(ctx, &s);
+  if constexpr (K == VK::kMrghh)
+    VecOpRun<VOp::kMrghh, false>(ctx, &s);
+  if constexpr (K == VK::kMrglh)
+    VecOpRun<VOp::kMrglh, false>(ctx, &s);
+  if constexpr (K == VK::kPerm)
+    VecArithRun<Vec::kPerm>(ctx, &s);
+  if constexpr (K == VK::kOr)
+    VecArithRun<Vec::kOr>(ctx, &s);
+  if constexpr (K == VK::kMadd)
+    VecArithRun<Vec::kMadd>(ctx, &s);
+  if constexpr (K == VK::kLvx || K == VK::kLvx0 || K == VK::kStvx || K == VK::kStvx0)
+    VecMemRun<K == VK::kStvx || K == VK::kStvx0, K == VK::kLvx0 || K == VK::kStvx0>(ctx, base, &s);
+}
+
+/** Two adjacent vector ops in one record: rd..rc hold the first's fields, imm the second's. */
+template <VK K0, VK K1>
+VM_HANDLER(VecPair) {
+  uint64_t p;
+  std::memcpy(&p, &ip->rd, sizeof(p));
+  VecKindRun<K0>(ctx, base, static_cast<uint32_t>(p));
+  VecKindRun<K1>(ctx, base, static_cast<uint32_t>(p >> 32));
   VM_NEXT();
 }
 
@@ -5166,6 +5258,136 @@ VM_HANDLER(AddiJump) {
       Gpr<W, kFwRa>(ctx, ip, fwd).u64 + static_cast<uint64_t>(int64_t{Packed16(ip)});
   const VmInsn* t = Rel(ip);
   VM_BRANCH(t);
+}
+
+/**
+ * Simple integer operations a UopPair runs back to back. Each one packs into 32 bits: d, a, b GPR
+ * slots in bits 0-14, a 16 bit field in bits 15-30 (simm16, displacement, or rlwinm
+ * sh|mb<<5|me<<10) and, for kAddi/kLi, bit 31 set for the addis/lis forms. Semantics match AluX,
+ * Rlw, Addi, Li, Srawi and LoadInt for the same instruction.
+ */
+enum class Uop : uint8_t {
+  kAdd,   // add rD,rA,rB
+  kSubf,  // subf rD,rA,rB (rB - rA)
+  kAnd,   // and/or/xor: d=rA, a=rS
+  kOr,
+  kXor,
+  kRlw,    // rlwinm without wrap or Rc
+  kAddi,   // addi/addis with rA != 0
+  kLi,     // li/lis
+  kSrawi,  // the 16 bit field holds the shift
+  kExtsh,
+  kExtsb,
+  kLwz,  // D-form loads with rA != 0
+  kLhz,
+  kLbz,
+  kCount
+};
+
+template <Uop K>
+constexpr bool kUopLoad = K == Uop::kLwz || K == Uop::kLhz || K == Uop::kLbz;
+
+/** Effective address of a Uop load. */
+VM_INLINE uint32_t UopEa(PPCContext* ctx, uint32_t f) {
+  return R(ctx, (f >> 5) & 31).u32 + static_cast<uint32_t>(int32_t{static_cast<int16_t>(f >> 15)});
+}
+
+/** Runs one Uop. Checked: a load's address is known to be outside MMIO, so it reads RAM. */
+template <Uop K, bool Checked>
+VM_INLINE uint64_t UopRun(PPCContext* ctx, uint8_t* base, uint32_t f) {
+  const unsigned d = f & 31, a = (f >> 5) & 31, b = (f >> 10) & 31;
+  const uint32_t aux = (f >> 15) & 0xFFFF;
+  const PPCRegister s = R(ctx, a);
+  uint64_t v = 0;
+  if constexpr (K == Uop::kAdd)
+    v = s.u64 + R(ctx, b).u64;
+  if constexpr (K == Uop::kSubf)
+    v = R(ctx, b).u64 - s.u64;
+  if constexpr (K == Uop::kAnd)
+    v = s.u64 & R(ctx, b).u64;
+  if constexpr (K == Uop::kOr)
+    v = s.u64 | R(ctx, b).u64;
+  if constexpr (K == Uop::kXor)
+    v = s.u64 ^ R(ctx, b).u64;
+  if constexpr (K == Uop::kRlw) {
+    const uint32_t sh = aux & 31, mb = (aux >> 5) & 31, me = aux >> 10;
+    const uint64_t mask = (0xFFFFFFFFu >> mb) & (0xFFFFFFFFu << (31 - me));
+    v = __builtin_rotateleft64(s.u32 | (s.u64 << 32), sh) & mask;
+  }
+  if constexpr (K == Uop::kAddi || K == Uop::kLi) {
+    // aux << 16 is the addis/lis value; shifting it back down sign extends the addi/li one.
+    const int32_t imm = static_cast<int32_t>(aux << 16) >> ((f >> 31) ? 0 : 16);
+    v = (K == Uop::kAddi ? s.u64 : 0) + static_cast<uint64_t>(int64_t{imm});
+  }
+  if constexpr (K == Uop::kSrawi) {
+    const uint32_t sh = aux & 31;
+    ctx->xer.ca = (s.s32 < 0) & ((s.u32 & ((1u << sh) - 1)) != 0);
+    v = static_cast<uint64_t>(int64_t{s.s32 >> sh});
+  }
+  if constexpr (K == Uop::kExtsh)
+    v = static_cast<uint64_t>(int64_t{s.s16});
+  if constexpr (K == Uop::kExtsb)
+    v = static_cast<uint64_t>(int64_t{s.s8});
+  if constexpr (K == Uop::kLwz || K == Uop::kLhz || K == Uop::kLbz) {
+    using T = std::conditional_t<K == Uop::kLwz, uint32_t,
+                                 std::conditional_t<K == Uop::kLhz, uint16_t, uint8_t>>;
+    const uint32_t ea = UopEa(ctx, f);
+    if constexpr (Checked) {
+      T raw;
+      std::memcpy(&raw, Host(base, ea), sizeof(T));
+      if constexpr (sizeof(T) > 1)
+        raw = std::byteswap(raw);
+      v = raw;
+    } else {
+      v = Load<T>(base, ea);
+    }
+  }
+  R(ctx, d).u64 = v;
+  return v;
+}
+
+/**
+ * A UopPair whose load reaches MMIO: runs the pair from op First on with the MMIO aware loads. Out
+ * of line, so the fast path makes no call and needs no stack frame.
+ */
+template <Uop K0, Uop K1, unsigned First>
+[[gnu::noinline]] VM_HANDLER(UopPairSlow) {
+  uint64_t p;
+  std::memcpy(&p, &ip->rd, sizeof(p));
+  if constexpr (First == 0)
+    UopRun<K0, false>(ctx, base, static_cast<uint32_t>(p));
+  const uint64_t v = UopRun<K1, false>(ctx, base, static_cast<uint32_t>(p >> 32));
+  VM_NEXT_FWD(v);
+}
+
+/** Two adjacent simple ops in one record: rd..rc hold the first's 32 bits, imm the second's. */
+template <Uop K0, Uop K1>
+VM_HANDLER(UopPair) {
+  uint64_t p;
+  std::memcpy(&p, &ip->rd, sizeof(p));
+  const uint32_t f0 = static_cast<uint32_t>(p), f1 = static_cast<uint32_t>(p >> 32);
+  if constexpr (kUopLoad<K0>) {
+    if (!IsNoMmio(UopEa(ctx, f0))) [[unlikely]]
+      [[clang::musttail]] return UopPairSlow<K0, K1, 0>(ctx, base, ip, fwd, th, ffwd);
+  }
+  UopRun<K0, true>(ctx, base, f0);
+  if constexpr (kUopLoad<K1>) {
+    if (!IsNoMmio(UopEa(ctx, f1))) [[unlikely]]
+      [[clang::musttail]] return UopPairSlow<K0, K1, 1>(ctx, base, ip, fwd, th, ffwd);
+  }
+  const uint64_t v = UopRun<K1, true>(ctx, base, f1);
+  VM_NEXT_FWD(v);
+}
+
+/**
+ * A delay loop of no-ops closed by bdnz to its own head (or rX,rX,rX priority hints, nop): only
+ * CTR changes. bdnz tests the low 32 bits, so the loop runs low32(ctr) times, or 2^32 times from
+ * 0, and leaves ctr minus that count.
+ */
+VM_HANDLER(CtrDrainLoop) {
+  const uint64_t c = ctx->ctr.u64;
+  ctx->ctr.u64 = c - (static_cast<uint32_t>(c) ? uint64_t{static_cast<uint32_t>(c)} : 1ull << 32);
+  VM_NEXT();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -8386,6 +8608,105 @@ bool TryIfConvert(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t pc0, Lowered& 
   return true;
 }
 
+/** The Uop for w and its packed 32 bits (see Uop), or false when w is not one. */
+bool UopOf(uint32_t w, Uop& k, uint32_t& f) {
+  uint32_t d = 0, a = 0, b = 0, aux = 0;
+  const uint32_t op = Op(w);
+  if (op == 31 && !RcBit(w)) {
+    const uint32_t xo = Xo10(w);
+    if ((xo == 266 || xo == 40) && !(w & 0x400)) {  // add, subf without OE
+      k = xo == 266 ? Uop::kAdd : Uop::kSubf;
+      d = RD(w), a = RA(w), b = RB(w);
+    } else if (xo == 28 || xo == 444 || xo == 316) {
+      k = xo == 28 ? Uop::kAnd : xo == 444 ? Uop::kOr : Uop::kXor;
+      d = RA(w), a = RD(w), b = RB(w);
+    } else if (xo == 824) {
+      k = Uop::kSrawi;
+      d = RA(w), a = RD(w), aux = RB(w);
+    } else if (xo == 922 || xo == 954) {
+      k = xo == 922 ? Uop::kExtsh : Uop::kExtsb;
+      d = RA(w), a = RD(w);
+    } else {
+      return false;
+    }
+  } else if (op == 21 && !RcBit(w) && RC(w) <= ((w >> 1) & 0x1F)) {
+    k = Uop::kRlw;
+    d = RA(w), a = RD(w);
+    aux = RB(w) | RC(w) << 5 | ((w >> 1) & 0x1F) << 10;
+  } else if (op == 14 || op == 15) {
+    k = RA(w) ? Uop::kAddi : Uop::kLi;
+    d = RD(w), a = RA(w), aux = Uimm16(w) | (op == 15 ? 0x10000u : 0);
+  } else if ((op == 32 || op == 40 || op == 34) && RA(w) != 0) {
+    k = op == 32 ? Uop::kLwz : op == 40 ? Uop::kLhz : Uop::kLbz;
+    d = RD(w), a = RA(w), aux = Uimm16(w);
+  } else {
+    return false;
+  }
+  f = GprSlot(d) | GprSlot(a) << 5 | GprSlot(b) << 10 | aux << 15;
+  return true;
+}
+
+template <size_t... I>
+constexpr std::array<HandlerFn, sizeof...(I)> UopPairTable(std::index_sequence<I...>) {
+  constexpr size_t kN = static_cast<size_t>(Uop::kCount);
+  return {&UopPair<static_cast<Uop>(I / kN), static_cast<Uop>(I % kN)>...};
+}
+constexpr auto kUopPairs =
+    UopPairTable(std::make_index_sequence<static_cast<size_t>(Uop::kCount) *
+                                          static_cast<size_t>(Uop::kCount)>{});
+
+/** The VK of a lowered single vector record and its packed fields (see VecSlot), or -1. */
+int VecKindOf(const VmInsn& in, uint32_t& f) {
+  static constexpr std::pair<HandlerFn, VK> kKinds[] = {
+      {&VecOp<VOp::kAddUhm>, VK::kAddUhm}, {&VecOp<VOp::kSubUhm>, VK::kSubUhm},
+      {&VecOp<VOp::kAddShs>, VK::kAddShs}, {&VecOp<VOp::kSubShs>, VK::kSubShs},
+      {&VecOp<VOp::kSlh>, VK::kSlh},       {&VecOp<VOp::kSrah>, VK::kSrah},
+      {&VecOp<VOp::kPkshus>, VK::kPkshus}, {&VecOp<VOp::kSplat16>, VK::kSplat16},
+      {&VecOp<VOp::kMrghh>, VK::kMrghh},   {&VecOp<VOp::kMrglh>, VK::kMrglh},
+      {&VecArith<Vec::kPerm>, VK::kPerm},  {&VecArith<Vec::kOr>, VK::kOr},
+      {&VecArith<Vec::kMadd>, VK::kMadd},  {&VecMem<false, false>, VK::kLvx},
+      {&VecMem<false, true>, VK::kLvx0},   {&VecMem<true, false>, VK::kStvx},
+      {&VecMem<true, true>, VK::kStvx0}};
+  for (const auto& [fn, k] : kKinds) {
+    if (in.fn != fn)
+      continue;
+    uint32_t c = 0;  // the fourth byte: vC for the three source forms, the splat immediate
+    if (k == VK::kPerm || k == VK::kMadd)
+      c = in.rc;
+    if (k == VK::kSplat16) {
+      if (static_cast<int32_t>(in.imm) != static_cast<int8_t>(in.imm))
+        return -1;
+      c = in.imm & 0xFF;
+    }
+    f = uint32_t{in.rd} | uint32_t{in.ra} << 8 | uint32_t{in.rb} << 16 | c << 24;
+    return static_cast<int>(k);
+  }
+  return -1;
+}
+
+template <size_t... I>
+constexpr std::array<HandlerFn, sizeof...(I)> VecPairTable(std::index_sequence<I...>) {
+  constexpr size_t kN = static_cast<size_t>(VK::kCount);
+  return {&VecPair<static_cast<VK>(I / kN), static_cast<VK>(I % kN)>...};
+}
+constexpr auto kVecPairs = VecPairTable(
+    std::make_index_sequence<static_cast<size_t>(VK::kCount) * static_cast<size_t>(VK::kCount)>{});
+
+/** Words that may lower to a VecPair kind: VMX, VMX128 and the X-form lvx/stvx family. */
+constexpr bool MayBeVecKind(uint32_t w) {
+  const uint32_t op = Op(w);
+  if (op == 4 || op == 5 || op == 6)
+    return true;
+  const uint32_t xo = Xo10(w);
+  return op == 31 && (xo == 103 || xo == 359 || xo == 231 || xo == 487);
+}
+
+/** no-op words a delay loop is made of: nop and or rX,rX,rX (priority hints). */
+constexpr bool IsNoOp(uint32_t w) {
+  return w == 0x60000000u ||
+         (Op(w) == 31 && Xo10(w) == 444 && !RcBit(w) && RD(w) == RA(w) && RD(w) == RB(w));
+}
+
 bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int ffwd) {
   out.ffwd_out = kFwdKeep;  // only FP pairs write FPRs
   // 1. lis rA,hi ; addi/ori rD,rA,lo
@@ -8986,6 +9307,17 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
       out.target = target;
       return true;
     }
+  }
+  // 15. Any two simple integer ops or D-form loads (independent or not) in one record. Last, so
+  //     every specialised pair above wins.
+  Uop u0, u1;
+  uint32_t uf0, uf1;
+  if (UopOf(w0, u0, uf0) && UopOf(w1, u1, uf1)) {
+    out.insn = Make(kUopPairs[static_cast<size_t>(u0) * static_cast<size_t>(Uop::kCount) +
+                              static_cast<size_t>(u1)],
+                    uf0 & 0xFF, (uf0 >> 8) & 0xFF, (uf0 >> 16) & 0xFF, uf0 >> 24, uf1);
+    out.fwd_out = static_cast<int>(uf1 & 31);
+    return true;
   }
   return false;
 }
@@ -9846,6 +10178,45 @@ const VmInsn* Vm::Translate(uint32_t start) {
         continue;
       }
     }
+    if (options_.fuse && IsNoOp(words[i])) {
+      // Delay loop: no-ops ; bdnz back to the first. Only CTR changes, so one record drains it.
+      size_t k = i;
+      while (k < n && IsNoOp(words[k]) && (k == i || !leader[k]))
+        ++k;
+      const uint32_t bw = k < n ? words[k] : 0;
+      if (!options_.count_insns && k < n && !leader[k] && Op(bw) == 16 && !(bw & 3) &&
+          (((bw >> 21) & 0x14) == 0x10) && !((bw >> 21) & 0x02) &&
+          pc + 4 * (k - i) + Simm16(bw & ~3u) == pc) {
+        l = Lowered{};
+        l.insn = Make(&CtrDrainLoop);
+        l.fwd_out = kFwdKeep;
+        l.ffwd_out = kFwdKeep;
+        out.push_back(l);
+        stats_.fused += k - i;
+        i = k;
+        continue;
+      }
+      // A nop nothing branches to is scheduling filler: it emits nothing.
+      if (words[i] == 0x60000000u && !leader[i])
+        continue;
+    }
+    // x ; nop ; bc  (e.g. addic. ; nop ; bf): drop the nop and fuse the pair around it, with the
+    // bc displacement rebased by the 4 bytes the nop took.
+    if (options_.fuse && i + 2 < n && words[i + 1] == 0x60000000u && !leader[i + 1] &&
+        !leader[i + 2] && Op(words[i + 2]) == 16 && !(words[i + 2] & 3) &&
+        Simm16(words[i + 2] & ~3u) <= 0x7FF8) {
+      const uint32_t bc = words[i + 2];
+      const uint32_t rebased = (bc & 0xFFFF0003u) | ((bc + 4) & 0xFFFCu);
+      l = Lowered{};
+      if (TryFuse(words[i], rebased, pc, l, fwd, ffwd)) {
+        fwd = FwdAfter(fwd, l.fwd_out);
+        ffwd = FwdAfter(ffwd, l.ffwd_out);
+        out.push_back(l);
+        stats_.fused += 2;
+        i += 2;
+        continue;
+      }
+    }
     l = Lowered{};
     if (options_.fuse && TryFuseWide(words, leader, i, pc, l, l2, consumed, fwd)) {
       fwd = FwdAfter(fwd, l.fwd_out);
@@ -9936,6 +10307,29 @@ const VmInsn* Vm::Translate(uint32_t start) {
       ++stats_.fused;
       ++i;
       continue;
+    }
+    // Two adjacent vector ops of the VecPair set, VMX or VMX128 alike, in one record.
+    if (options_.fuse && i + 1 < n && !leader[i + 1] && MayBeVecKind(words[i]) &&
+        MayBeVecKind(words[i + 1])) {
+      Lowered v0, v1;
+      std::vector<Lowered> e0, e1;
+      uint32_t f0 = 0, f1 = 0;
+      int k0 = -1, k1 = -1;
+      if (LowerOne(words[i], pc, v0, e0, host_fn, fwd, ffwd) && e0.empty() && !v0.has_target &&
+          (k0 = VecKindOf(v0.insn, f0)) >= 0 &&
+          LowerOne(words[i + 1], pc + 4, v1, e1, host_fn, fwd, ffwd) && e1.empty() &&
+          !v1.has_target && (k1 = VecKindOf(v1.insn, f1)) >= 0) {
+        l = Lowered{};
+        l.insn = Make(kVecPairs[static_cast<size_t>(k0) * static_cast<size_t>(VK::kCount) +
+                                static_cast<size_t>(k1)],
+                      f0 & 0xFF, (f0 >> 8) & 0xFF, (f0 >> 16) & 0xFF, f0 >> 24, f1);
+        l.fwd_out = kFwdKeep;
+        l.ffwd_out = kFwdKeep;
+        out.push_back(l);
+        ++stats_.fused;
+        ++i;
+        continue;
+      }
     }
     l = Lowered{};  // a TryFuse that failed may have written defaults
     // Loop rotation: b back to a header that fuses to compare and branch (optionally after a

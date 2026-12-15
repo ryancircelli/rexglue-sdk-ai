@@ -2396,3 +2396,288 @@ TEST_CASE("Wave 5 fast-path and slow-path memory boundaries match unfused", "[pp
   CHECK(sdiff.empty());
   CHECK(sbuf[0] == sbuf[1]);
 }
+
+namespace {
+
+/** Runs code at pc with fusion off (0) and on (1) from the same start state; returns fused stats.
+ */
+template <typename Setup>
+uint64_t RunFusedAndUnfused(GuestMemory (&mem)[2], PPCContext (&ctx)[2], uint32_t pc, Setup setup) {
+  uint64_t fused = 0;
+  for (int f = 0; f < 2; ++f) {
+    ResetContext(ctx[f]);
+    setup(mem[f], ctx[f]);
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(ctx[f], mem[f].base, pc));
+    if (f == 1)
+      fused = vm.stats().fused;
+  }
+  return fused;
+}
+
+/** One random simple integer op or D-form load, the kinds a UopPair packs. */
+void EmitRandomUop(ppcasm::Asm& a, Rng& rng, unsigned kind) {
+  // r3..r12 and r14..r17 are scratch; r20/r21 are load bases nothing writes.
+  static constexpr uint32_t kRegs[] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17};
+  const auto reg = [&] { return kRegs[rng.Next() % std::size(kRegs)]; };
+  const uint32_t d = reg(), s = reg(), b = reg();
+  const int32_t simm = static_cast<int32_t>(static_cast<int16_t>(rng.Next()));
+  const uint32_t base = 20 + (rng.Next() & 1);
+  const int32_t disp = static_cast<int32_t>(rng.Next() % 64) - 32;
+  switch (kind) {
+    case 0:
+      a.add(d, s, b);
+      break;
+    case 1:
+      a.subf(d, s, b);
+      break;
+    case 2:
+      a.and_(d, s, b);
+      break;
+    case 3:
+      a.or_(d, s, b);
+      break;
+    case 4:
+      a.xor_(d, s, b);
+      break;
+    case 5: {
+      const uint32_t mb = rng.Next() % 32, me = mb + rng.Next() % (32 - mb);
+      a.rlwinm(d, s, rng.Next() % 32, mb, me);
+      break;
+    }
+    case 6:
+      (rng.Next() & 1) ? a.addis(d, s, simm) : a.addi(d, s, simm);
+      break;
+    case 7:
+      (rng.Next() & 1) ? a.lis(d, simm) : a.li(d, simm);
+      break;
+    case 8:
+      a.srawi(d, s, rng.Next() % 32);
+      break;
+    case 9:
+      a.extsh(d, s);
+      break;
+    case 10:
+      a.extsb(d, s);
+      break;
+    case 11:
+      a.lwz(d, disp & ~3, base);
+      break;
+    case 12:
+      a.lhz(d, disp & ~1, base);
+      break;
+    default:
+      a.lbz(d, disp, base);
+      break;
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Wave 6 UopPair covers every kind pair with aliasing and matches unfused", "[ppc_vm]") {
+  GuestMemory mem[2];
+  PPCContext ctx[2];
+  ppcasm::Asm a(kCode);
+  Rng rng{0x6A09E667u};
+  // Every ordered kind pair back to back, then a random tail so registers alias across pairs.
+  for (unsigned k0 = 0; k0 < 14; ++k0)
+    for (unsigned k1 = 0; k1 < 14; ++k1) {
+      EmitRandomUop(a, rng, k0);
+      EmitRandomUop(a, rng, k1);
+    }
+  for (int i = 0; i < 400; ++i)
+    EmitRandomUop(a, rng, rng.Next() % 14);
+  a.blr();
+  const uint64_t fused = RunFusedAndUnfused(mem, ctx, kCode, [&](GuestMemory& m, PPCContext& c) {
+    a.Place(m.base);
+    Rng fill{0xBB67AE85u};
+    for (uint32_t k = 0; k < 0x200; k += 4)
+      m.Put32(kData + k, fill.Next());
+    for (unsigned r : {3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 14u, 15u, 16u, 17u})
+      Gpr(c, r).u64 = (uint64_t{fill.Next()} << 32) | fill.Next();
+    c.r20.u64 = kData + 0x40;
+    c.r21.u64 = kData + 0x140;
+  });
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(fused >= 250);
+}
+
+TEST_CASE("Wave 6 UopPair loads take the slow path in the MMIO window and match unfused",
+          "[ppc_vm]") {
+  // One host buffer for guest [0x7FBF0000, 0x7FC10000): below 0x7FC00000 is the fast path, above
+  // it (ea >> 22) == 0x1FF sends loads down the slow path though it is plain RAM. Each half of a
+  // load pair is routed there in turn, including a load whose base the first half loaded.
+  constexpr uint32_t kLo = 0x7FBF0000u;
+  constexpr uint32_t kFast = 0x7FBF8000u;
+  constexpr uint32_t kSlow = 0x7FC04000u;
+  std::vector<uint8_t> buf[2];
+  PPCContext ctx[2];
+  uint64_t fused = 0;
+  for (int f = 0; f < 2; ++f) {
+    buf[f].assign(0x20000u, 0);
+    uint8_t* base = buf[f].data() - kLo;
+    const auto put32 = [&](uint32_t ea, uint32_t v) {
+      const uint32_t be = std::byteswap(v);
+      std::memcpy(base + ea, &be, 4);
+    };
+    for (uint32_t k = 0; k < 64; ++k) {
+      put32(kFast + 4 * k, 0x9E3779B9u * (k + 1));
+      put32(kSlow + 4 * k, 0x7F4A7C15u * (k + 3));
+    }
+    put32(kFast + 0x100, kSlow + 8);  // a pointer into the slow window
+    ppcasm::Asm a(kLo);
+    a.lwz(5, 0, 22);  // slow ; fast
+    a.lwz(6, 4, 20);
+    a.lwz(7, 8, 20);  // fast ; slow
+    a.lhz(8, 2, 22);
+    a.lwz(9, 0x100, 20);  // fast ; slow through the pointer the first half loaded
+    a.lbz(10, 3, 9);
+    a.lbz(11, 5, 22);  // slow ; slow
+    a.lwz(12, 12, 22);
+    a.addi(14, 22, 16);  // ALU ; slow off the ALU result
+    a.lhz(15, 6, 14);
+    a.lwz(16, 20, 22);  // slow ; ALU
+    a.xor_(17, 16, 5);
+    a.blr();
+    a.Place(base);
+    ResetContext(ctx[f]);
+    ctx[f].r20.u64 = kFast;
+    ctx[f].r22.u64 = kSlow;
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(ctx[f], base, kLo));
+    if (f == 1)
+      fused = vm.stats().fused;
+  }
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(fused >= 6);
+  CHECK(ctx[1].r10.u64 == ((0x7F4A7C15u * 5u) & 0xFF));
+}
+
+TEST_CASE("Wave 6 VecPair runs random VMX and VMX128 pairs and matches unfused", "[ppc_vm]") {
+  GuestMemory mem[2];
+  PPCContext ctx[2];
+  ppcasm::Asm a(kCode);
+  Rng rng{0x3C6EF372u};
+  const auto vx = [&](uint32_t xo, uint32_t d, uint32_t va, uint32_t vb) {
+    a.Emit(4u << 26 | d << 21 | va << 16 | vb << 11 | xo);
+  };
+  // vadduhm, vsubuhm, vaddshs, vsubshs, vslh, vsrah, vpkshus, vmrghh, vmrglh
+  static constexpr uint32_t kVx[] = {64, 1088, 832, 1856, 324, 836, 270, 76, 332};
+  a.li(8, 0x40);
+  for (int i = 0; i < 600; ++i) {
+    const uint32_t d = rng.Next() % 24, va = rng.Next() % 24, vb = rng.Next() % 24,
+                   vc = rng.Next() % 24;
+    switch (rng.Next() % 8) {
+      case 0:
+      case 1:
+      case 2:
+        vx(kVx[rng.Next() % std::size(kVx)], d, va, vb);
+        break;
+      case 3:
+        vx(844, d, rng.Next() % 32, 0);  // vspltish, both signs of the 5 bit immediate
+        break;
+      case 4:
+        (rng.Next() & 1) ? a.vperm(d, va, vb, vc) : a.vor(d, va, vb);
+        break;
+      case 5:
+        a.vmaddfp(d, va, vc, vb);
+        break;
+      case 6:
+        (rng.Next() & 1) ? a.lvx(d, 20, 8) : a.lvx(d, 0, 21);  // rA != 0 and rA == 0
+        break;
+      default:
+        (rng.Next() & 1) ? a.stvx(d, 20, 8) : a.stvx(d, 0, 22);
+        break;
+    }
+  }
+  a.blr();
+  const uint64_t fused = RunFusedAndUnfused(mem, ctx, kCode, [&](GuestMemory& m, PPCContext& c) {
+    a.Place(m.base);
+    Rng fill{0xA54FF53Au};
+    for (uint32_t k = 0; k < 0x400; k += 4)
+      m.Put32(kData + k, fill.Next());
+    for (unsigned v = 0; v < 24; ++v)
+      for (unsigned w = 0; w < 4; ++w)
+        Vr(c, v).u32[w] =
+            (w & 1) ? fill.Next() : std::bit_cast<uint32_t>(fill.Unit() * 8.0f - 4.0f);
+    c.r20.u64 = kData;
+    c.r21.u64 = kData + 0x123;  // lvx ignores the low four address bits
+    c.r22.u64 = kData + 0x200;
+    c.vscr.nj = (fill.Next() & 1) != 0;
+  });
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(std::memcmp(mem[0].base + kData, mem[1].base + kData, 0x400) == 0);
+  CHECK(fused >= 150);
+}
+
+TEST_CASE("Wave 6 nop elision, fusion across a nop, and CTR delay loops match unfused",
+          "[ppc_vm]") {
+  GuestMemory mem[2];
+  PPCContext ctx[2];
+  ppcasm::Asm a(kCode);
+  // addic. ; nop ; bne: the nop is dropped and AddicRcBranch fuses around it.
+  a.li(3, 5);
+  a.li(4, 0);
+  a.Label("count");
+  a.addi(4, 4, 3);
+  a.addic_(3, 3, -1);
+  a.nop();
+  a.bne(0, "count");
+  // A nop that is a branch target stays reachable.
+  a.cmpwi(0, 4, 15);
+  a.beq(0, "target");
+  a.li(5, 99);
+  a.Label("target");
+  a.nop();
+  a.addi(5, 5, 1);
+  // Delay loop: priority hints and a nop closed by bdnz to its head; CTR high bits survive.
+  a.mtctr(6);
+  a.Label("delay");
+  a.or_(31, 31, 31);
+  a.or_(1, 1, 1);
+  a.nop();
+  a.or_(2, 2, 2);
+  a.bdnz("delay");
+  a.mfctr(7);
+  // Not a delay loop: mr between different registers must still run each iteration.
+  a.li(9, 4);
+  a.mtctr(9);
+  a.Label("notdelay");
+  a.or_(30, 30, 30);
+  a.mr(10, 11);
+  a.addi(11, 11, 1);
+  a.bdnz("notdelay");
+  a.blr();
+  const uint64_t fused = RunFusedAndUnfused(mem, ctx, kCode, [&](GuestMemory& m, PPCContext& c) {
+    a.Place(m.base);
+    c.r6.u64 = 0x0000000300000006ull;  // 6 iterations, high word kept
+    c.r5.u64 = 7;
+    c.r11.u64 = 40;
+  });
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(fused >= 6);
+  CHECK(ctx[1].r4.u64 == 15);
+  CHECK(ctx[1].r5.u64 == 8);
+  CHECK(ctx[1].r7.u64 == 0x0000000300000000ull);
+  CHECK(ctx[1].r10.u64 == 43);
+
+  // CTR whose low word is 0 runs 2^32 iterations, too many to compare against unfused: check
+  // the drained value directly.
+  PPCContext c;
+  ResetContext(c);
+  c.r6.u64 = 0x0000000500000000ull;
+  a.Place(mem[1].base);
+  Vm vm(VmOptions{.fuse = true});
+  c.r3.u64 = 5;
+  c.r11.u64 = 40;
+  REQUIRE(vm.Call(c, mem[1].base, kCode));
+  CHECK(c.r7.u64 == 0x0000000400000000ull);
+}
