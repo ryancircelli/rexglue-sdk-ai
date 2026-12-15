@@ -13,7 +13,12 @@
 
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <mutex>
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 #include <rex/kernel/heap.h>
 #include <rex/memory.h>
@@ -93,14 +98,32 @@ struct XMA_CONTEXT_DATA {
 
   u32 unk_dwords_10_15[6];
 
+  XMA_CONTEXT_DATA() = default;
+
   explicit XMA_CONTEXT_DATA(const void* ptr) {
-    memory::copy_and_swap(reinterpret_cast<u32*>(this), reinterpret_cast<const u32*>(ptr),
-                          sizeof(XMA_CONTEXT_DATA) / 4);
+    Swap64(this, ptr);
   }
 
-  void Store(void* ptr) {
-    memory::copy_and_swap(reinterpret_cast<u32*>(ptr), reinterpret_cast<const u32*>(this),
+  void Store(void* ptr) const {
+    Swap64(ptr, this);
+  }
+
+  static inline void Swap64(void* dst, const void* src) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const auto* s = static_cast<const u8*>(src);
+    auto* d = static_cast<u8*>(dst);
+    const uint8x16_t v0 = vrev32q_u8(vld1q_u8(s));
+    const uint8x16_t v1 = vrev32q_u8(vld1q_u8(s + 16));
+    const uint8x16_t v2 = vrev32q_u8(vld1q_u8(s + 32));
+    const uint8x16_t v3 = vrev32q_u8(vld1q_u8(s + 48));
+    vst1q_u8(d, v0);
+    vst1q_u8(d + 16, v1);
+    vst1q_u8(d + 32, v2);
+    vst1q_u8(d + 48, v3);
+#else
+    memory::copy_and_swap(reinterpret_cast<u32*>(dst), reinterpret_cast<const u32*>(src),
                           sizeof(XMA_CONTEXT_DATA) / 4);
+#endif
   }
 
   bool IsInputBufferValid(u8 buffer_index) const {
@@ -195,6 +218,17 @@ class XMAContext {
 
   /** Frame count and the frame at frame_offset (bits from the packet start) in one packet. */
   static PacketFrame GetPacketInfo(const u8* packet, u32 frame_offset);
+
+  /**
+   * Converts decoded float samples to byte swapped int16, interleaving two channels.
+   * Output saturates because decoder samples can exceed [-1, 1].
+   *
+   * @param samples The decoded channel sample pointers.
+   * @param is_two_channel True when the frame has two channels.
+   * @param output_buffer Receives the int16 samples.
+   */
+  static void ConvertFrame(const u8** samples, bool is_two_channel, u8* output_buffer);
+
   ~XMAContext();
 
   int Setup(u32 id, kernel::GuestAddressSpace* memory, u32 guest_ptr);
@@ -238,7 +272,7 @@ class XMAContext {
    * @param data The context data.
    */
   void Decode(XMA_CONTEXT_DATA* data);
-  void EmitCarriedFrame(XMA_CONTEXT_DATA* data, const u8* tail_padding);
+  void FinalizeEmittedFrame(XMA_CONTEXT_DATA* data);
   void FlushCarryFrame(XMA_CONTEXT_DATA* data);
   u8 Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
@@ -257,17 +291,11 @@ class XMAContext {
   void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
                           u8* context_ptr);
 
-  /**
-   * Converts decoded float samples to byte swapped int16, interleaving two channels.
-   * Output saturates because decoder samples can exceed [-1, 1].
-   *
-   * @param samples The decoded channel sample pointers.
-   * @param is_two_channel True when the frame has two channels.
-   * @param output_buffer Receives the int16 samples.
-   */
-  static void ConvertFrame(const u8** samples, bool is_two_channel, u8* output_buffer);
+  static void ConvertFrameRange(const u8** samples, bool is_two_channel, u32 start_sample,
+                                u32 sample_count, u8* output_buffer);
 
   kernel::GuestAddressSpace* memory_ = nullptr;
+  u8* context_host_ptr_ = nullptr;
 
   u32 id_ = 0;
   u32 guest_ptr_ = 0;
@@ -284,12 +312,11 @@ class XMAContext {
   std::array<u8, size_t{kBytesPerPacketData} * 2> input_buffer_;
   /** First byte holds the bit offset */
   std::array<u8, 1 + 4096> xma_frame_;
-  /** Realigned output frame built from carry_frame_ and decoded_frame_, up to two channels. */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame_;
-  /** Freshly decoded block, before start padding realignment */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> decoded_frame_;
-  /** Tail of the previous decoded block, awaiting the next block padding head */
-  std::array<u8, size_t{kBytesPerFrameChannel} * 2> carry_frame_;
+  /** Realigned output frame / carry ping-pong buffers, up to two channels. */
+  alignas(16) std::array<u8, size_t{kBytesPerFrameChannel} * 2> raw_frame_;
+  alignas(16) std::array<u8, size_t{kBytesPerFrameChannel} * 2> carry_frame_;
+  u8* raw_frame_ptr_ = raw_frame_.data();
+  u8* carry_frame_ptr_ = carry_frame_.data();
 
   i32 remaining_subframe_blocks_in_output_buffer_ = 0;
   u8 current_frame_remaining_subframes_ = 0;

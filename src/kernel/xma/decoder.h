@@ -131,14 +131,16 @@ class XMADecoder {
   u32 worker_count_ = 0;
   u32 active_workers_ = 0;
   u32 paused_workers_ = 0;
+  u32 waiting_workers_ = 0;
+  u32 pending_notifies_ = 0;
 
   std::atomic<bool> paused_ = false;
   /** At least one worker is inside its loop: only then can Pause() park the pool. */
   std::atomic<bool> worker_loop_running_ = false;
   /** Kicked contexts not yet claimed by any worker, one bit per context. */
-  std::array<std::atomic<u64>, kContextCount / 64> pending_{};
-  /** Number of workers currently idle or entering wait on wake_cv_. */
-  std::atomic<u32> idle_workers_{0};
+  alignas(64) std::array<std::atomic<u64>, kContextCount / 64> pending_{};
+  /** Number of sleeping workers not yet notified; lock-free fast-path gate for MarkPending. */
+  alignas(64) std::atomic<u32> idle_workers_{0};
 
   XMARegisterFile register_file_;
   rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_read_once_;

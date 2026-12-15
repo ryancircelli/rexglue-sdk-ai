@@ -129,6 +129,8 @@ X_STATUS XMADecoder::Setup() {
     std::lock_guard<std::mutex> lock(wake_mutex_);
     active_workers_ = worker_count_;
     paused_workers_ = 0;
+    waiting_workers_ = 0;
+    pending_notifies_ = 0;
   }
   idle_workers_.store(0, std::memory_order_relaxed);
   // Set before spawning: a kick right after Setup queues for the pool, which scans on start.
@@ -175,14 +177,27 @@ void XMADecoder::WorkerThreadMain(const std::stop_token& stop, u32 worker_index)
       continue;
     }
 
-    // Pairs with MarkPending (seq_cst both sides): either this predicate sees the new bit or the
-    // kicker sees idle_workers_ > 0 and wakes a worker under wake_mutex_, so no kick is left asleep.
+    // Pairs with MarkPending (seq_cst both sides): either HasPending() sees the new bit or
+    // MarkPending sees idle_workers_ > 0 and wakes a worker under wake_mutex_. pending_notifies_
+    // suppresses redundant wake syscalls across kick bursts while workers are waking up.
     std::unique_lock<std::mutex> lock(wake_mutex_);
-    idle_workers_.fetch_add(1, std::memory_order_seq_cst);
-    wake_cv_.wait(lock, [&] {
-      return stop.stop_requested() || paused_.load(std::memory_order_relaxed) || HasPending();
-    });
-    idle_workers_.fetch_sub(1, std::memory_order_seq_cst);
+    ++waiting_workers_;
+    while (!stop.stop_requested() && !paused_.load(std::memory_order_relaxed)) {
+      const u32 unnotified =
+          waiting_workers_ > pending_notifies_ ? waiting_workers_ - pending_notifies_ : 0;
+      idle_workers_.store(unnotified, std::memory_order_seq_cst);
+      if (HasPending()) {
+        break;
+      }
+      wake_cv_.wait(lock);
+      if (pending_notifies_ > 0) {
+        --pending_notifies_;
+      }
+    }
+    --waiting_workers_;
+    idle_workers_.store(
+        waiting_workers_ > pending_notifies_ ? waiting_workers_ - pending_notifies_ : 0,
+        std::memory_order_seq_cst);
   }
   {
     std::lock_guard<std::mutex> lock(wake_mutex_);
@@ -208,12 +223,12 @@ int XMADecoder::ClaimPendingContext(u32& hint_word) {
   constexpr u32 kWords = static_cast<u32>(std::tuple_size_v<decltype(pending_)>);
   for (u32 offset = 0; offset < kWords; ++offset) {
     const u32 w = (hint_word + offset) % kWords;
-    u64 bits = pending_[w].load(std::memory_order_acquire);
+    u64 bits = pending_[w].load(std::memory_order_relaxed);
     while (bits != 0) {
       const u32 bit = static_cast<u32>(std::countr_zero(bits));
       const u64 mask = u64{1} << bit;
       if (pending_[w].compare_exchange_weak(bits, bits & ~mask, std::memory_order_acq_rel,
-                                            std::memory_order_acquire)) {
+                                            std::memory_order_relaxed)) {
         hint_word = w;
         return static_cast<int>(w * 64 + bit);
       }
@@ -223,14 +238,24 @@ int XMADecoder::ClaimPendingContext(u32& hint_word) {
 }
 
 void XMADecoder::WakeWorkers(u32 count) {
+  u32 to_wake = 0;
   {
-    // Briefly acquire wake_mutex_ so a worker entering wake_cv_.wait() cannot miss the notify.
+    // Coalesce wake notifications under wake_mutex_ so kick bursts never issue more syscalls than
+    // sleeping workers.
     std::lock_guard<std::mutex> lock(wake_mutex_);
+    const u32 unnotified =
+        waiting_workers_ > pending_notifies_ ? waiting_workers_ - pending_notifies_ : 0;
+    to_wake = std::min(unnotified, count);
+    if (to_wake == 0) {
+      return;
+    }
+    pending_notifies_ += to_wake;
+    idle_workers_.store(waiting_workers_ - pending_notifies_, std::memory_order_seq_cst);
   }
-  if (count >= worker_count_) {
+  if (to_wake >= worker_count_) {
     wake_cv_.notify_all();
   } else {
-    for (u32 i = 0; i < count; ++i) {
+    for (u32 i = 0; i < to_wake; ++i) {
       wake_cv_.notify_one();
     }
   }
@@ -398,14 +423,11 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
   if (r >= XMARegister::Context0Kick && r <= XMARegister::Context9Kick) {
     // XMAEnableContext writes the kick registers.
     const u32 kick_index = r - XMARegister::Context0Kick;
-    u32 base_context_id = kick_index * 32;
-    u32 kicked_value = value;
-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
-      if (value & 1) {
-        u32 context_id = base_context_id + i;
-        auto& context = contexts_[context_id];
-        context.Enable();
-      }
+    const u32 base_context_id = kick_index * 32;
+    const u32 kicked_value = value;
+    for (u32 bits = kicked_value; bits != 0; bits &= bits - 1) {
+      const u32 i = static_cast<u32>(std::countr_zero(bits));
+      contexts_[base_context_id + i].Enable();
     }
     if (GetXmaSettings().async_decode.Get() &&
         worker_loop_running_.load(std::memory_order_acquire)) {
@@ -415,33 +437,28 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
       return;
     }
     // Inline: waiting on the worker instead stalled the audio thread 50 to 100ms in kick bursts.
-    for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
-      if (kicked_value & 1) {
-        WorkContext(contexts_[base_context_id + i]);
-      }
+    for (u32 bits = kicked_value; bits != 0; bits &= bits - 1) {
+      const u32 i = static_cast<u32>(std::countr_zero(bits));
+      WorkContext(contexts_[base_context_id + i]);
     }
   } else if (r >= XMARegister::Context0Lock && r <= XMARegister::Context9Lock) {
     // XMADisableContext writes the lock registers.
-    u32 base_context_id = (r - XMARegister::Context0Lock) * 32;
-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
-      if (value & 1) {
-        u32 context_id = base_context_id + i;
-        auto& context = contexts_[context_id];
-        WorkContext(context);
-        context.Disable();
-        // Block until an in flight decode finishes before the guest may modify the context.
-        context.WaitIdle(false);
-      }
+    const u32 base_context_id = (r - XMARegister::Context0Lock) * 32;
+    for (u32 bits = value; bits != 0; bits &= bits - 1) {
+      const u32 i = static_cast<u32>(std::countr_zero(bits));
+      auto& context = contexts_[base_context_id + i];
+      WorkContext(context);
+      context.Disable();
+      // Block until an in flight decode finishes before the guest may modify the context.
+      context.WaitIdle(false);
     }
   } else if (r >= XMARegister::Context0Clear && r <= XMARegister::Context9Clear) {
-    u32 base_context_id = (r - XMARegister::Context0Clear) * 32;
-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
-      if (value & 1) {
-        u32 context_id = base_context_id + i;
-        XMAContext& context = contexts_[context_id];
-        WorkContext(context);
-        context.Clear();
-      }
+    const u32 base_context_id = (r - XMARegister::Context0Clear) * 32;
+    for (u32 bits = value; bits != 0; bits &= bits - 1) {
+      const u32 i = static_cast<u32>(std::countr_zero(bits));
+      XMAContext& context = contexts_[base_context_id + i];
+      WorkContext(context);
+      context.Clear();
     }
   } else {
     // Register 0x0601 receives 0x02000000 and 0x03000000 around a lock operation.

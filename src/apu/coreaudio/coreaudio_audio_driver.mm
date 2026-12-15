@@ -70,8 +70,14 @@ u32 DeviceOutputChannels(AudioDeviceID device) {
   if (AudioObjectGetPropertyDataSize(device, &address, 0, nullptr, &size) != noErr || size == 0) {
     return 0;
   }
-  std::vector<std::byte> storage(size);
-  auto* list = reinterpret_cast<AudioBufferList*>(storage.data());
+  alignas(AudioBufferList) std::array<std::byte, 256> inline_storage;
+  std::vector<std::byte> heap_storage;
+  std::byte* raw = inline_storage.data();
+  if (size > inline_storage.size()) {
+    heap_storage.resize(size);
+    raw = heap_storage.data();
+  }
+  auto* list = reinterpret_cast<AudioBufferList*>(raw);
   if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, list) != noErr) {
     return 0;
   }
@@ -113,8 +119,23 @@ std::string_view CoreAudioDriver::GetName() const {
 }
 
 void CoreAudioDriver::MarkLost(const char* why) {
-  if (!lost_.exchange(true)) {
+  if (!lost_.exchange(true, std::memory_order_acq_rel)) {
     REXAPU_INFO("coreaudio: {}", why);
+  }
+}
+
+void CoreAudioDriver::OnUnitRunningChanged(void* user, AudioUnit unit, AudioUnitPropertyID,
+                                           AudioUnitScope, AudioUnitElement) {
+  auto* driver = static_cast<CoreAudioDriver*>(user);
+  if (driver->closing_.load(std::memory_order_acquire)) {
+    return;
+  }
+  UInt32 running = 1;
+  UInt32 size = sizeof(running);
+  if (AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0,
+                           &running, &size) == noErr &&
+      running == 0) {
+    driver->MarkLost("audio output unit stopped");
   }
 }
 
@@ -307,11 +328,16 @@ Result<u32> CoreAudioDriver::OpenDevice(u32 channels, AudioFill fill) {
 #endif
   system_.Start(playing, std::move(fill), target, io_frames, max_target);
   channels_ = playing;
-  lost_ = false;
+  lost_.store(false, std::memory_order_release);
+  closing_.store(false, std::memory_order_release);
   if (status = AudioOutputUnitStart(unit_); status != noErr) {
     CloseDevice();
     return Fail("AudioOutputUnitStart", status);
   }
+  running_listener_ =
+      AudioUnitAddPropertyListener(unit_, kAudioOutputUnitProperty_IsRunning,
+                                   &CoreAudioDriver::OnUnitRunningChanged, this) == noErr;
+  poll_divider_ = 0;
   REXAPU_INFO("coreaudio: {} channels, device period {} frames, ring {} frames, latency {:.1f} ms",
               playing, io_frames, target,
               (target + io_frames) * 1000.0 / kAudioSampleRate + device_latency_ms);
@@ -319,7 +345,13 @@ Result<u32> CoreAudioDriver::OpenDevice(u32 channels, AudioFill fill) {
 }
 
 void CoreAudioDriver::CloseDevice() {
+  closing_.store(true, std::memory_order_release);
   if (unit_) {
+    if (running_listener_) {
+      AudioUnitRemovePropertyListenerWithUserData(unit_, kAudioOutputUnitProperty_IsRunning,
+                                                  &CoreAudioDriver::OnUnitRunningChanged, this);
+      running_listener_ = false;
+    }
     // Stop returns after the last render callback.
     AudioOutputUnitStop(unit_);
     AudioUnitUninitialize(unit_);
@@ -328,15 +360,23 @@ void CoreAudioDriver::CloseDevice() {
   }
   system_.Stop();
   channels_ = 0;
+  poll_divider_ = 0;
+  closing_.store(false, std::memory_order_release);
 }
 
 bool CoreAudioDriver::IsDeviceLost() const {
   if (!unit_) {
     return false;
   }
-  if (lost_.load()) {
+  if (lost_.load(std::memory_order_acquire)) {
     return true;
   }
+  // When the IsRunning property listener is active, stops are pushed immediately; keep only a
+  // low-frequency (~1 Hz) fallback query instead of polling CoreAudio at 50 Hz.
+  if (running_listener_ && (++poll_divider_ < 20)) {
+    return false;
+  }
+  poll_divider_ = 0;
   // Catches a unit the system stopped on its own, for example across a route change.
   UInt32 running = 1;
   UInt32 size = sizeof(running);

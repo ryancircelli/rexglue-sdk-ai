@@ -41,9 +41,15 @@ class CoreAudioDriver final : public IAudioDriver {
   u32 GetChannels() const { return channels_.load(); }
 
  private:
+  static void OnUnitRunningChanged(void* user, AudioUnit unit, AudioUnitPropertyID property,
+                                   AudioUnitScope scope, AudioUnitElement element);
+
   AudioUnit unit_ = nullptr;
   std::atomic<u32> channels_{0};
   std::atomic<bool> lost_{false};
+  std::atomic<bool> closing_{false};
+  bool running_listener_ = false;
+  mutable u32 poll_divider_ = 0;
   CoreAudioSystem system_;
 #if REX_PLATFORM_IOS
   void* observers_ = nullptr;  // NSArray of audio session notification tokens

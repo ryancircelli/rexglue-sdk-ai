@@ -21,6 +21,18 @@ REXLOG_TABLE(kAudioLog, apu)
 
 namespace rex::apu {
 
+namespace detail {
+
+REX_APU_API bool ScanFramePeakAndFiniteFast(const f32* samples, size_t count, f32& out_peak);
+REX_APU_API void AccumulatePlanarFast(f32* dst, const f32* src, size_t count);
+REX_APU_API void MixStereoFast(f32* output, const f32* planar, size_t count, f32 center,
+                               f32 surround, f32 lfe, f32 scale, f32 gain);
+REX_APU_API void MixSurroundFast(f32* output, const f32* planar, size_t count, f32 center,
+                                 f32 surround, f32 lfe, f32 gain);
+REX_APU_API void RampGainFast(f32* planar, size_t count, f32 from, f32 to);
+
+}  // namespace detail
+
 /** Mixes the open streams and feeds the device. The app starts and stops it. */
 class AudioSystem final : public rex::apu::IAudioSystem {
  public:

@@ -39,6 +39,17 @@ kernel::XMADecoder* GetXMADecoder(TitleRuntime& runtime) {
   return apu ? &apu->GetXMADecoder() : nullptr;
 }
 
+inline u32 LoadContextDword(const void* context_ptr, size_t dword_index) {
+  u32 raw = 0;
+  std::memcpy(&raw, static_cast<const u8*>(context_ptr) + dword_index * sizeof(u32), sizeof(u32));
+  return std::byteswap(raw);
+}
+
+inline void StoreContextDword(void* context_ptr, size_t dword_index, u32 value) {
+  const u32 swapped = std::byteswap(value);
+  std::memcpy(static_cast<u8*>(context_ptr) + dword_index * sizeof(u32), &swapped, sizeof(u32));
+}
+
 }  // namespace
 
 u32 XMACreateContext_entry(MappedU32 context_out_ptr) {
@@ -135,9 +146,7 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
   // The clear runs first to keep the input read offset the title passes.
   StoreXMAContextIndexedRegister(kernel::GetCurrent(), 0x1A80, context_ptr.GetGuestAddress());
 
-  std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
-
-  XMA_CONTEXT_DATA context(context_ptr);
+  XMA_CONTEXT_DATA context{};
 
   context.input_buffer_0_ptr = input_buffer_0_physical_address;
   context.input_buffer_0_packet_count = context_init->input_buffer_0_packet_count;
@@ -169,28 +178,35 @@ u32 XMAInitializeContext_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_INI
 }
 
 u32 XMASetLoopData_entry(MappedVoid context_ptr, GuestPtrT<XMA_CONTEXT_DATA> loop_data) {
-  XMA_CONTEXT_DATA context(context_ptr);
+  // Update only the loop DWORDs (0, 1, 3, 4) instead of byte-swapping the full 64-byte context.
+  u32 d0 = LoadContextDword(context_ptr, 0);
+  d0 = (d0 & ~(0xFFu << 12)) | ((u32{loop_data->loop_count} & 0xFFu) << 12);
+  StoreContextDword(context_ptr, 0, d0);
 
-  context.loop_start = loop_data->loop_start;
-  context.loop_end = loop_data->loop_end;
-  context.loop_count = loop_data->loop_count;
-  context.loop_subframe_end = loop_data->loop_subframe_end;
-  context.loop_subframe_skip = loop_data->loop_subframe_skip;
+  u32 d1 = LoadContextDword(context_ptr, 1);
+  d1 = (d1 & ~((0x3u << 12) | (0x7u << 17))) | ((u32{loop_data->loop_subframe_end} & 0x3u) << 12) |
+       ((u32{loop_data->loop_subframe_skip} & 0x7u) << 17);
+  StoreContextDword(context_ptr, 1, d1);
 
-  context.Store(context_ptr);
+  u32 d3 = LoadContextDword(context_ptr, 3);
+  d3 = (d3 & ~0x03FFFFFFu) | (u32{loop_data->loop_start} & 0x03FFFFFFu);
+  StoreContextDword(context_ptr, 3, d3);
+
+  u32 d4 = LoadContextDword(context_ptr, 4);
+  d4 = (d4 & ~0x03FFFFFFu) | (u32{loop_data->loop_end} & 0x03FFFFFFu);
+  StoreContextDword(context_ptr, 4, d4);
 
   return 0;
 }
 
 u32 XMAGetInputBufferReadOffset_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_read_offset;
+  return LoadContextDword(context_ptr, 2) & 0x03FFFFFFu;
 }
 
 u32 XMASetInputBufferReadOffset_entry(MappedVoid context_ptr, u32 value) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.input_buffer_read_offset = value;
-  context.Store(context_ptr);
+  u32 d2 = LoadContextDword(context_ptr, 2);
+  d2 = (d2 & ~0x03FFFFFFu) | (value & 0x03FFFFFFu);
+  StoreContextDword(context_ptr, 2, d2);
 
   return 0;
 }
@@ -204,26 +220,20 @@ u32 XMASetInputBuffer0_entry(MappedVoid context_ptr, MappedVoid buffer, u32 pack
                  buffer.GetGuestAddress());
   }
 
-  XMA_CONTEXT_DATA context(context_ptr);
-
-  context.input_buffer_0_ptr = buffer_physical_address;
-  context.input_buffer_0_packet_count = packet_count;
-
-  context.Store(context_ptr);
+  StoreContextDword(context_ptr, 5, buffer_physical_address);
+  u32 d0 = LoadContextDword(context_ptr, 0);
+  d0 = (d0 & ~0xFFFu) | (packet_count & 0xFFFu);
+  StoreContextDword(context_ptr, 0, d0);
 
   return 0;
 }
 
 u32 XMAIsInputBuffer0Valid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_0_valid;
+  return (LoadContextDword(context_ptr, 0) >> 20) & 1u;
 }
 
 u32 XMASetInputBuffer0Valid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.input_buffer_0_valid = 1;
-  context.Store(context_ptr);
-
+  StoreContextDword(context_ptr, 0, LoadContextDword(context_ptr, 0) | (1u << 20));
   return 0;
 }
 
@@ -236,63 +246,50 @@ u32 XMASetInputBuffer1_entry(MappedVoid context_ptr, MappedVoid buffer, u32 pack
                  buffer.GetGuestAddress());
   }
 
-  XMA_CONTEXT_DATA context(context_ptr);
-
-  context.input_buffer_1_ptr = buffer_physical_address;
-  context.input_buffer_1_packet_count = packet_count;
-
-  context.Store(context_ptr);
+  StoreContextDword(context_ptr, 6, buffer_physical_address);
+  u32 d1 = LoadContextDword(context_ptr, 1);
+  d1 = (d1 & ~0xFFFu) | (packet_count & 0xFFFu);
+  StoreContextDword(context_ptr, 1, d1);
 
   return 0;
 }
 
 u32 XMAIsInputBuffer1Valid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.input_buffer_1_valid;
+  return (LoadContextDword(context_ptr, 0) >> 21) & 1u;
 }
 
 u32 XMASetInputBuffer1Valid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.input_buffer_1_valid = 1;
-  context.Store(context_ptr);
-
+  StoreContextDword(context_ptr, 0, LoadContextDword(context_ptr, 0) | (1u << 21));
   return 0;
 }
 
 u32 XMAIsOutputBufferValid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_valid;
+  return (LoadContextDword(context_ptr, 1) >> 31) & 1u;
 }
 
 u32 XMASetOutputBufferValid_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.output_buffer_valid = 1;
-  context.Store(context_ptr);
-
+  StoreContextDword(context_ptr, 1, LoadContextDword(context_ptr, 1) | (1u << 31));
   return 0;
 }
 
 u32 XMAGetOutputBufferReadOffset_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_read_offset;
+  return LoadContextDword(context_ptr, 9) & 0x1Fu;
 }
 
 u32 XMASetOutputBufferReadOffset_entry(MappedVoid context_ptr, u32 value) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  context.output_buffer_read_offset = value;
-  context.Store(context_ptr);
+  u32 d9 = LoadContextDword(context_ptr, 9);
+  d9 = (d9 & ~0x1Fu) | (value & 0x1Fu);
+  StoreContextDword(context_ptr, 9, d9);
 
   return 0;
 }
 
 u32 XMAGetOutputBufferWriteOffset_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.output_buffer_write_offset;
+  return (LoadContextDword(context_ptr, 0) >> 27) & 0x1Fu;
 }
 
 u32 XMAGetPacketMetadata_entry(MappedVoid context_ptr) {
-  XMA_CONTEXT_DATA context(context_ptr);
-  return context.packet_metadata;
+  return (LoadContextDword(context_ptr, 4) >> 26) & 0x1Fu;
 }
 
 u32 XMAEnableContext_entry(MappedVoid context_ptr) {
