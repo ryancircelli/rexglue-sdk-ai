@@ -30,6 +30,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "native_hooks.h"
+
 namespace rex::ppc::vm {
 namespace {
 
@@ -288,6 +290,7 @@ Result<void> RuntimeBridge::AddModule(const kernel::XEXModule& xex, bool executa
     std::lock_guard lock(s.mutex);
     s.modules.push_back({xex.GetName(), begin, end, entry, functions.size()});
   }
+  InstallNativeHooks(vm_, s.base, begin, end);
   // shortcut: an unloaded DLL keeps its ranges and entries; fine while titles keep their DLLs.
   return Ok();
 }
@@ -525,6 +528,7 @@ void RuntimeBridge::WriteReport(std::FILE* out) const {
                static_cast<unsigned long long>(st.links),
                static_cast<unsigned long long>(st.indirect_lookups),
                static_cast<unsigned long long>(st.native_hooks));
+  WriteNativeHookReport(out);
   if (vm_.options().count_insns)
     std::fprintf(out, "guest insns executed   %llu\n",
                  static_cast<unsigned long long>(vm_.executed()));
