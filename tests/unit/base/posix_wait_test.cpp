@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <latch>
 #include <memory>
 #include <thread>
@@ -416,4 +417,180 @@ REX_TEST_CASE("Signal and wait ping-pong loses no wakeup", "[base][posix_wait]")
   }
   partner.join();
   REQUIRE_FALSE(lost);
+}
+
+namespace {
+
+template <typename Body>
+double NsPerOp(const char* name, int iterations, Body body) {
+  const auto start = Clock::now();
+  for (int i = 0; i < iterations; ++i) {
+    body();
+  }
+  const double ns =
+      double(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()) /
+      iterations;
+  std::printf("[posix_wait bench] %-40s %8.1f ns/op\n", name, ns);
+  return ns;
+}
+
+}  // namespace
+
+// Prints uncontended costs of the paths a title hits thousands of times a second; the checks only
+// guard the semantics, so the numbers never make the test flaky.
+REX_TEST_CASE("Uncontended wait and signal microbenchmarks", "[base][posix_wait][bench]") {
+  constexpr int kIterations = 1'000'000;
+  auto manual = Event::CreateManualResetEvent(false);
+  NsPerOp("Event Set+Reset (no waiters)", kIterations, [&] {
+    manual->Set();
+    manual->Reset();
+  });
+  manual->Set();
+  int ok = 0;
+  NsPerOp("Wait on signaled manual-reset event", kIterations,
+          [&] { ok += rex::platform::Wait(manual.get(), false, 0ms) == WaitResult::kSuccess; });
+  REQUIRE(ok == kIterations);
+  auto autoreset = Event::CreateAutoResetEvent(false);
+  ok = 0;
+  NsPerOp("Set+Wait on auto-reset event", kIterations, [&] {
+    autoreset->Set();
+    ok += rex::platform::Wait(autoreset.get(), false, 0ms) == WaitResult::kSuccess;
+  });
+  REQUIRE(ok == kIterations);
+  REQUIRE(rex::platform::Wait(autoreset.get(), false, 0ms) == WaitResult::kTimeout);
+  auto semaphore = Semaphore::Create(0, 1000);
+  ok = 0;
+  NsPerOp("Semaphore Release+Wait", kIterations, [&] {
+    semaphore->Release(1, nullptr);
+    ok += rex::platform::Wait(semaphore.get(), false, 0ms) == WaitResult::kSuccess;
+  });
+  REQUIRE(ok == kIterations);
+  auto idle = Event::CreateManualResetEvent(false);
+  ok = 0;
+  NsPerOp("Wait timeout 0 on unsignaled event", kIterations,
+          [&] { ok += rex::platform::Wait(idle.get(), false, 0ms) == WaitResult::kTimeout; });
+  REQUIRE(ok == kIterations);
+  auto a = Event::CreateManualResetEvent(false);
+  auto b = Event::CreateManualResetEvent(false);
+  auto c = Event::CreateManualResetEvent(true);
+  auto d = Event::CreateManualResetEvent(false);
+  WaitHandle* handles[4] = {a.get(), b.get(), c.get(), d.get()};
+  ok = 0;
+  NsPerOp("4-object WaitAny (third signaled)", kIterations, [&] {
+    const auto result = rex::platform::WaitAny(handles, 4, false, 0ms);
+    ok += result.first == WaitResult::kSuccess && result.second == 2;
+  });
+  REQUIRE(ok == kIterations);
+  ok = 0;
+  NsPerOp("alertable 4-object WaitAny (third signaled)", kIterations, [&] {
+    const auto result = rex::platform::WaitAny(handles, 4, true, 0ms);
+    ok += result.first == WaitResult::kSuccess && result.second == 2;
+  });
+  REQUIRE(ok == kIterations);
+  c->Reset();
+  ok = 0;
+  NsPerOp("4-object WaitAny timeout 0 (none signaled)", kIterations, [&] {
+    ok += rex::platform::WaitAny(handles, 4, false, 0ms).first == WaitResult::kTimeout;
+  });
+  REQUIRE(ok == kIterations);
+}
+
+REX_TEST_CASE("Waits with more than the inline handle count still work", "[base][posix_wait]") {
+  std::vector<std::unique_ptr<Event>> events;
+  std::vector<WaitHandle*> handles;
+  for (int i = 0; i < 40; ++i) {
+    events.push_back(Event::CreateManualResetEvent(false));
+    handles.push_back(events.back().get());
+  }
+  handles.push_back(handles[3]);  // a duplicate must not deadlock the lock ordering
+  REQUIRE(rex::platform::WaitAny(handles.data(), handles.size(), false, 0ms).first ==
+          WaitResult::kTimeout);
+  events[37]->Set();
+  const auto any = rex::platform::WaitAny(handles.data(), handles.size(), false, 0ms);
+  REQUIRE(any.first == WaitResult::kSuccess);
+  REQUIRE(any.second == 37);
+  REQUIRE(rex::platform::WaitAll(handles.data(), handles.size(), false, 0ms) ==
+          WaitResult::kTimeout);
+  for (auto& event : events) {
+    event->Set();
+  }
+  REQUIRE(rex::platform::WaitAll(handles.data(), handles.size(), false, 0ms) ==
+          WaitResult::kSuccess);
+}
+
+REX_TEST_CASE("A pending user callback beats an already signaled alertable wait",
+              "[base][posix_wait]") {
+  auto event = Event::CreateManualResetEvent(true);
+  std::atomic<int> ran{0};
+  auto thread = Thread::Create({}, [&] {
+    Thread::GetCallingThread()->QueueUserCallback([&] { ++ran; });
+    REQUIRE(rex::platform::Wait(event.get(), true, 0ms) == WaitResult::kUserCallback);
+    REQUIRE(ran.load() == 1);
+    REQUIRE(rex::platform::Wait(event.get(), true, 0ms) == WaitResult::kSuccess);
+  });
+  REQUIRE(thread != nullptr);
+  REQUIRE(rex::platform::Wait(thread.get(), false, 10s) == WaitResult::kSuccess);
+}
+
+// Every queued callback and every released token must be seen exactly once, with no lost wake and
+// no timeout, however the alertable waiters interleave with the producer.
+REX_TEST_CASE("Alertable waiters lose no callback or signal under a wake race",
+              "[base][posix_wait][stress]") {
+  constexpr int kWaiters = 4;
+  constexpr int kRounds = 3000;
+  auto semaphore = Semaphore::Create(0, kRounds * 2);
+  auto auto_event = Event::CreateAutoResetEvent(false);
+  auto idle1 = Event::CreateManualResetEvent(false);
+  auto idle2 = Event::CreateManualResetEvent(false);
+  std::atomic<int> tokens{0};
+  std::atomic<int> events_taken{0};
+  std::atomic<int> callbacks{0};
+  std::atomic<int> failures{0};
+  std::atomic<bool> done{false};
+  std::vector<std::unique_ptr<Thread>> threads;
+  for (int i = 0; i < kWaiters; ++i) {
+    threads.push_back(Thread::Create({}, [&] {
+      WaitHandle* handles[4] = {idle1.get(), semaphore.get(), auto_event.get(), idle2.get()};
+      while (!done.load()) {
+        const auto result = rex::platform::WaitAny(handles, 4, true, 5s);
+        if (result.first == WaitResult::kSuccess && result.second == 1) {
+          ++tokens;
+        } else if (result.first == WaitResult::kSuccess && result.second == 2) {
+          ++events_taken;
+        } else if (result.first != WaitResult::kUserCallback) {
+          if (!done.load()) {
+            ++failures;
+          }
+        }
+      }
+    }));
+    REQUIRE(threads.back() != nullptr);
+  }
+  for (int round = 0; round < kRounds; ++round) {
+    switch (round % 3) {
+      case 0:
+        semaphore->Release(1, nullptr);
+        REQUIRE(WaitUntil([&] { return tokens.load() == round / 3 + 1; }));
+        break;
+      case 1:
+        auto_event->Set();
+        REQUIRE(WaitUntil([&] { return events_taken.load() == round / 3 + 1; }));
+        break;
+      default:
+        threads[round % kWaiters]->QueueUserCallback([&] { ++callbacks; });
+        REQUIRE(WaitUntil([&] { return callbacks.load() == round / 3 + 1; }));
+        break;
+    }
+  }
+  done = true;
+  for (auto& thread : threads) {
+    thread->QueueUserCallback([] {});  // wakes a waiter still blocked in its wait
+  }
+  for (auto& thread : threads) {
+    REQUIRE(rex::platform::Wait(thread.get(), false, 10s) == WaitResult::kSuccess);
+  }
+  REQUIRE(failures.load() == 0);
+  REQUIRE(tokens.load() == kRounds / 3);
+  REQUIRE(events_taken.load() == kRounds / 3);
+  REQUIRE(callbacks.load() == kRounds / 3);
 }

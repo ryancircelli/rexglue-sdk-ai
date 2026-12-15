@@ -408,16 +408,25 @@ std::chrono::milliseconds GetCurrentThreadCPUTime() {
 
 using Deadline = std::chrono::steady_clock::time_point;
 
+/** A deadline that has already passed, so a poll (timeout 0) never reads the clock. */
+constexpr Deadline kPollDeadline = Deadline::min();
+
 /** Converts a timeout to a deadline, with max() meaning none. */
 Deadline MakeDeadline(std::chrono::milliseconds timeout) {
   if (timeout == std::chrono::milliseconds::max()) {
     return Deadline::max();
   }
+  if (timeout <= std::chrono::milliseconds::zero()) {
+    return kPollDeadline;
+  }
   return std::chrono::steady_clock::now() + timeout;
 }
 
 bool DeadlinePassed(Deadline deadline) {
-  return deadline != Deadline::max() && std::chrono::steady_clock::now() >= deadline;
+  if (deadline == Deadline::max()) {
+    return false;
+  }
+  return deadline == kPollDeadline || std::chrono::steady_clock::now() >= deadline;
 }
 
 class PosixConditionBase;
@@ -602,6 +611,7 @@ class PosixConditionBase;
 /** Registers a waiter on a set of objects for the lifetime of the scope. */
 class WaitRegistration : public NonCopyable {
  public:
+  /** @param conditions The objects, which must stay alive and unchanged until Release. */
   WaitRegistration(Waiter& waiter, std::span<PosixConditionBase* const> conditions);
   ~WaitRegistration() { Release(); }
 
@@ -610,8 +620,32 @@ class WaitRegistration : public NonCopyable {
 
  private:
   Waiter& waiter_;
-  std::vector<PosixConditionBase*> conditions_;
+  std::span<PosixConditionBase* const> conditions_;
 };
+
+/** Holds up to N pointers on the stack and spills to the heap only past that. */
+template <size_t N>
+class PointerList {
+ public:
+  explicit PointerList(size_t size) {
+    if (size > N) {
+      heap_.resize(size);
+    }
+    size_ = size;
+  }
+  PosixConditionBase** data() { return heap_.empty() ? inline_.data() : heap_.data(); }
+  size_t size() const { return size_; }
+  void resize(size_t size) { size_ = size; }
+  std::span<PosixConditionBase*> span() { return {data(), size_}; }
+
+ private:
+  std::array<PosixConditionBase*, N> inline_;
+  std::vector<PosixConditionBase*> heap_;
+  size_t size_;
+};
+
+/** Waits of up to this many objects need no heap allocation. */
+constexpr size_t kInlineWaitObjects = 16;
 
 class PosixConditionBase {
  public:
@@ -632,30 +666,11 @@ class PosixConditionBase {
   virtual ~PosixConditionBase() = default;
   virtual bool Signal() = 0;
 
-  WaitResult Wait(std::chrono::milliseconds timeout) {
-    bool executed;
-    auto predicate = [this] { return this->GetSignaled(); };
-    if (!Lock()) {
-      return WaitResult::kFailed;
-    }
-    std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
-    if (predicate()) {
-      executed = true;
-    } else {
-      if (timeout == std::chrono::milliseconds::max()) {
-        cond_.wait(lock, predicate);
-        executed = true;
-      } else {
-        executed = cond_.wait_for(lock, timeout, predicate);
-      }
-    }
-    if (executed) {
-      PostExecution();
-      return TakeAbandoned() ? WaitResult::kAbandoned : WaitResult::kSuccess;
-    } else {
-      return WaitResult::kTimeout;
-    }
-  }
+  /**
+   * True when a wait on this object alone would succeed right now without changing its state, so
+   * it can be answered without taking the lock. False when unsure.
+   */
+  virtual bool IsSignaledWithoutConsuming() const { return false; }
 
   /**
    * Blocks until the objects satisfy the wait, the deadline passes or, for an alertable wait, a
@@ -672,10 +687,30 @@ class PosixConditionBase {
                                                     Deadline deadline,
                                                     PosixConditionBase* to_signal = nullptr) {
     REX_ASSERT(!handles.empty());
+    // Lock in address order so two waits on overlapping sets cannot deadlock.
+    PointerList<kInlineWaitObjects> order_storage(handles.size());
+    std::ranges::copy(handles, order_storage.data());
+    if (handles.size() > 1) {
+      auto sorted = order_storage.span();
+      std::ranges::sort(sorted, std::less<>{});
+      order_storage.resize(size_t(std::ranges::unique(sorted).begin() - sorted.begin()));
+    }
+    const std::span<PosixConditionBase* const> order = order_storage.span();
+    // A wait that can finish now needs no queueing: no grant can reach it, and it skips the waiter
+    // and per-object registration. A pending user callback must still win, so leave that to the
+    // slow path.
+    if (!to_signal && !(alertable && CurrentThreadHasUserCallback())) {
+      if (handles.size() == 1 && handles[0]->IsSignaledWithoutConsuming()) {
+        return std::make_pair(WaitResult::kSuccess, size_t{0});
+      }
+      if (auto result = TryComplete(handles, order, wait_all, nullptr)) {
+        return *result;
+      }
+      if (DeadlinePassed(deadline)) {
+        return std::make_pair(WaitResult::kTimeout, size_t{0});
+      }
+    }
     Waiter& waiter = CurrentWaiter(alertable);
-    std::vector<PosixConditionBase*> order(handles.begin(), handles.end());
-    std::ranges::sort(order, std::less<>{});
-    order.erase(std::ranges::unique(order).begin(), order.end());
     waiter.Open(!wait_all || order.size() == 1);
     WaitRegistration registration(waiter, order);
     const auto granted = [&](PosixConditionBase* from) {
@@ -701,7 +736,7 @@ class PosixConditionBase {
         DispatchCurrentThreadUserCallback();
         return std::make_pair(WaitResult::kUserCallback, size_t{0});
       }
-      if (auto result = TryComplete(handles, order, wait_all, waiter)) {
+      if (auto result = TryComplete(handles, order, wait_all, &waiter)) {
         return *result;
       }
       if (DeadlinePassed(deadline)) {
@@ -759,7 +794,6 @@ class PosixConditionBase {
 
   /** Wakes everything blocked on this object. Callers hold mutex_. */
   void NotifyWaiters() {
-    cond_.notify_all();
     for (Waiter* waiter : waiters_) {
       waiter->Wake();
     }
@@ -789,7 +823,7 @@ class PosixConditionBase {
 
   static std::optional<std::pair<WaitResult, size_t>> TryComplete(
       std::span<PosixConditionBase* const> handles, std::span<PosixConditionBase* const> order,
-      bool wait_all, Waiter& waiter) {
+      bool wait_all, Waiter* waiter) {
     size_t locked = 0;
     const auto unlock = [&] {
       while (locked > 0) {
@@ -805,7 +839,7 @@ class PosixConditionBase {
     }
     // With every object locked no grant can arrive: take one that did, or close once this wait
     // consumes, so no object hands a second signal to it.
-    if (PosixConditionBase* from = waiter.TakeGrant()) {
+    if (PosixConditionBase* from = waiter ? waiter->TakeGrant() : nullptr) {
       unlock();
       return std::make_pair(WaitResult::kSuccess,
                             size_t(std::ranges::find(handles, from) - handles.begin()));
@@ -828,7 +862,9 @@ class PosixConditionBase {
       unlock();
       return std::nullopt;
     }
-    waiter.Close();
+    if (waiter) {
+      waiter->Close();
+    }
     size_t first_abandoned = std::numeric_limits<size_t>::max();
     if (wait_all) {
       for (size_t i = 0; i < handles.size(); ++i) {
@@ -902,8 +938,17 @@ class PosixCondition<Event> : public PosixConditionBase {
   }
 
   void Reset() {
+    // Clearing a clear event changes nothing, so it needs no lock.
+    if (!signal_.load(std::memory_order_acquire)) {
+      return;
+    }
     auto lock = std::unique_lock<std::mutex>(mutex_);
     Lower();
+  }
+
+  /** A manual-reset event stays set through a wait, so a set one can be read without the lock. */
+  bool IsSignaledWithoutConsuming() const override {
+    return manual_reset_ && signal_.load(std::memory_order_acquire);
   }
 
   /**
@@ -938,14 +983,14 @@ class PosixCondition<Event> : public PosixConditionBase {
       return -1;
     }
 #endif
-    if (signal_) {
+    if (GetSignaled()) {
       Post();
     }
     return poll_read_;
   }
 
  private:
-  bool GetSignaled() const override { return signal_; }
+  bool GetSignaled() const override { return signal_.load(std::memory_order_relaxed); }
   void PostExecution() override {
     if (!manual_reset_) {
       Lower();
@@ -955,19 +1000,19 @@ class PosixCondition<Event> : public PosixConditionBase {
     if (manual_reset_) {
       Raise();
       GrantAll();
-    } else if (!signal_ && !GrantOldest()) {
+    } else if (!GetSignaled() && !GrantOldest()) {
       Raise();
     }
   }
   void Raise() {
-    if (!signal_) {
-      signal_ = true;
+    if (!GetSignaled()) {
+      signal_.store(true, std::memory_order_release);
       Post();
     }
   }
   void Lower() {
-    if (signal_) {
-      signal_ = false;
+    if (GetSignaled()) {
+      signal_.store(false, std::memory_order_relaxed);
       if (poll_read_ != -1) {
         u64 count;
         [[maybe_unused]] const ssize_t drained = read(poll_read_, &count, sizeof(count));
@@ -980,7 +1025,7 @@ class PosixCondition<Event> : public PosixConditionBase {
       [[maybe_unused]] const ssize_t posted = write(poll_write_, &one, sizeof(one));
     }
   }
-  bool signal_;
+  std::atomic<bool> signal_;  /**< Written under mutex_; IsSignaledWithoutConsuming reads it bare. */
   const bool manual_reset_;
   int poll_read_ = -1;
   int poll_write_ = -1;
@@ -1916,7 +1961,7 @@ Waiter& CurrentWaiter(bool alertable) {
 }
 
 WaitRegistration::WaitRegistration(Waiter& waiter, std::span<PosixConditionBase* const> conditions)
-    : waiter_(waiter), conditions_(conditions.begin(), conditions.end()) {
+    : waiter_(waiter), conditions_(conditions) {
   for (PosixConditionBase* condition : conditions_) {
     condition->Register(waiter_);
   }
@@ -1926,7 +1971,7 @@ void WaitRegistration::Release() {
   for (PosixConditionBase* condition : conditions_) {
     condition->Unregister(waiter_);
   }
-  conditions_.clear();
+  conditions_ = {};
 }
 
 /** Exposes a condition object as a wait handle. */
@@ -2123,17 +2168,16 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
                                            bool wait_all, bool is_alertable,
                                            std::chrono::milliseconds timeout) {
   SpinScope spin;  // wait mechanics count as spin in the deterministic bench
-  std::vector<PosixConditionBase*> conditions;
-  conditions.reserve(wait_handle_count);
+  PointerList<kInlineWaitObjects> conditions(wait_handle_count);
   for (size_t i = 0u; i < wait_handle_count; ++i) {
     auto handle = dynamic_cast<PosixWaitHandle*>(wait_handles[i]);
     if (handle == nullptr) {
       return std::make_pair(WaitResult::kFailed, 0);
     }
-    conditions.push_back(&handle->GetCondition());
+    conditions.data()[i] = &handle->GetCondition();
   }
   ScopedAlertableState alertable_state_guard(is_alertable);
-  return PosixConditionBase::WaitMultiple(conditions, wait_all, is_alertable,
+  return PosixConditionBase::WaitMultiple(conditions.span(), wait_all, is_alertable,
                                           MakeDeadline(timeout));
 }
 
