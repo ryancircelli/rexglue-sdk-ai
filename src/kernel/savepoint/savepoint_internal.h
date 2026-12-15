@@ -18,6 +18,7 @@
 
 #include <rex/kernel/heap.h>
 #include <rex/kernel/savepoint.h>
+#include <rex/swap_fence_pacer.h>
 #include <rex/types.h>
 #include <rex/utility.h>
 
@@ -38,6 +39,13 @@ TitleState& State();
 ObjectTable& Table();
 ThreadRegistry& Registry();
 GuestAddressSpace& Memory();
+
+/** A rewind drops the swaps the abandoned timeline issued that the GPU never ran. Still counted,
+    they kept every later VdSwap waiting out the pacer's whole timeout (50 ms: 18.8 fps). Pacing
+    starts over as on a fresh command processor; a pacer with no command processor stays off. */
+inline void RestartSwapPacing(SwapFencePacer& pacer) {
+  if (pacer.active()) pacer.OnCommandProcessorStart();
+}
 
 struct Stats {
   bool ok = false;

@@ -110,13 +110,24 @@ class RestoreOrderXAM final : public IXAMObject {
 };
 
 #if defined(__APPLE__)
+// The contents of a kernel block with nothing in it: no thunks, objects, listeners, audio or XMA.
+void PutEmptyKernel(Writer& k) {
+  k.Put<u32>(0);   // thunk pools
+  k.Block([] {});  // objects
+  k.Put<u32>(0);   // notification listeners
+  k.Put<u8>(0);    // has_notified_startup
+  k.Put<u32>(0);   // signed_in_user_mask
+  k.Put<u32>(0);   // audio clients
+  k.Put<u8>(0);    // no XMA state
+}
+
 // The second region fails at the guest memory restore, before anything can replace the table.
 void WritePartialRestore(const std::filesystem::path& path, u32 address, u8 value) {
   u8 uuid[16];
   REQUIRE(savepoint::BuildUuid(uuid));
   Writer file;
   file.Put("REXSP3\0\0", 8);
-  file.Put<u32>(9);
+  file.Put<u32>(savepoint::kVersion);
   file.Put(uuid, 16);
   for (int i = 0; i < 4; ++i) file.Put<u64>(0);
   auto& dispatcher = static_cast<Dispatcher&>(savepoint::State().GetDPCQueue());
@@ -138,10 +149,13 @@ void WritePartialRestore(const std::filesystem::path& path, u32 address, u8 valu
   file.Put<u32>(1);
   file.Put<u32>(0);
   file.Put<u8>(0);
-  for (int i = 0; i < 3; ++i) file.Put<u32>(0);  // graphics and kernel blocks
+  file.Put<u32>(0);  // graphics state
+  file.Put<u32>(0);  // graphics pages
+  file.Block([&] { PutEmptyKernel(file); });
   file.Put<u8>(0);  // cache root
   file.Put<u32>(0);  // cache files
   file.Put<u32>(0);  // threads
+  file.Put<u32>(0);  // guest variable backups
   file.Put<u32>(0x21444E45);
   REQUIRE(std::ofstream(path, std::ios::binary)
               .write(reinterpret_cast<const char*>(file.bytes.data()), file.bytes.size()));
@@ -412,7 +426,7 @@ REX_TEST_CASE("A save point cut or padded after its header is refused before the
   REQUIRE(savepoint::BuildUuid(uuid));
   Writer file;
   file.Put("REXSP3\0\0", 8);
-  file.Put<u32>(9);  // format version
+  file.Put<u32>(savepoint::kVersion);  // format version
   file.Put(uuid, 16);
   for (int i = 0; i < 6; ++i) file.Put<u64>(0);  // head
   for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // executable, kernel and user modules, packages
@@ -424,10 +438,11 @@ REX_TEST_CASE("A save point cut or padded after its header is refused before the
   file.Put<u32>(0);  // regions
   file.Put<u32>(0);  // graphics state
   file.Put<u32>(0);  // graphics pages
-  file.Block([] {});  // kernel objects
+  file.Block([&] { PutEmptyKernel(file); });
   file.Put<u8>(0);    // no cache root
   file.Put<u32>(0);   // cache files
   file.Put<u32>(0);   // threads
+  file.Put<u32>(0);  // guest variable backups
   file.Put<u32>(0x21444E45);  // END!
   const auto check = [&](const char* name, std::span<const u8> bytes) {
     const auto path = folder.path / name;
@@ -446,22 +461,23 @@ REX_TEST_CASE("A save point cut or padded after its header is refused before the
 #endif
 }
 
-REX_TEST_CASE("A v8 save point header is rejected with a version-mismatch error",
+REX_TEST_CASE("A save point of any other format version is refused",
               "[kernel][savepoint]") {
 #if defined(__APPLE__)
-  rex::test::TempFolder folder("rex_savepoint_v8_reject_");
+  rex::test::TempFolder folder("rex_savepoint_version_reject_");
   u8 uuid[16];
   REQUIRE(savepoint::BuildUuid(uuid));
   Writer file;
   file.Put("REXSP3\0\0", 8);
-  file.Put<u32>(8);  // obsolete v8 format version
+  file.Put<u32>(savepoint::kVersion - 1);
   file.Put(uuid, 16);
-  const auto path = folder.path / "legacy_v8.sp";
+  const auto path = folder.path / "other_version.sp";
   REQUIRE(std::ofstream(path, std::ios::binary)
               .write(reinterpret_cast<const char*>(file.bytes.data()),
                      std::streamsize(file.bytes.size())));
   CHECK(savepoint::Check(path.string()) ==
-        "saved in another format (version 8, this build reads 9)");
+        std::format("saved in another format (version {}, this build reads {})",
+                    savepoint::kVersion - 1, savepoint::kVersion));
   CHECK_FALSE(savepoint::LoadFile(path.string(), false));
 #endif
 }
@@ -477,7 +493,7 @@ REX_TEST_CASE("Save point Check refuses a missing XEX without stopping the title
   REQUIRE(savepoint::BuildUuid(uuid));
   Writer file;
   file.Put("REXSP3\0\0", 8);
-  file.Put<u32>(9);
+  file.Put<u32>(savepoint::kVersion);
   file.Put(uuid, 16);
   for (int i = 0; i < 6; ++i) file.Put<u64>(0);
   file.Put<u32>(0);  // executable
@@ -489,10 +505,12 @@ REX_TEST_CASE("Save point Check refuses a missing XEX without stopping the title
   file.Put<u32>(1);
   file.Str("unit_tests");
   file.Put<u64>(0x100000000);
-  for (int i = 0; i < 5; ++i) file.Put<u32>(0);  // heaps, regions, graphics, kernel block
+  for (int i = 0; i < 4; ++i) file.Put<u32>(0);  // heaps, regions, graphics
+  file.Block([&] { PutEmptyKernel(file); });
   file.Put<u8>(0);    // no cache root
   file.Put<u32>(0);   // cache files
   file.Put<u32>(0);   // threads
+  file.Put<u32>(0);  // guest variable backups
   file.Put<u32>(0x21444E45);
   const auto checkpoint = folder.path / "checkpoint.sp";
   std::ofstream(checkpoint, std::ios::binary)
@@ -530,7 +548,7 @@ REX_TEST_CASE("Save point preflight refuses missing dylib, native image, and inv
                       const std::string& native_image, const std::function<void(Writer&)>& write_kernel) {
     Writer file;
     file.Put("REXSP3\0\0", 8);
-    file.Put<u32>(9);
+    file.Put<u32>(savepoint::kVersion);
     file.Put(uuid, 16);
     for (int i = 0; i < 4; ++i) file.Put<u64>(0);
     file.Put<u64>(dispatcher.GetDPCListHead());
@@ -558,11 +576,12 @@ REX_TEST_CASE("Save point preflight refuses missing dylib, native image, and inv
     file.Put<u32>(0);  // gfx_state
     file.Put<u32>(0);  // gfx_pages
     file.Block([&] {
-      if (write_kernel) write_kernel(file);
+      write_kernel ? write_kernel(file) : PutEmptyKernel(file);
     });
     file.Put<u8>(0);   // no cache root
     file.Put<u32>(0);  // cache files
     file.Put<u32>(0);  // threads
+    file.Put<u32>(0);  // guest variable backups
     file.Put<u32>(0x21444E45);
     REQUIRE(std::ofstream(path, std::ios::binary)
                 .write(reinterpret_cast<const char*>(file.bytes.data()),
@@ -890,7 +909,7 @@ REX_TEST_CASE("Save point cache restore stages atomically and rolls back on fail
 
     Writer file;
     file.Put("REXSP3\0\0", 8);
-    file.Put<u32>(9);
+    file.Put<u32>(savepoint::kVersion);
     file.Put(uuid, 16);
     for (int i = 0; i < 4; ++i) file.Put<u64>(0);
     file.Put<u64>(dispatcher.GetDPCListHead());
@@ -928,6 +947,7 @@ REX_TEST_CASE("Save point cache restore stages atomically and rolls back on fail
     file.Put<u32>(u32(incoming_payload.size()));
     file.Put(incoming_payload.data(), incoming_payload.size());
     file.Put<u32>(0);  // threads
+    file.Put<u32>(0);  // guest variable backups
     file.Put<u32>(0x21444E45);
     REQUIRE(std::ofstream(sp_path, std::ios::binary)
                 .write(reinterpret_cast<const char*>(file.bytes.data()),
@@ -1413,13 +1433,13 @@ REX_TEST_CASE("VM thread marks: registry by Mach port, and what a capture accept
   CHECK(decoded.ctx_bytes == rec.ctx_bytes);
 }
 
-REX_TEST_CASE("Tagged savepoint sections parse GVAR, skip unknown optional tags, and reject truncation",
+REX_TEST_CASE("Save point file tail: guest variable backups parse, damaged tails are refused",
               "[kernel][savepoint]") {
-  rex::test::TempFolder folder("rex_savepoint_tagged_");
+  rex::test::TempFolder folder("rex_savepoint_tail_");
   u8 uuid[16];
   REQUIRE(savepoint::BuildUuid(uuid));
 
-  auto build_base = [&] {
+  auto build_base = [&](bool empty_kernel = false) {
     Writer file;
     file.Put("REXSP3\0\0", 8);
     file.Put<u32>(savepoint::kVersion);
@@ -1433,11 +1453,19 @@ REX_TEST_CASE("Tagged savepoint sections parse GVAR, skip unknown optional tags,
     file.Put<u32>(0);    // regions
     file.Put<u32>(0);    // graphics state
     file.Put<u32>(0);    // graphics pages
-    file.Block([] {});   // kernel objects
+    file.Block([&] {
+      if (!empty_kernel) PutEmptyKernel(file);
+    });
     file.Put<u8>(0);     // no cache root
     file.Put<u32>(0);    // cache files
     file.Put<u32>(0);    // threads
     return file;
+  };
+  auto put_variable = [](Writer& file, std::string_view game_value, std::string_view applied) {
+    file.Str("fov");
+    file.Put<u32>(0x82001000u);
+    file.Str(game_value);
+    file.Str(applied);
   };
 
   auto check_file = [&](const char* name, const Writer& file) {
@@ -1448,51 +1476,80 @@ REX_TEST_CASE("Tagged savepoint sections parse GVAR, skip unknown optional tags,
     return savepoint::Check(path.string());
   };
 
-  // 1. Valid framed GVAR section + unknown optional future section ("FUTR") -> PASS.
   {
     Writer file = build_base();
-    savepoint::WriteTaggedSection(file, savepoint::kGuestVariables, [](Writer& sec) {
-      sec.Put<u32>(1);
-      sec.Str("fov");
-      sec.Put<u32>(0x82001000u);
-      sec.Str(std::string_view("\x42\x82\x00\x00", 4));
-      sec.Str(std::string_view("\x42\xb4\x00\x00", 4));
-    });
-    constexpr u32 kUnknownFutureTag = 0x52545546u;  // "FUTR"
-    savepoint::WriteTaggedSection(file, kUnknownFutureTag, [](Writer& sec) {
-      sec.Put<u32>(0x12345678u);
-      sec.Str("future-metadata");
-    });
+    file.Put<u32>(0);
     file.Put<u32>(savepoint::kEnd);
-    CHECK(check_file("gvar_and_future.sp", file).empty());
+    CHECK(check_file("no_variables.sp", file).empty());
   }
-
-  // 2. Truncated tagged section (claimed length > remaining bytes) -> rejected cleanly.
   {
     Writer file = build_base();
-    file.Put<u32>(0x52545546u);  // "FUTR"
-    file.Put<u32>(256u);         // claims 256 bytes, only 4 follow
-    file.Put<u32>(0u);
-    CHECK(check_file("truncated_section.sp", file) == "the file is damaged (state)");
-  }
-
-  // 3. Malformed GVAR section (trailing junk inside framed payload) -> rejected cleanly.
-  {
-    Writer file = build_base();
-    savepoint::WriteTaggedSection(file, savepoint::kGuestVariables, [](Writer& sec) {
-      sec.Put<u32>(0);
-      sec.Put<u8>(0xFF);  // unexpected trailing byte inside GVAR
-    });
+    file.Put<u32>(1);
+    put_variable(file, std::string_view("\x42\x82\x00\x00", 4), std::string_view("\x42\xb4\x00\x00", 4));
     file.Put<u32>(savepoint::kEnd);
-    CHECK(check_file("bad_gvar.sp", file) == "the file is damaged (state)");
+    CHECK(check_file("one_variable.sp", file).empty());
   }
-
-  // 4. Empty (0-byte) GVAR section -> damaged state error, not "too many".
   {
     Writer file = build_base();
-    savepoint::WriteTaggedSection(file, savepoint::kGuestVariables, [](Writer&) {});
+    file.Put<u32>(1);
+    put_variable(file, "abc", "def");  // only 1- or 4-byte values are saved
     file.Put<u32>(savepoint::kEnd);
-    CHECK(check_file("empty_gvar.sp", file) == "the file is damaged (state)");
+    CHECK(check_file("bad_variable.sp", file) == "the file has an invalid guest variable backup");
   }
+  {
+    Writer file = build_base();
+    file.Put<u32>(5000);
+    CHECK(check_file("too_many.sp", file) == "the file has too many guest variable backups");
+  }
+  {
+    Writer file = build_base();
+    file.Put<u32>(2);  // claims two, holds one
+    put_variable(file, "\x01", "\x02");
+    CHECK(check_file("cut_variables.sp", file) == "the file is damaged (state)");
+  }
+  {
+    Writer file = build_base();
+    file.Put<u32>(0);
+    file.Put<u32>(savepoint::kEnd);
+    file.Put<u32>(0);  // anything after the end marker
+    CHECK(check_file("trailing.sp", file) == "the file is damaged (state)");
+  }
+  {
+    Writer file = build_base(/*empty_kernel=*/true);
+    file.Put<u32>(0);
+    file.Put<u32>(savepoint::kEnd);
+    CHECK(check_file("empty_kernel.sp", file) == "the file is damaged (thunks)");
+  }
+}
+
+REX_TEST_CASE("A rewind restarts swap pacing: swaps the old timeline left unrun do not stall VdSwap",
+              "[kernel][savepoint]") {
+  using namespace std::chrono_literals;
+  rex::SwapFencePacer pacer;
+  // No command processor: nothing to pace, and a restart must not turn pacing on.
+  savepoint::RestartSwapPacing(pacer);
+  CHECK_FALSE(pacer.active());
+
+  // The old timeline: a swap issued and kicked, the GPU waiting for vsync, then the rewind
+  // replaced the ring before the GPU ran it. It can never complete.
+  pacer.OnCommandProcessorStart();
+  pacer.NoteSwapIssued();
+  pacer.OnWritePointerUpdated();
+  pacer.WaitForVblankTick(0ms);
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(pacer.WaitBeforeSwap(20ms));  // before the fix every later VdSwap waited this long
+  CHECK(std::chrono::steady_clock::now() - t0 >= 15ms);
+
+  savepoint::RestartSwapPacing(pacer);
+  CHECK(pacer.active());
+  CHECK(pacer.issued_swaps() == 0);
+  CHECK(pacer.completed_swaps() == 0);
+  // The restored title's next swaps pass straight through until its own are in flight.
+  const auto t1 = std::chrono::steady_clock::now();
+  CHECK_FALSE(pacer.WaitBeforeSwap(1000ms));
+  pacer.NoteSwapIssued();
+  pacer.OnWritePointerUpdated();
+  CHECK_FALSE(pacer.WaitBeforeSwap(1000ms));  // no vsync wait has been seen since the restart
+  CHECK(std::chrono::steady_clock::now() - t1 < 500ms);
 }
 #endif

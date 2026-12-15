@@ -652,16 +652,12 @@ std::string WriteFile(const std::string& path, u32 frame) {
   for (const ThreadRec& rec : recs) {
     PutRec(threads, rec);
   }
-  if (!guest_variables.empty()) {
-    WriteTaggedSection(threads, kGuestVariables, [&](Writer& sec) {
-      sec.Put(u32(guest_variables.size()));
-      for (const auto& value : guest_variables) {
-        sec.Str(value.name);
-        sec.Put(value.address);
-        sec.Str({reinterpret_cast<const char*>(value.game_value.data()), value.game_value.size()});
-        sec.Str({reinterpret_cast<const char*>(value.applied.data()), value.applied.size()});
-      }
-    });
+  threads.Put(u32(guest_variables.size()));
+  for (const auto& value : guest_variables) {
+    threads.Str(value.name);
+    threads.Put(value.address);
+    threads.Str({reinterpret_cast<const char*>(value.game_value.data()), value.game_value.size()});
+    threads.Str({reinterpret_cast<const char*>(value.applied.data()), value.applied.size()});
   }
   threads.Put(kEnd);
   put(threads.bytes.data(), threads.bytes.size());

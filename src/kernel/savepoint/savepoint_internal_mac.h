@@ -42,17 +42,16 @@ namespace rex::kernel::savepoint {
 // --- Wire format constants -----------------------------------------------------------------------
 
 inline constexpr char kMagic[8] = {'R', 'E', 'X', 'S', 'P', '3', 0, 0};
-inline constexpr u32 kVersion = 9;  // ThreadRec/body layout updates (self-suspend, kGuestPoll=5, GVAR).
+inline constexpr u32 kVersion = 10;  // the only layout this build reads; a file also needs this build's UUID
 inline constexpr u64 kArenaSize = 0x120000000ull;  // virtual view, then physical view at +4 GB
 inline constexpr u32 kEnd = 0x21444E45;            // "END!"
-inline constexpr u32 kGuestVariables = 0x52415647;  // "GVAR"
 inline constexpr u32 kRW = kMemoryProtectRead | kMemoryProtectWrite;
 
 using Clock = std::chrono::steady_clock;
 
 // --- Strongly-typed thread blocked state ---------------------------------------------------------
 
-/** Wire-serialized thread quiesce/blocked state. Values are part of the v9 on-disk format. */
+/** Wire-serialized thread quiesce/blocked state. Values are part of the on-disk format. */
 enum class ThreadBlockedKind : u32 {
   kRunning = 0,      /**< Running in guest/recompiled code (not settled). */
   kImportBl = 1,     /**< Blocked in an import call; restarted at its bl instruction. */
@@ -74,20 +73,6 @@ static_assert(sizeof(ThreadBlockedKind) == sizeof(u32));
 
 constexpr bool IsValidThreadBlockedKind(u32 raw) noexcept {
   return raw <= static_cast<u32>(ThreadBlockedKind::kVmImport);
-}
-
-// --- Tagged section framing ----------------------------------------------------------------------
-
-/**
- * Writes a length-prefixed optional snapshot section: [4-byte tag][4-byte byte_length][payload].
- * Newer readers can skip unknown tags cleanly without breaking format compatibility.
- */
-inline void WriteTaggedSection(Writer& out, u32 tag, const std::function<void(Writer&)>& body) {
-  Writer payload;
-  body(payload);
-  out.Put(tag);
-  out.Put(static_cast<u32>(payload.bytes.size()));
-  out.Put(payload.bytes.data(), payload.bytes.size());
 }
 
 // --- Shared macOS savepoint structs --------------------------------------------------------------

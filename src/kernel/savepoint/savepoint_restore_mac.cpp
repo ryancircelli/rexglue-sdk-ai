@@ -477,9 +477,6 @@ struct SnapshotBody {
 
   std::string ValidateKernelBlock() {
     Reader check = kernel;
-    if (check.AtEnd()) {
-      return {};
-    }
     const u32 pool_count = check.Get<u32>();
     if (!check.ok || pool_count > 64) {
       return "the file is damaged (thunks)";
@@ -610,40 +607,21 @@ struct SnapshotBody {
     for (u32 i = 0; i < rec_count && in.ok; ++i) {
       recs.push_back(GetRec(in));
     }
-    u32 tag = in.Get<u32>();
-    while (in.ok && tag != kEnd) {
-      const u32 section_len = in.Get<u32>();
-      const u8* section_bytes = in.Take(section_len);
-      if (!section_bytes) {
-        in.ok = false;
-        break;
+    const u32 variable_count = in.Get<u32>();
+    if (variable_count > 4096) return "the file has too many guest variable backups";
+    for (u32 i = 0; i < variable_count && in.ok; ++i) {
+      auto name = in.Str();
+      const u32 address = in.Get<u32>();
+      const auto game_value = in.Str();
+      const auto applied = in.Str();
+      if (!in.ok) break;
+      if ((game_value.size() != 1 && game_value.size() != 4) || game_value.size() != applied.size()) {
+        return "the file has an invalid guest variable backup";
       }
-      if (tag == kGuestVariables) {
-        Reader sec{std::span<const u8>{section_bytes, section_len}};
-        const u32 count = sec.Get<u32>();
-        if (!sec.ok) return "the file is damaged (state)";
-        if (count > 4096) return "the file has too many guest variable backups";
-        for (u32 i = 0; i < count && sec.ok; ++i) {
-          auto name = sec.Str();
-          const u32 address = sec.Get<u32>();
-          const auto game_value = sec.Str();
-          const auto applied = sec.Str();
-          if ((game_value.size() != 1 && game_value.size() != 4) ||
-              game_value.size() != applied.size()) {
-            return "the file has an invalid guest variable backup";
-          }
-          guest_variables.push_back({std::move(name), address, {game_value.begin(), game_value.end()},
-                                     {applied.begin(), applied.end()}});
-        }
-        if (!sec.ok || !sec.AtEnd()) {
-          return "the file is damaged (state)";
-        }
-      } else {
-        REXSYS_INFO("[savepoint] skipping unknown optional section 0x{:08X} ({} bytes)", tag,
-                    section_len);
-      }
-      tag = in.Get<u32>();
+      guest_variables.push_back({std::move(name), address, {game_value.begin(), game_value.end()},
+                                 {applied.begin(), applied.end()}});
     }
+    const u32 tag = in.Get<u32>();
     if (!in.ok || tag != kEnd || !in.AtEnd() || !kernel.ok) {
       return "the file is damaged (state)";
     }
@@ -954,6 +932,8 @@ bool LoadFile(const std::string& path, bool launch, rex::ScopeGuard* module_fenc
       return LoadError("the GPU state did not restore");
     }
   }
+  // A launch starts with a fresh command processor; a rewind runs on the live one's thread.
+  if (!launch) RestartSwapPacing(rex::SwapFencePacer::Instance());
 
   // Threads: rebuild each over its restored guest blocks and transplant any saved stack band.
   std::unordered_set<u32> unstarted;
