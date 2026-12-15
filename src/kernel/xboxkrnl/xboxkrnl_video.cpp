@@ -17,6 +17,7 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/savepoint.h>
 #include <rex/memory/mapped_ptr.h>
+#include <rex/swap_fence_pacer.h>
 #include <rex/title.h>
 #include <rex/xenos/texture.h>
 #include <rex/xenos/register.h>
@@ -381,6 +382,7 @@ void VdSwap_entry(MappedVoid buffer_ptr, MappedVoid fetch_ptr, [[maybe_unused]] 
                   MappedU32 frontbuffer_ptr, MappedU32 texture_format_ptr,
                   MappedU32 color_space_ptr, MappedU32 width, MappedU32 height) {
   savepoint::VdSwapSafePoint(KernelThread::GetCurrentThreadHandle());
+  rex::SwapFencePacer::Instance().WaitBeforeSwap();
   assert(buffer_ptr);
   assert(fetch_ptr);
   assert(frontbuffer_ptr);
@@ -435,6 +437,7 @@ void VdSwap_entry(MappedVoid buffer_ptr, MappedVoid fetch_ptr, [[maybe_unused]] 
   for (u32 i = offset; i < 64; i++) {
     dwords[i] = xenos::BuildPacketType2();
   }
+  rex::SwapFencePacer::Instance().NoteSwapIssued();
 }
 
 void RegisterVideoExports(ModuleObject& module, TitleRuntime& runtime) {

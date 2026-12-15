@@ -26,6 +26,7 @@
 #include <rex/string/text.h>
 
 #include "gpu/xenos/vblank_pacing.h"
+#include <rex/swap_fence_pacer.h>
 #include "rex/graphics/metal/metal_command_processor.h"
 #include "rex/graphics/metal/metal_frame_dump.h"
 #include "rex/graphics/metal/metal_frame_log.h"
@@ -500,6 +501,7 @@ void MetalGraphicsSystem::NotifySwap() {
 void MetalGraphicsSystem::MarkVblank() {
   if (command_processor_) command_processor_->CallInThread([this] { command_processor_->increment_counter(); });
   DispatchInterruptCallback(0, 2);
+  rex::SwapFencePacer::Instance().OnVblank();
 }
 
 void MetalGraphicsSystem::DispatchInterruptCallback(u32 source, u32 cpu) {

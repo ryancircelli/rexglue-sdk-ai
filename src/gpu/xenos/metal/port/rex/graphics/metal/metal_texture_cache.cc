@@ -610,6 +610,74 @@ class MetalTextureCache::UploadBufferPool
     return pooled_bytes_;
   }
 
+  // Thread-safe synchronous trim of idle (not in-use) pooled staging buffers.
+  // Keeps up to max_keep_bytes of the most recently used idle buffers and
+  // releases the rest outside the pool lock.
+  size_t TrimIdleBuffers(size_t max_keep_bytes) {
+    std::vector<MTL::Buffer*> to_release;
+    size_t reclaimed_bytes = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      std::vector<size_t> idle_indices;
+      idle_indices.reserve(entries_.size());
+      for (size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].buffer && !entries_[i].in_use) {
+          idle_indices.push_back(i);
+        }
+      }
+      if (idle_indices.empty()) {
+        return 0;
+      }
+      std::sort(idle_indices.begin(), idle_indices.end(),
+                [this](size_t a, size_t b) {
+                  return entries_[a].last_used_tick > entries_[b].last_used_tick;
+                });
+      size_t kept_bytes = 0;
+      bool evicted_any = false;
+      for (size_t idx : idle_indices) {
+        Entry& entry = entries_[idx];
+        if (kept_bytes + entry.size <= max_keep_bytes) {
+          kept_bytes += entry.size;
+          continue;
+        }
+        to_release.push_back(entry.buffer);
+        reclaimed_bytes += entry.size;
+        pooled_bytes_ =
+            pooled_bytes_ > entry.size ? (pooled_bytes_ - entry.size) : 0;
+        entry.buffer = nullptr;
+        entry.size = 0;
+        entry.pooled = false;
+        entry.in_use = false;
+        evicted_any = true;
+      }
+      if (evicted_any) {
+        std::vector<Entry> compacted;
+        compacted.reserve(entries_.size() - to_release.size());
+        entry_indices_by_buffer_.clear();
+        for (auto& bucket : available_buckets_) {
+          bucket.clear();
+        }
+        non_empty_bucket_mask_ = 0;
+        for (Entry& entry : entries_) {
+          if (!entry.buffer) {
+            continue;
+          }
+          const size_t new_index = compacted.size();
+          compacted.push_back(entry);
+          entry_indices_by_buffer_[entry.buffer] = new_index;
+          if (!entry.in_use) {
+            InsertAvailableLocked(entry.size, new_index);
+          }
+        }
+        entries_.swap(compacted);
+      }
+    }
+    for (MTL::Buffer* buffer : to_release) {
+      buffer->release();
+    }
+    return reclaimed_bytes;
+  }
+
  private:
   struct Entry {
     MTL::Buffer* buffer = nullptr;
@@ -3803,6 +3871,11 @@ bool MetalTextureCache::Initialize() {
     return false;
   }
 
+  if (!memory_trim_handle_) {
+    memory_trim_handle_ =
+        rex::RegisterMemoryTrimCallback(&MetalTextureCache::MemoryTrimThunk, this);
+  }
+
   REXLOG_DEBUG(
       "Metal texture cache: Initialized successfully (null textures + GPU "
       "texture_load pipelines)");
@@ -4145,6 +4218,12 @@ void MetalTextureCache::InitializeNorm16Selection(MTL::Device* device) {
 void MetalTextureCache::Shutdown() {
   SCOPE_profile_cpu_f("gpu");
 
+  if (memory_trim_handle_) {
+    rex::UnregisterMemoryTrimCallback(memory_trim_handle_);
+    memory_trim_handle_ = 0;
+  }
+  pending_memory_trim_level_.store(0, std::memory_order_release);
+
   RttShutdown();
   deferred_upload_batch_depth_ = 0;
   FlushDeferredUploadEncoderBatch();
@@ -4273,10 +4352,109 @@ void MetalTextureCache::ClearScaledResolveBuffers() {
   scaled_resolve_current_range_length_scaled_ = 0;
 }
 
+void MetalTextureCache::BeginFrame() {
+  ++exact_verify_frame_;
+  // The process hard-exits at close: log the totals every 256 frames.
+  if (!(exact_verify_frame_ & 255) &&
+      (load_hint_used_ | load_hint_rechecks_ | request_deferred_loads_ |
+       request_gap_loads_)) {
+    LogLoadCheckSummary("frame");
+  }
+  if (pending_memory_trim_level_.load(std::memory_order_acquire) > 0 &&
+      command_processor_) {
+    ProcessPendingMemoryTrim(command_processor_->GetCompletedSubmission());
+  }
+  TextureCache::BeginFrame();
+}
+
+size_t MetalTextureCache::MemoryTrimThunk(int level, void* context) {
+  auto* cache = static_cast<MetalTextureCache*>(context);
+  return cache ? cache->HandleMemoryTrim(level) : 0;
+}
+
+size_t MetalTextureCache::HandleMemoryTrim(int level) {
+  if (level <= 0) {
+    return 0;
+  }
+  // Synchronously reclaim idle staging buffers (UploadBufferPool has its own
+  // mutex and only marks buffers idle after GPU command buffer completion).
+  size_t reclaimed_bytes = 0;
+  std::shared_ptr<UploadBufferPool> pool;
+  {
+    std::lock_guard<std::mutex> lock(upload_buffer_pool_mutex_);
+    pool = upload_buffer_pool_;
+  }
+  if (pool) {
+    constexpr size_t kWarningKeepIdleUploadBytes = 4ull << 20;
+    const size_t max_keep = level >= 2 ? 0 : kWarningKeepIdleUploadBytes;
+    reclaimed_bytes += pool->TrimIdleBuffers(max_keep);
+  }
+  // Defer GPU-thread-owned texture and rename-pool eviction to the next safe
+  // point (BeginFrame / CompletedSubmissionUpdated), preserving the highest
+  // requested severity level.
+  int prev = pending_memory_trim_level_.load(std::memory_order_relaxed);
+  while (prev < level &&
+         !pending_memory_trim_level_.compare_exchange_weak(
+             prev, level, std::memory_order_acq_rel,
+             std::memory_order_relaxed)) {
+  }
+  return reclaimed_bytes;
+}
+
+void MetalTextureCache::ProcessPendingMemoryTrim(
+    uint64_t completed_submission_index) {
+  const int level =
+      pending_memory_trim_level_.exchange(0, std::memory_order_acq_rel);
+  if (level <= 0) {
+    return;
+  }
+
+  size_t rename_reclaimed = 0;
+  if (!rename_pool_.empty()) {
+    for (RenamePoolEntry& e : rename_pool_) {
+      if (e.texture) {
+        e.texture->release();
+        e.texture = nullptr;
+      }
+      rename_reclaimed += static_cast<size_t>(e.bytes);
+    }
+    rename_pool_.clear();
+    rename_pool_bytes_ = 0;
+  }
+
+  // Warning (level 1): reclaim textures idle for >= 2 s (and completed on GPU).
+  // Critical (level >= 2): reclaim all textures from completed submissions.
+  constexpr uint64_t kWarningMinIdleMs = 2000;
+  const uint64_t min_idle_ms = level >= 2 ? 0 : kWarningMinIdleMs;
+  const size_t textures_reclaimed =
+      DestroyUnusedTexturesOlderThan(completed_submission_index, min_idle_ms);
+
+  size_t upload_reclaimed = 0;
+  std::shared_ptr<UploadBufferPool> pool;
+  {
+    std::lock_guard<std::mutex> lock(upload_buffer_pool_mutex_);
+    pool = upload_buffer_pool_;
+  }
+  if (pool) {
+    constexpr size_t kWarningKeepIdleUploadBytes = 4ull << 20;
+    upload_reclaimed =
+        pool->TrimIdleBuffers(level >= 2 ? 0 : kWarningKeepIdleUploadBytes);
+  }
+
+  REXLOG_INFO(
+      "[mem-trim] MetalTextureCache level={}: reclaimed textures={} KB "
+      "({} remaining), rename_pool={} KB, upload_pool={} KB",
+      level, textures_reclaimed >> 10, GetTotalTextureCount(),
+      rename_reclaimed >> 10, upload_reclaimed >> 10);
+}
+
 void MetalTextureCache::CompletedSubmissionUpdated(
     uint64_t completed_submission_index) {
   TextureCache::CompletedSubmissionUpdated(completed_submission_index);
   TexRenameCompleted(completed_submission_index);
+  if (pending_memory_trim_level_.load(std::memory_order_acquire) > 0) {
+    ProcessPendingMemoryTrim(completed_submission_index);
+  }
   if (!scaled_resolve_retired_buffers_.empty()) {
     for (auto it = scaled_resolve_retired_buffers_.begin();
          it != scaled_resolve_retired_buffers_.end();) {

@@ -31,6 +31,7 @@
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/sampler_info.h>
 #include <rex/graphics/swap_hook.h>
+#include <rex/swap_fence_pacer.h>
 #include <rex/graphics/trace/trace_hooks.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
@@ -174,6 +175,7 @@ bool CommandProcessor::Initialize() {
 #endif
 
   worker_running_ = true;
+  rex::SwapFencePacer::Instance().OnCommandProcessorStart();
   auto thread = guest_interrupts_.StartHostThread("GPU Commands", [this](const std::stop_token&) {
     worker_thread_raw_.store(rex::thread::Thread::GetCallingThread(),
                              std::memory_order_release);
@@ -191,6 +193,7 @@ bool CommandProcessor::Initialize() {
 
 void CommandProcessor::Shutdown() {
   worker_running_ = false;
+  rex::SwapFencePacer::Instance().OnCommandProcessorShutdown();
   write_ptr_index_event_->Set();
   worker_thread_ = ScopeGuard();
 }
@@ -346,6 +349,7 @@ void CommandProcessor::WorkerThreadMain() {
     // Publish the read index last: InitializeRingBuffer (another thread) takes
     // read == write to mean this batch, writeback included, is complete.
     std::atomic_ref<uint32_t>(read_ptr_index_).store(read_ptr_index);
+    rex::SwapFencePacer::Instance().OnPrimaryBatchFinished();
 
     // FIXME: We're supposed to process the WAIT_UNTIL register at this point,
     // but no games seem to actually use it.
@@ -474,6 +478,7 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
   write_ptr_index_ = value;
+  rex::SwapFencePacer::Instance().OnWritePointerUpdated();
   write_ptr_index_event_->Set();
 }
 
@@ -513,6 +518,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
       memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);
+      rex::SwapFencePacer::Instance().OnGuestFenceWrite();
     }
   } else {
     switch (index) {
@@ -1222,6 +1228,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(ringv10::RingBuffer* reader, u
               6 * sizeof(uint32_t));
   BeforeGuestFenceWrite();
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  rex::SwapFencePacer::Instance().OnSwapExecuted();
 
   ++counter_;
   if (trace_hooks_) {
@@ -1269,6 +1276,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(ringv10::RingBuffer* read
   }
 
   bool matched = false;
+  bool slept_for_vsync = false;
   auto wait_start = std::chrono::steady_clock::now();
   bool wait_logged = false;
   do {
@@ -1324,12 +1332,17 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(ringv10::RingBuffer* read
           // User wants it fast and dangerous.
           rex::thread::MaybeYield();
         } else {
-          rex::thread::Sleep(std::chrono::milliseconds(wait / 0x100));
+          slept_for_vsync = true;
+          rex::SwapFencePacer::Instance().WaitForVblankTick(
+              std::chrono::milliseconds(wait / 0x100));
         }
         rex::thread::SyncMemory();
         ReturnFromWait();
 
         if (!worker_running_) {
+          if (slept_for_vsync) {
+            rex::SwapFencePacer::Instance().OnWaitRegMemVsyncExit();
+          }
           // Short-circuited exit.
           return false;
         }
@@ -1339,6 +1352,10 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(ringv10::RingBuffer* read
       }
     }
   } while (!matched);
+
+  if (slept_for_vsync) {
+    rex::SwapFencePacer::Instance().OnWaitRegMemVsyncExit();
+  }
 
   if (trace_hooks_ && is_memory) [[unlikely]] {
     trace_hooks_->OnMemoryRead(poll_reg_addr & 0x1FFFFFFC, sizeof(uint32_t));
@@ -1430,6 +1447,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(ringv10::RingBuffer* reader,
     memory::store(memory_->TranslatePhysical(addr), write_data);
     write_addr += 4;
   }
+  rex::SwapFencePacer::Instance().OnGuestFenceWrite();
 
   return true;
 }
@@ -1538,6 +1556,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(ringv10::RingBuffer* r
   memory::store(memory_->TranslatePhysical(address), data_value);
   // Guest threads polling this word (D3D fences) can wake now.
   NotifyGuestWrite();
+  rex::SwapFencePacer::Instance().OnGuestFenceWrite();
   return true;
 }
 

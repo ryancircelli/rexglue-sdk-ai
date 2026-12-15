@@ -52,6 +52,7 @@ add_executable(
   gpu/dxbc_operand_test.cpp
   gpu/present_policy_test.cpp
   gpu/vblank_pacing_test.cpp
+  gpu/swap_fence_pacer_test.cpp
   gpu/shader_interpreter_test.cpp
   gpu/shader_translation_test.cpp
   gpu/render_target_cache_test.cpp
@@ -120,6 +121,7 @@ add_executable(
   base/host_alloc_module_test.cpp
   base/host_alloc_forms_test.cpp
   base/interface_test.cpp
+  base/memory_trim_test.cpp
   base/module_test.cpp
   base/module_group_test.cpp
   base/module_served_test.cpp

@@ -127,6 +127,17 @@ REX_IOS_HOST_SURFACE_C_API bool rex_ios_is_backgrounded(void);
  */
 REX_IOS_HOST_SURFACE_C_API bool rex_ios_wait_while_backgrounded(void);
 
+/**
+ * Notifies the engine of a host memory-pressure warning (e.g. UIApplicationDidReceiveMemoryWarning
+ * on iOS). Invokes registered trim handlers so GPU/host caches reclaim expendable memory.
+ *
+ * @param level Severity: 1 = warning (trim stale/idle caches), 2 = critical (aggressive trim).
+ *              Values <= 0 are ignored and return 0.
+ * @return Approximate number of bytes reclaimed immediately by synchronous handlers (deferred
+ *         GPU-thread trims execute safely at the next frame boundary).
+ */
+REX_IOS_HOST_SURFACE_C_API size_t rex_ios_trim_memory(int level);
+
 #ifdef __cplusplus
 }
 #endif

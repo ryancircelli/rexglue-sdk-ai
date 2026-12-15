@@ -117,6 +117,72 @@ void MetalStageCompileCache::PendingStageCompile::Publish(
   ready_cv_.notify_all();
 }
 
+bool MetalStageCompileCache::PendingStageCompile::TryGetReadyBytes(
+    size_t* out_bytes) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!ready_) {
+    return false;
+  }
+  if (out_bytes) {
+    size_t bytes = 0;
+    if (result_) {
+      bytes += result_->metallib_data.capacity();
+      bytes += result_->stage_in_metallib.capacity();
+      bytes += result_->function_name.capacity();
+      bytes += result_->error_message.capacity();
+    }
+    *out_bytes = bytes;
+  }
+  return true;
+}
+
+MetalStageCompileCache::MetalStageCompileCache()
+    : memory_trim_handle_(rex::RegisterMemoryTrimCallback(
+          &MetalStageCompileCache::MemoryTrimThunk, this)) {}
+
+MetalStageCompileCache::~MetalStageCompileCache() {
+  if (memory_trim_handle_) {
+    rex::UnregisterMemoryTrimCallback(memory_trim_handle_);
+    memory_trim_handle_ = 0;
+  }
+}
+
+size_t MetalStageCompileCache::MemoryTrimThunk(int level, void* context) {
+  auto* cache = static_cast<MetalStageCompileCache*>(context);
+  return cache ? cache->TrimMemory(level) : 0;
+}
+
+size_t MetalStageCompileCache::TrimMemory(int level) {
+  if (level <= 0) {
+    return 0;
+  }
+  std::vector<std::shared_ptr<PendingStageCompile>> evicted;
+  size_t reclaimed_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      size_t entry_bytes = 0;
+      if (it->second && it->second->TryGetReadyBytes(&entry_bytes)) {
+        reclaimed_bytes += entry_bytes;
+        evicted.push_back(std::move(it->second));
+        it = entries_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (level >= 2 && entries_.empty()) {
+      entries_.rehash(0);
+    }
+  }
+  if (!evicted.empty()) {
+    REXLOG_INFO(
+        "[mem-trim] MetalStageCompileCache level={}: evicted {} compiled "
+        "entries (~{} KB)",
+        level, evicted.size(), reclaimed_bytes >> 10);
+  }
+  return reclaimed_bytes;
+}
+
 MetalStageCompileKey MetalStageCompileCache::BuildKey(
     const MetalStageCompileRequest& request) {
   MetalStageCompileKey key = {};

@@ -1051,6 +1051,42 @@ bool TextureCache::DestroyOldestTextureIfUnused(
   return true;
 }
 
+size_t TextureCache::DestroyUnusedTexturesOlderThan(
+    uint64_t completed_submission_index, uint64_t min_idle_ms) {
+  const uint64_t current_time = rex::chrono::Clock::QueryHostUptimeMillis();
+  size_t reclaimed_bytes = 0;
+  bool destroyed_any = false;
+  while (texture_used_first_ != nullptr) {
+    Texture* texture = texture_used_first_;
+    if (texture->last_usage_submission_index() > completed_submission_index) {
+      break;
+    }
+    if (min_idle_ms > 0 &&
+        (texture->last_usage_time() + min_idle_ms) > current_time) {
+      break;
+    }
+    if (!destroyed_any) {
+      destroyed_any = true;
+      ResetTextureBindings();
+    }
+    const size_t texture_bytes = static_cast<size_t>(texture->GetHostMemoryUsage());
+    auto found_texture_it = textures_.find(texture->key());
+    assert_true(found_texture_it != textures_.end());
+    if (found_texture_it == textures_.end()) {
+      break;
+    }
+    assert_true(found_texture_it->second.get() == texture);
+    textures_.erase(found_texture_it);
+    ++textures_generation_;
+    BumpLoadCheckEpoch();
+    reclaimed_bytes += texture_bytes;
+  }
+  if (destroyed_any) {
+    COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
+  }
+  return reclaimed_bytes;
+}
+
 namespace {
 bool TexKeyMemoVerifyEnabled() {
   // getenv-ok: read once.

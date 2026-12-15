@@ -7,16 +7,21 @@
 #include <rex/ui/ios_host_surface_c.h>
 #include <rex/game_info.h>
 #include <rex/launch_request.h>
+#include <rex/memory_trim.h>
 
 #include "base/app_state.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -46,6 +51,32 @@ GlobalIOSLifecycleStore& LifecycleStore() {
   return store;
 }
 
+struct MemoryTrimEntry {
+  rex::MemoryTrimHandle handle = 0;
+  rex::MemoryTrimCallback callback = nullptr;
+  void* context = nullptr;
+  bool removed = false;
+  uint32_t active_invocations = 0;
+  std::thread::id last_invoking_thread{};
+};
+
+struct GlobalMemoryTrimRegistry {
+  std::mutex mutex;
+  std::condition_variable done_cv;
+  rex::MemoryTrimHandle next_handle = 1;
+  std::vector<MemoryTrimEntry> entries;
+};
+
+GlobalMemoryTrimRegistry& TrimRegistry() {
+  static GlobalMemoryTrimRegistry registry;
+  return registry;
+}
+
+size_t SaturatingAdd(size_t a, size_t b) {
+  const size_t max_val = std::numeric_limits<size_t>::max();
+  return a > max_val - b ? max_val : a + b;
+}
+
 void CopyCString(const std::string& src, char* dst, size_t cap) {
   if (!dst || cap == 0) {
     return;
@@ -58,6 +89,62 @@ void CopyCString(const std::string& src, char* dst, size_t cap) {
 }
 
 }  // namespace
+
+namespace rex {
+
+MemoryTrimHandle RegisterMemoryTrimCallback(MemoryTrimCallback callback, void* context) {
+  if (!callback) {
+    return 0;
+  }
+  auto& reg = TrimRegistry();
+  std::lock_guard lock(reg.mutex);
+  const MemoryTrimHandle handle = reg.next_handle++;
+  if (reg.next_handle == 0) {
+    reg.next_handle = 1;
+  }
+  MemoryTrimEntry entry;
+  entry.handle = handle;
+  entry.callback = callback;
+  entry.context = context;
+  reg.entries.push_back(entry);
+  return handle;
+}
+
+void UnregisterMemoryTrimCallback(MemoryTrimHandle handle) {
+  if (handle == 0) {
+    return;
+  }
+  auto& reg = TrimRegistry();
+  const auto self = std::this_thread::get_id();
+  std::unique_lock lock(reg.mutex);
+  auto find_entry = [&] {
+    return std::find_if(reg.entries.begin(), reg.entries.end(),
+                        [handle](const MemoryTrimEntry& e) { return e.handle == handle; });
+  };
+  auto it = find_entry();
+  if (it == reg.entries.end()) {
+    return;
+  }
+  it->removed = true;
+  if (it->active_invocations == 0) {
+    reg.entries.erase(it);
+    return;
+  }
+  if (it->active_invocations == 1 && it->last_invoking_thread == self) {
+    // Re-entrant unregister from inside the callback itself: the caller cleans up when done.
+    return;
+  }
+  reg.done_cv.wait(lock, [&] {
+    auto cur = find_entry();
+    return cur == reg.entries.end() || cur->active_invocations == 0;
+  });
+  it = find_entry();
+  if (it != reg.entries.end() && it->active_invocations == 0) {
+    reg.entries.erase(it);
+  }
+}
+
+}  // namespace rex
 
 namespace rex::detail {
 
@@ -239,6 +326,64 @@ REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_take_pending_relaunch(char* out_modul
 
 REX_IOS_HOST_SURFACE_C_API void rex_ios_set_game_registrar(void* fn) {
   rex::SetGameRegistrar(reinterpret_cast<rex::GameRegistrarFn>(fn));
+}
+
+REX_IOS_HOST_SURFACE_C_API size_t rex_ios_trim_memory(int level) {
+  if (level <= 0) {
+    return 0;
+  }
+  auto& reg = TrimRegistry();
+  std::vector<rex::MemoryTrimHandle> snapshot_handles;
+  {
+    std::lock_guard lock(reg.mutex);
+    snapshot_handles.reserve(reg.entries.size());
+    for (const auto& entry : reg.entries) {
+      if (!entry.removed && entry.callback) {
+        snapshot_handles.push_back(entry.handle);
+      }
+    }
+  }
+  const auto self = std::this_thread::get_id();
+  size_t total_freed = 0;
+  for (rex::MemoryTrimHandle handle : snapshot_handles) {
+    rex::MemoryTrimCallback cb = nullptr;
+    void* ctx = nullptr;
+    {
+      std::lock_guard lock(reg.mutex);
+      auto it = std::find_if(reg.entries.begin(), reg.entries.end(),
+                             [handle](const MemoryTrimEntry& e) { return e.handle == handle; });
+      if (it == reg.entries.end() || it->removed || !it->callback) {
+        continue;
+      }
+      cb = it->callback;
+      ctx = it->context;
+      ++it->active_invocations;
+      it->last_invoking_thread = self;
+    }
+
+    const size_t freed = cb(level, ctx);
+    total_freed = SaturatingAdd(total_freed, freed);
+
+    bool notify = false;
+    {
+      std::lock_guard lock(reg.mutex);
+      auto it = std::find_if(reg.entries.begin(), reg.entries.end(),
+                             [handle](const MemoryTrimEntry& e) { return e.handle == handle; });
+      if (it != reg.entries.end()) {
+        if (it->active_invocations > 0) {
+          --it->active_invocations;
+        }
+        if (it->active_invocations == 0 && it->removed) {
+          reg.entries.erase(it);
+          notify = true;
+        }
+      }
+    }
+    if (notify) {
+      reg.done_cv.notify_all();
+    }
+  }
+  return total_freed;
 }
 
 }  // extern "C"

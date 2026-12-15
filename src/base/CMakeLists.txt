@@ -40,6 +40,7 @@ target_sources(
           process_lifecycle.cpp
           ring_buffer.cpp
           spin_count.cpp
+          swap_fence_pacer.cpp
           settings/aliases.cpp
           settings/parse.cpp
           settings/setting.cpp

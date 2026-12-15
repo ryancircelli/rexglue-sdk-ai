@@ -31,6 +31,7 @@
 #include "rex/graphics/util/draw.h"
 #include "rex/graphics/xenos.h"
 #include "rex/memory.h"
+#include "rex/memory_trim.h"
 
 #include "third_party/metal-cpp/Metal/Metal.hpp"
 
@@ -249,15 +250,7 @@ class MetalTextureCache : public TextureCache {
   // TextureCache virtual method overrides
   void RequestTextures(uint32_t used_texture_mask) override;
   // [load-check-exact] frame count for the verify mode.
-  void BeginFrame() override {
-    ++exact_verify_frame_;
-    // The process hard-exits at close: log the totals every 256 frames.
-    if (!(exact_verify_frame_ & 255) && (load_hint_used_ | load_hint_rechecks_ | request_deferred_loads_ |
-                                          request_gap_loads_)) {
-      LogLoadCheckSummary("frame");
-    }
-    TextureCache::BeginFrame();
-  }
+  void BeginFrame() override;
   struct TextureMaterializationPlan;
   void RequestTexturesWithoutLoading(
       uint32_t used_texture_mask,
@@ -1174,6 +1167,12 @@ class MetalTextureCache : public TextureCache {
                          bool load_mips);
   std::unordered_map<std::string, uint64_t> rtt_census_sigs_;
   uint64_t rtt_census_last_log_us_ = 0;
+
+  static size_t MemoryTrimThunk(int level, void* context);
+  size_t HandleMemoryTrim(int level);
+  void ProcessPendingMemoryTrim(uint64_t completed_submission_index);
+  rex::MemoryTrimHandle memory_trim_handle_ = 0;
+  std::atomic<int> pending_memory_trim_level_{0};
 };
 
 }  // namespace metal

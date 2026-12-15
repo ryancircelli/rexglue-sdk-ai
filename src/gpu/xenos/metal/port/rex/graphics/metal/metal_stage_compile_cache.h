@@ -21,6 +21,7 @@
 #include <unordered_map>
 
 #include "rex/graphics/metal/metal_shader_converter.h"
+#include "rex/memory_trim.h"
 
 namespace rex {
 namespace gpu::v10 {
@@ -135,11 +136,13 @@ class MetalStageCompileCache {
   using CompileFn =
       std::function<std::shared_ptr<const MetalStageCompileResult>()>;
 
-  MetalStageCompileCache() = default;
-  ~MetalStageCompileCache() = default;
+  MetalStageCompileCache();
+  ~MetalStageCompileCache();
 
   MetalStageCompileCache(const MetalStageCompileCache&) = delete;
   MetalStageCompileCache& operator=(const MetalStageCompileCache&) = delete;
+
+  size_t TrimMemory(int level);
 
   std::shared_ptr<const MetalStageCompileResult> GetOrCompile(
       const MetalStageCompileRequest& request, CompileFn compile_fn);
@@ -155,9 +158,10 @@ class MetalStageCompileCache {
    public:
     std::shared_ptr<const MetalStageCompileResult> Wait();
     void Publish(std::shared_ptr<const MetalStageCompileResult> result);
+    bool TryGetReadyBytes(size_t* out_bytes) const;
 
    private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable ready_cv_;
     bool ready_ = false;
     std::shared_ptr<const MetalStageCompileResult> result_;
@@ -170,6 +174,9 @@ class MetalStageCompileCache {
                        const MetalStageCompileResult& result);
   void AddOwnerCompileTime(uint64_t us);
   void AddWaitTime(uint64_t ms);
+
+  static size_t MemoryTrimThunk(int level, void* context);
+  rex::MemoryTrimHandle memory_trim_handle_ = 0;
 
   mutable std::mutex mutex_;
   std::unordered_map<MetalStageCompileKey, std::shared_ptr<PendingStageCompile>,

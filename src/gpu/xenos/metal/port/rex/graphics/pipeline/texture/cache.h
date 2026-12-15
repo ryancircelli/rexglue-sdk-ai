@@ -637,6 +637,8 @@ class TextureCache {
   // invalid if the implementation is destroyed before the texture.
   void DestroyAllTextures(bool from_destructor = false);
   bool DestroyOldestTextureIfUnused(uint64_t completed_submission_index);
+  size_t DestroyUnusedTexturesOlderThan(uint64_t completed_submission_index,
+                                        uint64_t min_idle_ms);
 
   // Whether the signed version of the texture has a different representation on
   // the host than its unsigned version (for example, if it's a fixed-point
