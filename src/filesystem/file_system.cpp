@@ -1,8 +1,10 @@
 #include "filesystem/file_system.h"
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <system_error>
 #include <utility>
 
@@ -60,11 +62,124 @@ bool StartsWithComponents(std::string_view path, std::string_view prefix) {
   return path.size() == prefix.size() || prefix.ends_with('\\') || path[prefix.size()] == '\\';
 }
 
+// Same result as string::utf8_find_base_guest_path, as a view into path.
+std::string_view BasePath(std::string_view path) {
+  size_t end = path.size();
+  while (end > 0 && path[end - 1] == '\\') {
+    --end;
+  }
+  if (end == 0) {
+    return {};
+  }
+  const size_t sep = path.rfind('\\', end - 1);
+  if (sep == std::string_view::npos) {
+    return {};
+  }
+  size_t base_end = sep;
+  while (base_end > 0 && path[base_end - 1] == '\\') {
+    --base_end;
+  }
+  if (base_end == 0) {
+    return {};
+  }
+  // A volume root such as "D:" keeps its separator.
+  return path[base_end - 1] == ':' ? path.substr(0, sep + 1) : path.substr(0, base_end);
+}
+
 }  // namespace
 
-Result<FileSystem::Resolved> FileSystem::ResolveMount(std::string_view path,
+// Inline room for any real guest path; longer ones spill to the heap.
+struct FileSystem::PathScratch {
+  class Buffer {
+   public:
+    /** Returns room for n bytes, valid until the next call. */
+    char* Reserve(size_t n) {
+      if (n <= inline_.size()) {
+        return inline_.data();
+      }
+      heap_.resize(n);
+      return heap_.data();
+    }
+
+    /** Stores a, then b, and returns the joined view. Neither may view this buffer. */
+    std::string_view Assign(std::string_view a, std::string_view b = {}) {
+      char* out = Reserve(a.size() + b.size());
+      std::copy(a.begin(), a.end(), out);
+      std::copy(b.begin(), b.end(), out + a.size());
+      return {out, a.size() + b.size()};
+    }
+
+   private:
+    std::array<char, 512> inline_;
+    std::string heap_;
+  };
+
+  /**
+   * Canonicalizes like string::utf8_canonicalize_guest_path (split on / and \, drop ".", ".."
+   * never pops a "x:" device, rooted only by a leading \) without a vector or string per call.
+   */
+  std::string_view Canonicalize(std::string_view path) {
+    constexpr size_t kMaxParts = 64;
+    if (path.empty()) {
+      return {};
+    }
+    std::array<std::string_view, kMaxParts> parts;
+    size_t count = 0;
+    for (size_t pos = 0; pos < path.size();) {
+      size_t end = path.find_first_of("\\/", pos);
+      if (end == std::string_view::npos) {
+        end = path.size();
+      }
+      const std::string_view part = path.substr(pos, end - pos);
+      pos = end + 1;
+      if (part.empty() || part == ".") {
+        continue;
+      }
+      if (part == "..") {
+        if (count > 0 && !parts[count - 1].ends_with(':')) {
+          --count;
+        }
+        continue;
+      }
+      if (count == kMaxParts) {
+        // shortcut: absurdly deep paths take the allocating canonicalizer.
+        return canonical_.Assign(string::utf8_canonicalize_guest_path(path));
+      }
+      parts[count++] = part;
+    }
+    const bool rooted = path.front() == '\\';
+    size_t size = rooted ? 1 : 0;
+    for (size_t i = 0; i < count; ++i) {
+      size += parts[i].size() + (i > 0 ? 1 : 0);
+    }
+    char* out = canonical_.Reserve(size);
+    char* cursor = out;
+    if (rooted) {
+      *cursor++ = '\\';
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (i > 0) {
+        *cursor++ = '\\';
+      }
+      cursor = std::copy(parts[i].begin(), parts[i].end(), cursor);
+    }
+    return {out, size};
+  }
+
+  Buffer canonical_;
+  Buffer link_a_;
+  Buffer link_b_;
+};
+
+Result<FileSystem::Resolved> FileSystem::ResolveMount(std::string_view path, PathScratch& scratch,
                                                       bool log_missing) const {
-  std::string resolved = string::utf8_canonicalize_guest_path(path);
+  return ResolveCanonical(scratch.Canonicalize(path), scratch, log_missing);
+}
+
+Result<FileSystem::Resolved> FileSystem::ResolveCanonical(std::string_view resolved,
+                                                          PathScratch& scratch,
+                                                          bool log_missing) const {
+  const std::string_view original = resolved;
   for (size_t depth = 0;; ++depth) {
     const auto link = std::ranges::find_if(
         links_, [&](const auto& entry) { return StartsWithComponents(resolved, entry.first); });
@@ -72,10 +187,14 @@ Result<FileSystem::Resolved> FileSystem::ResolveMount(std::string_view path,
       break;
     }
     if (depth == kMaxLinkDepth) {
-      return Err<Resolved>(
-          BuildError(FileSystemError::kInvalidPath, std::format("links of '{}' do not end", path)));
+      return Err<Resolved>(BuildError(FileSystemError::kInvalidPath,
+                                      std::format("links of '{}' do not end", original)));
     }
-    resolved = link->second + (resolved.size() > link->first.size() ? resolved.substr(link->first.size()) : std::string());
+    // Ping-pong between two buffers: the target is built from a view of the other one.
+    PathScratch::Buffer& dest = depth % 2 == 0 ? scratch.link_a_ : scratch.link_b_;
+    resolved = dest.Assign(link->second, resolved.size() > link->first.size()
+                                             ? resolved.substr(link->first.size())
+                                             : std::string_view());
   }
   // Longest mount wins, so a mount under Harddisk0 is not swallowed by the Harddisk0 null mount.
   auto provider = providers_.end();
@@ -88,22 +207,28 @@ Result<FileSystem::Resolved> FileSystem::ResolveMount(std::string_view path,
   }
   if (provider == providers_.end()) {
     if (log_missing) {
-      REXFS_ERROR("no mount covers '{}'", path);
+      REXFS_ERROR("no mount covers '{}'", original);
     }
     return Err<Resolved>(
-        BuildError(FileSystemError::kNoMount, std::format("no mount covers '{}'", path)));
+        BuildError(FileSystemError::kNoMount, std::format("no mount covers '{}'", original)));
   }
   const size_t mount_size = (*provider)->GetMountPath().size();
   return Resolved{provider->get(),
-                  resolved.size() > mount_size ? resolved.substr(mount_size) : std::string()};
+                  resolved.size() > mount_size ? resolved.substr(mount_size) : std::string_view()};
 }
 
 Result<Node*> FileSystem::ResolveNode(std::string_view path) const {
-  REX_TRY(Resolved resolved, ResolveMount(path));
+  PathScratch scratch;
+  return ResolveNodeCanonical(scratch.Canonicalize(path));
+}
+
+Result<Node*> FileSystem::ResolveNodeCanonical(std::string_view path) const {
+  PathScratch scratch;
+  REX_TRY(Resolved resolved, ResolveCanonical(path, scratch));
   Node* node = resolved.provider->Resolve(resolved.relative);
   if (!node) {
     REXFS_DEBUG("'{}' is not on mount '{}'", path, resolved.provider->GetMountPath());
-    const std::string folder = string::utf8_find_base_guest_path(resolved.relative);
+    const std::string_view folder = BasePath(resolved.relative);
     Node* parent =
         folder.empty() ? &resolved.provider->GetRoot() : resolved.provider->Resolve(folder);
     const FileSystemError code = parent && parent->IsDirectory() ? FileSystemError::kNotFound
@@ -122,7 +247,8 @@ void FileSystem::WaitUnlocked() {
 }
 
 std::unique_lock<std::recursive_mutex> FileSystem::LockMount(std::string_view path) const {
-  auto resolved = ResolveMount(path, false);
+  PathScratch scratch;
+  auto resolved = ResolveMount(path, scratch, false);
   if (!resolved) {
     return {};
   }
@@ -135,9 +261,10 @@ Result<Node*> FileSystem::CreatePath(Node* root, std::string_view path, FileAttr
   if (root) {
     relative = path;
   } else {
-    REX_TRY(Resolved resolved, ResolveMount(path));
+    PathScratch scratch;
+    REX_TRY(Resolved resolved, ResolveMount(path, scratch));
     provider = resolved.provider;
-    relative = std::move(resolved.relative);
+    relative = std::string(resolved.relative);
   }
   const std::vector<std::string_view> parts = string::utf8_split_path(relative);
   if (parts.empty()) {
@@ -160,9 +287,18 @@ Result<Node*> FileSystem::CreatePath(Node* root, std::string_view path, FileAttr
 Result<Opened> FileSystem::OpenFrom(Node* root, std::string_view requested,
                                     const OpenOptions& options, bool retried) {
   std::lock_guard lock(mutex_);
-  const std::string canonical = string::utf8_canonicalize_guest_path(requested);
-  const std::string_view path = canonical;
-  const auto mount_lock = root ? std::unique_lock(root->GetProvider().GetMutex()) : LockMount(path);
+  PathScratch canonical_scratch;
+  const std::string_view path = canonical_scratch.Canonicalize(requested);
+  // One mount walk serves the lock and, below, both the parent and the node lookup.
+  PathScratch mount_scratch;
+  std::unique_lock<std::recursive_mutex> mount_lock;
+  std::optional<Resolved> mount;
+  if (root) {
+    mount_lock = std::unique_lock(root->GetProvider().GetMutex());
+  } else if (auto resolved_mount = ResolveCanonical(path, mount_scratch, false)) {
+    mount = *resolved_mount;
+    mount_lock = std::unique_lock(mount->provider->GetMutex());
+  }
   Access access = ExpandAccess(options.access);
   auto not_found = [&] {
     return Err<Opened>(
@@ -175,7 +311,14 @@ Result<Opened> FileSystem::OpenFrom(Node* root, std::string_view requested,
 
   Node* parent = nullptr;
   Node* node = nullptr;
-  const std::string base = string::utf8_find_base_guest_path(path);
+  const std::string_view base = BasePath(path);
+  // Strictly below its mount, the parent is on the same mount: no further mount walks needed.
+  Node* fast_parent = nullptr;
+  if (!root && mount && !mount->relative.empty() && !base.empty()) {
+    const std::string_view parent_relative = BasePath(mount->relative);
+    fast_parent = parent_relative.empty() ? &mount->provider->GetRoot()
+                                          : mount->provider->Resolve(parent_relative);
+  }
   if (root) {
     Provider& provider = root->GetProvider();
     parent = base.empty() ? root
@@ -184,9 +327,15 @@ Result<Opened> FileSystem::OpenFrom(Node* root, std::string_view requested,
       return path_not_found();
     }
     node = provider.Resolve(string::utf8_join_guest_paths(root->GetPath(), path));
+  } else if (fast_parent) {
+    parent = fast_parent;
+    if (!parent->IsDirectory()) {
+      return path_not_found();
+    }
+    node = mount->provider->Resolve(mount->relative);
   } else {
     if (!base.empty()) {
-      auto resolved_parent = ResolveNode(base);
+      auto resolved_parent = ResolveNodeCanonical(base);
       if (!resolved_parent) {
         const bool missing = CodeOf(resolved_parent.error()) == FileSystemError::kNotFound;
         return missing ? path_not_found() : Err<Opened>(resolved_parent.error());
@@ -196,7 +345,7 @@ Result<Opened> FileSystem::OpenFrom(Node* root, std::string_view requested,
         return path_not_found();
       }
     }
-    if (auto resolved = ResolveNode(path)) {
+    if (auto resolved = ResolveNodeCanonical(path)) {
       node = *resolved;
     }
   }
@@ -555,7 +704,8 @@ Result<void> FileSystem::Move(Node& node, std::string_view to, bool replace_exis
   } else if (base.empty()) {
     parent = node.GetParent();
   } else {
-    REX_TRY(Resolved resolved, ResolveMount(base));
+    PathScratch scratch;
+    REX_TRY(Resolved resolved, ResolveMount(base, scratch));
     if (resolved.provider != &node.GetProvider()) {
       return Err(
           BuildError(FileSystemError::kNotSameDevice,
@@ -580,7 +730,8 @@ Result<void> FileSystem::Move(Node& node, std::string_view to, bool replace_exis
 
 Result<VolumeStat> FileSystem::GetVolume(std::string_view path) {
   std::lock_guard lock(mutex_);
-  REX_TRY(Resolved resolved, ResolveMount(path));
+  PathScratch scratch;
+  REX_TRY(Resolved resolved, ResolveMount(path, scratch));
   return resolved.provider->GetVolume();
 }
 

@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <rex/filesystem/file_stat.h>
@@ -28,6 +29,41 @@ namespace rex::filesystem {
 
 class Provider;
 class WildcardMatcher;
+
+/** Lowercases an ASCII byte; the VFS only folds ASCII, like utf8_equal_case. */
+[[nodiscard]] constexpr char AsciiLower(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+/** Case-insensitive (ASCII) equality with no allocation. */
+[[nodiscard]] inline bool AsciiEqualNoCase(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i] != b[i] && AsciiLower(a[i]) != AsciiLower(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** FNV-1a over the ASCII-lowercased bytes, so names that differ only by case hash alike. */
+struct AsciiNoCaseHash {
+  [[nodiscard]] size_t operator()(std::string_view s) const noexcept {
+    u64 h = 14695981039346656037ull;
+    for (const char c : s) {
+      h = (h ^ static_cast<u8>(AsciiLower(c))) * 1099511628211ull;
+    }
+    return static_cast<size_t>(h);
+  }
+};
+
+struct AsciiNoCaseEqual {
+  [[nodiscard]] bool operator()(std::string_view a, std::string_view b) const noexcept {
+    return AsciiEqualNoCase(a, b);
+  }
+};
 
 /**
  * Reports whether access allows reading.
@@ -132,7 +168,7 @@ class Node : public NonCopyable {
   /** Returns the children in insertion order. */
   [[nodiscard]] const std::vector<std::unique_ptr<Node>>& GetChildren() const { return children_; }
 
-  /** Returns the child with a name, case insensitive, or null. */
+  /** Returns the child with a name, case insensitive, or null. O(1) for large directories. */
   [[nodiscard]] Node* GetChild(std::string_view name);
 
   /**
@@ -270,6 +306,18 @@ class Node : public NonCopyable {
   std::vector<std::unique_ptr<Node>> children_; /**< Children in insertion order. */
 
  private:
+  using ChildIndex = std::unordered_map<std::string_view, Node*, AsciiNoCaseHash, AsciiNoCaseEqual>;
+
+  /** Finds a child by name; the caller holds the provider mutex. */
+  [[nodiscard]] Node* FindChildLocked(std::string_view name);
+
+  /**
+   * Case-insensitive name index over children_, keys view each child's info_.name. Built lazily
+   * once a directory is big enough to matter, kept up to date by appends, and dropped by anything
+   * that removes or renames a child. The first child wins a name clash, like the linear scan.
+   */
+  ChildIndex child_index_;
+  bool child_index_valid_ = false;
   Provider* provider_;
   Node* parent_;
   u32 open_count_ = 0;

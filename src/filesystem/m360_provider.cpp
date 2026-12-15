@@ -53,8 +53,9 @@ MountEntry MakeReadOnly(MountEntry entry) {
   return entry;
 }
 
-std::vector<std::string_view> SplitForwardPath(std::string_view path) {
-  std::vector<std::string_view> parts;
+// Fills `parts` (cleared first) so BuildTree reuses one vector across every TOC entry.
+void SplitForwardPath(std::string_view path, std::vector<std::string_view>& parts) {
+  parts.clear();
   size_t pos = 0;
   while (pos < path.size()) {
     const size_t slash = path.find('/', pos);
@@ -65,7 +66,6 @@ std::vector<std::string_view> SplitForwardPath(std::string_view path) {
     parts.push_back(path.substr(pos, slash - pos));
     pos = slash + 1;
   }
-  return parts;
 }
 
 }  // namespace
@@ -113,8 +113,9 @@ Result<void> M360Provider::BuildTree(std::string_view mount_slice) {
   for (size_t layer_idx = 0; layer_idx < archives_.size(); ++layer_idx) {
     const std::shared_ptr<M360Archive>& archive = archives_[layer_idx];
     const std::vector<const M360Entry*> entries = archive->EntriesForMount(mount_slice);
+    std::vector<std::string_view> parts;
     for (const M360Entry* entry : entries) {
-      const std::vector<std::string_view> parts = SplitForwardPath(entry->path);
+      SplitForwardPath(entry->path, parts);
       if (parts.empty()) {
         continue;
       }

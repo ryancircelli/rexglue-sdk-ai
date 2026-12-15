@@ -1022,4 +1022,185 @@ REX_TEST_CASE_METHOD(Fixture, "M360 v2 compression ratio and throughput on mixed
 }
 #endif
 
+namespace {
+
+// A TOC shaped like a real game: one big res/ folder of textures (the hot, wide directory), a
+// nested folder, a few root files, and one update-slice overlay of a game-slice name.
+std::vector<SynthEntry> LookupTocEntries(size_t textures) {
+  std::vector<SynthEntry> entries;
+  for (size_t i = 0; i < textures; ++i) {
+    entries.push_back({"game", std::format("res/tex_{:05}.png", i), std::format("tex{}", i)});
+  }
+  for (size_t i = 0; i < 100; ++i) {
+    entries.push_back({"game", std::format("res/Sub Dir/Item_{:03}.bin", i), std::format("item{}", i)});
+  }
+  entries.push_back({"game", "default.xex", "XEX"});
+  entries.push_back({"game", "res/shared.txt", "FROM_GAME"});
+  entries.push_back({"update", "res/shared.txt", "FROM_UPDATE"});
+  entries.push_back({"update", "res/only_update.txt", "ONLY_UPDATE"});
+  return entries;
+}
+
+}  // namespace
+
+REX_TEST_CASE_METHOD(Fixture, "M360 VFS lookups resolve every spelling of a path and miss cleanly",
+                     "[filesystem][m360][lookup]") {
+  const auto archive_path = WriteSyntheticM360(GetTemp() / "lookup.m360", LookupTocEntries(4000));
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(archive_path, {}, MountFlags::kNone));
+
+  // Every spelling of one file names the same node: case, slash direction, doubled and
+  // trailing separators, "." and "..", device aliases.
+  for (const char* spelling : {
+           "game:\\res\\tex_01234.png",
+           "GAME:\\RES\\TEX_01234.PNG",
+           "game:/res/tex_01234.png",
+           "game:\\\\res\\\\tex_01234.png",
+           "game:\\res\\.\\tex_01234.png",
+           "game:\\res\\Sub Dir\\..\\tex_01234.png",
+           "d:\\Res\\Tex_01234.Png",
+           "\\Device\\Harddisk0\\Partition1\\res\\tex_01234.png",
+           "\\DEVICE\\HARDDISK0\\PARTITION1\\RES\\TEX_01234.PNG",
+       }) {
+    INFO(spelling);
+    auto stat = GetFileSystem().Stat(spelling);
+    REQUIRE(stat);
+    CHECK(stat->size == 7);
+    CHECK(ReadText(*Open(spelling).file) == "tex1234");
+  }
+  CHECK(GetFileSystem().Stat("game:\\res\\Sub Dir\\item_099.BIN"));
+  CHECK(GetFileSystem().Stat("game:\\res\\"));           // trailing separator, a directory
+  CHECK(GetFileSystem().Stat("game:\\res\\Sub Dir\\/"));
+  CHECK(GetFileSystem().Stat("game:\\"));
+
+  // Misses: the mipmap probe every texture makes, a miss in a missing folder, and a file used
+  // as a folder.
+  const auto code_of_open = [&](std::string_view path) {
+    auto opened = GetFileSystem().Open(path, {});
+    REQUIRE_FALSE(opened);
+    return CodeOf(opened.error());
+  };
+  CHECK(code_of_open("game:\\res\\tex_01234_MipmapLevel2.png") == FileSystemError::kNotFound);
+  CHECK(code_of_open("GAME:\\RES\\TEX_01234_MIPMAPLEVEL2.PNG") == FileSystemError::kNotFound);
+  CHECK(code_of_open("game:\\nope\\tex_01234.png") == FileSystemError::kPathNotFound);
+  CHECK(code_of_open("game:\\res\\tex_01234.png\\child") == FileSystemError::kPathNotFound);
+  CHECK(code_of_open("game:\\res\\tex_04000.png") == FileSystemError::kNotFound);
+  CHECK_FALSE(GetFileSystem().Stat("game:\\res\\tex_01234_MipmapLevel2.png"));
+  CHECK_FALSE(GetFileSystem().Stat("nomount:\\res\\tex_01234.png"));
+}
+
+REX_TEST_CASE_METHOD(Fixture, "M360 update: overlays are separate from game: in one archive",
+                     "[filesystem][m360][lookup]") {
+  const auto archive_path = WriteSyntheticM360(GetTemp() / "overlay.m360", LookupTocEntries(64));
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(archive_path, {}, MountFlags::kNone));
+
+  CHECK(ReadText(*Open("game:\\res\\SHARED.txt").file) == "FROM_GAME");
+  CHECK(ReadText(*Open("update:\\RES\\shared.TXT").file) == "FROM_UPDATE");
+  CHECK(ReadText(*Open("update:\\res\\only_update.txt").file) == "ONLY_UPDATE");
+  CHECK_FALSE(GetFileSystem().Stat("game:\\res\\only_update.txt"));
+  CHECK_FALSE(GetFileSystem().Stat("update:\\res\\tex_00001.png"));
+}
+
+REX_TEST_CASE_METHOD(Fixture, "M360 provider resolves 4000 names through the child index",
+                     "[filesystem][m360][lookup]") {
+  const auto archive_path = WriteSyntheticM360(GetTemp() / "provider.m360", LookupTocEntries(4000));
+  auto archive = M360Archive::Open(archive_path);
+  REQUIRE(archive);
+  MountEntry entry{"\\Device\\Harddisk0\\Partition1", ProviderType::kM360Archive, archive_path,
+                   MountFlags::kNone, {}, "game"};
+  auto provider = M360Provider::CreateFromArchive(entry, *archive);
+  REQUIRE(provider);
+  Provider& p = **provider;
+  for (size_t i = 0; i < 4000; i += 7) {
+    const std::string name = std::format("tex_{:05}.png", i);
+    Node* exact = p.Resolve("res\\" + name);
+    REQUIRE(exact);
+    CHECK(exact->GetName() == name);
+    CHECK(p.Resolve("\\RES/" + name) == exact);
+    CHECK(p.Resolve("//res//" + name + "//") == exact);
+    CHECK_FALSE(p.Resolve("res\\" + name + "_MipmapLevel2.png"));
+  }
+  CHECK(p.Resolve("") == &p.GetRoot());
+  CHECK(p.Resolve("\\") == &p.GetRoot());
+  CHECK(p.Resolve("res\\sub dir\\ITEM_005.bin"));
+  CHECK_FALSE(p.Resolve("res\\sub dir\\item_100.bin"));
+}
+
+REX_TEST_CASE_METHOD(Fixture, "Wide host folder index follows create, rename and delete",
+                     "[filesystem][lookup]") {
+  for (int i = 0; i < 48; ++i) {
+    WriteHost(GetTemp() / std::format("File_{:02}.txt", i), std::format("v{}", i));
+  }
+  MountTemp("\\Device\\Wide");
+  auto& fs = GetFileSystem();
+  CHECK(ReadText(*Open("\\Device\\Wide\\FILE_17.TXT").file) == "v17");
+
+  REQUIRE(fs.Rename("\\Device\\Wide\\File_17.txt", "\\Device\\Wide\\Renamed.txt", false));
+  CHECK_FALSE(fs.Stat("\\Device\\Wide\\file_17.txt"));
+  CHECK(ReadText(*Open("\\Device\\Wide\\RENAMED.TXT").file) == "v17");
+
+  REQUIRE(fs.Remove("\\Device\\Wide\\File_03.txt"));
+  CHECK_FALSE(fs.Stat("\\Device\\Wide\\file_03.txt"));
+  CHECK(fs.Stat("\\Device\\Wide\\file_04.txt"));
+
+  OpenOptions create;
+  create.access = Access::kReadAccess | Access::kWriteAccess;
+  create.disposition = Disposition::kCreate;
+  { auto made = Open("\\Device\\Wide\\Brand_New.bin", create); }
+  CHECK(fs.Stat("\\Device\\Wide\\BRAND_NEW.BIN"));
+
+  // A removed name can be taken again by a different spelling.
+  REQUIRE(fs.Rename("\\Device\\Wide\\Brand_New.bin", "\\Device\\Wide\\file_03.TXT", false));
+  CHECK(fs.Stat("\\Device\\Wide\\FILE_03.txt"));
+  CHECK_FALSE(fs.Stat("\\Device\\Wide\\brand_new.bin"));
+}
+
+// Lookup microbenchmark: 100k positive and 100k negative lookups on a 4,000+ entry TOC, through
+// the raw provider and the FileSystem. Prints ns/lookup; run with [lookup-bench].
+REX_TEST_CASE_METHOD(Fixture, "M360 lookup microbenchmark", "[filesystem][m360][lookup-bench]") {
+  constexpr size_t kTextures = 4000;
+  constexpr int kLookups = 100000;
+  const auto archive_path =
+      WriteSyntheticM360(GetTemp() / "lookup_bench.m360", LookupTocEntries(kTextures));
+  auto archive = M360Archive::Open(archive_path);
+  REQUIRE(archive);
+  MountEntry entry{"\\Device\\Harddisk0\\Partition1", ProviderType::kM360Archive, archive_path,
+                   MountFlags::kNone, {}, "game"};
+  auto provider = M360Provider::CreateFromArchive(entry, *archive);
+  REQUIRE(provider);
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(archive_path, {}, MountFlags::kNone));
+
+  std::vector<std::string> hit_rel, miss_rel, hit_guest, miss_guest;
+  for (size_t i = 0; i < kTextures; ++i) {
+    const std::string stem = std::format("tex_{:05}", i);
+    hit_rel.push_back("\\res\\" + stem + ".png");
+    miss_rel.push_back("\\res\\" + stem + "_MipmapLevel2.png");
+    hit_guest.push_back("GAME:\\res\\" + stem + ".PNG");
+    miss_guest.push_back("GAME:\\res\\" + stem + "_MipmapLevel2.png");
+  }
+  using clock = std::chrono::steady_clock;
+  const auto ns_per = [&](auto&& fn) {
+    const auto t0 = clock::now();
+    for (int i = 0; i < kLookups; ++i) {
+      fn(static_cast<size_t>(i) % kTextures);
+    }
+    return std::chrono::duration<double, std::nano>(clock::now() - t0).count() / kLookups;
+  };
+  Provider& p = **provider;
+  size_t found = 0;
+  const double provider_hit = ns_per([&](size_t i) { found += p.Resolve(hit_rel[i]) != nullptr; });
+  const double provider_miss = ns_per([&](size_t i) { found += p.Resolve(miss_rel[i]) != nullptr; });
+  IFileSystem& fs = GetFileSystem();
+  const double fs_stat_hit = ns_per([&](size_t i) { found += fs.Stat(hit_guest[i]).has_value(); });
+  const double fs_stat_miss = ns_per([&](size_t i) { found += fs.Stat(miss_guest[i]).has_value(); });
+  const double fs_open_hit = ns_per([&](size_t i) { found += fs.Open(hit_guest[i], {}).has_value(); });
+  const double fs_open_miss =
+      ns_per([&](size_t i) { found += fs.Open(miss_guest[i], {}).has_value(); });
+  CHECK(found == static_cast<size_t>(kLookups) * 3);  // every hit found, every miss missed
+  std::printf(
+      "[lookup-bench] %d lookups, %zu-entry res/ | provider hit %7.1f ns, miss %7.1f ns | "
+      "Stat hit %7.1f ns, miss %7.1f ns | Open hit %7.1f ns, miss %7.1f ns\n",
+      kLookups, kTextures, provider_hit, provider_miss, fs_stat_hit, fs_stat_miss, fs_open_hit,
+      fs_open_miss);
+}
+
 }  // namespace rex::filesystem::test

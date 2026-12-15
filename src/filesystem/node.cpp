@@ -74,22 +74,53 @@ FileStat Node::GetInfo() const {
   return info_;
 }
 
+namespace {
+// Below this a linear scan beats hashing; above it directories like res/ (thousands of files) index.
+constexpr size_t kChildIndexThreshold = 16;
+}  // namespace
+
+Node* Node::FindChildLocked(std::string_view name) {
+  if (children_.size() < kChildIndexThreshold) {
+    for (const std::unique_ptr<Node>& child : children_) {
+      if (AsciiEqualNoCase(child->info_.name, name)) {
+        return child.get();
+      }
+    }
+    return nullptr;
+  }
+  if (!child_index_valid_) {
+    child_index_.clear();
+    child_index_.reserve(children_.size());
+    for (const std::unique_ptr<Node>& child : children_) {
+      child_index_.try_emplace(std::string_view(child->info_.name), child.get());
+    }
+    child_index_valid_ = true;
+  }
+  const auto it = child_index_.find(name);
+  return it == child_index_.end() ? nullptr : it->second;
+}
+
 Node* Node::GetChild(std::string_view name) {
   std::lock_guard lock(provider_->GetMutex());
-  const auto it = std::ranges::find_if(children_, [&](const std::unique_ptr<Node>& child) {
-    return child->info_.name.size() == name.size() &&
-           string::utf8_equal_case(child->info_.name, name);
-  });
-  return it == children_.end() ? nullptr : it->get();
+  return FindChildLocked(name);
 }
 
 Node* Node::ResolvePath(std::string_view path) {
+  std::lock_guard lock(provider_->GetMutex());
   Node* node = this;
-  for (std::string_view part : string::utf8_split_path(path)) {
-    node = node->GetChild(part);
-    if (!node) {
-      return nullptr;
+  size_t pos = 0;
+  while (pos < path.size()) {
+    size_t end = path.find_first_of("\\/", pos);
+    if (end == std::string_view::npos) {
+      end = path.size();
     }
+    if (end > pos) {
+      node = node->FindChildLocked(path.substr(pos, end - pos));
+      if (!node) {
+        return nullptr;
+      }
+    }
+    pos = end + 1;
   }
   return node;
 }
@@ -108,7 +139,11 @@ Node* Node::IterateChildren(const WildcardMatcher& matcher, size_t* index) {
 
 Node* Node::AddChild(std::unique_ptr<Node> child) {
   std::lock_guard lock(provider_->GetMutex());
-  return children_.emplace_back(std::move(child)).get();
+  Node* added = children_.emplace_back(std::move(child)).get();
+  if (child_index_valid_) {
+    child_index_.try_emplace(std::string_view(added->info_.name), added);
+  }
+  return added;
 }
 
 void Node::RemoveChild(Node& child) {
@@ -120,6 +155,7 @@ void Node::RemoveChild(Node& child) {
   }
   std::unique_ptr<Node> removed = std::move(*it);
   children_.erase(it);
+  child_index_valid_ = false;
   if (removed->open_count_ == 0) {
     return;
   }
@@ -163,7 +199,7 @@ Result<Node*> Node::CreateChild(std::string_view name, FileAttributes attributes
                                  std::format("'{}\\{}' exists", info_.absolute_path, name)));
   }
   REX_TRY(std::unique_ptr<Node> child, CreateChildBacking(name, attributes));
-  return children_.emplace_back(std::move(child)).get();
+  return AddChild(std::move(child));
 }
 
 Result<void> Node::DeleteChild(Node& child) {
@@ -239,6 +275,7 @@ Result<void> Node::MoveTo(Node& new_parent, std::string_view name, bool replace_
       siblings, [&](const std::unique_ptr<Node>& entry) { return entry.get() == this; });
   std::unique_ptr<Node> self = std::move(*it);
   siblings.erase(it);
+  parent_->child_index_valid_ = false;
   for (Node* node = parent_; node; node = node->parent_) {
     node->open_count_ -= open_count_;
   }
@@ -247,6 +284,7 @@ Result<void> Node::MoveTo(Node& new_parent, std::string_view name, bool replace_
     node->open_count_ += open_count_;
   }
   new_parent.children_.push_back(std::move(self));
+  new_parent.child_index_valid_ = false;
   info_.name = std::string(name);
 
   std::vector<Node*> pending{this};

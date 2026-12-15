@@ -60,13 +60,21 @@ class FileSystem final : public IFileSystem {
  private:
   [[nodiscard]] Result<void> Move(Node& node, std::string_view to, bool replace_existing,
                                   Node* root);
+  /** Stack scratch the path walk writes into, so a lookup allocates nothing. */
+  struct PathScratch;
+
   struct Resolved {
     Provider* provider = nullptr;
-    std::string relative;
+    std::string_view relative; /**< Views the PathScratch the resolve was given. */
   };
 
-  [[nodiscard]] Result<Resolved> ResolveMount(std::string_view path, bool log_missing = true) const;
+  /** Resolves an already canonical guest path to its mount and the path below it. */
+  [[nodiscard]] Result<Resolved> ResolveCanonical(std::string_view canonical, PathScratch& scratch,
+                                                  bool log_missing = true) const;
+  [[nodiscard]] Result<Resolved> ResolveMount(std::string_view path, PathScratch& scratch,
+                                              bool log_missing = true) const;
   [[nodiscard]] Result<Node*> ResolveNode(std::string_view path) const;
+  [[nodiscard]] Result<Node*> ResolveNodeCanonical(std::string_view canonical) const;
   [[nodiscard]] std::unique_lock<std::recursive_mutex> LockMount(std::string_view path) const;
   [[nodiscard]] Result<Node*> CreatePath(Node* root, std::string_view path,
                                          FileAttributes attributes);
