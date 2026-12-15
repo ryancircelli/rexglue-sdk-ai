@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -31,6 +32,13 @@
 #include <rex/filesystem/file_system_error.h>
 #include <rex/logging/log_category.h>
 #include <rex/string/text.h>
+
+#if defined(__APPLE__)
+#include <compression.h>
+// Autolink the system libcompression into every target that links these objects (some test
+// targets take $<TARGET_OBJECTS:...> directly, so a CMake link dependency would not propagate).
+__asm__(".linker_option \"-lcompression\"");
+#endif
 
 namespace rex::filesystem {
 
@@ -90,6 +98,10 @@ bool ValidateNormalizedEntryPath(std::string_view path) {
     pos = slash + 1;
   }
   return true;
+}
+
+bool IsSupportedVersion(u16 version) {
+  return version == kM360Version || version == kM360VersionCompressed;
 }
 
 // Clean-room minimal RFC 8259 JSON DOM for .m360 TOC parsing.
@@ -442,6 +454,65 @@ class JsonParser {
 
 }  // namespace
 
+std::optional<size_t> M360DecodeLZ4Block(std::span<const u8> src, std::span<u8> dst) {
+  // Clean-room LZ4 block decoder from the public format description: sequences of
+  // [token][literal-len ext][literals][u16 LE offset][match-len ext]; the last has no match.
+  const size_t n = src.size();
+  const size_t cap = dst.size();
+  size_t ip = 0;
+  size_t op = 0;
+  const auto read_len = [&](size_t len) -> std::optional<size_t> {
+    if (len != 15) {
+      return len;
+    }
+    u8 b = 0;
+    do {
+      if (ip >= n) {
+        return std::nullopt;
+      }
+      b = src[ip++];
+      len += b;
+    } while (b == 255);
+    return len;
+  };
+  while (true) {
+    if (ip >= n) {
+      return std::nullopt;
+    }
+    const u8 token = src[ip++];
+    const auto lit = read_len(token >> 4);
+    if (!lit || *lit > n - ip || *lit > cap - op) {
+      return std::nullopt;
+    }
+    std::memcpy(dst.data() + op, src.data() + ip, *lit);
+    ip += *lit;
+    op += *lit;
+    if (ip == n) {
+      return op;
+    }
+    if (n - ip < 2) {
+      return std::nullopt;
+    }
+    const size_t offset = static_cast<size_t>(src[ip]) | (static_cast<size_t>(src[ip + 1]) << 8);
+    ip += 2;
+    const auto ml = read_len(token & 15u);
+    if (offset == 0 || offset > op || !ml || *ml + 4 > cap - op) {
+      return std::nullopt;
+    }
+    const size_t match = *ml + 4;
+    u8* d = dst.data() + op;
+    const u8* m = d - offset;
+    if (offset >= match) {
+      std::memcpy(d, m, match);
+    } else {
+      for (size_t i = 0; i < match; ++i) {
+        d[i] = m[i];  // overlapping copy repeats the last `offset` bytes
+      }
+    }
+    op += match;
+  }
+}
+
 M360Archive::M360Archive(Key, std::unique_ptr<HostFile> file, M360Metadata metadata,
                          std::vector<M360Entry> entries)
     : file_(std::move(file)), metadata_(std::move(metadata)), entries_(std::move(entries)) {}
@@ -470,7 +541,7 @@ bool M360Archive::IsM360File(const std::filesystem::path& path) {
     return false;
   }
   return std::memcmp(prefix.data(), kM360Magic.data(), kM360Magic.size()) == 0 &&
-         LoadLE16(prefix.data() + 4) == kM360Version;
+         IsSupportedVersion(LoadLE16(prefix.data() + 4));
 }
 
 std::vector<std::filesystem::path> M360Archive::FindSidecarLayers(
@@ -567,8 +638,9 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
   }
   const u16 version = LoadLE16(header.data() + 4);
   const u16 flags = LoadLE16(header.data() + 6);
-  if (version != kM360Version) {
-    return corrupt(std::format("unsupported version {} (expected {})", version, kM360Version));
+  if (!IsSupportedVersion(version)) {
+    return corrupt(std::format("unsupported version {} (expected {} or {})", version, kM360Version,
+                               kM360VersionCompressed));
   }
   if (flags != 0) {
     return corrupt(std::format("unsupported header flags {:#x}", flags));
@@ -634,8 +706,8 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
 
   const JsonValue* toc_version_val = root.Find("version");
   const auto toc_version = toc_version_val ? toc_version_val->AsU64() : std::nullopt;
-  if (!toc_version || *toc_version != kM360Version) {
-    return corrupt("TOC missing or unsupported 'version' (expected 1)");
+  if (!toc_version || *toc_version != version) {
+    return corrupt(std::format("TOC missing or mismatched 'version' (header says {})", version));
   }
 
   M360Metadata meta;
@@ -700,12 +772,59 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
     if (!ValidateNormalizedEntryPath(*path_s)) {
       return corrupt(std::format("TOC entry {} has invalid path '{}'", i, *path_s));
     }
-    if (*offset_u > toc_offset || *size_u > toc_offset - *offset_u) {
+    M360Compression compression = M360Compression::kNone;
+    if (const auto* comp_v = item.Find("compression")) {
+      const std::string* comp_s = comp_v->AsString();
+      if (!comp_s) {
+        return corrupt(std::format("TOC entry {} 'compression' must be a string", i));
+      }
+      if (*comp_s == "zlib") {
+        compression = M360Compression::kZlib;
+      } else if (*comp_s == "lz4") {
+        compression = M360Compression::kLZ4;
+      } else if (*comp_s != "none") {
+        return corrupt(std::format("TOC entry {} has unknown compression '{}'", i, *comp_s));
+      }
+    }
+    const bool compressed = compression != M360Compression::kNone;
+    if (compressed && version < kM360VersionCompressed) {
+      return corrupt(std::format("TOC entry {} is compressed in a version {} archive", i, version));
+    }
+    u64 stored_size = *size_u;
+    u32 block_size = 0;
+    const JsonValue* stored_v = item.Find("stored_size");
+    if (stored_v && !stored_v->AsU64()) {
+      return corrupt(std::format("TOC entry {} has invalid 'stored_size'", i));
+    }
+    if (compressed) {
+      if (!stored_v) {
+        return corrupt(std::format("TOC entry {} is compressed but has no 'stored_size'", i));
+      }
+      stored_size = *stored_v->AsU64();
+      u64 bs = kM360DefaultBlockSize;
+      if (const auto* bs_v = item.Find("block_size")) {
+        const auto bs_u = bs_v->AsU64();
+        if (!bs_u || *bs_u < kM360MinBlockSize || *bs_u > kM360MaxBlockSize ||
+            !std::has_single_bit(*bs_u)) {
+          return corrupt(std::format("TOC entry {} has invalid 'block_size'", i));
+        }
+        bs = *bs_u;
+      }
+      block_size = static_cast<u32>(bs);
+      const u64 block_count = (*size_u + bs - 1) / bs;
+      if (block_count > 0xFFFFFFFFull || stored_size < 4 + 4 * block_count) {
+        return corrupt(std::format("TOC entry {} stored_size {} too small for {} blocks", i,
+                                   stored_size, block_count));
+      }
+    } else if (stored_v && *stored_v->AsU64() != *size_u) {
+      return corrupt(std::format("TOC entry {} uncompressed but stored_size != size", i));
+    }
+    if (*offset_u > toc_offset || stored_size > toc_offset - *offset_u) {
       return corrupt(std::format(
           "TOC entry {} ('{}:{}') slice [{}, +{}) exceeds toc_offset {}", i, *mount_s, *path_s,
-          *offset_u, *size_u, toc_offset));
+          *offset_u, stored_size, toc_offset));
     }
-    if (*size_u > 0 && *offset_u < kM360HeaderSize) {
+    if (stored_size > 0 && *offset_u < kM360HeaderSize) {
       return corrupt(std::format("TOC entry {} ('{}:{}') overlaps 64-byte header", i, *mount_s,
                                  *path_s));
     }
@@ -715,6 +834,9 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
     entry.path = *path_s;
     entry.offset = *offset_u;
     entry.size = *size_u;
+    entry.stored_size = stored_size;
+    entry.compression = compression;
+    entry.block_size = block_size;
     if (const auto* disc_v = item.Find("disc"); disc_v && disc_v->AsU64()) {
       entry.disc = static_cast<u32>(*disc_v->AsU64());
     }
@@ -754,6 +876,16 @@ Result<size_t> M360Archive::ReadAt(u64 file_offset, std::span<u8> buffer) const 
   return total_read;
 }
 
+Result<void> M360Archive::ReadExact(u64 file_offset, std::span<u8> buffer) const {
+  REX_TRY(size_t got, ReadAt(file_offset, buffer));
+  if (got != buffer.size()) {
+    return Err(BuildError(FileSystemError::kIO,
+                          std::format("short M360 read at {} (expected {}, got {})", file_offset,
+                                      buffer.size(), got)));
+  }
+  return Ok();
+}
+
 Result<size_t> M360Archive::ReadSlice(const M360Entry& entry, u64 rel_offset,
                                       std::span<u8> buffer) const {
   if (buffer.empty() || rel_offset >= entry.size) {
@@ -762,7 +894,146 @@ Result<size_t> M360Archive::ReadSlice(const M360Entry& entry, u64 rel_offset,
   const u64 remaining = entry.size - rel_offset;
   const size_t to_read =
       static_cast<size_t>(std::min<u64>(static_cast<u64>(buffer.size()), remaining));
+  if (entry.compression != M360Compression::kNone) {
+    return ReadCompressed(entry, rel_offset, buffer.first(to_read));
+  }
   return ReadAt(entry.offset + rel_offset, buffer.first(to_read));
+}
+
+Result<std::shared_ptr<const M360Archive::BlockTable>> M360Archive::GetBlockTable(
+    const M360Entry& entry, size_t index) const {
+  using R = Result<std::shared_ptr<const BlockTable>>;
+  {
+    std::lock_guard lock(cache_mutex_);
+    if (auto it = block_tables_.find(index); it != block_tables_.end()) {
+      return it->second;
+    }
+  }
+  const auto corrupt = [&](std::string detail) {
+    return Err<std::shared_ptr<const BlockTable>>(BuildError(
+        FileSystemError::kCorrupt,
+        std::format("M360 entry '{}:{}' block table: {}", entry.mount, entry.path, detail)));
+  };
+  const u64 count = (entry.size + entry.block_size - 1) / entry.block_size;
+  // Open() guaranteed stored_size >= 4 + 4 * count, so the table fits in the entry's range.
+  std::vector<u8> raw(static_cast<size_t>(4 + 4 * count));
+  if (auto r = ReadExact(entry.offset, raw); !r) {
+    return Err<std::shared_ptr<const BlockTable>>(r.error());
+  }
+  if (LoadLE32(raw.data()) != count) {
+    return corrupt(std::format("block_count {} != expected {}", LoadLE32(raw.data()), count));
+  }
+  auto table = std::make_shared<BlockTable>();
+  table->words.resize(static_cast<size_t>(count));
+  table->starts.resize(static_cast<size_t>(count));
+  u64 pos = entry.offset + raw.size();
+  const u64 end = entry.offset + entry.stored_size;
+  for (size_t b = 0; b < count; ++b) {
+    const u32 word = LoadLE32(raw.data() + 4 + 4 * b);
+    const u64 logical = std::min<u64>(entry.block_size, entry.size - b * u64{entry.block_size});
+    const u32 len = word & ~kM360RawBlockFlag;
+    // Raw blocks hold exactly the logical bytes; compressed blocks must be strictly smaller.
+    const bool ok = (word & kM360RawBlockFlag) ? len == logical : (len > 0 && len < logical);
+    if (!ok || len > end - pos) {
+      return corrupt(std::format("block {} has invalid stored length word {:#010x}", b, word));
+    }
+    table->words[b] = word;
+    table->starts[b] = pos;
+    pos += len;
+  }
+  if (pos != end) {
+    return corrupt(std::format("blocks end at {} but stored_size ends at {}", pos, end));
+  }
+  std::lock_guard lock(cache_mutex_);
+  return R(block_tables_.try_emplace(index, std::move(table)).first->second);
+}
+
+Result<void> M360Archive::DecodeBlock(const M360Entry& entry, u64 start, u32 stored,
+                                      std::span<u8> out) const {
+  thread_local std::vector<u8> scratch;
+  scratch.resize(stored);
+  REX_TRY_VOID(ReadExact(start, scratch));
+  size_t decoded = 0;
+#if defined(__APPLE__)
+  // COMPRESSION_ZLIB is raw RFC 1951 DEFLATE (no zlib header); LZ4_RAW is a bare LZ4 block.
+  // libcompression's LZ4 measured ~3x faster than the portable decoder on Apple Silicon.
+  decoded = compression_decode_buffer(
+      out.data(), out.size(), scratch.data(), scratch.size(), nullptr,
+      entry.compression == M360Compression::kLZ4 ? COMPRESSION_LZ4_RAW : COMPRESSION_ZLIB);
+#else
+  if (entry.compression == M360Compression::kLZ4) {
+    decoded = M360DecodeLZ4Block(scratch, out).value_or(0);
+  } else {
+    return Err(BuildError(FileSystemError::kUnsupported,
+                          std::format("M360 entry '{}:{}': zlib blocks need Apple libcompression",
+                                      entry.mount, entry.path)));
+  }
+#endif
+  if (decoded != out.size()) {
+    REXFS_ERROR("M360 entry '{}:{}' has a corrupt compressed block at file offset {}", entry.mount,
+                entry.path, start);
+    return Err(BuildError(FileSystemError::kCorrupt,
+                          std::format("M360 entry '{}:{}': corrupt compressed block at {}",
+                                      entry.mount, entry.path, start)));
+  }
+  return Ok();
+}
+
+Result<size_t> M360Archive::ReadCompressed(const M360Entry& entry, u64 rel_offset,
+                                           std::span<u8> buffer) const {
+  const M360Entry* base = entries_.data();
+  if (std::less<>{}(&entry, base) || !std::less<>{}(&entry, base + entries_.size())) {
+    return Err<size_t>(BuildError(FileSystemError::kCorrupt, "M360 entry not in this archive"));
+  }
+  const size_t index = static_cast<size_t>(&entry - base);
+  REX_TRY(std::shared_ptr<const BlockTable> table, GetBlockTable(entry, index));
+  const u64 bs = entry.block_size;
+  size_t done = 0;
+  while (done < buffer.size()) {
+    const u64 pos = rel_offset + done;
+    const u64 b = pos / bs;
+    const u64 in_block = pos % bs;
+    const u64 logical = std::min<u64>(bs, entry.size - b * bs);
+    const size_t n = static_cast<size_t>(std::min<u64>(logical - in_block, buffer.size() - done));
+    const std::span<u8> out = buffer.subspan(done, n);
+    const u32 word = table->words[b];
+    const u64 start = table->starts[b];
+    if (word & kM360RawBlockFlag) {
+      REX_TRY_VOID(ReadExact(start + in_block, out));
+    } else if (n == logical) {
+      // Whole-block request: decode straight into the caller's buffer, skip the cache.
+      REX_TRY_VOID(DecodeBlock(entry, start, word, out));
+    } else {
+      const u64 key = (static_cast<u64>(index) << 32) | b;
+      Block block;
+      {
+        std::lock_guard lock(cache_mutex_);
+        if (auto it = lru_index_.find(key); it != lru_index_.end()) {
+          lru_.splice(lru_.begin(), lru_, it->second);
+          block = it->second->second;
+        }
+      }
+      if (!block) {
+        auto fresh = std::make_shared<std::vector<u8>>(static_cast<size_t>(logical));
+        REX_TRY_VOID(DecodeBlock(entry, start, word, *fresh));
+        block = fresh;
+        std::lock_guard lock(cache_mutex_);
+        if (!lru_index_.contains(key)) {
+          lru_.emplace_front(key, block);
+          lru_index_.emplace(key, lru_.begin());
+          lru_bytes_ += block->size();
+          while (lru_bytes_ > kM360BlockCacheBytes && lru_.size() > 1) {
+            lru_bytes_ -= lru_.back().second->size();
+            lru_index_.erase(lru_.back().first);
+            lru_.pop_back();
+          }
+        }
+      }
+      std::memcpy(out.data(), block->data() + in_block, n);
+    }
+    done += n;
+  }
+  return done;
 }
 
 Result<std::vector<u8>> M360Archive::ReadEntry(const M360Entry& entry) const {

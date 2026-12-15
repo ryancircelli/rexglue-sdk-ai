@@ -8,17 +8,24 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "rex_test.h"
+
+#include <catch2/generators/catch_generators.hpp>
 
 #include <rex/filesystem/file_open.h>
 #include <rex/filesystem/file_stat.h>
@@ -395,5 +402,323 @@ REX_TEST_CASE("Shader compile progress C-ABI get/update/reset", "[base][m360]") 
   CHECK(p.seed_pending == 0u);
   CHECK(p.active == 0u);
 }
+
+namespace {
+
+/** Deterministic "game-like" mix: text, structured floats, already-compressed noise, zero runs. */
+std::string MakeMixedData(size_t size, u32 seed) {
+  std::mt19937 rng(seed);
+  static constexpr std::array<std::string_view, 8> kWords = {
+      "zombie ", "weapon_", "mp_tomb ", "shader ", "texture/", "0x415608C3 ", "{\"lod\":", "\n"};
+  std::string out;
+  out.reserve(size);
+  while (out.size() < size) {
+    const size_t segment = 16 * 1024 + rng() % (32 * 1024);
+    const u32 kind = rng() % 10;
+    const size_t end = std::min(size, out.size() + segment);
+    if (kind < 3) {
+      while (out.size() < end) out += kWords[rng() % kWords.size()];
+    } else if (kind < 6) {
+      float v = 0.0f;
+      while (out.size() + 4 <= end) {
+        v += static_cast<float>(rng() % 16) * 0.125f;
+        out.append(reinterpret_cast<const char*>(&v), 4);
+      }
+    } else if (kind < 9) {
+      while (out.size() < end) out.push_back(static_cast<char>(rng() & 0xFFu));
+    } else {
+      out.append(end - out.size(), '\0');
+    }
+    out.resize(std::min(out.size(), end));
+  }
+  out.resize(size);
+  return out;
+}
+
+bool SliceMatches(const M360Archive& archive, const M360Entry& entry, const std::string& data,
+                  u64 offset, size_t len) {
+  std::vector<u8> buf(len);
+  auto got = archive.ReadSlice(entry, offset, buf);
+  if (!got) return false;
+  const size_t expect = offset >= data.size() ? 0 : std::min<size_t>(len, data.size() - offset);
+  return *got == expect && std::memcmp(buf.data(), data.data() + offset, expect) == 0;
+}
+
+const M360Entry* FindEntry(const M360Archive& archive, std::string_view path) {
+  for (const M360Entry& e : archive.GetEntries()) {
+    if (e.path == path) return &e;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+REX_TEST_CASE("M360 LZ4 block decoder handles spec vectors and rejects malformed input",
+              "[filesystem][m360]") {
+  // "abc", then a 20-byte overlapping match at offset 3, then 5 trailing literals.
+  const std::array<u8, 13> block = {0x3F, 'a', 'b', 'c', 0x03, 0x00, 0x01,
+                                    0x50, 'X', 'Y', 'Z', '1', '2'};
+  std::array<u8, 28> out{};
+  const auto n = M360DecodeLZ4Block(block, out);
+  REQUIRE(n);
+  CHECK(*n == 28);
+  CHECK(std::string_view(reinterpret_cast<const char*>(out.data()), 28) ==
+        "abcabcabcabcabcabcabcabXYZ12");
+
+  std::array<u8, 27> small{};
+  CHECK_FALSE(M360DecodeLZ4Block(block, small));                   // output overflow
+  CHECK_FALSE(M360DecodeLZ4Block(std::span(block).first(5), out));  // truncated offset
+  const std::array<u8, 6> zero_offset = {0x10, 'a', 0x00, 0x00, 0x00, 0x00};
+  CHECK_FALSE(M360DecodeLZ4Block(zero_offset, out));
+  const std::array<u8, 4> far_offset = {0x10, 'a', 0x05, 0x00};
+  CHECK_FALSE(M360DecodeLZ4Block(far_offset, out));
+  CHECK_FALSE(M360DecodeLZ4Block({}, out));
+
+#if defined(__APPLE__)
+  // The portable decoder (used off Apple) must match libcompression-encoded real blocks.
+  const std::string mixed = MakeMixedData(2 * 1024 * 1024 + 777, 11);
+  const std::string stream = EncodeBlocks(mixed, "lz4", kM360DefaultBlockSize);
+  const size_t count = (mixed.size() + kM360DefaultBlockSize - 1) / kM360DefaultBlockSize;
+  size_t pos = 4 + 4 * count;
+  size_t checked = 0;
+  for (size_t b = 0; b < count; ++b) {
+    u32 word = 0;
+    std::memcpy(&word, stream.data() + 4 + 4 * b, 4);
+    const size_t len = word & ~kM360RawBlockFlag;
+    if (!(word & kM360RawBlockFlag)) {
+      const std::string_view expect =
+          std::string_view(mixed).substr(b * kM360DefaultBlockSize, kM360DefaultBlockSize);
+      std::vector<u8> decoded(expect.size());
+      const auto got = M360DecodeLZ4Block(
+          std::span(reinterpret_cast<const u8*>(stream.data()) + pos, len), decoded);
+      REQUIRE(got);
+      CHECK(*got == expect.size());
+      CHECK(std::memcmp(decoded.data(), expect.data(), expect.size()) == 0);
+      ++checked;
+    }
+    pos += len;
+  }
+  CHECK(checked > 0);
+#endif
+
+  // Random garbage must never crash or write out of bounds.
+  std::mt19937 rng(7);
+  std::vector<u8> junk(512);
+  std::vector<u8> dst(4096);
+  for (int i = 0; i < 20000; ++i) {
+    junk.resize(1 + rng() % 512);
+    for (u8& b : junk) b = static_cast<u8>(rng());
+    (void)M360DecodeLZ4Block(junk, dst);
+  }
+}
+
+REX_TEST_CASE_METHOD(Fixture, "M360 v2 decodes interop LZ4 and Python stdlib raw-deflate blocks",
+                     "[filesystem][m360]") {
+  const std::string lz4_logical = "abcabcabcabcabcabcabcabXYZ12";
+  const std::string lz4_block = {0x3F, 'a', 'b', 'c', 0x03, 0x00, 0x01,
+                                 0x50, 'X', 'Y', 'Z', '1', '2'};
+  std::vector<SynthEntry> entries = {
+      {"game", "lz4.bin", lz4_logical, "lz4", 4096, BuildBlockStream({{lz4_block, false}})},
+  };
+#if defined(__APPLE__)
+  // zlib.compressobj(9, zlib.DEFLATED, -15) of b'M360 python stdlib raw deflate interop! ' * 40
+  const std::array<u8, 58> deflate = {
+      0xf3, 0x35, 0x36, 0x33, 0x50, 0x28, 0xa8, 0x2c, 0xc9, 0xc8, 0xcf, 0x53, 0x28, 0x2e, 0x49,
+      0xc9, 0xc9, 0x4c, 0x52, 0x28, 0x4a, 0x2c, 0x57, 0x48, 0x49, 0x4d, 0xcb, 0x49, 0x2c, 0x49,
+      0x55, 0xc8, 0xcc, 0x2b, 0x49, 0x2d, 0xca, 0x2f, 0x50, 0x54, 0xf0, 0x1d, 0x55, 0x37, 0xaa,
+      0x6e, 0x54, 0xdd, 0xa8, 0xba, 0x51, 0x75, 0xa3, 0xea, 0x90, 0xd4, 0x01, 0x00};
+  std::string zlib_logical;
+  for (int i = 0; i < 40; ++i) zlib_logical += "M360 python stdlib raw deflate interop! ";
+  entries.push_back({"game", "zlib.bin", zlib_logical, "zlib", 4096,
+                     BuildBlockStream({{std::string(deflate.begin(), deflate.end()), false}})});
+#endif
+  const auto path = WriteSyntheticM360(GetTemp() / "interop.m360", entries);
+  REQUIRE(M360Archive::IsM360File(path));
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(path, {}, MountFlags::kNone));
+  CHECK(ReadText(*Open("game:\\lz4.bin").file) == lz4_logical);
+#if defined(__APPLE__)
+  CHECK(ReadText(*Open("game:\\zlib.bin").file) == zlib_logical);
+  auto zf = Open("game:\\zlib.bin");
+  std::array<u8, 6> mid{};
+  auto r = zf.file->Read(mid, 45);
+  REQUIRE(r);
+  CHECK(std::string_view(reinterpret_cast<const char*>(mid.data()), *r) == "python");
+#endif
+}
+
+#if defined(__APPLE__)
+REX_TEST_CASE_METHOD(Fixture,
+                     "M360 v2 zlib/lz4 entries read byte-identical across blocks and threads",
+                     "[filesystem][m360]") {
+  const std::string codec = GENERATE(std::string("zlib"), std::string("lz4"));
+  // 12 MiB + odd tail: exceeds the 8 MiB block cache so eviction is exercised.
+  const std::string big = MakeMixedData(12 * 1024 * 1024 + 12345, 42);
+  const std::string tiny = "tiny compressible compressible compressible compressible payload";
+  const std::string plain = MakeMixedData(200000, 9);
+
+  // The encoder must produce both compressed and raw-fallback blocks for this data.
+  const std::string stream = EncodeBlocks(big, codec, kM360DefaultBlockSize);
+  size_t raw_blocks = 0;
+  const size_t block_count = (big.size() + kM360DefaultBlockSize - 1) / kM360DefaultBlockSize;
+  for (size_t b = 0; b < block_count; ++b) {
+    u32 word = 0;
+    std::memcpy(&word, stream.data() + 4 + 4 * b, 4);
+    raw_blocks += (word & kM360RawBlockFlag) ? 1 : 0;
+  }
+  CHECK(raw_blocks > 0);
+  CHECK(raw_blocks < block_count);
+
+  const auto path = WriteSyntheticM360(GetTemp() / std::format("v2_{}.m360", codec),
+                                       {
+                                           {"game", "big.ff", big, codec},
+                                           {"game", "tiny.txt", tiny, codec, 4096},
+                                           {"game", "empty.bin", "", codec},
+                                           {"game", "plain.bin", plain, "none"},
+                                           {"meta", "legacy.bin", "LEGACY"},
+                                       });
+  auto opened = M360Archive::Open(path);
+  REQUIRE(opened);
+  const M360Archive& archive = **opened;
+  CHECK(archive.GetMetadata().version == kM360VersionCompressed);
+  const M360Entry* big_e = FindEntry(archive, "big.ff");
+  REQUIRE(big_e);
+  CHECK(big_e->size == big.size());
+  CHECK(big_e->stored_size < big.size());
+
+  auto whole = archive.ReadEntry(*big_e);
+  REQUIRE(whole);
+  CHECK(std::memcmp(whole->data(), big.data(), big.size()) == 0);
+  CHECK(archive.ReadEntry(*FindEntry(archive, "tiny.txt")).value() ==
+        std::vector<u8>(tiny.begin(), tiny.end()));
+  CHECK(archive.ReadEntry(*FindEntry(archive, "empty.bin")).value().empty());
+  CHECK(archive.ReadEntry(*FindEntry(archive, "plain.bin")).value() ==
+        std::vector<u8>(plain.begin(), plain.end()));
+
+  // Boundary-straddling and unaligned reads, including the tail and past EOF.
+  const u64 bs = kM360DefaultBlockSize;
+  for (const auto& [off, len] : std::vector<std::pair<u64, size_t>>{
+           {0, 1}, {bs - 1, 2}, {bs - 7, 3 * bs + 11}, {5 * bs, bs}, {5 * bs + 1, bs},
+           {big.size() - 3, 100}, {big.size(), 10}, {big.size() + 99, 10}, {123457, 999983}}) {
+    CHECK(SliceMatches(archive, *big_e, big, off, len));
+  }
+
+  // Concurrent random reads through the VFS stream path.
+  REQUIRE(GetFileSystem().ConfigureStandardMounts(path, {}, MountFlags::kNone));
+  auto stat = GetFileSystem().Stat("game:\\big.ff");
+  REQUIRE(stat);
+  CHECK(stat->size == big.size());
+  CHECK(ReadText(*Open("game:\\tiny.txt").file) == tiny);
+  std::atomic<bool> all_ok{true};
+  std::vector<std::thread> threads;
+  for (u32 t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+      std::mt19937_64 rng(1000 + t);
+      for (int i = 0; i < 400 && all_ok; ++i) {
+        const u64 off = rng() % big.size();
+        const size_t len = 1 + rng() % (i % 4 == 0 ? 300000 : 9000);
+        if (!SliceMatches(archive, *big_e, big, off, len)) all_ok = false;
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  CHECK(all_ok.load());
+}
+#endif
+
+REX_TEST_CASE_METHOD(Fixture, "M360 v2 rejects malformed compression metadata and corrupt blocks",
+                     "[filesystem][m360]") {
+  // `header_v2` picks the header version: a "none" synth entry forces a v2 header.
+  const auto open_toc = [&](std::string_view name, bool header_v2, std::string_view toc) {
+    return M360Archive::Open(WriteSyntheticM360(
+        GetTemp() / name, {{"game", "a.bin", "hello", header_v2 ? "none" : ""}}, 4096, toc));
+  };
+  constexpr std::string_view kEntry = R"("mount":"game","path":"a","offset":4096,"size":5)";
+  for (const auto& [name, header_v2, fields] : std::vector<std::tuple<std::string, bool, std::string>>{
+           {"v1c.m360", false, R"("compression":"lz4","stored_size":5)"},
+           {"codec.m360", true, R"("compression":"brotli","stored_size":5)"},
+           {"nostored.m360", true, R"("compression":"lz4")"},
+           {"bs.m360", true, R"("compression":"lz4","stored_size":5,"block_size":3000)"},
+           {"small.m360", true, R"("compression":"lz4","stored_size":7)"},
+           {"plainsize.m360", true, R"("compression":"none","stored_size":9)"},
+       }) {
+    const auto toc = std::format(R"({{"version":{},"entries":[{{{},{}}}]}})", header_v2 ? 2 : 1,
+                                 kEntry, fields);
+    auto res = open_toc(name, header_v2, toc);
+    REQUIRE_FALSE(res);
+    CHECK(CodeOf(res.error()) == FileSystemError::kCorrupt);
+  }
+
+  // Block-level corruption is only detected on read and must return a clean error.
+  const std::string logical(10000, 'Q');
+  const auto expect_read_error = [&](std::string_view name, std::string stored, u32 bs = 4096) {
+    const auto path = WriteSyntheticM360(GetTemp() / name,
+                                         {{"game", "bad.bin", logical, "lz4", bs, stored},
+                                          {"game", "ok.bin", "still fine"}});
+    auto archive = M360Archive::Open(path);
+    REQUIRE(archive);
+    const M360Entry* bad = FindEntry(**archive, "bad.bin");
+    REQUIRE(bad);
+    std::vector<u8> buf(logical.size());
+    auto whole = (*archive)->ReadSlice(*bad, 0, buf);
+    REQUIRE_FALSE(whole);
+    CHECK(CodeOf(whole.error()) == FileSystemError::kCorrupt);
+    auto partial = (*archive)->ReadSlice(*bad, 4097, std::span(buf).first(100));
+    REQUIRE_FALSE(partial);
+    // Other entries keep working.
+    CHECK((*archive)->ReadEntry(*FindEntry(**archive, "ok.bin")).value().size() == 10);
+  };
+  const std::string garbage(100, '\xFF');
+  const std::string raw4k(4096, 'Q');
+  const std::string tail(10000 - 8192, 'Q');
+  // Undecodable compressed block in the middle.
+  expect_read_error("garbled.m360",
+                    BuildBlockStream({{raw4k, true}, {garbage, false}, {tail, true}}));
+  // Block count in the stream disagrees with size / block_size.
+  expect_read_error("count.m360", BuildBlockStream({{raw4k, true}, {raw4k, true}}) + tail);
+  // "Compressed" block that is not smaller than its logical size.
+  expect_read_error("notsmaller.m360",
+                    BuildBlockStream({{raw4k, true}, {raw4k, false}, {tail, true}}));
+  // Raw block whose length disagrees with its logical size.
+  expect_read_error("rawlen.m360",
+                    BuildBlockStream({{raw4k, true}, {garbage, true}, {tail, true}}));
+}
+
+#if defined(__APPLE__)
+REX_TEST_CASE_METHOD(Fixture, "M360 v2 compression ratio and throughput on mixed data",
+                     "[filesystem][m360][m360-bench]") {
+  const std::string data = MakeMixedData(48 * 1024 * 1024, 2026);
+  const auto bench = [&](const std::string& codec) {
+    const auto path = WriteSyntheticM360(GetTemp() / std::format("bench_{}.m360", codec),
+                                         {{"game", "data.bin", data, codec}});
+    auto archive = M360Archive::Open(path);
+    REQUIRE(archive);
+    const M360Entry& e = (*archive)->GetEntries().front();
+    std::vector<u8> buf(kM360DefaultBlockSize);
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    for (u64 off = 0; off < e.size; off += buf.size()) {
+      REQUIRE((*archive)->ReadSlice(e, off, buf));
+    }
+    const auto t1 = clock::now();
+    std::mt19937_64 rng(5);
+    std::vector<u8> small(4096);
+    constexpr int kRandomReads = 20000;
+    for (int i = 0; i < kRandomReads; ++i) {
+      REQUIRE((*archive)->ReadSlice(e, rng() % e.size, small));
+    }
+    const auto t2 = clock::now();
+    const double seq_s = std::chrono::duration<double>(t1 - t0).count();
+    const double rnd_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / kRandomReads;
+    std::printf("[m360-bench] %-5s stored %6.2f%% of %zu bytes | 64K sequential %7.0f MB/s | "
+                "4K random %6.2f us/read\n",
+                codec.c_str(), 100.0 * static_cast<double>(e.stored_size) / e.size, data.size(),
+                static_cast<double>(e.size) / seq_s / 1e6, rnd_us);
+    return e.stored_size;
+  };
+  CHECK(bench("none") == data.size());
+  CHECK(bench("zlib") < data.size());
+  CHECK(bench("lz4") < data.size());
+}
+#endif
 
 }  // namespace rex::filesystem::test
