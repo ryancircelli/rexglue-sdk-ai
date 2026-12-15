@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
@@ -228,6 +229,8 @@ struct SDL3InputDriver::State {
   std::atomic<u64> revision{1};
   std::atomic<bool> running{false};
   std::atomic<bool> pump_queued{false};
+  std::atomic<size_t> controller_count{0};  // mirrors controllers.size() so polls need no lock
+  std::atomic<i64> last_pump_ns{0};
   std::atomic<size_t> unflushed{0};
 
   std::mutex event_mutex;
@@ -353,6 +356,7 @@ void SDL3InputDriver::State::OnGamepadAddedLocked(const SDL_Event& event) {
     SDL_SetGamepadPlayerIndex(gamepad, free_index);
   }
   controllers.push_back(controller);
+  controller_count = controllers.size();
 }
 
 void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
@@ -364,6 +368,7 @@ void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
   SDL_RumbleGamepad(controller->sdl, 0, 0, 0);
   SDL_CloseGamepad(controller->sdl);
   controllers.erase(controllers.begin() + (controller - controllers.data()));
+  controller_count = controllers.size();
 }
 
 void SDL3InputDriver::State::OnAxisLocked(const SDL_Event& event) {
@@ -570,6 +575,7 @@ void SDL3InputDriver::Shutdown() {
         SDL_CloseGamepad(controller.sdl);
       }
       state->controllers.clear();
+      state->controller_count = 0;
     }
     rex_touch_input_notify_rumble(0, 0, 0);  // stop the Taptic Engine too
     if (state->gamepad_up) {
@@ -591,7 +597,25 @@ u64 SDL3InputDriver::GetDeviceRevision() const {
   if (!state_) {
     return 0;
   }
+#if REX_PLATFORM_IOS
+  // Touch-only play: pumping SDL on the iOS main thread 60 times a second only competes with touch
+  // delivery, so poll for a hot-plugged pad at 4 Hz until one is connected.
+  constexpr i64 kTouchOnlyPumpIntervalNs = 250'000'000;
+  const i64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  if (state_->controller_count.load() == 0) {
+    i64 last = state_->last_pump_ns.load(std::memory_order_relaxed);
+    if (now - last >= kTouchOnlyPumpIntervalNs &&
+        state_->last_pump_ns.compare_exchange_strong(last, now)) {
+      state_->QueuePump(state_);
+    }
+  } else {
+    state_->QueuePump(state_);
+  }
+#else
   state_->QueuePump(state_);
+#endif
   return state_->revision.load() + rex_touch_input_revision();
 }
 

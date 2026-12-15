@@ -181,6 +181,7 @@ add_executable(
   base/thread_audio_names_test.cpp
   base/thread_audio_feeder_test.cpp
   base/clock_test.cpp
+  base/fps_telemetry_test.cpp
   base/color_test.cpp
   base/result_macros_test.cpp
   ppc/mmio_test.cpp
@@ -229,6 +230,7 @@ add_executable(
   xam/system_link_test.cpp
   xam/system_link_tunnel_test.cpp
   xam/session_info_test.cpp
+  xam/live_broker_test.cpp
   xam/keyboard_answer_test.cpp
   kernel/thread_wait_test.cpp
   kernel/runtime_error_test.cpp
@@ -338,6 +340,10 @@ target_include_directories(
 # CLI11 instantiates std::wstring_convert, which libc++ marks deprecated
 target_include_directories(unit_tests SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/thirdparty/cli11/include)
 target_link_libraries(unit_tests PRIVATE spdlog::spdlog)
+if (APPLE)
+  # The XAM object files use NSURLSession for the Live broker.
+  target_link_libraries(unit_tests PRIVATE "-framework Foundation")
+endif ()
 
 target_link_libraries(
   unit_tests

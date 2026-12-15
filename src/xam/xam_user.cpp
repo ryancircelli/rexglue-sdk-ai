@@ -29,6 +29,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/setting.h>
 #include "xam/enumerator_object.h"
+#include "xam/live_broker.h"
 #include <rex/kernel/object/xam_object.h>
 #include <rex/kernel/object/object_block.h>
 #include <rex/kernel/object/object_table.h>
@@ -45,6 +46,28 @@ namespace xam {
 
 using namespace rex::kernel;
 
+// Whether `xuid` names local player `user_index`, whose offline XUID is `offline_xuid`. With a Live
+// broker configured, player 1 is also known by its online XUID.
+REX_XAM_API bool XuidNamesLocalPlayer(const live::Config& config, u32 user_index, u64 offline_xuid,
+                                      u64 xuid) {
+  if (!xuid) {
+    return false;
+  }
+  if (xuid == offline_xuid) {
+    return true;
+  }
+  return user_index == 0 && config.enabled() && xuid == live::OnlineXuid(offline_xuid);
+}
+
+// The name a title sees for local player `user_index`: the Live gamertag for player 1 when online.
+static std::string LocalPlayerName(u32 user_index, const std::string& profile_name) {
+  const auto& config = live::ActiveConfig();
+  if (user_index == 0 && config.enabled() && !config.gamertag.empty()) {
+    return config.gamertag;
+  }
+  return profile_name;
+}
+
 i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, MappedU64 xuid_ptr) {
   REX_ASSERT(type_mask == 1 || type_mask == 2 || type_mask == 3 || type_mask == 4 ||
              type_mask == 7);
@@ -58,6 +81,10 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, MappedU64 xuid_ptr) {
       auto type = user_profile->GetType() & type_mask;
       if (type & (1 | 2 | 4)) {
         xuid = user_profile->GetXUID();
+        // Signed in to Live: player 1's online XUID, when the title accepts one.
+        if (user_index == 0 && (type_mask & 2) && live::ActiveConfig().enabled()) {
+          xuid = live::OnlineXuid(xuid);
+        }
         result = kernel::X_E_SUCCESS;
       }
     }
@@ -71,7 +98,8 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, MappedU64 xuid_ptr) {
 u32 XamUserGetSigninState_entry(u32 user_index) {
   u32 signin_state = 0;
   if (auto* user_profile = CurrentXAM().GetUserProfile(user_index)) {
-    signin_state = user_profile->GetSigninState();
+    signin_state =
+        live::SigninState(live::ActiveConfig(), user_index, user_profile->GetSigninState());
   }
   return signin_state;
 }
@@ -99,8 +127,13 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, [[maybe_unused]] u32 flags,
   }
 
   info->xuid = user_profile->GetXUID();
-  info->signin_state = user_profile->GetSigninState();
-  rex::string::CopyTruncating(info->name, user_profile->GetName(), rex::CountOf(info->name));
+  info->signin_state = live::SigninState(live::ActiveConfig(), user_index,
+                                         user_profile->GetSigninState());
+  if (info->signin_state == live::kSignedInToLive) {
+    info->xuid = live::OnlineXuid(user_profile->GetXUID());
+  }
+  rex::string::CopyTruncating(info->name, LocalPlayerName(user_index, user_profile->GetName()),
+                              rex::CountOf(info->name));
   return kernel::X_E_SUCCESS;
 }
 
@@ -114,7 +147,7 @@ u32 XamUserGetName_entry(u32 user_index, MappedString buffer, u32 buffer_len) {
     return kernel::X_E_NO_SUCH_USER;
   }
 
-  const auto& user_name = user_profile->GetName();
+  const std::string user_name = LocalPlayerName(user_index, user_profile->GetName());
   rex::string::CopyTruncating(buffer, user_name, std::min(buffer_len, static_cast<u32>(16)));
   return kernel::X_E_SUCCESS;
 }
@@ -133,7 +166,7 @@ u32 XamUserGetGamerTag_entry(u32 user_index, MappedWString buffer, u32 buffer_le
     return kernel::X_E_INVALIDARG;
   }
 
-  auto user_name = rex::string::ToUTF16(user_profile->GetName());
+  auto user_name = rex::string::ToUTF16(LocalPlayerName(user_index, user_profile->GetName()));
   rex::string::CopyAndSwapTruncating(buffer, user_name, std::min(buffer_len, static_cast<u32>(16)));
   return kernel::X_E_SUCCESS;
 }
@@ -151,7 +184,7 @@ static bool FindUserIndexForXuid(u64 xuid, u32* index_out) {
   }
   for (u32 i = 0; i < 4; ++i) {
     auto* profile = CurrentXAM().SignedInProfile(i);
-    if (profile && profile->GetXUID() == xuid) {
+    if (profile && XuidNamesLocalPlayer(live::ActiveConfig(), i, profile->GetXUID(), xuid)) {
       *index_out = i;
       return true;
     }
@@ -428,7 +461,7 @@ u32 XamUserGetMembershipTier_entry(u32 user_index) {
   return 6 /* 6 appears to be Gold */;
 }
 
-// Local profile index for an offline XUID (the only kind this SDK hands out).
+// Local profile index for a XUID: the offline one, or player 1's online one while Live is on.
 u32 XamUserGetIndexFromXUID_entry(u64 xuid, [[maybe_unused]] u32 flags, MappedU32 index_ptr) {
   if (!index_ptr) {
     return kernel::X_E_INVALIDARG;

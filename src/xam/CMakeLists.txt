@@ -6,6 +6,7 @@ set(REXXAM_SOURCES
     achievement_manager.cpp
     app_manager.cpp
     enumerator_object.cpp
+    live_broker.cpp
     session_info.cpp
     socket_object.cpp
     system_link.cpp
@@ -41,6 +42,13 @@ set(REXXAM_SOURCES
     app/xlivebase_app.cpp
     app/xmp_app.cpp
 )
+
+if (APPLE)
+  list(APPEND REXXAM_SOURCES live_broker_apple.mm)
+  set_source_files_properties(
+    live_broker_apple.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc SKIP_PRECOMPILE_HEADERS ON
+  )
+endif ()
 
 list(TRANSFORM REXXAM_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
 
@@ -87,6 +95,10 @@ foreach (xam_target rexxam-objects rexxam)
     )
   endif ()
 
+  if (APPLE)
+    # NSURLSession for the Live broker.
+    target_link_libraries(${xam_target} PUBLIC "-framework Foundation")
+  endif ()
   if (WIN32)
     target_link_libraries(${xam_target} PRIVATE ws2_32)
     target_compile_definitions(${xam_target} PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)

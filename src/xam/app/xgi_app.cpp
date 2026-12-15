@@ -17,23 +17,127 @@
 #include <rex/xam/achievement_manager.h>
 #include <rex/xam/app_manager.h>
 #include <rex/xam/title_lifecycle.h>
+#include "xam/live_broker.h"
 #include "xam/session_info.h"
 #include "xam/stub_log.h"
+#include "xam/xam_state.h"
 
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <vector>
 
 namespace rex {
 namespace xam {
 
 using namespace rex::kernel;
+
+u32 XamGetCurrentTitleId_entry();
+
 namespace apps {
 using namespace rex::kernel;
+
+namespace {
+
+// Metal360 Live state, used only while REX_LIVE_API_URL names a broker.
+struct LiveSession {
+  live::Session session;
+  bool host = false;
+  bool published = false;  // this console owns the broker record
+  u32 state = 0;           // XSESSION_STATE: 0 lobby, 2 in game
+  u64 nonce = 0;
+};
+
+std::mutex live_mutex;
+std::map<u32, LiveSession> live_sessions;  // by session object address
+std::map<u32, u32> live_contexts;          // XUserSetContext values, by context id
+std::map<u32, std::vector<u8>> live_properties;
+
+live::Broker* LiveBroker() {
+  return live::ActiveBroker(XamGetCurrentTitleId_entry());
+}
+
+std::string LiveGamertag() {
+  if (!live::ActiveConfig().gamertag.empty())
+    return live::ActiveConfig().gamertag;
+  auto* profile = CurrentXAM().SignedInProfile(0);
+  return profile ? live::SanitizeGamertag(profile->GetName()) : std::string("Player");
+}
+
+// Sends a host's slot counts and state to the broker; clients never write the record.
+void LivePush(const LiveSession& entry, const char* state) {
+  if (!entry.published)
+    return;
+  if (auto* broker = LiveBroker()) {
+    (void)broker->Update(entry.session, state);
+  }
+}
+
+}  // namespace
 
 XGIApp::XGIApp(const XAMKernelInterfaces& title, rex::xam::IAchievementManager& achievements)
     : rex::xam::XAMApplet(title, 0xFB), achievements_(achievements) {}
 
 kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 buffer_length) {
+  // Size arguments are pointers to the size (pcbResultsBuffer); a value that is not a mapped
+  // address is taken as the size itself.
+  auto size_cell = [&](u32 value) -> be_u32* {
+    return value && title_.heap.IsAddressMapped(value) ? membase_.TranslateVirtual<be_u32*>(value)
+                                                       : nullptr;
+  };
+  // Writes as many search results as fit the title's buffer.
+  auto write_live_results = [&](std::vector<live::Session> found, u32 size_arg,
+                                u32 results_ptr) -> kernel::X_HRESULT {
+    be_u32* cell = size_cell(size_arg);
+    u32 capacity = cell ? u32{*cell} : size_arg;
+    u32 needed = live::SearchResultsSize(u32(found.size()));
+    if (!results_ptr || capacity < live::kSearchHeaderSize) {
+      if (cell)
+        *cell = needed;
+      return kernel::XHRESULTFromWin32(kernel::X_ERROR_INSUFFICIENT_BUFFER);
+    }
+    found.resize(std::min<size_t>(found.size(),
+                                  (capacity - live::kSearchHeaderSize) / live::kSearchResultSize));
+    live::WriteSearchResults(found, membase_.TranslateVirtual<u8*>(results_ptr), results_ptr);
+    if (cell)
+      *cell = live::SearchResultsSize(u32(found.size()));
+    return kernel::X_E_SUCCESS;
+  };
+  // XSessionJoin*/Leave*: counts each user in a public or a private slot.
+  auto adjust_live_slots = [&](u32 obj_ptr, u32 user_count, u32 private_slots_ptr, bool join) {
+    if (!LiveBroker() || user_count > 64)
+      return;
+    std::unique_lock live_lock(live_mutex);
+    auto it = live_sessions.find(obj_ptr);
+    if (it == live_sessions.end())
+      return;
+    live::Session& session = it->second.session;
+    const be_u32* private_slots =
+        private_slots_ptr && title_.heap.IsAddressMapped(private_slots_ptr)
+            ? membase_.TranslateVirtual<const be_u32*>(private_slots_ptr)
+            : nullptr;
+    for (u32 i = 0; i < user_count; ++i) {
+      u32& filled =
+          private_slots && private_slots[i] ? session.filled_private : session.filled_public;
+      filled = join ? filled + 1 : (filled ? filled - 1 : 0);
+    }
+    LiveSession entry = it->second;
+    live_lock.unlock();
+    LivePush(entry, "");
+  };
+  auto set_live_state = [&](u32 obj_ptr, u32 state, const char* name) {
+    if (!LiveBroker())
+      return;
+    std::unique_lock live_lock(live_mutex);
+    auto it = live_sessions.find(obj_ptr);
+    if (it == live_sessions.end())
+      return;
+    it->second.state = state;
+    LiveSession entry = it->second;
+    live_lock.unlock();
+    REXXAM_INFO("[live] session {} {}", live::Hex(entry.session.xnkid, 8), name);
+    LivePush(entry, name);
+  };
   switch (message) {
     case 0x000B0006: {
       REX_ASSERT(!buffer_length || buffer_length == 24);
@@ -49,6 +153,10 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       u32 context_value = args->context_value;
       REXXAM_DEBUG("XGIUserSetContextEx({:08X}, {:08X}, {:08X})", user_index, context_id,
                    context_value);
+      if (live::ActiveConfig().enabled() && user_index == 0) {
+        std::lock_guard lock(live_mutex);
+        live_contexts[context_id] = context_value;
+      }
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0007: {
@@ -66,6 +174,12 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       u32 value_ptr = args->value_ptr;
       REXXAM_DEBUG("XGIUserSetPropertyEx({:08X}, {:08X}, {}, {:08X})", user_index, property_id,
                    value_size, value_ptr);
+      if (live::ActiveConfig().enabled() && user_index == 0 && value_ptr && value_size <= 256 &&
+          title_.heap.IsAddressMapped(value_ptr)) {
+        const u8* value = membase_.TranslateVirtual<const u8*>(value_ptr);
+        std::lock_guard lock(live_mutex);
+        live_properties[property_id].assign(value, value + value_size);
+      }
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0008: {
@@ -144,6 +258,56 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       static std::mutex rng_mutex;
       std::lock_guard lock(rng_mutex);
       auto& rng = SessionRng();
+      if (auto* broker = LiveBroker()) {
+        LiveSession entry;
+        entry.host = flags & 1;
+        live::Session& session = entry.session;
+        if (entry.host) {
+          u8 title_addr[kXnAddrSize];
+          GetTitleXnAddrBytes(title_addr);
+          u8 info[kSessionInfoSize];
+          FillHostSessionInfo(info, title_addr, rng);
+          live::ReadSessionInfo(info, session);
+          session.flags = flags;
+          session.max_public = num_slots_public;
+          session.max_private = num_slots_private;
+          session.gamertag = LiveGamertag();
+          live::WriteSessionInfo(session, info);
+          if (session_info_ptr) {
+            std::memcpy(membase_.TranslateVirtual<u8*>(session_info_ptr), info, sizeof(info));
+          }
+          // One-slot sessions are solo play; only lobbies others can join go to the broker.
+          if (num_slots_public + num_slots_private > 1) {
+            std::vector<live::Context> contexts;
+            std::vector<live::Property> properties;
+            {
+              std::lock_guard live_lock(live_mutex);
+              for (auto& [id, value] : live_contexts)
+                contexts.push_back({id, value});
+              for (auto& [id, value] : live_properties)
+                properties.push_back({id, value});
+            }
+            if (!broker->Create(session, contexts, properties)) {
+              REXXAM_WARN("[live] XSessionCreate: broker did not take the session");
+              return kernel::XHRESULTFromWin32(kernel::X_ERROR_FUNCTION_FAILED);
+            }
+            entry.published = true;
+          }
+        } else if (session_info_ptr) {
+          live::ReadSessionInfo(membase_.TranslateVirtual<const u8*>(session_info_ptr), session);
+          session.max_public = num_slots_public;
+          session.max_private = num_slots_private;
+        }
+        entry.nonce = NewSessionNonce(rng);
+        if (nonce_ptr) {
+          *membase_.TranslateVirtual<be_u64*>(nonce_ptr) = entry.nonce;
+        }
+        REXXAM_INFO("[live] XSessionCreate {} session {}", entry.host ? "host" : "join",
+                    live::Hex(session.xnkid, 8));
+        std::lock_guard live_lock(live_mutex);
+        live_sessions[session_ptr] = std::move(entry);
+        return kernel::X_E_SUCCESS;
+      }
       if ((flags & 1) && session_info_ptr) {
         // XSESSION_CREATE_HOST: this console hosts, so it names the session and reports itself.
         u8 host_addr[kXnAddrSize];
@@ -174,6 +338,18 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
 
       REXXAM_DEBUG("XGISessionDelete({:08X}, {:08X}, {:016X})", obj_ptr, flags, session_nonce);
 
+      if (auto* broker = LiveBroker()) {
+        std::unique_lock live_lock(live_mutex);
+        auto it = live_sessions.find(obj_ptr);
+        if (it != live_sessions.end()) {
+          LiveSession entry = std::move(it->second);
+          live_sessions.erase(it);
+          live_lock.unlock();
+          if (entry.published)
+            (void)broker->Delete(entry.session.xnkid);
+          REXXAM_INFO("[live] XSessionDelete {}", live::Hex(entry.session.xnkid, 8));
+        }
+      }
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0012: {
@@ -196,6 +372,7 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       REXXAM_DEBUG("{}({:08X}, {}, {}, {:08X}, {:08X})",
                    is_local ? "XGISessionJoinLocal" : "XGISessionJoinRemote", session_ptr,
                    user_count, xuid_array_ptr, user_index_array, private_slots_array);
+      adjust_live_slots(session_ptr, user_count, private_slots_array, true);
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0013: {
@@ -218,6 +395,7 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       REXXAM_DEBUG("{}({:08X}, {}, {}, {:08X}, {:08X})",
                    is_local ? "XGISessionLeaveLocal" : "XGISessionLeaveRemote", session_ptr,
                    user_count, xuid_array_ptr, user_index_array, private_slots_array);
+      adjust_live_slots(session_ptr, user_count, private_slots_array, false);
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0014: {
@@ -236,6 +414,7 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       u64 session_nonce = args->session_nonce;
 
       REXXAM_DEBUG("XSessionStart({:08X}, {:08X}, {:016X})", obj_ptr, flags, session_nonce);
+      set_live_state(obj_ptr, 2 /* in game */, "started");
 
       return kernel::X_STATUS_SUCCESS;
     }
@@ -255,6 +434,7 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       u64 session_nonce = args->session_nonce;
 
       REXXAM_DEBUG("XSessionEnd({:08X}, {:08X}, {:016X})", obj_ptr, flags, session_nonce);
+      set_live_state(obj_ptr, 0 /* lobby */, "ended");
 
       return kernel::X_E_SUCCESS;
     }
@@ -286,6 +466,12 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       REXXAM_DEBUG("XSessionSearch({}, {}, {}, {}, {}, {:08X}, {:08X}, {}, {:08X})", proc_index,
                    user_index, num_results, num_props, num_ctx, props_ptr, ctx_ptr,
                    results_buffer_size, search_results_ptr);
+      if (auto* broker = LiveBroker()) {
+        // shortcut: the title's search properties and contexts are not sent; the broker matches
+        // on title and room only. Send them once a game needs server-side filtering.
+        return write_live_results(broker->Search(num_results, proc_index), results_buffer_size,
+                                  search_results_ptr);
+      }
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0018: {
@@ -295,17 +481,27 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
         be_u32 obj_ptr;
         be_u32 flags;
         be_u32 max_public_slots;
-        be_u16 max_private_slots;
-        u8 pad_0e[2];
+        be_u32 max_private_slots;
       }* args = membase_.TranslateVirtual<decltype(args)>(buffer_ptr);
       REX_STATIC_ASSERT_SIZE(decltype(*args), 16);
       u32 obj_ptr = args->obj_ptr;
       u32 flags = args->flags;
       u32 max_public_slots = args->max_public_slots;
-      u16 max_private_slots = args->max_private_slots;
+      u32 max_private_slots = args->max_private_slots;
 
       REXXAM_DEBUG("XSessionModify({:08X}, {:08X}, {:08X}, {:08X})", obj_ptr, flags,
                    max_public_slots, max_private_slots);
+      if (LiveBroker()) {
+        std::unique_lock live_lock(live_mutex);
+        if (auto it = live_sessions.find(obj_ptr); it != live_sessions.end()) {
+          it->second.session.flags = flags;
+          it->second.session.max_public = max_public_slots;
+          it->second.session.max_private = max_private_slots;
+          LiveSession entry = it->second;
+          live_lock.unlock();
+          LivePush(entry, "");
+        }
+      }
 
       return kernel::X_E_SUCCESS;
     }
@@ -339,6 +535,10 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       REXXAM_DEBUG("XSessionSearchEx({}, {}, {}, {}, {}, {:08X}, {:08X}, {}, {:08X}, {})",
                    proc_index, user_index, num_results, num_props, num_ctx, props_ptr, ctx_ptr,
                    results_buffer_size, search_results_ptr, num_users);
+      if (auto* broker = LiveBroker()) {
+        return write_live_results(broker->Search(num_results, proc_index), results_buffer_size,
+                                  search_results_ptr);
+      }
 
       return kernel::X_E_SUCCESS;
     }
@@ -363,6 +563,46 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
 
       REXXAM_DEBUG("XSessionGetDetails({:08X}, {}, {:08X}, {}, {}, {})", obj_ptr,
                    details_buffer_size, session_details_ptr, reserved1, reserved2, reserved3);
+      if (LiveBroker()) {
+        std::unique_lock live_lock(live_mutex);
+        auto it = live_sessions.find(obj_ptr);
+        if (it != live_sessions.end()) {
+          LiveSession entry = it->second;
+          u32 game_type = live_contexts.count(0x800A) ? live_contexts[0x800A] : 0;
+          u32 game_mode = live_contexts.count(0x800B) ? live_contexts[0x800B] : 0;
+          live_lock.unlock();
+          be_u32* cell = size_cell(details_buffer_size);
+          u32 capacity = cell ? u32{*cell} : details_buffer_size;
+          if (cell)
+            *cell = live::kLocalDetailsSize;
+          if (!session_details_ptr || capacity < live::kLocalDetailsSize) {
+            return kernel::XHRESULTFromWin32(kernel::X_ERROR_INSUFFICIENT_BUFFER);
+          }
+          // XSESSION_LOCAL_DETAILS, with no member list.
+          const live::Session& session = entry.session;
+          u8* out = membase_.TranslateVirtual<u8*>(session_details_ptr);
+          std::memset(out, 0, live::kLocalDetailsSize);
+          auto* words = reinterpret_cast<be_u32*>(out);
+          words[0] = entry.host ? 0u : 0xFFFFFFFEu;  // dwUserIndexHost (XUSER_INDEX_NONE)
+          words[1] = game_type;
+          words[2] = game_mode;
+          words[3] = session.flags;
+          words[4] = session.max_public;
+          words[5] = session.max_private;
+          words[6] = session.max_public > session.filled_public
+                         ? session.max_public - session.filled_public
+                         : 0;
+          words[7] = session.max_private > session.filled_private
+                         ? session.max_private - session.filled_private
+                         : 0;
+          words[8] = session.filled_public + session.filled_private;  // dwActualMemberCount
+          words[9] = 0;                                               // dwReturnedMemberCount
+          words[10] = entry.state;
+          *reinterpret_cast<be_u64*>(out + 0x30) = entry.nonce;
+          live::WriteSessionInfo(session, out + 0x38);
+          return kernel::X_E_SUCCESS;
+        }
+      }
 
       return kernel::X_E_SUCCESS;
     }
@@ -387,6 +627,32 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
 
       REXXAM_DEBUG("XSessionMigrateHost({:08X}, {:08X}, {}, {}, {}, {})", obj_ptr, session_info_ptr,
                    user_index, reserved1, reserved2, reserved3);
+      if (LiveBroker() && session_info_ptr) {
+        std::unique_lock live_lock(live_mutex);
+        auto it = live_sessions.find(obj_ptr);
+        if (it != live_sessions.end()) {
+          LiveSession& entry = it->second;
+          u8* info = membase_.TranslateVirtual<u8*>(session_info_ptr);
+          if (user_index < 4) {
+            // This console takes over: same id and key, our address.
+            u8 title_addr[kXnAddrSize];
+            GetTitleXnAddrBytes(title_addr);
+            std::memcpy(entry.session.host_ip, title_addr, 4);
+            entry.session.host_port = live::kDefaultHostPort;
+            entry.session.gamertag = LiveGamertag();
+            entry.host = entry.published = true;
+            live::WriteSessionInfo(entry.session, info);
+          } else {
+            live::ReadSessionInfo(info, entry.session);
+            entry.host = entry.published = false;
+          }
+          LiveSession copy = entry;
+          live_lock.unlock();
+          REXXAM_INFO("[live] session {} migrated to {}", live::Hex(copy.session.xnkid, 8),
+                      copy.host ? "this console" : "a remote host");
+          LivePush(copy, "migrated");
+        }
+      }
 
       return kernel::X_E_SUCCESS;
     }
@@ -458,6 +724,27 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       REXXAM_DEBUG("XSessionSearchByID({}, {:08X}, {:08X}, {:08X}, {:08X}, {}, {}, {})", user_index,
                    num_session_ids, session_ids_ptr, results_buffer_size, search_results_ptr,
                    reserved1, reserved2, reserved3);
+      if (auto* broker = LiveBroker()) {
+        // shortcut: the two words are either (count, pointer to ids) or the XNKID by value; a
+        // count of 1 to 64 with a mapped pointer is read as the first. Settle with a title trace.
+        std::vector<live::Session> found;
+        auto get = [&](const u8* kid) {
+          if (auto session = broker->Get(kid))
+            found.push_back(std::move(*session));
+        };
+        if (num_session_ids >= 1 && num_session_ids <= 64 &&
+            title_.heap.IsAddressMapped(session_ids_ptr)) {
+          const u8* ids = membase_.TranslateVirtual<const u8*>(session_ids_ptr);
+          for (u32 i = 0; i < num_session_ids; ++i)
+            get(ids + i * kXnKidSize);
+        } else {
+          u8 kid[kXnKidSize];
+          *reinterpret_cast<be_u32*>(kid) = num_session_ids;
+          *reinterpret_cast<be_u32*>(kid + 4) = session_ids_ptr;
+          get(kid);
+        }
+        return write_live_results(std::move(found), results_buffer_size, search_results_ptr);
+      }
 
       return kernel::X_E_SUCCESS;
     }
@@ -647,6 +934,18 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       REXXAM_DEBUG("XSessionSearchByIds({:08X}, {:08X}, {:08X}, {:08X}, {:08X}, {}, {}, {})",
                    user_index, num_session_ids, session_ids_ptr, results_buffer_size,
                    search_results_ptr, reserved1, reserved2, reserved3);
+      if (auto* broker = LiveBroker()) {
+        std::vector<live::Session> found;
+        if (num_session_ids <= 64 && session_ids_ptr &&
+            title_.heap.IsAddressMapped(session_ids_ptr)) {
+          const u8* ids = membase_.TranslateVirtual<const u8*>(session_ids_ptr);
+          for (u32 i = 0; i < num_session_ids; ++i) {
+            if (auto session = broker->Get(ids + i * kXnKidSize))
+              found.push_back(*session);
+          }
+        }
+        return write_live_results(std::move(found), results_buffer_size, search_results_ptr);
+      }
 
       return kernel::X_E_SUCCESS;
     }

@@ -10,6 +10,7 @@
 #include <rex/xam/user_profile.h>
 
 #include "kernel/kernel_fixture.h"
+#include "xam/live_broker.h"
 #include "xam/xam_state.h"
 
 using rex::test::Caller;
@@ -112,4 +113,36 @@ REX_TEST_CASE("SetName is safe against a concurrent name reader", "[xam][user_pr
   stop = true;
   reader.join();
   CHECK_FALSE(torn);
+}
+
+namespace rex::xam {
+bool XuidNamesLocalPlayer(const live::Config& config, u32 user_index, u64 offline_xuid, u64 xuid);
+}
+
+REX_TEST_CASE("Online XUID resolves to player 1 only while Live is configured",
+              "[xam][user_profile]") {
+  using rex::xam::XuidNamesLocalPlayer;
+  const uint64_t offline = 0xB13EBABEBABEBABEull;
+  const uint64_t online = rex::xam::live::OnlineXuid(offline);
+  rex::xam::live::Config off;
+  rex::xam::live::Config on;
+  on.api_url = "http://127.0.0.1:9";
+  CHECK(XuidNamesLocalPlayer(off, 0, offline, offline));
+  CHECK_FALSE(XuidNamesLocalPlayer(off, 0, offline, online));
+  CHECK(XuidNamesLocalPlayer(on, 0, offline, offline));
+  CHECK(XuidNamesLocalPlayer(on, 0, offline, online));
+  CHECK_FALSE(XuidNamesLocalPlayer(on, 1, offline, online));
+  CHECK_FALSE(XuidNamesLocalPlayer(on, 0, offline, 0));
+}
+
+REX_TEST_CASE("Sign-in info reports the offline profile when Live is off", "[xam][user_profile]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 info = c.Alloc(40);
+    CHECK(c.XAM("XamUserGetSigninInfo", {0, 0, info}) == rex::kernel::X_E_SUCCESS);
+    CHECK(c.XAM("XamUserGetSigninInfo", {1, 0, info}) == rex::kernel::X_E_NO_SUCH_USER);
+    const u32 index = c.Alloc(4);
+    CHECK(c.XAM("XamUserGetIndexFromXUID", {0xB13EBABEBABEBABEull, 0, index}) ==
+          rex::kernel::X_E_SUCCESS);
+  });
 }
