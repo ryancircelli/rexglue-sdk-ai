@@ -144,6 +144,13 @@ class XAMState : public rex::NonCopyable {
    */
   void AttachInput(rex::hid::IInputSystem* input);
 
+  /**
+   * A pad connected in a controller slot: the slot's local profile signs in, as a console signs in
+   * the player who picks up a pad, and XN_SYS_SIGNINCHANGED goes out when that is new. Slot 0 is
+   * always signed in. Slots stay signed in when the pad leaves. Any thread.
+   */
+  void OnPadConnected(u32 user_index);
+
   /** Stops watching the pads and forgets the input system. */
   void DetachInput();
 

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -297,6 +298,9 @@ class UserProfile {
    */
   u32 GetSigninState() const { return signed_in_ ? 1 : 0; }
 
+  /** Signs the profile in. Any thread. Returns true when it was signed out before. */
+  bool SignIn() { return !signed_in_.exchange(true); }
+
   /**
    * Returns the profile type bits that the XUID query matches against its type mask. It is always
    * 3.
@@ -321,7 +325,7 @@ class UserProfile {
   mutable std::mutex name_mutex_;
   std::string name_;
   u32 user_index_ = 0;
-  bool signed_in_ = true;
+  std::atomic<bool> signed_in_{true};
   std::vector<std::unique_ptr<Setting>> setting_list_;
   std::unordered_map<u32, Setting*> settings_;
   IContentManager* content_ = nullptr;

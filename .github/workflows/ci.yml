@@ -6,6 +6,14 @@ on:
     branches: [metal360]
   pull_request:
     branches: [metal360]
+  # Manual runs can pick another macOS image when one hosted pool has no free capacity.
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS arm64 runner label
+        default: macos-26
+        type: choice
+        options: [macos-26, macos-15]
 
 permissions:
   contents: read
@@ -84,7 +92,10 @@ jobs:
 
   macos-release-and-tests:
     name: macOS arm64 Release build & unit tests
-    runs-on: macos-15
+    # macos-15 arm64 often sat unassigned for 15 minutes and failed with "job was not acquired";
+    # macos-26 is the current macos-latest arm64 pool.
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,7 +109,7 @@ jobs:
       - name: Set up ccache
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
-          key: macos-15-arm64-release
+          key: ${{ inputs.macos_runner || 'macos-26' }}-arm64-release
 
       # The project adds -Werror itself; CMAKE_COMPILE_WARNING_AS_ERROR would override the carried Metal sources' -Wno-error.
       - name: Configure (Release, ccache)

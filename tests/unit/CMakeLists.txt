@@ -226,6 +226,7 @@ add_executable(
   kernel/call_test.cpp
   xam/language_test.cpp
   xam/user_profile_name_test.cpp
+  xam/local_profile_signin_test.cpp
   xam/system_link_test.cpp
   xam/system_link_tunnel_test.cpp
   xam/session_info_test.cpp

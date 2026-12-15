@@ -20,6 +20,7 @@ namespace rex::xam {
 
 namespace {
 
+constexpr u32 kXNotificationSystemSignInChanged = 0x0000000A;
 constexpr u32 kXNotificationSystemInputDevicesChanged = 0x00000012;
 
 std::atomic<XAMState*> g_current{nullptr};
@@ -216,11 +217,28 @@ void XAMState::AttachInput(rex::hid::IInputSystem* input) {
   kernel::INotificationBroadcaster& notifier = title_.notifier;
   input_ = input;
   if (input_) {
-    pad_watch_ = input_->OnConnectionChange([&notifier](u32, bool) {
+    pad_watch_ = input_->OnConnectionChange([this, &notifier](u32 user, bool connected) {
+      if (connected) {
+        OnPadConnected(user);
+      }
       notifier.BroadcastNotification(kXNotificationSystemInputDevicesChanged, 0);
     });
+    // Pads already connected raise no event.
+    for (u32 user = 1; user < rex::hid::IInputSystem::kMaxUsers; ++user) {
+      if (input_->GetPadInfo(user)) {
+        OnPadConnected(user);
+      }
+    }
   } else {
     REXHID_INFO("no input system is attached, the title sees no pads");
+  }
+}
+
+void XAMState::OnPadConnected(u32 user_index) {
+  rex::xam::UserProfile* profile = GetUserProfile(user_index);
+  if (profile && profile->SignIn()) {
+    REXXAM_INFO("pad {} connected: local profile signed in", user_index + 1);
+    title_.notifier.BroadcastNotification(kXNotificationSystemSignInChanged, GetSignedInUserMask());
   }
 }
 
