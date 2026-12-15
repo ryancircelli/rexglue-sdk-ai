@@ -523,4 +523,41 @@ bool Build<PPC_INST_CRXOR>(BuilderContext& ctx) {
   return true;
 }
 
+// crclr, crset, crmove and crnot decode without their repeated operands: crD only, or crD and crA.
+namespace {
+void EmitCRBitAssign(BuilderContext& ctx, std::string_view expr) {
+  const u32 cr_d = ctx.insn.operands[0];
+  ctx.Println("\t{}.{} = {};", ctx.CR(cr_d / 4), GetCRBitName(cr_d % 4), expr);
+}
+
+std::string CRBitA(BuilderContext& ctx) {
+  const u32 cr_a = ctx.insn.operands[1];
+  return std::format("{}.{}", ctx.CR(cr_a / 4), GetCRBitName(cr_a % 4));
+}
+}  // namespace
+
+template <>
+bool Build<PPC_INST_CRCLR>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, "0");
+  return true;
+}
+
+template <>
+bool Build<PPC_INST_CRSET>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, "1");
+  return true;
+}
+
+template <>
+bool Build<PPC_INST_CRMOVE>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, CRBitA(ctx));
+  return true;
+}
+
+template <>
+bool Build<PPC_INST_CRNOT>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, "!(" + CRBitA(ctx) + ")");
+  return true;
+}
+
 }  // namespace rex::codegen

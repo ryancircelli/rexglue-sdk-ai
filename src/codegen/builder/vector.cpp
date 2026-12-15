@@ -536,6 +536,17 @@ bool Build<PPC_INST_VAVGUH>(BuilderContext& ctx) {
 }
 
 template <>
+bool Build<PPC_INST_VAVGUW>(BuilderContext& ctx) {
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
+      "rex::ppc::simd::Average<u32>("
+      "simde_mm_load_si128((simde__m128i*){}.u32), "
+      "simde_mm_load_si128((simde__m128i*){}.u32)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
+  return true;
+}
+
+template <>
 bool Build<PPC_INST_VAND>(BuilderContext& ctx) {
   ctx.EmitVecIntBinary("and_si128", "u8");
   return true;
@@ -1115,7 +1126,7 @@ bool Build<PPC_INST_VSRW>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSPLTB>(BuilderContext& ctx) {
-  u32 perm = 15 - ctx.insn.operands[2];
+  u32 perm = 15 - (ctx.insn.operands[2] & 0xF);  // reserved UIMM bits are ignored
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
       "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u8), "
@@ -1126,7 +1137,7 @@ bool Build<PPC_INST_VSPLTB>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSPLTH>(BuilderContext& ctx) {
-  u32 perm = 7 - ctx.insn.operands[2];
+  u32 perm = 7 - (ctx.insn.operands[2] & 0x7);
   perm = (perm * 2) | ((perm * 2 + 1) << 8);
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u16, "
@@ -1162,7 +1173,7 @@ bool Build<PPC_INST_VSPLTISH>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSPLTW>(BuilderContext& ctx) {
-  u32 perm = 3 - ctx.insn.operands[2];
+  u32 perm = 3 - (ctx.insn.operands[2] & 0x3);
   perm |= (perm << 2) | (perm << 4) | (perm << 6);
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u32, "

@@ -158,6 +158,18 @@ inline simde__m128i Average<i32>(simde__m128i a, simde__m128i b) {
                             simde_mm_and_si128(simde_mm_or_si128(a, b), simde_mm_set1_epi32(1)));
 }
 
+/** Averages unsigned 32 bit lanes, rounding up: (a + b + 1) >> 1 without overflow. */
+template <>
+inline simde__m128i Average<u32>(simde__m128i a, simde__m128i b) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u32(vrhaddq_u32(vreinterpretq_u32_s64(a), vreinterpretq_u32_s64(b)));
+#else
+  simde__m128i sum = simde_mm_add_epi32(simde_mm_srli_epi32(a, 1), simde_mm_srli_epi32(b, 1));
+  return simde_mm_add_epi32(sum,
+                            simde_mm_and_si128(simde_mm_or_si128(a, b), simde_mm_set1_epi32(1)));
+#endif
+}
+
 /** Converts the lanes of a vector to another lane type. */
 template <typename To, typename From>
 VectorOf<To> Convert(VectorOf<From> src);

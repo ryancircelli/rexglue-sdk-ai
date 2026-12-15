@@ -249,3 +249,24 @@ REX_TEST_CASE("IsPackD3DSaturating matches the captured saturation of every pack
     CHECK(got == expected.saturated);
   }
 }
+
+REX_TEST_CASE("Average rounds unsigned word lanes up without overflow", "[ppc][vmx]") {
+  const std::array<u32, 8> values = {0u,          1u,          2u,          0x7FFFFFFFu,
+                                     0x80000000u, 0xFFFFFFFEu, 0xFFFFFFFFu, 0x12345679u};
+  for (u32 x : values) {
+    for (u32 y : values) {
+      alignas(16) std::array<u32, 4> a = {x, y, x, y};
+      alignas(16) std::array<u32, 4> b = {y, x, x, y};
+      alignas(16) std::array<u32, 4> got{};
+      simde_mm_store_si128(
+          reinterpret_cast<simde__m128i*>(got.data()),
+          rex::ppc::simd::Average<u32>(
+              simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(a.data())),
+              simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(b.data()))));
+      for (size_t i = 0; i < 4; ++i) {
+        CAPTURE(a[i], b[i]);
+        CHECK(got[i] == static_cast<u32>((u64{a[i]} + b[i] + 1) >> 1));
+      }
+    }
+  }
+}
