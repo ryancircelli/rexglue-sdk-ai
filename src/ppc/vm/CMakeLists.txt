@@ -1,4 +1,4 @@
-add_library(rexppc-vm STATIC vm.cpp entry_slots.cpp)
+add_library(rexppc-vm STATIC vm.cpp entry_slots.cpp native_hooks.cpp)
 add_library(rex::ppc-vm ALIAS rexppc-vm)
 target_include_directories(rexppc-vm PRIVATE ${PROJECT_SOURCE_DIR}/thirdparty)
 target_link_libraries(rexppc-vm PUBLIC rexppc)
