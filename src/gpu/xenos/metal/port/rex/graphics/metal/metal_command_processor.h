@@ -803,6 +803,8 @@ class MetalCommandProcessor final : public CommandProcessor {
     bool native_points = false;  // REX_METAL_NATIVE_POINTS / _RECTS
     uint32_t native_geometry_vertices = 1;  // guest vertices per instance
     bool native_points_mesh = false;  // REX_METAL_NATIVE_POINTS=2
+    bool vertex_shader_is_native = false;
+    bool has_pixel_shader = false;
     MTL::Buffer* tess_factor_buffer = nullptr;
     uint32_t tess_factor_offset = 0;
     uint32_t tess_patch_count = 0;
@@ -880,7 +882,8 @@ class MetalCommandProcessor final : public CommandProcessor {
                               MTL::ResourceUsage shared_memory_usage,
                               bool use_geometry_emulation,
                               bool use_tessellation_emulation,
-                              const UniformBufferInfo& uniforms);
+                              const UniformBufferInfo& uniforms,
+                              bool has_pixel_shader = true);
 
   // Host draw path — bind vertex buffers and dispatch the actual draw call
   // (tessellation, geometry emulation, or standard path), then track
@@ -924,6 +927,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool dispatch_native_points_ = false;
   uint32_t dispatch_native_geometry_vertices_ = 1;
   bool dispatch_native_points_mesh_ = false;
+  bool dispatch_vertex_shader_is_native_ = false;
   bool DispatchDraw(
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
       bool use_tessellation_emulation,
@@ -1427,6 +1431,7 @@ class MetalCommandProcessor final : public CommandProcessor {
       const MetalTextureCache::TextureMaterializationPlan* const* plans,
       size_t count);
   void EncodePrecommitWaitCommitted(MTL::CommandBuffer* cmd);
+  MTL::CommandBuffer* PrepareSharedMemoryPrecommitForCommit();
   void CommitSharedMemoryPrecommit();
   bool EnsurePrecommitCommandBuffer();
   void EndPrecommitBlit();
@@ -1471,6 +1476,7 @@ class MetalCommandProcessor final : public CommandProcessor {
                             uint32_t& full_width, uint32_t& full_height);
   uint64_t precommit_fence_waited_encoder_gen_ = 0;
   void EncodeMainCommandBufferEnd();
+  void FinishAndCommitCurrentCommandBuffer(bool allow_defer);
   int pending_upload_break_cause_ = 0;  // UploadBreakCause in the .cc
   void CountUploadBreak(int cause, bool prepare_path);
   BlitEncoderRef shared_memory_upload_blit_encoder_;
@@ -1988,6 +1994,9 @@ class MetalCommandProcessor final : public CommandProcessor {
                                     NS::UInteger index);
   void SetRenderEncoderFragmentBuffer(MTL::Buffer* buffer, NS::UInteger offset,
                                       NS::UInteger index);
+  void SetRenderEncoderVertexAndFragmentBuffer(MTL::Buffer* buffer,
+                                               NS::UInteger offset,
+                                               NS::UInteger index);
   void SetRenderEncoderObjectBuffer(MTL::Buffer* buffer, NS::UInteger offset,
                                     NS::UInteger index);
   void SetRenderEncoderMeshBuffer(MTL::Buffer* buffer, NS::UInteger offset,

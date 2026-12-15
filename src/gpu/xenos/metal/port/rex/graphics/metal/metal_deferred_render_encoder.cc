@@ -43,6 +43,7 @@ enum class DeferredRenderEncoder::Op : uint16_t {
   kSetMeshBuffer,
   kSetVertexBufferOffset,
   kSetFragmentBufferOffset,
+  kSetVertexAndFragmentBufferOffset,
   kSetObjectBufferOffset,
   kSetMeshBufferOffset,
   kSetVertexBytes,
@@ -79,6 +80,7 @@ enum class DeferredRenderEncoder::Op : uint16_t {
   kComputePopDebugGroup,
   kComputeSetPipelineState,
   kComputeSetBuffer,
+  kComputeSetBufferOffset,
   kComputeSetBytes,
   kComputeSetTexture,
   kComputeUseResource,
@@ -96,6 +98,8 @@ enum class DeferredRenderEncoder::Op : uint16_t {
   kBlitWaitForFence,
   kBlitUpdateFence,
   kEndBlit,
+  kFinishCommandBuffer,
+  kCommitStandalone,
 };
 
 namespace {
@@ -256,6 +260,24 @@ struct BlitCopyTextureWholeArg {
   const MTL::Texture* src;
   const MTL::Texture* dst;
 };
+struct FinishCommandBufferArg {
+  MTL::CommandBuffer* cmd;
+  MTL::CommandBuffer* precommit_cmd;
+  std::vector<MTL::HandlerFunction>* completed_handlers;
+  const MTL::Event* wait_event;
+  uint64_t wait_value;
+  const MTL::Event* signal_event;
+  uint64_t signal_value;
+  void (*before_commit)();
+};
+struct CommitStandaloneArg {
+  MTL::CommandBuffer* cmd;
+  void (*before_commit)();
+};
+
+// Backpressure bound for queued deferred command-buffer commits so bursty
+// intra-frame submission patterns cannot grow unboundedly ahead of the worker.
+constexpr uint64_t kMaxPendingDeferredCommits = 16;
 
 }  // namespace
 
@@ -301,7 +323,7 @@ void DeferredRenderEncoder::ResetPassState() {
 
 DeferredRenderEncoder* DeferredRenderEncoder::Open(
     MTL::RenderCommandEncoder* real, bool deferred) {
-  if (xpass_ && ended_undrained_) {
+  if (xpass_ && (ended_undrained_ || HasPendingCommits())) {
     Drain();
     ended_undrained_ = false;
   }
@@ -408,12 +430,157 @@ bool DeferredRenderEncoder::TryDeferEncodeWaitEvent(MTL::CommandBuffer* cmd,
   return true;
 }
 
+bool DeferredRenderEncoder::DeferFinishCommandBuffer(
+    FinishCommandBufferParams&& params) {
+  if (!xpass_ || !params.cmd || open_kind_ != OpenKind::kNone) {
+    return false;
+  }
+  if (ended_undrained_ && xpass_cmd_ && xpass_cmd_ != params.cmd) {
+    Drain();
+    ended_undrained_ = false;
+    xpass_cmd_ = nullptr;
+  }
+  if (!worker_.joinable()) {
+    StartWorker();
+  }
+  // Keep queued commits bounded if a caller submits a burst of command buffers
+  // faster than the encode worker replays them.
+  if (pending_commits_published_ -
+          pending_commits_completed_.load(std::memory_order_acquire) >=
+      kMaxPendingDeferredCommits) {
+    WaitForPendingCommits();
+  }
+  std::vector<MTL::HandlerFunction>* handlers_ptr = nullptr;
+  if (!params.completed_handlers.empty()) {
+    handlers_ptr = new std::vector<MTL::HandlerFunction>(
+        std::move(params.completed_handlers));
+  }
+  *Record<FinishCommandBufferArg>(Op::kFinishCommandBuffer) =
+      FinishCommandBufferArg{
+          params.cmd,          params.precommit_cmd, handlers_ptr,
+          params.wait_event,   params.wait_value,    params.signal_event,
+          params.signal_value, params.before_commit};
+  if (params.wait_event) {
+    Retain(params.wait_event);
+  }
+  if (params.signal_event) {
+    Retain(params.signal_event);
+  }
+  ended_undrained_ = false;
+  xpass_cmd_ = nullptr;
+  ++pending_commits_published_;
+  ++stats_.xpass_deferred_commits;
+  PublishChunk();
+  return true;
+}
+
+bool DeferredRenderEncoder::DeferCommitStandalone(MTL::CommandBuffer* cmd,
+                                                  void (*before_commit)()) {
+  if (!xpass_ || !cmd) {
+    return false;
+  }
+  if (!worker_.joinable()) {
+    StartWorker();
+  }
+  if (pending_commits_published_ -
+          pending_commits_completed_.load(std::memory_order_acquire) >=
+      kMaxPendingDeferredCommits) {
+    WaitForPendingCommits();
+  }
+  *Record<CommitStandaloneArg>(Op::kCommitStandalone) =
+      CommitStandaloneArg{cmd, before_commit};
+  ++pending_commits_published_;
+  ++stats_.xpass_deferred_standalone_commits;
+  PublishChunk();
+  return true;
+}
+
+void DeferredRenderEncoder::WaitForPendingEnqueues() {
+  if (pending_enqueues_completed_.load(std::memory_order_acquire) ==
+      pending_commits_published_) {
+    return;
+  }
+  ++stats_.xpass_commit_waits;
+  auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 256; ++i) {
+    if (pending_enqueues_completed_.load(std::memory_order_acquire) ==
+        pending_commits_published_) {
+      break;
+    }
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+  }
+  if (pending_enqueues_completed_.load(std::memory_order_acquire) !=
+      pending_commits_published_) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    commit_waiter_.store(true, std::memory_order_seq_cst);
+    drain_waiting_ = true;
+    done_cv_.wait(lock, [this]() {
+      return pending_enqueues_completed_.load(std::memory_order_seq_cst) ==
+             pending_commits_published_;
+    });
+    drain_waiting_ = false;
+    commit_waiter_.store(false, std::memory_order_seq_cst);
+  }
+  const uint64_t waited_ns = uint64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count());
+  rex::gpu::v10::GetPerfStats().ns_encode_wait.fetch_add(
+      waited_ns, std::memory_order_relaxed);
+  stats_.drain_wait_us += waited_ns / 1000;
+}
+
+void DeferredRenderEncoder::WaitForPendingCommits() {
+  if (pending_commits_completed_.load(std::memory_order_acquire) ==
+      pending_commits_published_) {
+    return;
+  }
+  ++stats_.xpass_commit_waits;
+  auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 256; ++i) {
+    if (pending_commits_completed_.load(std::memory_order_acquire) ==
+        pending_commits_published_) {
+      break;
+    }
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+  }
+  if (pending_commits_completed_.load(std::memory_order_acquire) !=
+      pending_commits_published_) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    commit_waiter_.store(true, std::memory_order_seq_cst);
+    drain_waiting_ = true;
+    done_cv_.wait(lock, [this]() {
+      return pending_commits_completed_.load(std::memory_order_seq_cst) ==
+             pending_commits_published_;
+    });
+    drain_waiting_ = false;
+    commit_waiter_.store(false, std::memory_order_seq_cst);
+  }
+  const uint64_t waited_ns = uint64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count());
+  rex::gpu::v10::GetPerfStats().ns_encode_wait.fetch_add(
+      waited_ns, std::memory_order_relaxed);
+  stats_.drain_wait_us += waited_ns / 1000;
+}
+
 void DeferredRenderEncoder::Barrier(MTL::CommandBuffer* cmd) {
   if (!xpass_) {
     return;
   }
   ++stats_.xpass_barrier_calls;
-  if (open_kind_ != OpenKind::kNone || !ended_undrained_) {
+  if (open_kind_ != OpenKind::kNone) {
+    return;
+  }
+  if (!ended_undrained_) {
+    if (!cmd && HasPendingCommits()) {
+      WaitForPendingCommits();
+    }
     return;
   }
   if (cmd && xpass_cmd_ && cmd != xpass_cmd_) {
@@ -457,12 +624,15 @@ void DeferredRenderEncoder::LogXpassStats() {
   REXLOG_WARN(
       "encode-thread xpass: passes={} barrier_calls={} barrier_drains={} "
       "sync_drains={} drain_blocked={} drain_wait_us={} other_cb_skips={} "
-      "def_render={} def_compute={} def_blit={} def_waits={}",
+      "def_render={} def_compute={} def_blit={} def_waits={} def_commits={} "
+      "def_sa_commits={} commit_waits={}",
       stats_.xpass_passes, stats_.xpass_barrier_calls,
       stats_.xpass_barrier_drains, stats_.xpass_sync_drains, stats_.drains,
       stats_.drain_wait_us, stats_.xpass_barrier_other_cb_skips,
       stats_.xpass_deferred_aux_renders, stats_.xpass_deferred_compute,
-      stats_.xpass_deferred_blit, stats_.xpass_deferred_event_waits);
+      stats_.xpass_deferred_blit, stats_.xpass_deferred_event_waits,
+      stats_.xpass_deferred_commits, stats_.xpass_deferred_standalone_commits,
+      stats_.xpass_commit_waits);
 }
 
 void DeferredRenderEncoder::StartWorker() {
@@ -1227,6 +1397,69 @@ void DeferredRenderEncoder::setFragmentBufferOffset(NS::UInteger offset,
                    index);
 }
 
+void DeferredRenderEncoder::setVertexAndFragmentBufferOffset(
+    NS::UInteger offset, NS::UInteger index) {
+  bool vertex_needed = true;
+  bool fragment_needed = true;
+  if (index < kMaxCachedBufferSlots) {
+    const uint32_t bit = uint32_t(1) << index;
+    constexpr size_t kV = size_t(BufferStage::kVertex);
+    constexpr size_t kF = size_t(BufferStage::kFragment);
+    if (pass_state_.buffer_valid_mask[kV] & bit) {
+      BufferSlotState& vslot = pass_state_.buffers[kV][index];
+      if (vslot.buffer != nullptr) {
+        if (vslot.offset == offset) {
+          vertex_needed = false;
+        } else {
+          vslot.offset = offset;
+        }
+      }
+    }
+    if (pass_state_.buffer_valid_mask[kF] & bit) {
+      BufferSlotState& fslot = pass_state_.buffers[kF][index];
+      if (fslot.buffer != nullptr) {
+        if (fslot.offset == offset) {
+          fragment_needed = false;
+        } else {
+          fslot.offset = offset;
+        }
+      }
+    }
+  }
+  if (!vertex_needed && !fragment_needed) {
+    stats_.redundant_state_skips += 2;
+    return;
+  }
+  if (!vertex_needed) {
+    ++stats_.redundant_state_skips;
+    ++stats_.encoder_cmds_emitted;
+    if (!deferred_) {
+      real_->setFragmentBufferOffset(offset, index);
+      return;
+    }
+    *Record<OffsetArg>(Op::kSetFragmentBufferOffset) = OffsetArg{offset, index};
+    return;
+  }
+  if (!fragment_needed) {
+    ++stats_.redundant_state_skips;
+    ++stats_.encoder_cmds_emitted;
+    if (!deferred_) {
+      real_->setVertexBufferOffset(offset, index);
+      return;
+    }
+    *Record<OffsetArg>(Op::kSetVertexBufferOffset) = OffsetArg{offset, index};
+    return;
+  }
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setVertexBufferOffset(offset, index);
+    real_->setFragmentBufferOffset(offset, index);
+    return;
+  }
+  *Record<OffsetArg>(Op::kSetVertexAndFragmentBufferOffset) =
+      OffsetArg{offset, index};
+}
+
 void DeferredRenderEncoder::setObjectBufferOffset(NS::UInteger offset,
                                                   NS::UInteger index) {
   EmitBufferOffset(BufferStage::kObject, Op::kSetObjectBufferOffset, offset,
@@ -1552,12 +1785,19 @@ void DeferredRenderEncoder::computeSetBuffer(const MTL::Buffer* buffer,
   if (index < kMaxCachedBufferSlots) {
     const uint32_t bit = uint32_t(1) << index;
     BufferSlotState& slot = compute_state_.buffers[index];
-    if ((compute_state_.buffer_valid_mask & bit) && slot.buffer == buffer &&
-        slot.offset == offset) {
-      ++stats_.redundant_state_skips;
+    if ((compute_state_.buffer_valid_mask & bit) && slot.buffer == buffer) {
+      if (!buffer || slot.offset == offset) {
+        ++stats_.redundant_state_skips;
+        return;
+      }
+      // Same non-null buffer with a new offset: emit lightweight offset update.
+      slot.offset = offset;
+      ++stats_.buffer_offset_upgrades;
+      *Record<OffsetArg>(Op::kComputeSetBufferOffset) =
+          OffsetArg{offset, index};
       return;
     }
-    slot = BufferSlotState{buffer, offset};
+    slot = BufferSlotState{buffer, buffer ? offset : 0};
     compute_state_.buffer_valid_mask |= bit;
   }
   *Record<BufferArg>(Op::kComputeSetBuffer) = BufferArg{buffer, offset, index};
@@ -1857,6 +2097,12 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
         enc->setFragmentBufferOffset(a->offset, a->index);
         break;
       }
+      case Op::kSetVertexAndFragmentBufferOffset: {
+        const OffsetArg* a = arg((OffsetArg*)nullptr);
+        enc->setVertexBufferOffset(a->offset, a->index);
+        enc->setFragmentBufferOffset(a->offset, a->index);
+        break;
+      }
       case Op::kSetObjectBufferOffset: {
         const OffsetArg* a = arg((OffsetArg*)nullptr);
         enc->setObjectBufferOffset(a->offset, a->index);
@@ -2051,6 +2297,11 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
         comp->setBuffer(a->buffer, a->offset, a->index);
         break;
       }
+      case Op::kComputeSetBufferOffset: {
+        const OffsetArg* a = arg((OffsetArg*)nullptr);
+        comp->setBufferOffset(a->offset, a->index);
+        break;
+      }
       case Op::kComputeSetBytes: {
         const BytesArg* a = arg((BytesArg*)nullptr);
         const void* bytes = payload + Align8(sizeof(BytesArg));
@@ -2147,6 +2398,77 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
         real_blit_ = nullptr;
         blit = nullptr;
         break;
+      case Op::kFinishCommandBuffer: {
+        const FinishCommandBufferArg* a = arg((FinishCommandBufferArg*)nullptr);
+        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        if (a->precommit_cmd) {
+          a->precommit_cmd->addCompletedHandler(
+              ^(MTL::CommandBuffer* completed_cmd) {
+                completed_cmd->release();
+              });
+          if (a->before_commit) {
+            a->before_commit();
+          }
+          a->precommit_cmd->commit();
+        }
+        if (a->completed_handlers) {
+          for (auto& handler : *a->completed_handlers) {
+            a->cmd->addCompletedHandler(handler);
+          }
+          delete a->completed_handlers;
+        }
+        if (a->wait_event) {
+          a->cmd->encodeWait(a->wait_event, a->wait_value);
+        }
+        if (a->signal_event) {
+          a->cmd->encodeSignalEvent(a->signal_event, a->signal_value);
+        }
+        if (a->before_commit) {
+          a->before_commit();
+        }
+        // Reserve FIFO order on the shared MTLCommandQueue before notifying
+        // enqueue waiters, allowing Swap/Presenter command buffers to submit
+        // behind `cmd` while the kernel commit runs on this worker thread.
+        a->cmd->enqueue();
+        pending_enqueues_completed_.fetch_add(1, std::memory_order_seq_cst);
+        if (commit_waiter_.load(std::memory_order_seq_cst)) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          done_cv_.notify_one();
+        }
+        a->cmd->commit();
+        a->cmd->release();
+        pool->release();
+        pending_commits_completed_.fetch_add(1, std::memory_order_seq_cst);
+        if (commit_waiter_.load(std::memory_order_seq_cst)) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          done_cv_.notify_one();
+        }
+        break;
+      }
+      case Op::kCommitStandalone: {
+        const CommitStandaloneArg* a = arg((CommitStandaloneArg*)nullptr);
+        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        a->cmd->addCompletedHandler(^(MTL::CommandBuffer* completed_cmd) {
+          completed_cmd->release();
+        });
+        if (a->before_commit) {
+          a->before_commit();
+        }
+        a->cmd->enqueue();
+        pending_enqueues_completed_.fetch_add(1, std::memory_order_seq_cst);
+        if (commit_waiter_.load(std::memory_order_seq_cst)) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          done_cv_.notify_one();
+        }
+        a->cmd->commit();
+        pool->release();
+        pending_commits_completed_.fetch_add(1, std::memory_order_seq_cst);
+        if (commit_waiter_.load(std::memory_order_seq_cst)) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          done_cv_.notify_one();
+        }
+        break;
+      }
     }
   }
 }

@@ -1162,3 +1162,364 @@ TEST_CASE(
   device->release();
   pool->release();
 }
+
+TEST_CASE(
+    "DeferredRenderEncoder defers multi-CB finalize, precommit, completed "
+    "handlers, events, and standalone commits in strict FIFO order with zero "
+    "barrier drains",
+    "[gpu][metal_xpass]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  const char* kMslSource = R"(
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void add_const(device uint* buf [[buffer(0)]],
+                          constant uint& k [[buffer(1)]],
+                          uint id [[thread_position_in_grid]]) {
+      buf[id] = buf[id] + k;
+    }
+  )";
+  NS::Error* error = nullptr;
+  MTL::Library* lib = device->newLibrary(
+      NS::String::string(kMslSource, NS::UTF8StringEncoding), nullptr, &error);
+  REQUIRE(lib != nullptr);
+  MTL::Function* fn = lib->newFunction(
+      NS::String::string("add_const", NS::UTF8StringEncoding));
+  MTL::ComputePipelineState* pso = device->newComputePipelineState(fn, &error);
+  REQUIRE(pso != nullptr);
+
+  constexpr uint32_t kCount = 64;
+  constexpr size_t kBytes = kCount * sizeof(uint32_t);
+  MTL::Buffer* staging =
+      device->newBuffer(kBytes, MTL::ResourceStorageModeShared);
+  MTL::Buffer* work =
+      device->newBuffer(kBytes, MTL::ResourceStorageModeShared);
+  REQUIRE(staging != nullptr);
+  REQUIRE(work != nullptr);
+  for (uint32_t i = 0; i < kCount; ++i) {
+    static_cast<uint32_t*>(staging->contents())[i] = 100u + i;
+  }
+  std::memset(work->contents(), 0, kBytes);
+
+  MTL::Event* precommit_event = device->newEvent();
+  MTL::Event* main_event = device->newEvent();
+  MTL::SharedEvent* done_event = device->newSharedEvent();
+  REQUIRE(precommit_event != nullptr);
+  REQUIRE(main_event != nullptr);
+  REQUIRE(done_event != nullptr);
+
+  std::atomic<int> cb1_handler_ran{0};
+  std::atomic<int> cb2_handler_ran{0};
+  static std::atomic<int> before_commit_calls{0};
+  before_commit_calls.store(0, std::memory_order_relaxed);
+  auto before_commit_hook = []() {
+    before_commit_calls.fetch_add(1, std::memory_order_relaxed);
+  };
+
+  DeferredRenderEncoder rec;
+
+  // Prepare precommit CB: copies staging -> work and signals precommit_event=1.
+  MTL::CommandBuffer* precommit_cb = queue->commandBuffer();
+  precommit_cb->retain();
+  {
+    MTL::BlitCommandEncoder* blit = precommit_cb->blitCommandEncoder();
+    blit->copyFromBuffer(staging, 0, work, 0, kBytes);
+    blit->endEncoding();
+    precommit_cb->encodeSignalEvent(precommit_event, 1);
+  }
+
+  // CB1: adds +10 on GPU, waits on precommit_event=1, signals main_event=1,
+  // and defers commit (including precommit_cb and a completed handler).
+  MTL::CommandBuffer* cb1 = queue->commandBuffer();
+  cb1->retain();
+  {
+    ComputeEncoderRef c1(rec.OpenXpassCompute(cb1));
+    c1->setComputePipelineState(pso);
+    c1->setBuffer(work, 0, 0);
+    const uint32_t k10 = 10u;
+    c1->setBytes(&k10, sizeof(k10), 1);
+    c1->dispatchThreadgroups(MTL::Size::Make(kCount / 32, 1, 1),
+                             MTL::Size::Make(32, 1, 1));
+    c1->endEncoding();
+  }
+  {
+    DeferredRenderEncoder::FinishCommandBufferParams params;
+    params.cmd = cb1;
+    params.precommit_cmd = precommit_cb;
+    params.completed_handlers.push_back(
+        [&cb1_handler_ran](MTL::CommandBuffer*) {
+          cb1_handler_ran.fetch_add(1, std::memory_order_release);
+        });
+    params.wait_event = precommit_event;
+    params.wait_value = 1;
+    params.signal_event = main_event;
+    params.signal_value = 1;
+    params.before_commit = before_commit_hook;
+    REQUIRE(rec.DeferFinishCommandBuffer(std::move(params)));
+  }
+
+  // Standalone CB: waits on main_event=1, adds +20, queued via
+  // DeferCommitStandalone so it commits strictly between CB1 and CB2.
+  MTL::CommandBuffer* sa_cb = queue->commandBuffer();
+  sa_cb->retain();
+  {
+    sa_cb->encodeWait(main_event, 1);
+    MTL::ComputeCommandEncoder* comp = sa_cb->computeCommandEncoder();
+    comp->setComputePipelineState(pso);
+    comp->setBuffer(work, 0, 0);
+    const uint32_t k20 = 20u;
+    comp->setBytes(&k20, sizeof(k20), 1);
+    comp->dispatchThreadgroups(MTL::Size::Make(kCount / 32, 1, 1),
+                               MTL::Size::Make(32, 1, 1));
+    comp->endEncoding();
+  }
+  REQUIRE(rec.DeferCommitStandalone(sa_cb, before_commit_hook));
+
+  // CB2: seamlessly opens on the same recorder with ZERO barrier drains,
+  // adds +5, signals done_event=1, and defers commit.
+  MTL::CommandBuffer* cb2 = queue->commandBuffer();
+  cb2->retain();
+  {
+    ComputeEncoderRef c2(rec.OpenXpassCompute(cb2));
+    c2->setComputePipelineState(pso);
+    c2->setBuffer(work, 0, 0);
+    const uint32_t k5 = 5u;
+    c2->setBytes(&k5, sizeof(k5), 1);
+    c2->dispatchThreadgroups(MTL::Size::Make(kCount / 32, 1, 1),
+                             MTL::Size::Make(32, 1, 1));
+    c2->endEncoding();
+  }
+  {
+    DeferredRenderEncoder::FinishCommandBufferParams params;
+    params.cmd = cb2;
+    params.completed_handlers.push_back(
+        [&cb2_handler_ran](MTL::CommandBuffer*) {
+          cb2_handler_ran.fetch_add(1, std::memory_order_release);
+        });
+    params.signal_event = done_event;
+    params.signal_value = 1;
+    params.before_commit = before_commit_hook;
+    REQUIRE(rec.DeferFinishCommandBuffer(std::move(params)));
+  }
+
+  // Zero barrier drains across precommit + CB1 + standalone + CB2!
+  REQUIRE(rec.stats().xpass_barrier_drains == 0);
+  REQUIRE(rec.stats().xpass_deferred_commits == 2);
+  REQUIRE(rec.stats().xpass_deferred_standalone_commits == 1);
+
+  // WaitForPendingEnqueues reserves queue ordering ahead of trailing CBs even
+  // before commit() returns; WaitForPendingCommits waits for full commit.
+  rec.WaitForPendingEnqueues();
+  MTL::CommandBuffer* sync_cb = queue->commandBuffer();
+  sync_cb->commit();
+  rec.WaitForPendingCommits();
+  REQUIRE_FALSE(rec.HasPendingCommits());
+  const uint64_t waits_after_first = rec.stats().xpass_commit_waits;
+  // Subsequent waits must be zero-cost no-ops.
+  rec.WaitForPendingEnqueues();
+  rec.WaitForPendingCommits();
+  REQUIRE(rec.stats().xpass_commit_waits == waits_after_first);
+
+  sync_cb->waitUntilCompleted();
+  REQUIRE(done_event->signaledValue() == 1);
+  REQUIRE(cb1_handler_ran.load(std::memory_order_acquire) == 1);
+  REQUIRE(cb2_handler_ran.load(std::memory_order_acquire) == 1);
+  // precommit_cb + cb1 + sa_cb + cb2 = 4 before_commit invocations.
+  REQUIRE(before_commit_calls.load(std::memory_order_relaxed) == 4);
+
+  // Every element must equal (100 + i) + 10 + 20 + 5 = 135 + i.
+  const auto* out = static_cast<const uint32_t*>(work->contents());
+  for (uint32_t i = 0; i < kCount; ++i) {
+    REQUIRE(out[i] == 135u + i);
+  }
+
+  done_event->release();
+  main_event->release();
+  precommit_event->release();
+  work->release();
+  staging->release();
+  pso->release();
+  fn->release();
+  lib->release();
+  queue->release();
+  device->release();
+  pool->release();
+}
+
+TEST_CASE(
+    "DeferredRenderEncoder fuses vertex+fragment buffer offsets and upgrades "
+    "compute buffer offset changes",
+    "[gpu][metal_state_dedup]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  // Part 1: Fused setVertexAndFragmentBufferOffset on render encoder.
+  StateTestResources res = CreateStateTestResources(device);
+  MTL::Texture* rt = CreateRenderTarget16x16(device);
+
+  constexpr size_t kStride = 256;
+  MTL::Buffer* vbuf =
+      device->newBuffer(kStride * 2, MTL::ResourceStorageModeShared);
+  MTL::Buffer* cbuf =
+      device->newBuffer(kStride * 2, MTL::ResourceStorageModeShared);
+  REQUIRE(vbuf != nullptr);
+  REQUIRE(cbuf != nullptr);
+  std::memset(vbuf->contents(), 0, kStride * 2);
+  std::memset(cbuf->contents(), 0, kStride * 2);
+
+  const QuadVert left_quad[6] = {
+      {-1.0f, -1.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 1.0f, 0.0f},
+      {-1.0f, 1.0f, 0.0f, 1.0f},  {0.0f, -1.0f, 1.0f, 0.0f},
+      {0.0f, 1.0f, 1.0f, 1.0f},   {-1.0f, 1.0f, 0.0f, 1.0f},
+  };
+  const QuadVert right_quad[6] = {
+      {0.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 1.0f, 0.0f},
+      {0.0f, 1.0f, 0.0f, 1.0f},  {1.0f, -1.0f, 1.0f, 0.0f},
+      {1.0f, 1.0f, 1.0f, 1.0f},  {0.0f, 1.0f, 0.0f, 1.0f},
+  };
+  std::memcpy(static_cast<uint8_t*>(vbuf->contents()), left_quad,
+              sizeof(left_quad));
+  std::memcpy(static_cast<uint8_t*>(vbuf->contents()) + kStride, right_quad,
+              sizeof(right_quad));
+  const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+  const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+  const float push_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  std::memcpy(static_cast<uint8_t*>(cbuf->contents()), green, sizeof(green));
+  std::memcpy(static_cast<uint8_t*>(cbuf->contents()) + kStride, blue,
+              sizeof(blue));
+
+  MTL::CommandBuffer* cb = queue->commandBuffer();
+  DeferredRenderEncoder rec;
+  {
+    MTL::RenderPassDescriptor* rpd = CreateClearRpd(rt, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = rec.OpenXpass(cb, rpd);
+    enc->setRenderPipelineState(res.pso_buf);
+    enc->setDepthStencilState(res.dss);
+    enc->setViewport(MTL::Viewport{0.0, 0.0, 16.0, 16.0, 0.0, 1.0});
+    enc->setScissorRect(MTL::ScissorRect{0, 0, 16, 16});
+    enc->setVertexTexture(res.sample_tex, 0);
+    enc->setVertexSamplerState(res.sampler, 0);
+    enc->setVertexBytes(push_tint, sizeof(push_tint), 1);
+    enc->setFragmentBytes(push_tint, sizeof(push_tint), 1);
+    enc->setVertexBuffer(vbuf, 0, 0);
+    enc->setFragmentBuffer(cbuf, 0, 0);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 6, 1);
+
+    // Repeating offset 0 for both stages must skip BOTH without emitting.
+    const uint64_t cmds_before = rec.stats().encoder_cmds_emitted;
+    const uint64_t skips_before = rec.stats().redundant_state_skips;
+    enc->setVertexAndFragmentBufferOffset(0, 0);
+    REQUIRE(rec.stats().encoder_cmds_emitted == cmds_before);
+    REQUIRE(rec.stats().redundant_state_skips == skips_before + 2);
+
+    // Updating both stages to kStride must emit ONE fused command!
+    enc->setVertexAndFragmentBufferOffset(kStride, 0);
+    REQUIRE(rec.stats().encoder_cmds_emitted == cmds_before + 1);
+    REQUIRE(rec.stats().redundant_state_skips == skips_before + 2);
+
+    // Subsequent single-stage offset calls with kStride must both skip.
+    enc->setVertexBufferOffset(kStride, 0);
+    enc->setFragmentBufferOffset(kStride, 0);
+    REQUIRE(rec.stats().redundant_state_skips == skips_before + 4);
+
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, 0, 6, 1);
+    enc->endEncoding();
+    rpd->release();
+  }
+
+  // Part 2: Compute setBuffer same-buffer offset upgrade.
+  const char* kComputeSrc = R"(
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void copy_u32(device const uint* src [[buffer(0)]],
+                         device uint* dst [[buffer(1)]],
+                         uint id [[thread_position_in_grid]]) {
+      dst[id] = src[id];
+    }
+  )";
+  NS::Error* error = nullptr;
+  MTL::Library* clib = device->newLibrary(
+      NS::String::string(kComputeSrc, NS::UTF8StringEncoding), nullptr, &error);
+  REQUIRE(clib != nullptr);
+  MTL::Function* cfn = clib->newFunction(
+      NS::String::string("copy_u32", NS::UTF8StringEncoding));
+  MTL::ComputePipelineState* cpso =
+      device->newComputePipelineState(cfn, &error);
+  REQUIRE(cpso != nullptr);
+
+  constexpr uint32_t kWords = 32;
+  MTL::Buffer* csrc =
+      device->newBuffer(kStride * 2, MTL::ResourceStorageModeShared);
+  MTL::Buffer* cdst =
+      device->newBuffer(kStride * 2, MTL::ResourceStorageModeShared);
+  std::memset(csrc->contents(), 0, kStride * 2);
+  std::memset(cdst->contents(), 0, kStride * 2);
+  for (uint32_t i = 0; i < kWords; ++i) {
+    static_cast<uint32_t*>(csrc->contents())[i] = 0x1100u + i;
+    reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(csrc->contents()) +
+                                kStride)[i] = 0x2200u + i;
+  }
+
+  {
+    ComputeEncoderRef c(rec.OpenXpassCompute(cb));
+    c->setComputePipelineState(cpso);
+    c->setBuffer(csrc, 0, 0);
+    c->setBuffer(cdst, 0, 1);
+    c->dispatchThreadgroups(MTL::Size::Make(1, 1, 1),
+                            MTL::Size::Make(kWords, 1, 1));
+    const uint64_t up_before = rec.stats().buffer_offset_upgrades;
+    // Same buffers at kStride -> must upgrade both to setBufferOffset!
+    c->setBuffer(csrc, kStride, 0);
+    c->setBuffer(cdst, kStride, 1);
+    REQUIRE(rec.stats().buffer_offset_upgrades == up_before + 2);
+    c->dispatchThreadgroups(MTL::Size::Make(1, 1, 1),
+                            MTL::Size::Make(kWords, 1, 1));
+    c->endEncoding();
+  }
+
+  rec.Barrier(cb);
+  cb->commit();
+  cb->waitUntilCompleted();
+  REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
+
+  // Verify render output: left green, right blue.
+  uint8_t left_px[4] = {};
+  uint8_t right_px[4] = {};
+  rt->getBytes(left_px, 16 * 4, MTL::Region::Make2D(2, 8, 1, 1), 0);
+  rt->getBytes(right_px, 16 * 4, MTL::Region::Make2D(12, 8, 1, 1), 0);
+  REQUIRE(left_px[0] == 0);
+  REQUIRE(left_px[1] == 255);
+  REQUIRE(left_px[2] == 0);
+  REQUIRE(left_px[3] == 255);
+  REQUIRE(right_px[0] == 0);
+  REQUIRE(right_px[1] == 0);
+  REQUIRE(right_px[2] == 255);
+  REQUIRE(right_px[3] == 255);
+
+  // Verify compute output at both offset 0 and offset kStride.
+  const auto* dst0 = static_cast<const uint32_t*>(cdst->contents());
+  const auto* dst1 = reinterpret_cast<const uint32_t*>(
+      static_cast<const uint8_t*>(cdst->contents()) + kStride);
+  for (uint32_t i = 0; i < kWords; ++i) {
+    REQUIRE(dst0[i] == 0x1100u + i);
+    REQUIRE(dst1[i] == 0x2200u + i);
+  }
+
+  cdst->release();
+  csrc->release();
+  cpso->release();
+  cfn->release();
+  clib->release();
+  cbuf->release();
+  vbuf->release();
+  rt->release();
+  res.Release();
+  queue->release();
+  device->release();
+  pool->release();
+}

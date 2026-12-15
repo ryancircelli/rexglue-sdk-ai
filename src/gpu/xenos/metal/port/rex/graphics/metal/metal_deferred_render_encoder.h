@@ -78,6 +78,45 @@ class DeferredRenderEncoder {
   // should encode directly (after Barrier if needed).
   bool TryDeferEncodeWaitEvent(MTL::CommandBuffer* cmd,
                                const MTL::Event* event, uint64_t value);
+
+  // Parameters for asynchronously finalizing and committing a command buffer on
+  // the encode worker thread without blocking the producer thread. Ownership of
+  // `cmd` (and `precommit_cmd`, if non-null) transfers to the worker, which
+  // commits `precommit_cmd` first (attaching a release-on-complete handler),
+  // attaches `completed_handlers` to `cmd`, encodes optional wait/signal
+  // events, commits `cmd`, and releases `cmd`.
+  struct FinishCommandBufferParams {
+    MTL::CommandBuffer* cmd = nullptr;
+    MTL::CommandBuffer* precommit_cmd = nullptr;
+    std::vector<MTL::HandlerFunction> completed_handlers;
+    const MTL::Event* wait_event = nullptr;
+    uint64_t wait_value = 0;
+    const MTL::Event* signal_event = nullptr;
+    uint64_t signal_value = 0;
+    void (*before_commit)() = nullptr;
+  };
+  bool DeferFinishCommandBuffer(FinishCommandBufferParams&& params);
+  // Queue a standalone command buffer to be committed on the encode thread so
+  // it stays strictly ordered after any pending deferred main-CB commits on the
+  // same MTLCommandQueue. Transfers +1 ownership of `cmd`.
+  bool DeferCommitStandalone(MTL::CommandBuffer* cmd,
+                             void (*before_commit)() = nullptr);
+  bool HasPendingCommits() const {
+    return pending_commits_completed_.load(std::memory_order_acquire) !=
+           pending_commits_published_;
+  }
+  bool HasUndrainedWorkFor(const MTL::CommandBuffer* cmd) const {
+    return xpass_ && ended_undrained_ && (!cmd || xpass_cmd_ == cmd);
+  }
+  // Waits until all previously deferred command-buffer commits have called
+  // enqueue() on the encode thread (reserving their FIFO slot on the shared
+  // MTLCommandQueue so another command buffer can be committed behind them
+  // while the heavy commit() runs in parallel). Fast lock-free no-op when done.
+  void WaitForPendingEnqueues();
+  // Waits until all previously deferred command-buffer commits have called
+  // commit() on the encode thread. Fast lock-free no-op when none are pending.
+  void WaitForPendingCommits();
+
   // Drains when the worker may still own an ended-or-open encoder of cmd (or
   // any command buffer when cmd is nullptr). Cheap no-op when nothing was
   // recorded since the last drain, while a pass is open, or when cmd is a
@@ -134,6 +173,8 @@ class DeferredRenderEncoder {
                      NS::UInteger index);
   void setVertexBufferOffset(NS::UInteger offset, NS::UInteger index);
   void setFragmentBufferOffset(NS::UInteger offset, NS::UInteger index);
+  void setVertexAndFragmentBufferOffset(NS::UInteger offset,
+                                        NS::UInteger index);
   void setObjectBufferOffset(NS::UInteger offset, NS::UInteger index);
   void setMeshBufferOffset(NS::UInteger offset, NS::UInteger index);
   void setVertexBytes(const void* bytes, NS::UInteger length,
@@ -267,6 +308,9 @@ class DeferredRenderEncoder {
     uint64_t xpass_deferred_compute = 0;
     uint64_t xpass_deferred_blit = 0;
     uint64_t xpass_deferred_event_waits = 0;
+    uint64_t xpass_deferred_commits = 0;
+    uint64_t xpass_deferred_standalone_commits = 0;
+    uint64_t xpass_commit_waits = 0;
     uint64_t xpass_sync_drains = 0;
     // [encode-nosync] Per SyncCaller: Sync() calls on a deferred encoder,
     // microseconds they waited, and uses recorded instead (NoteNosync).
@@ -447,6 +491,10 @@ class DeferredRenderEncoder {
   std::vector<std::unique_ptr<Chunk>> free_chunks_;
   uint64_t published_ = 0;
   std::atomic<uint64_t> completed_{0};
+  uint64_t pending_commits_published_ = 0;
+  std::atomic<uint64_t> pending_enqueues_completed_{0};
+  std::atomic<uint64_t> pending_commits_completed_{0};
+  std::atomic<bool> commit_waiter_{false};
   std::atomic<uint64_t> tile_dispatch_failures_{0};
   bool stop_ = false;
 };

@@ -1735,9 +1735,15 @@ void MetalCommandProcessor::EndSharedMemoryPrecommit(uint32_t pages) {
   UploadTrace().precommit_pages += pages;
 }
 
-void MetalCommandProcessor::CommitSharedMemoryPrecommit() {
+namespace {
+void WaitWhileIosBackgrounded() {
+  (void)rex_ios_wait_while_backgrounded();
+}
+}  // namespace
+
+MTL::CommandBuffer* MetalCommandProcessor::PrepareSharedMemoryPrecommitForCommit() {
   if (!precommit_cb_) {
-    return;
+    return nullptr;
   }
   if (texture_cache_) {
     texture_cache_->FlushParkedPrecommitUploads();  // [tex-upload-merge]
@@ -1752,9 +1758,16 @@ void MetalCommandProcessor::CommitSharedMemoryPrecommit() {
                                prev, value, std::memory_order_release)) {
     }
   });
-  CommitStandaloneAsync(precommit_cb_);
+  MTL::CommandBuffer* cmd = precommit_cb_;
   precommit_cb_ = nullptr;
   precommit_committed_value_ = precommit_open_value_;
+  return cmd;
+}
+
+void MetalCommandProcessor::CommitSharedMemoryPrecommit() {
+  if (MTL::CommandBuffer* cmd = PrepareSharedMemoryPrecommitForCommit()) {
+    CommitStandaloneAsync(cmd);
+  }
 }
 
 void MetalCommandProcessor::EncodePrecommitWait(MTL::CommandBuffer* cmd) {
@@ -1810,6 +1823,55 @@ void MetalCommandProcessor::EncodeMainCommandBufferEnd() {
     current_command_buffer_->encodeSignalEvent(main_cb_event_,
                                                submission_current_);
   }
+}
+
+void MetalCommandProcessor::FinishAndCommitCurrentCommandBuffer(
+    bool allow_defer) {
+  if (!current_command_buffer_) {
+    return;
+  }
+  const bool can_defer =
+      allow_defer && encode_thread_active_ && cmdcost_all_active_ &&
+      xpass_defer_encoders_active_ && render_encoder_recorder_.xpass() &&
+      !render_encoder_recorder_.pass_open() &&
+      (render_encoder_recorder_.HasUndrainedWorkFor(current_command_buffer_) ||
+       render_encoder_recorder_.HasPendingCommits());
+  if (can_defer) {
+    DeferredRenderEncoder::FinishCommandBufferParams params;
+    params.cmd = current_command_buffer_;
+    params.precommit_cmd = PrepareSharedMemoryPrecommitForCommit();
+    params.completed_handlers = std::move(pending_current_cb_completed_handlers_);
+    pending_current_cb_completed_handlers_.clear();
+    if (precommit_event_ && precommit_waited_value_ < precommit_event_value_) {
+      params.wait_event = precommit_event_;
+      params.wait_value = precommit_event_value_;
+      precommit_waited_value_ = precommit_event_value_;
+    }
+    if (main_cb_event_) {
+      params.signal_event = main_cb_event_;
+      params.signal_value = submission_current_;
+    }
+    params.before_commit = &WaitWhileIosBackgrounded;
+    if (render_encoder_recorder_.DeferFinishCommandBuffer(std::move(params))) {
+      current_command_buffer_ = nullptr;
+      submission_has_draws_ = false;
+      return;
+    }
+    // Defensive fallback if DeferFinishCommandBuffer declined: restore state
+    // and fall through to synchronous commit.
+    if (params.precommit_cmd) {
+      CommitStandaloneAsync(params.precommit_cmd);
+    }
+    pending_current_cb_completed_handlers_ =
+        std::move(params.completed_handlers);
+  }
+  render_encoder_recorder_.WaitForPendingCommits();
+  EncodeMainCommandBufferEnd();
+  rex_ios_wait_while_backgrounded();
+  current_command_buffer_->commit();
+  current_command_buffer_->release();
+  current_command_buffer_ = nullptr;
+  submission_has_draws_ = false;
 }
 
 void MetalCommandProcessor::NoteSharedMemoryUploadBreakCause(
@@ -2443,6 +2505,7 @@ void MetalCommandProcessor::FlushCommandBufferAndWait(uint64_t timeout_ns,
   hitch::Scope hitch_scope(hitch::kSync);
   // Phase 1: commit the active command buffer and wait for it.
   if (current_command_buffer_) {
+    render_encoder_recorder_.WaitForPendingCommits();
     render_encoder_recorder_.Barrier(current_command_buffer_);
     ++UploadTrace().cbend_wait;
     EndSharedMemoryUploadBlitEncoder(
@@ -2480,6 +2543,7 @@ void MetalCommandProcessor::FlushCommandBufferAndWait(uint64_t timeout_ns,
 
   // Phase 2: submit a dummy command buffer to ensure ALL previously committed
   // GPU work completes before the caller tears down resources.
+  render_encoder_recorder_.WaitForPendingCommits();
   if (command_queue_) {
     NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
     MTL::CommandBuffer* sync_cmd = command_queue_->commandBuffer();
@@ -3134,22 +3198,27 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     REXLOG_ERROR("Metal: failed to flush texture upload encoder before swap");
   }
 
-  // Submit and wait for command buffer
+  // Submit the frame's command buffer (deferred onto the encode thread when
+  // cross-pass encoding is active so CloseFrameLifetime, page-state refresh,
+  // and RequestSwapTexture overlap with final encode + commit).
   if (current_command_buffer_) {
-    EncodeMainCommandBufferEnd();
-    rex_ios_wait_while_backgrounded();
-    current_command_buffer_->commit();
-    current_command_buffer_->release();
-    current_command_buffer_ = nullptr;
-    submission_has_draws_ = false;
+    FinishAndCommitCurrentCommandBuffer(/*allow_defer=*/true);
   }
   DrainCommandBufferAutoreleasePool();
 
-  // EndRenderEncoder above drains the replay queue and releases the real encoder;
-  // the old command buffer has been committed. Only future encoders see this mode.
-  // GPU work may still be in flight, but it has no CPU encoder/recorder state left.
+  // Only future encoders see mode toggles; drain only if a mode actually flips.
   assert_true(!current_render_encoder_ && !current_command_buffer_);
   const bool cmdcost_all_requested = CmdcostAllRequested();
+  const bool encode_thread_requested =
+      EncodeThreadRequested() || cmdcost_all_requested;
+  const bool encode_nosync_requested = EncodeNosyncRequested();
+  const bool xpass_defer_requested = REXCVAR_GET(metal_xpass_defer_encoders);
+  if (cmdcost_all_active_ != cmdcost_all_requested ||
+      encode_thread_active_ != encode_thread_requested ||
+      encode_nosync_active_ != encode_nosync_requested ||
+      xpass_defer_encoders_active_ != xpass_defer_requested) {
+    render_encoder_recorder_.Barrier();
+  }
   if (cmdcost_all_active_ != cmdcost_all_requested) {
     cmdcost_all_active_ = cmdcost_all_requested;
     // Fast-path memo keys were not maintained while off; drop them.
@@ -3161,19 +3230,16 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     std::fprintf(stderr, "[cmdcost] all=%s\n",
                  cmdcost_all_active_ ? "on" : "off");
   }
-  const bool encode_thread_requested =
-      EncodeThreadRequested() || cmdcost_all_active_;
   if (encode_thread_active_ != encode_thread_requested) {
     encode_thread_active_ = encode_thread_requested;
     REXLOG_INFO("Metal encode thread: {} at drained frame boundary", encode_thread_active_ ? "on" : "off");
   }
-  const bool encode_nosync_requested = EncodeNosyncRequested();
   if (encode_nosync_active_ != encode_nosync_requested) {
     encode_nosync_active_ = encode_nosync_requested;
     std::fprintf(stderr, "[encode-nosync] %s\n",
                  encode_nosync_active_ ? "on" : "off");
   }
-  xpass_defer_encoders_active_ = REXCVAR_GET(metal_xpass_defer_encoders);
+  xpass_defer_encoders_active_ = xpass_defer_requested;
   const bool type0_requested = Type0BatchingRequested();
   if (type0_register_batching_active_ != type0_requested) {
     type0_register_batching_active_ = type0_requested;
@@ -3270,6 +3336,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         if (presenter) {
           if (!gamma_ramp_256_entry_table_up_to_date_ ||
               !gamma_ramp_pwl_up_to_date_) {
+            render_encoder_recorder_.WaitForPendingEnqueues();
             constexpr size_t kGammaRampTableBytes =
                 sizeof(reg::DC_LUT_30_COLOR) * 256;
             constexpr size_t kGammaRampPwlBytes =
@@ -3319,6 +3386,10 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       const std::pair<uint32_t, uint32_t> aspect{
           std::max(1u, uint32_t(video_mode.width)),
           std::max(1u, uint32_t(video_mode.height))};
+      // Ensure any deferred frame/swap command buffer has been enqueued on the
+      // shared command queue before CopyTextureToGuestOutput submits its copy CB;
+      // the worker's commit() can overlap with RefreshGuestOutput.
+      render_encoder_recorder_.WaitForPendingEnqueues();
       hitch::Scope hitch_present_scope(hitch::kPresent);
       presenter->RefreshGuestOutput(
           output_width, output_height, aspect.first, aspect.second,
@@ -7071,6 +7142,21 @@ bool MetalCommandProcessor::IssueDrawImpl(xenos::PrimitiveType primitive_type,
   prepared_draw.native_points = native_points;
   prepared_draw.native_geometry_vertices = native_geometry_vertices;
   prepared_draw.native_points_mesh = native_points_mesh;
+  bool vertex_shader_is_native = false;
+  if (!use_tessellation_emulation && !use_geometry_emulation && !native_tess &&
+      !native_points && REXCVAR_GET(metal_shader_live_overrides).empty()) {
+    if (vertex_translation && vertex_translation->is_native_primary()) {
+      vertex_shader_is_native = true;
+    } else if (spec_pipeline_handle &&
+               spec_pipeline_handle->ns_vs_native.load(
+                   std::memory_order_acquire) &&
+               spec_pipeline_handle->state.load(std::memory_order_acquire) ==
+                   pipeline) {
+      vertex_shader_is_native = true;
+    }
+  }
+  prepared_draw.vertex_shader_is_native = vertex_shader_is_native;
+  prepared_draw.has_pixel_shader = pixel_shader != nullptr;
   prepared_draw.tess_factor_buffer = native_tess_factor_buffer;
   prepared_draw.tess_factor_offset = native_tess_factor_offset;
   prepared_draw.tess_patch_count = native_tess_patches;
@@ -8434,7 +8520,7 @@ bool MetalCommandProcessor::AllocateStageRootArgument(
 bool MetalCommandProcessor::PopulateBindlessTables(
     bool shared_memory_is_uav, MTL::ResourceUsage shared_memory_usage,
     bool use_geometry_emulation, bool use_tessellation_emulation,
-    const UniformBufferInfo& uniforms) {
+    const UniformBufferInfo& uniforms, bool has_pixel_shader) {
   for (size_t stage = 0; stage < kStageCount; ++stage) {
     if (current_bindless_stage_root_valid_[stage]) {
       assert_true(current_bindless_stage_root_arguments_[stage].upload_frame ==
@@ -8524,8 +8610,9 @@ bool MetalCommandProcessor::PopulateBindlessTables(
             current_bindless_root_resource_set_.serial &&
             render_encoder_bindless_stage_root_bind_serials_[kStageVertex] ==
                 graphics_root_serial &&
-            render_encoder_bindless_stage_root_bind_serials_[kStagePixel] ==
-                graphics_root_serial &&
+            (!has_pixel_shader ||
+             render_encoder_bindless_stage_root_bind_serials_[kStagePixel] ==
+                 graphics_root_serial) &&
             render_encoder_bindless_table_bind_mesh_path_ == use_mesh &&
             render_encoder_bindless_table_bind_tessellation_ ==
                 use_tessellation_emulation &&
@@ -8890,8 +8977,9 @@ bool MetalCommandProcessor::PopulateBindlessTables(
             graphics_root_serial ||
         root_argument_path_needs_update;
     const bool pixel_root_argument_binding_needs_update =
+        has_pixel_shader &&
         render_encoder_bindless_stage_root_bind_serials_[kStagePixel] !=
-        graphics_root_serial;
+            graphics_root_serial;
     const bool root_argument_bindings_need_update =
         vertex_root_argument_binding_needs_update ||
         pixel_root_argument_binding_needs_update;
@@ -8960,12 +9048,16 @@ bool MetalCommandProcessor::PopulateBindlessTables(
       }
 #endif
     } else {
-      if (vertex_root_argument_binding_needs_update) {
+      if (vertex_root_argument_binding_needs_update &&
+          pixel_root_argument_binding_needs_update) {
+        SetRenderEncoderVertexAndFragmentBuffer(graphics_root_arguments.buffer,
+                                                graphics_root_arguments.offset,
+                                                kIRArgumentBufferBindPoint);
+      } else if (vertex_root_argument_binding_needs_update) {
         SetRenderEncoderVertexBuffer(graphics_root_arguments.buffer,
                                      graphics_root_arguments.offset,
                                      kIRArgumentBufferBindPoint);
-      }
-      if (pixel_root_argument_binding_needs_update) {
+      } else if (pixel_root_argument_binding_needs_update) {
         SetRenderEncoderFragmentBuffer(graphics_root_arguments.buffer,
                                        graphics_root_arguments.offset,
                                        kIRArgumentBufferBindPoint);
@@ -9426,7 +9518,7 @@ bool MetalCommandProcessor::EncodePreparedDraw(const PreparedDraw& draw) {
     if (!PopulateBindlessTables(
             draw.shared_memory_is_uav, draw.shared_memory_usage,
             draw.use_geometry_emulation, draw.use_tessellation_emulation,
-            draw.uniforms)) {
+            draw.uniforms, draw.has_pixel_shader)) {
       return false;
     }
   }
@@ -9440,6 +9532,7 @@ bool MetalCommandProcessor::EncodePreparedDraw(const PreparedDraw& draw) {
   dispatch_native_points_ = draw.native_points;
   dispatch_native_geometry_vertices_ = draw.native_geometry_vertices;
   dispatch_native_points_mesh_ = draw.native_points_mesh;
+  dispatch_vertex_shader_is_native_ = draw.vertex_shader_is_native;
   ZpdBeginDrawSpan();
   const bool dispatched = DispatchDraw(
       draw.primitive_processing_result, draw.use_tessellation_emulation,
@@ -9924,6 +10017,8 @@ void MetalCommandProcessor::ResetPreparedDrawSlim(PreparedDraw& draw) {
   draw.native_points = false;
   draw.native_geometry_vertices = 1;
   draw.native_points_mesh = false;
+  draw.vertex_shader_is_native = false;
+  draw.has_pixel_shader = false;
   draw.tess_factor_buffer = nullptr;
   draw.tess_factor_offset = 0;
   draw.tess_patch_count = 0;
@@ -10837,11 +10932,23 @@ bool MetalCommandProcessor::DispatchDraw(
     }
 
     // Draw using primitive processor output.
+    // Native MSL vertex shaders read [[vertex_id]]/[[base_vertex]] directly and
+    // never bind MSC draw-argument/index-type uniform slots (buffers 4 & 5), so
+    // they can emit plain Metal draws and skip two setVertexBytes calls per draw.
+    const bool use_native_draw = dispatch_vertex_shader_is_native_;
+    dispatch_vertex_shader_is_native_ = false;
     if (primitive_processing_result.index_buffer_type ==
         PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
-      current_render_encoder_->IRDrawPrimitives(
-          mtl_primitive, NS::UInteger(0),
-          NS::UInteger(primitive_processing_result.host_draw_vertex_count));
+      if (use_native_draw) {
+        current_render_encoder_->drawPrimitives(
+            mtl_primitive, NS::UInteger(0),
+            NS::UInteger(primitive_processing_result.host_draw_vertex_count),
+            NS::UInteger(1));
+      } else {
+        current_render_encoder_->IRDrawPrimitives(
+            mtl_primitive, NS::UInteger(0),
+            NS::UInteger(primitive_processing_result.host_draw_vertex_count));
+      }
     } else {
       MTL::IndexType index_type =
           (primitive_processing_result.host_index_format ==
@@ -10853,10 +10960,17 @@ bool MetalCommandProcessor::DispatchDraw(
       if (!resolve_index_buffer(index_type, index_buffer, index_offset)) {
         return false;
       }
-      current_render_encoder_->IRDrawIndexedPrimitives(
-          mtl_primitive,
-          NS::UInteger(primitive_processing_result.host_draw_vertex_count),
-          index_type, index_buffer, index_offset, NS::UInteger(1), 0, 0);
+      if (use_native_draw) {
+        current_render_encoder_->drawIndexedPrimitives(
+            mtl_primitive,
+            NS::UInteger(primitive_processing_result.host_draw_vertex_count),
+            index_type, index_buffer, NS::UInteger(index_offset));
+      } else {
+        current_render_encoder_->IRDrawIndexedPrimitives(
+            mtl_primitive,
+            NS::UInteger(primitive_processing_result.host_draw_vertex_count),
+            index_type, index_buffer, index_offset, NS::UInteger(1), 0, 0);
+      }
     }
   }
 
@@ -13406,6 +13520,11 @@ void MetalCommandProcessor::CommitStandaloneAsync(MTL::CommandBuffer* cmd) {
   if (!cmd) {
     return;
   }
+  if (render_encoder_recorder_.HasPendingCommits() &&
+      render_encoder_recorder_.DeferCommitStandalone(
+          cmd, &WaitWhileIosBackgrounded)) {
+    return;
+  }
   cmd->addCompletedHandler(^(MTL::CommandBuffer* completed_cmd) {
     completed_cmd->release();
   });
@@ -13417,6 +13536,7 @@ void MetalCommandProcessor::CommitStandaloneAndWait(MTL::CommandBuffer* cmd) {
   if (!cmd) {
     return;
   }
+  render_encoder_recorder_.WaitForPendingCommits();
   rex_ios_wait_while_backgrounded();
   cmd->commit();
   const uint64_t trace_wait_start = gpu_time_trace::Now();
@@ -14175,6 +14295,38 @@ void MetalCommandProcessor::SetRenderEncoderFragmentBuffer(MTL::Buffer* buffer,
                          index);
 }
 
+void MetalCommandProcessor::SetRenderEncoderVertexAndFragmentBuffer(
+    MTL::Buffer* buffer, NS::UInteger offset, NS::UInteger index) {
+  if (!current_render_encoder_) {
+    return;
+  }
+  if (buffer && index < kTrackedRenderEncoderBufferBindingCount) {
+    constexpr size_t kV = static_cast<size_t>(RenderEncoderBufferStage::kVertex);
+    constexpr size_t kF =
+        static_cast<size_t>(RenderEncoderBufferStage::kFragment);
+    auto& vbind = render_encoder_buffer_bindings_[kV][index];
+    auto& fbind = render_encoder_buffer_bindings_[kF][index];
+    if (vbind.valid && vbind.buffer == buffer && fbind.valid &&
+        fbind.buffer == buffer) {
+      if (vbind.offset != offset && fbind.offset != offset) {
+        if (kV < backend_telemetry_.render_encoder_buffer_offset_binds.size()) {
+          ++backend_telemetry_.render_encoder_buffer_offset_binds[kV];
+        }
+        if (kF < backend_telemetry_.render_encoder_buffer_offset_binds.size()) {
+          ++backend_telemetry_.render_encoder_buffer_offset_binds[kF];
+        }
+        current_render_encoder_->setVertexAndFragmentBufferOffset(offset,
+                                                                  index);
+        vbind.offset = offset;
+        fbind.offset = offset;
+        return;
+      }
+    }
+  }
+  SetRenderEncoderVertexBuffer(buffer, offset, index);
+  SetRenderEncoderFragmentBuffer(buffer, offset, index);
+}
+
 void MetalCommandProcessor::SetRenderEncoderObjectBuffer(MTL::Buffer* buffer,
                                                          NS::UInteger offset,
                                                          NS::UInteger index) {
@@ -14901,12 +15053,7 @@ void MetalCommandProcessor::EndCommandBuffer() {
   }
 
   if (current_command_buffer_) {
-    EncodeMainCommandBufferEnd();
-    rex_ios_wait_while_backgrounded();
-    current_command_buffer_->commit();
-    current_command_buffer_->release();
-    current_command_buffer_ = nullptr;
-    submission_has_draws_ = false;
+    FinishAndCommitCurrentCommandBuffer(/*allow_defer=*/true);
   }
   DrainCommandBufferAutoreleasePool();
 }
@@ -15466,6 +15613,7 @@ void rex::gpu::v10::metal::MetalCommandProcessor::OnRegistersRestoredExternally(
 bool rex::gpu::v10::metal::MetalCommandProcessor::DrainForCheckpoint() {
   const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   EndCommandBuffer();
+  render_encoder_recorder_.Barrier();
   while (completed_command_buffers_.load(std::memory_order_acquire)<submission_current_ ||
          pending_completion_handlers_.load(std::memory_order_acquire)!=0) {
     if (std::chrono::steady_clock::now()>=until) return false;
