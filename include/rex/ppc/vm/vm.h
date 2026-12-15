@@ -28,9 +28,16 @@
 namespace rex::ppc::vm {
 
 struct VmInsn;
+struct VmThread;
 
-/** The one handler signature. ctx, base and ip stay in x0, x1 and x2 across every dispatch. */
-using HandlerFn = void (*)(PPCContext* ctx, uint8_t* base, const VmInsn* ip);
+/**
+ * The one handler signature. Every argument stays in its register (x0-x4 and d0 on arm64) across
+ * every dispatch. fwd and ffwd are the values the last GPR and FPR writers stored, so a dependent
+ * handler reads them without a round trip through PPCContext; th is the state of the current
+ * Vm::Call.
+ */
+using HandlerFn = void (*)(PPCContext* ctx, uint8_t* base, const VmInsn* ip, uint64_t fwd,
+                           VmThread* th, double ffwd);
 
 /** Host function with the recompiled function ABI, for imports, AOT code and native hooks. */
 using HostFn = void (*)(PPCContext& ctx, uint8_t* base);

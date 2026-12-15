@@ -675,3 +675,161 @@ TEST_CASE("Calling a registered host address runs the host function", "[ppc_vm]"
   REQUIRE(vm.Call(ctx, mem.base, kHostPc));
   CHECK(ctx.r30.u64 == 42);
 }
+
+namespace {
+
+// Every superinstruction shape next to the operand aliasing that must keep it unfused, a rotated
+// string loop and while loop, a return stack deeper than its ring and a return through an edited
+// link register.
+void GuestFusionEdges(ppcasm::Asm& a) {
+  a.mflr(28);
+  a.lwz(5, 0, 3);  // load pair
+  a.lwz(6, 4, 3);
+  a.stw(5, 0, 4);  // store pair
+  a.stw(6, 4, 4);
+  a.xor_(8, 5, 6);  // ALU pair, second operand from a register
+  a.mullw(8, 8, 6);
+  a.add(9, 5, 5);  // ALU pair whose first op reads its own destination twice
+  a.and_(9, 9, 6);
+  a.or_(10, 5, 6);  // both operands of the second op are the first result: not fused
+  a.add(10, 10, 10);
+  a.mullw(11, 5, 6);  // first result as the second operand
+  a.xor_(11, 6, 11);
+  a.add(12, 5, 6);  // different destinations: not fused
+  a.xor_(13, 12, 7);
+  a.mr(21, 3);
+  a.lwz(21, 8, 21);  // the first load replaces the base: not a pair
+  a.lwz(22, 12, 21);
+  a.cmpwi(0, 5, 0);  // if conversion, addi
+  a.beq(0, "skip1");
+  a.addi(14, 14, 1);
+  a.Label("skip1");
+  a.cmplwi(0, 6, 5);  // if conversion, li
+  a.bge(0, "skip2");
+  a.li(15, 77);
+  a.Label("skip2");
+  a.lfs(1, 16, 3);  // FP load pair
+  a.lfs(2, 20, 3);
+  a.fcmpu(1, 1, 2);  // FP compare and branch
+  a.blt(1, "flt");
+  a.li(16, 1);
+  a.b("fdone");
+  a.Label("flt");
+  a.li(16, 2);
+  a.Label("fdone");
+  a.stfs(2, 32, 4);  // FP store pair
+  a.stfs(1, 36, 4);
+  a.addi(23, 20, -1);  // string hash; the back edge rotates the load, compare and branch
+  a.li(24, 0);
+  a.Label("sloop");
+  a.lbzu(25, 1, 23);
+  a.cmplwi(0, 25, 0);
+  a.beq(0, "sdone");
+  a.xor_(24, 24, 25);
+  a.mullw(24, 24, 6);
+  a.b("sloop");
+  a.Label("sdone");
+  a.stw(24, 8, 4);
+  a.li(26, 0);  // while loop; the back edge rotates the compare and branch
+  a.li(27, 0);
+  a.Label("wloop");
+  a.cmpwi(0, 26, 10);
+  a.bge(0, "wdone");
+  a.add(27, 27, 26);
+  a.addi(26, 26, 1);
+  a.b("wloop");
+  a.Label("wdone");
+  a.li(3, 40);  // 40 nested calls, more than the return ring holds
+  a.bl("rec");
+  a.mr(29, 3);
+  a.bl("skip");  // returns 8 bytes past its link address
+  a.li(31, 99);
+  a.li(31, 98);
+  a.li(17, 3);
+  a.mtlr(28);
+  a.blr();
+
+  a.Label("rec");  // r3 = 2 * r3, one frame per level
+  a.cmpwi(0, 3, 0);
+  a.beqlr(0);
+  a.mflr(0);
+  a.stwu(1, -16, 1);
+  a.stw(0, 8, 1);
+  a.addi(3, 3, -1);
+  a.bl("rec");
+  a.addi(3, 3, 2);
+  a.lwz(0, 8, 1);
+  a.mtlr(0);
+  a.addi(1, 1, 16);
+  a.blr();
+
+  a.Label("skip");
+  a.mflr(30);
+  a.addi(30, 30, 8);
+  a.mtlr(30);
+  a.blr();
+}
+
+constexpr char kFusionString[] = "hello, fused world";
+
+void SetupFusionEdges(GuestMemory& m, PPCContext& c) {
+  m.Put32(kData + 0, 0x12345678);
+  m.Put32(kData + 4, 0x9ABCDEF1);
+  m.Put32(kData + 8, kData + 0x40);
+  m.Put32(kData + 0x4C, 0xCAFEF00D);
+  m.PutF(kData + 16, 1.5f);
+  m.PutF(kData + 20, 2.5f);
+  std::memcpy(m.base + kData + 0x200, kFusionString, sizeof(kFusionString));
+  c.r3.u64 = kData;
+  c.r4.u64 = kData + 0x100;
+  c.r1.u64 = kData + 0x8000;
+  Gpr(c, 7).u64 = 0x0F0F0F0F;
+  Gpr(c, 20).u64 = kData + 0x200;
+}
+
+}  // namespace
+
+TEST_CASE("Superinstructions match unfused lowering on aliasing and control flow edges",
+          "[ppc_vm]") {
+  GuestMemory mem[2];
+  PPCContext ctx[2];
+  uint64_t fused = 0;
+  for (int f = 0; f < 2; ++f) {
+    ppcasm::Asm a(kCode);
+    GuestFusionEdges(a);
+    a.Place(mem[f].base);
+    ResetContext(ctx[f]);
+    SetupFusionEdges(mem[f], ctx[f]);
+    Vm vm(VmOptions{.fuse = f == 1});
+    const bool ok = vm.Call(ctx[f], mem[f].base, kCode);
+    INFO("fault at " << std::hex << vm.fault_pc() << " word " << vm.fault_word());
+    REQUIRE(ok);
+    if (f == 1)
+      fused = vm.stats().fused;
+  }
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(std::memcmp(mem[0].base, mem[1].base, GuestMemory::kSize) == 0);
+  CHECK(fused >= 12);
+
+  // Values worked out by hand.
+  const PPCContext& c = ctx[1];
+  uint64_t h = 0;
+  for (const char* p = kFusionString; *p; ++p) {
+    h ^= static_cast<uint8_t>(*p);
+    h = static_cast<uint64_t>(int64_t{static_cast<int32_t>(h)} *
+                              int32_t{0x9ABCDEF1 - 0x100000000ll});
+  }
+  CHECK(mem[1].Get32(kData + 0x108) == static_cast<uint32_t>(h));
+  CHECK(c.r22.u64 == 0xCAFEF00D);
+  CHECK(c.r14.u64 == 1);   // r5 != 0
+  CHECK(c.r15.u64 == 0);   // r6 >= 5 unsigned skipped li
+  CHECK(c.r16.u64 == 2);   // 1.5 < 2.5
+  CHECK(c.r27.u64 == 45);  // 0 + 1 + ... + 9
+  CHECK(c.r29.u64 == 80);  // 40 levels of + 2
+  CHECK(c.r31.u64 == 0);   // both li r31 skipped
+  CHECK(c.r17.u64 == 3);
+  CHECK(c.r1.u64 == kData + 0x8000);
+  CHECK(Gpr(const_cast<PPCContext&>(c), 10).u64 == 2 * (0x12345678ull | 0x9ABCDEF1ull));
+}

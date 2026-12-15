@@ -7,7 +7,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
-// Four guest workloads, each as big-endian PowerPC machine code and as the C++ the recompiler
+// Six guest workloads, each as big-endian PowerPC machine code and as the C++ the recompiler
 // emits for the same code. The VM (fused and unfused) must leave the same registers and memory
 // as the AOT version. The hidden [bench] test times all three.
 
@@ -396,6 +396,184 @@ uint64_t CountSkinning(PPCContext&, uint32_t n) {
 }
 
 // ------------------------------------------------------------------------------------------------
+// W5: call heavy integer code. A loop calls a small leaf through bl/blr from a function with the
+// usual prologue and epilogue (mflr, register saves, stwu frame, restores, mtlr).
+
+uint32_t g_w5_ret = 0;
+
+void GuestCalls(ppcasm::Asm& a) {
+  a.mflr(12);
+  a.stw(12, -8, 1);
+  a.stw(30, -16, 1);
+  a.stw(31, -12, 1);
+  a.stwu(1, -96, 1);
+  a.li(30, 0);
+  a.mr(31, 3);
+  a.li(10, 0);
+  a.Label("loop");
+  a.mr(3, 30);
+  a.mr(4, 31);
+  a.bl("leaf");
+  g_w5_ret = a.pc();
+  a.mr(30, 3);
+  a.addi(31, 31, -1);
+  a.cmpwi(0, 31, 0);
+  a.bne(0, "loop");
+  a.mr(3, 30);
+  a.addi(1, 1, 96);
+  a.lwz(12, -8, 1);
+  a.lwz(30, -16, 1);
+  a.lwz(31, -12, 1);
+  a.mtlr(12);
+  a.blr();
+  a.Label("leaf");
+  a.rlwinm(5, 4, 3, 0, 28);
+  a.xor_(3, 3, 5);
+  a.srawi(6, 3, 5);
+  a.add(3, 3, 6);
+  a.cmpw(7, 3, 4);
+  a.bge(7, "ret");
+  a.addi(10, 10, 1);
+  a.add(3, 3, 4);
+  a.Label("ret");
+  a.blr();
+}
+
+// Shipping code calls every guest function through a weak symbol, which is never inlined.
+__attribute__((noinline)) REX_FUNC(AotLeaf) {
+  ctx.r5.u64 = __builtin_rotateleft64(ctx.r4.u32 | (ctx.r4.u64 << 32), 3) & 0xFFFFFFF8;
+  ctx.r3.u64 = ctx.r3.u64 ^ ctx.r5.u64;
+  ctx.xer.ca = (ctx.r3.s32 < 0) & ((ctx.r3.u32 & 0x1F) != 0);
+  ctx.r6.s64 = ctx.r3.s32 >> 5;
+  ctx.r3.u64 = ctx.r3.u64 + ctx.r6.u64;
+  ctx.cr7.Compare<i32>(ctx.r3.s32, ctx.r4.s32, ctx.xer);
+  if (!ctx.cr7.lt)
+    goto loc_ret;
+  ctx.r10.s64 = ctx.r10.s64 + 1;
+  ctx.r3.u64 = ctx.r3.u64 + ctx.r4.u64;
+loc_ret:
+  return;
+}
+
+REX_FUNC(AotCalls) {
+  u32 ea{};
+  ctx.r12.u64 = ctx.lr;
+  REX_STORE_U32(ctx.r1.u32 + -8, ctx.r12.u32);
+  REX_STORE_U32(ctx.r1.u32 + -16, ctx.r30.u32);
+  REX_STORE_U32(ctx.r1.u32 + -12, ctx.r31.u32);
+  ea = -96 + ctx.r1.u32;
+  REX_STORE_U32(ea, ctx.r1.u32);
+  ctx.r1.u32 = ea;
+  ctx.r30.s64 = 0;
+  ctx.r31.u64 = ctx.r3.u64 | ctx.r3.u64;
+  ctx.r10.s64 = 0;
+loc_loop:
+  ctx.r3.u64 = ctx.r30.u64 | ctx.r30.u64;
+  ctx.r4.u64 = ctx.r31.u64 | ctx.r31.u64;
+  ctx.lr = g_w5_ret;
+  AotLeaf(ctx, base);
+  ctx.r30.u64 = ctx.r3.u64 | ctx.r3.u64;
+  ctx.r31.s64 = ctx.r31.s64 + -1;
+  ctx.cr0.Compare<i32>(ctx.r31.s32, 0, ctx.xer);
+  if (!ctx.cr0.eq)
+    goto loc_loop;
+  ctx.r3.u64 = ctx.r30.u64 | ctx.r30.u64;
+  ctx.r1.s64 = ctx.r1.s64 + 96;
+  ctx.r12.u64 = REX_LOAD_U32(ctx.r1.u32 + -8);
+  ctx.r30.u64 = REX_LOAD_U32(ctx.r1.u32 + -16);
+  ctx.r31.u64 = REX_LOAD_U32(ctx.r1.u32 + -12);
+  ctx.lr = ctx.r12.u64;
+  return;
+}
+
+void SetupCalls(GuestMemory&, PPCContext& c, uint32_t n) {
+  c.r1.u64 = 0x07F00000;
+  c.r3.u64 = n;
+  c.r30.u64 = 0x3030;
+  c.r31.u64 = 0x3131;
+}
+
+uint64_t CountCalls(PPCContext& c, uint32_t n) {
+  return 8 + 14ull * n + 2 * c.r10.u64 + 7;
+}
+
+// ------------------------------------------------------------------------------------------------
+// W6: byte string hashing (FNV-1a over a pool of zero terminated strings), lbzu walk, compare and
+// branch on the terminator, one output word per string.
+
+uint64_t g_w6_bytes = 0;
+
+void GuestStrings(ppcasm::Asm& a) {
+  a.lis(8, 0x0100);
+  a.ori(8, 8, 0x0193);
+  a.mtctr(4);
+  a.addi(3, 3, -1);
+  a.Label("outer");
+  a.lis(6, 0x811C);
+  a.ori(6, 6, 0x9DC5);
+  a.Label("inner");
+  a.lbzu(7, 1, 3);
+  a.cmplwi(0, 7, 0);
+  a.beq(0, "done");
+  a.xor_(6, 6, 7);
+  a.mullw(6, 6, 8);
+  a.b("inner");
+  a.Label("done");
+  a.stwu(6, 4, 5);
+  a.bdnz("outer");
+  a.blr();
+}
+
+REX_FUNC(AotStrings) {
+  u32 ea{};
+  ctx.r8.s64 = 16777216;
+  ctx.r8.u64 = ctx.r8.u64 | 403;
+  ctx.ctr.u64 = ctx.r4.u64;
+  ctx.r3.s64 = ctx.r3.s64 + -1;
+loc_outer:
+  ctx.r6.s64 = -2128871424;
+  ctx.r6.u64 = ctx.r6.u64 | 40389;
+loc_inner:
+  ea = 1 + ctx.r3.u32;
+  ctx.r7.u64 = REX_LOAD_U8(ea);
+  ctx.r3.u32 = ea;
+  ctx.cr0.Compare<u32>(ctx.r7.u32, 0, ctx.xer);
+  if (ctx.cr0.eq)
+    goto loc_done;
+  ctx.r6.u64 = ctx.r6.u64 ^ ctx.r7.u64;
+  ctx.r6.s64 = static_cast<i64>(ctx.r6.s32) * static_cast<i64>(ctx.r8.s32);
+  goto loc_inner;
+loc_done:
+  ea = 4 + ctx.r5.u32;
+  REX_STORE_U32(ea, ctx.r6.u32);
+  ctx.r5.u32 = ea;
+  --ctx.ctr.u64;
+  if (ctx.ctr.u32 != 0)
+    goto loc_outer;
+  return;
+}
+
+void SetupStrings(GuestMemory& m, PPCContext& c, uint32_t n) {
+  Rng rng{0x57A1};
+  uint32_t p = kArrayA;
+  g_w6_bytes = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t len = 4 + rng.Next() % 37;
+    for (uint32_t k = 0; k < len; ++k)
+      m.base[p++] = static_cast<uint8_t>('a' + rng.Next() % 26);
+    m.base[p++] = 0;
+    g_w6_bytes += len;
+  }
+  c.r3.u64 = kArrayA;
+  c.r4.u64 = n;
+  c.r5.u64 = kArrayB - 4;
+}
+
+uint64_t CountStrings(PPCContext&, uint32_t n) {
+  return 4 + 7ull * n + 6 * g_w6_bytes + 1;
+}
+
+// ------------------------------------------------------------------------------------------------
 
 struct Workload {
   const char* name;
@@ -414,6 +592,8 @@ const Workload kWorkloads[] = {
      &CountParticles},
     {"W4 VMX128 4x4 skinning", 1'000'000, &GuestSkinning, &AotSkinning, &SetupSkinning,
      &CountSkinning},
+    {"W5 call heavy integer", 5'000'000, &GuestCalls, &AotCalls, &SetupCalls, &CountCalls},
+    {"W6 byte string hashing", 1'000'000, &GuestStrings, &AotStrings, &SetupStrings, &CountStrings},
 };
 
 struct Run {
@@ -457,7 +637,7 @@ void CheckSame(Run& vm_run, Run& aot_run) {
 
 }  // namespace
 
-TEST_CASE("VM matches AOT bit for bit on the four workloads", "[ppc_vm]") {
+TEST_CASE("VM matches AOT bit for bit on the bench workloads", "[ppc_vm]") {
   for (const auto& w : kWorkloads) {
     for (bool fuse : {false, true}) {
       DYNAMIC_SECTION(w.name << (fuse ? " fused" : " unfused")) {

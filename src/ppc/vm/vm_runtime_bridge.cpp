@@ -240,6 +240,15 @@ bool RuntimeBridge::RegisterEntry(uint32_t pc) {
   return s.dispatcher->SetFunction(pc, GuestSlot(slot));
 }
 
+bool RuntimeBridge::Readable(uint32_t address) const {
+  // TryTranslateVirtual checks only the protect bits, which a reserved page carries before it is
+  // committed; reading such a page faults, so the commit state must be checked too.
+  kernel::BaseHeap* heap = state_->space->LookupHeap(address);
+  kernel::HeapAllocation info{};
+  return heap && state_->space->TryTranslateVirtual<const uint8_t*>(address) &&
+         heap->QueryRegionInfo(address, &info) && (info.state & kernel::kMemoryAllocationCommit);
+}
+
 void RuntimeBridge::RegisterCodePointers(const PPCContext& ctx) {
   // Backstop for callbacks FindCodeAddresses cannot see (an address the title computes): the
   // argument registers and the first words of the memory they point to.
@@ -264,7 +273,7 @@ void RuntimeBridge::RegisterCodePointers(const PPCContext& ctx) {
       continue;
     // Both ends of the struct must be readable: TryTranslateVirtual checks one page at a time.
     const auto* words = state_->space->TryTranslateVirtual<const rex::be_u32*>(v);
-    if (words && state_->space->TryTranslateVirtual<const rex::be_u32*>(v + 4 * (kStructWords - 1)))
+    if (words && Readable(v) && Readable(v + 4 * (kStructWords - 1)))
       for (uint32_t i = 0; i < kStructWords; ++i)
         consider(words[i]);
   }

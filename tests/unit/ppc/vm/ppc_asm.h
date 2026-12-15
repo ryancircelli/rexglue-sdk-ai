@@ -142,6 +142,7 @@ class Asm {
   void lwz(uint32_t d, int32_t o, uint32_t a) { Emit(D(32, d, a, o)); }
   void lwzu(uint32_t d, int32_t o, uint32_t a) { Emit(D(33, d, a, o)); }
   void lbz(uint32_t d, int32_t o, uint32_t a) { Emit(D(34, d, a, o)); }
+  void lbzu(uint32_t d, int32_t o, uint32_t a) { Emit(D(35, d, a, o)); }
   void stw(uint32_t s, int32_t o, uint32_t a) { Emit(D(36, s, a, o)); }
   void stwu(uint32_t s, int32_t o, uint32_t a) { Emit(D(37, s, a, o)); }
   void stb(uint32_t s, int32_t o, uint32_t a) { Emit(D(38, s, a, o)); }

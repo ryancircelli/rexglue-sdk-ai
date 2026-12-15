@@ -86,6 +86,8 @@ class RuntimeBridge {
   struct State;
   bool RegisterEntry(uint32_t pc);
   void RegisterCodePointers(const PPCContext& ctx);
+  /** True if the title could read address now: mapped, committed and readable. */
+  bool Readable(uint32_t address) const;
   std::vector<uint32_t> FindCodeAddresses(const rex::kernel::XEXModule& xex) const;
 
   Vm vm_;

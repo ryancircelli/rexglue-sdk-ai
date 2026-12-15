@@ -267,6 +267,19 @@ TEST_CASE("VMX integer ops follow guest element order", "[ppc_vm][vmx]") {
   REQUIRE(RunWords(mem, ctx, {Vx(5, static_cast<uint32_t>(-3) & 31, 0, 844)}));  // vspltish v5,-3
   for (int i = 0; i < 8; ++i)
     CHECK(GH(Vr(ctx, 5), i) == 0xFFFD);
+
+  // vavguw v10,v13,v12, the encoding Minecraft uses: (a + b + 1) >> 1 in 33 bits.
+  const uint32_t aw[4] = {0xFFFFFFFF, 1, 0, 0x80000000};
+  const uint32_t bw[4] = {0xFFFFFFFF, 2, 0, 0x80000001};
+  for (int i = 0; i < 4; ++i) {
+    GW(Vr(ctx, 13), i) = aw[i];
+    GW(Vr(ctx, 12), i) = bw[i];
+  }
+  REQUIRE(RunWords(mem, ctx, {0x114D6482}));
+  CHECK(GW(Vr(ctx, 10), 0) == 0xFFFFFFFF);
+  CHECK(GW(Vr(ctx, 10), 1) == 2);
+  CHECK(GW(Vr(ctx, 10), 2) == 0);
+  CHECK(GW(Vr(ctx, 10), 3) == 0x80000001);
 }
 
 TEST_CASE("VMX128 permutes, splats and conversions decode their split fields", "[ppc_vm][vmx]") {
