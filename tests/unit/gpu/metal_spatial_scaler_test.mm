@@ -228,9 +228,15 @@ TEST_CASE("MetalFX spatial scaler: resize, format change, no downscale, release"
   id<MTLTexture> in540 = gpu.Upload(Pattern(960, 540));
   id<MTLTexture> out = nil;
 
-  // Not an upscale: nothing encoded, the caller draws bilinear.
+  // Not an upscale (or input crop larger than texture): nothing encoded, the caller draws bilinear.
   CHECK(gpu.Run(scaler, in720, 1280, 720, &out) < 0.0);
   CHECK(gpu.Run(scaler, in720, 1920, 600, &out) < 0.0);
+  {
+    id<MTLCommandBuffer> bad_cb = [gpu.queue commandBuffer];
+    CHECK(scaler.Encode(bad_cb, in540, 1280, 720, 2560, 1440) == nil);
+    [bad_cb commit];
+    [bad_cb waitUntilCompleted];
+  }
   CHECK(scaler.frames() == 0);
 
   struct Step {

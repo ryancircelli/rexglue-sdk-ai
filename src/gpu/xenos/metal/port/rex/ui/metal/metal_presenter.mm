@@ -57,7 +57,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 
 DEFINE_bool(metal_presenter_force_10bpc, true,
@@ -219,7 +219,7 @@ MetalPresenter::MetalPresenter(MetalProvider* provider,
   device_ = provider_->GetDevice();
   guest_output_textures_.fill(nil);
   guest_output_submissions_.fill(0);
-  guest_output_waited_submission_ = 0;
+  guest_output_interp_ids_.fill(0);
   std::lock_guard<std::mutex> lock(g_live_presenter_mutex);
   g_live_presenter = this;
   StartDumpThread();
@@ -344,7 +344,11 @@ void MetalPresenter::Shutdown() {
     }
   }
   guest_output_submissions_.fill(0);
-  guest_output_waited_submission_ = 0;
+  guest_output_interp_ids_.fill(0);
+  guest_output_interp_seq_ = 0;
+  fi_last_frame_id_ = 0;
+  last_paced_submission_ = 0;
+  promotion_pacer_.Reset();
   last_guest_output_mailbox_index_.store(UINT32_MAX, std::memory_order_relaxed);
   guest_output_submission_counter_.store(0, std::memory_order_relaxed);
   surface_scale_ = 1.0f;
@@ -751,19 +755,28 @@ void MetalPresenter::CloseScreenCaptures() {
   screen_capture_idle_.wait(lock, [&] { return screen_capture_callers_ == 0; });
 }
 
-// Present queue depth (docs/macos-metal.md "Present queue", 2026-10-22). With display sync on, the game renders
-// faster than the display takes frames, so CAMetalLayer's queue stays full: with the default 3 drawables every
-// frame waits behind two older ones (55-61 ms swap->photon at 60 FPS). 2 drawables keep at most one frame
-// waiting (41-45 ms) with the same pacing. metal_present_drawables: 2 = 2 (fix, default on);
-// 3 or 0 = 3 (old behaviour; 0 is the launcher's "off"). Read once (static).
+// Present queue depth.
+// - On macOS with vsync phase lock, 2 drawables keep at most one frame queued (41-45 ms swap->photon vs 55-61 ms
+//   with 3); metal_present_drawables=3 or 0 selects 3.
+// - On iOS (where vsync phase lock is off and ProMotion dynamically scales refresh cadence across 10-120 Hz),
+//   triple buffering (3 drawables) prevents 27-50 ms nextDrawable stalls on the GPU Commands thread; an explicit
+//   REX_METAL_PRESENT_DRAWABLES=2 override is still honored for A/B testing.
 namespace {
 NSUInteger PresentDrawableCount() {
   const int32_t v = REXCVAR_GET(metal_present_drawables);
-  const bool old = v == 3 || v == 0;
-  const NSUInteger n = old ? 3 : 2;
+  const char* env = MetalDebugEnv("PRESENT_DRAWABLES");
+  const bool explicit_override = env && *env;
+#if TARGET_OS_IPHONE
+  constexpr bool kIsIos = true;
+#else
+  constexpr bool kIsIos = false;
+#endif
+  const NSUInteger n = ResolvePresentDrawableCount(v, kIsIos, explicit_override);
   static std::atomic<int32_t> last_logged{INT32_MIN};
-  if (last_logged.exchange(v, std::memory_order_relaxed) != v) {
-    REXLOG_INFO("[present] maximumDrawableCount = {} (metal_present_drawables={})", uint32_t(n), v);
+  const int32_t key = (v << 2) | (explicit_override ? 2 : 0) | (kIsIos ? 1 : 0);
+  if (last_logged.exchange(key, std::memory_order_relaxed) != key) {
+    REXLOG_INFO("[present] maximumDrawableCount = {} (metal_present_drawables={}, ios={})", uint32_t(n), v,
+                kIsIos ? 1 : 0);
   }
   return n;
 }
@@ -789,11 +802,13 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
 
   // iOS rejects command buffers committed in the background; this is the UI thread, so skip rather than wait.
   if (rex_ios_is_backgrounded()) {
+    promotion_pacer_.Reset();
     return PaintResult::kNotPresented;
   }
 
   XE_SCOPED_AUTORELEASE_POOL("MetalPresenter::DriverPaintAndPresent");
 
+  CGSize layer_drawable_size = metal_layer_.drawableSize;
   if (surface_width_in_points_ && surface_height_in_points_) {
     CGFloat drawable_width = CGFloat(surface_width_in_points_) * surface_scale_;
     CGFloat drawable_height = CGFloat(surface_height_in_points_) * surface_scale_;
@@ -809,11 +824,19 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
       drawable_height = CGFloat(test_height);
     }
     CGSize drawable_size = CGSizeMake(drawable_width, drawable_height);
-    if (!CGSizeEqualToSize(metal_layer_.drawableSize, drawable_size)) {
-      metal_layer_.drawableSize = drawable_size;
-    }
-    if (metal_layer_.contentsScale != layer_contents_scale_) {
-      metal_layer_.contentsScale = layer_contents_scale_;
+    const bool size_changed = !CGSizeEqualToSize(layer_drawable_size, drawable_size);
+    const bool scale_changed = metal_layer_.contentsScale != layer_contents_scale_;
+    if (size_changed || scale_changed) {
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      if (size_changed) {
+        metal_layer_.drawableSize = drawable_size;
+        layer_drawable_size = drawable_size;
+      }
+      if (scale_changed) {
+        metal_layer_.contentsScale = layer_contents_scale_;
+      }
+      [CATransaction commit];
     }
   }
 
@@ -835,46 +858,75 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
     // Turned off (F10): the present thread presents what it has queued, then this thread takes over with the
     // normal drawable count (3 while on, SubmitPresent) and display-only drawables.
     frame_interp::Drain(0.1);
-    metal_layer_.maximumDrawableCount = PresentDrawableCount();
+    const NSUInteger normal_drawables = PresentDrawableCount();
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    metal_layer_.maximumDrawableCount = normal_drawables;
     if (!screen_capture) metal_layer_.framebufferOnly = YES;
-    REXLOG_INFO("[present] frame generation off: maximumDrawableCount = {}", uint32_t(PresentDrawableCount()));
+    [CATransaction commit];
+    promotion_pacer_.Reset();
+    REXLOG_INFO("[present] frame generation off: maximumDrawableCount = {}", uint32_t(normal_drawables));
   }
   fi_layer_on_ = fi_async;
+
+  // Ensure present pipelines are compiled before acquiring a CAMetalDrawable so first-frame compilation never
+  // stalls while holding a swapchain drawable.
+  const MTLPixelFormat layer_pixel_format = metal_layer_.pixelFormat;
+  if (layer_pixel_format != MTLPixelFormatInvalid) {
+    EnsureGuestOutputPaintResources(uint32_t(layer_pixel_format));
+  }
+
   // Vsync phase lock (metal_vsync_lock.h): drawable acquisition time and the nextDrawable wait of each paint.
   // With frame generation the present thread reports to the lock instead (metal_frame_interp.mm).
   const bool vsync_lock_on = metal::vsync_lock::Enabled() && !fi_async;
-  const double vsync_lock_paint_start = vsync_lock_on ? metal::vsync_lock::NowSeconds() : 0.0;
-  // nextDrawable blocks while every drawable is queued for the display; the wait is logged as drawable_wait
-  // (frame CSV + recorder) so the UI-thread cost of the smaller queue is visible.
-  const bool log_drawable_wait = metal::frame_log::Enabled() && !fi_async;
-  const auto drawable_wait_t0 =
-      log_drawable_wait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  const uint64_t perf_drawable_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  id<CAMetalDrawable> drawable = fi_async ? nil : [metal_layer_ nextDrawable];
-  rex::gpu::v10::GetPerfStats().ns_present_wait.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_drawable_t0,
-                                                          std::memory_order_relaxed);
-  const double vsync_lock_drawable_wait =
-      vsync_lock_on ? metal::vsync_lock::NowSeconds() - vsync_lock_paint_start : 0.0;
-  if (log_drawable_wait) {
-    metal::frame_log::Record(
-        "drawable_wait", metal::frame_log::CurrentFrame(),
-        uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
-                                                                       drawable_wait_t0)
-                     .count()));
-  }
-  if (!drawable && !fi_async) {
-    REXLOG_WARN("Metal DriverPaintAndPresent failed to get drawable");
-    return PaintResult::kNotPresented;
+  // Defer nextDrawable until after guest-output consumption & optional MetalFX scaling on the immediate gameplay
+  // path (!vsync_lock_on && !execute_ui_drawers) so the drawable is held for the shortest possible window.
+  // When vsync_lock or UI overlay repaints are active, acquire nextDrawable first so the paint loop always
+  // samples the newest guest frame that arrived while waiting for the next vsync.
+  const bool defer_drawable_acquire = !fi_async && !vsync_lock_on && !execute_ui_drawers;
+
+  double vsync_lock_paint_start = 0.0;
+  double vsync_lock_drawable_wait = 0.0;
+  double drawable_wait_s = 0.0;
+  id<CAMetalDrawable> drawable = nil;
+
+  auto acquire_drawable = [&]() -> bool {
+    vsync_lock_paint_start = vsync_lock_on ? metal::vsync_lock::NowSeconds() : 0.0;
+    // nextDrawable blocks while every drawable is queued for the display; the wait is logged as drawable_wait
+    // (frame CSV + recorder) so the UI-thread cost of the queue depth is visible.
+    const bool log_drawable_wait = metal::frame_log::Enabled() && !fi_async;
+    const auto drawable_wait_t0 =
+        log_drawable_wait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const uint64_t perf_drawable_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    drawable = [metal_layer_ nextDrawable];
+    const uint64_t perf_drawable_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - perf_drawable_t0;
+    drawable_wait_s = double(perf_drawable_ns) * 1e-9;
+    rex::gpu::v10::GetPerfStats().ns_present_wait.fetch_add(perf_drawable_ns, std::memory_order_relaxed);
+    vsync_lock_drawable_wait = vsync_lock_on ? metal::vsync_lock::NowSeconds() - vsync_lock_paint_start : 0.0;
+    if (log_drawable_wait) {
+      metal::frame_log::Record(
+          "drawable_wait", metal::frame_log::CurrentFrame(),
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                         drawable_wait_t0)
+                       .count()));
+    }
+    if (!drawable) {
+      REXLOG_WARN("Metal DriverPaintAndPresent failed to get drawable");
+      return false;
+    }
+    return true;
+  };
+
+  if (!fi_async && !defer_drawable_acquire) {
+    if (!acquire_drawable()) {
+      return PaintResult::kNotPresented;
+    }
   }
   metal::trace::Paint();
 
-  id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
-  if (REXCVAR_GET(metal_presenter_debug_markers) && command_buffer) {
-    command_buffer.label = @"XeniaPresenter";
-  }
-
   // Draw the guest output to the drawable (bilinear/dither only for now).
   uint64_t measured_frame_id = 0;
+  uint64_t interp_frame_id = 0;
   uint32_t guest_output_mailbox_index = UINT32_MAX;
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
@@ -885,35 +937,27 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
         guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
     if (guest_output_mailbox_index != UINT32_MAX) {
       measured_frame_id = guest_output_frame_ids_[guest_output_mailbox_index];
-      uint64_t await_submission = guest_output_submissions_[guest_output_mailbox_index];
-      // The presenter uses one serialized Metal queue. Once a wait for
-      // submission N has been encoded in this queue, later presenter command
-      // buffers don't need to re-check/re-encode waits for <= N.
-      if (await_submission > guest_output_waited_submission_ && shared_event_) {
-        id<MTLSharedEvent> shared_event = (id<MTLSharedEvent>)shared_event_;
-        uint64_t completed_submission = [shared_event signaledValue];
-        if (await_submission > completed_submission) {
-          [command_buffer encodeWaitForEvent:shared_event value:await_submission];
-        }
-        guest_output_waited_submission_ = await_submission;
-      }
+      interp_frame_id = ResolveFrameInterpId(measured_frame_id, guest_output_interp_ids_[guest_output_mailbox_index]);
+      // CopyTextureToGuestOutput commits to the exact same serial command_queue_ before publishing this mailbox
+      // slot, and guest_output_textures_ use default hazard tracking, so Metal orders reads after writes without
+      // an explicit cross-queue MTLSharedEvent wait.
       guest_output_texture = guest_output_textures_[guest_output_mailbox_index];
-      fi_await_submission = await_submission;
+      fi_await_submission = guest_output_submissions_[guest_output_mailbox_index];
     }
   }
 
-  // Frame generation: once per new guest frame, MetalFX generates the frame between the previous and this one; it
-  // is presented first, the real frame half a real frame interval later (both by the present thread).
+  // Frame generation: once per new guest frame, generates the midpoint between the previous and current frame;
+  // it is presented first and the real frame half a real interval later (both on the present thread).
   void* fi_generated_texture = nullptr;
   double fi_ready = 0.0;
   bool fi_new_frame = false;
-  if (fi_async && guest_output_texture && measured_frame_id && measured_frame_id != fi_last_frame_id_) {
-    fi_last_frame_id_ = measured_frame_id;
+  if (fi_async && guest_output_texture && interp_frame_id && interp_frame_id != fi_last_frame_id_) {
+    fi_last_frame_id_ = interp_frame_id;
     fi_new_frame = true;
     fi_ready = frame_interp::Now();
     fi_generated_texture = frame_interp::Process(static_cast<void*>(device_), (__bridge void*)command_queue_,
-                                                 (__bridge void*)guest_output_texture, measured_frame_id,
-                                                 (__bridge void*)shared_event_, fi_await_submission, fi_ready);
+                                                 (__bridge void*)guest_output_texture, interp_frame_id,
+                                                 nullptr, 0, fi_ready);
   }
 
   if (fi_async && !fi_new_frame) {
@@ -923,20 +967,44 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
     return PaintResult::kPresented;
   }
 
-  // drawable == nil: frame generation, paint into an offscreen target for the present thread.
-  auto paint_one = [&](id<CAMetalDrawable> drawable, id<MTLCommandBuffer> command_buffer,
-                       id<MTLTexture> guest_output_texture, bool fi_generated) -> PaintResult {
-  id<MTLTexture> drawable_texture =
-      drawable ? drawable.texture
-               : (__bridge id<MTLTexture>)frame_interp::AcquireTarget(
-                     static_cast<void*>(device_), uint32_t(metal_layer_.drawableSize.width),
-                     uint32_t(metal_layer_.drawableSize.height));
-  if (!drawable_texture) {
-    REXLOG_WARN("Metal DriverPaintAndPresent failed to get drawable texture");
+  auto make_command_buffer = [&]() -> id<MTLCommandBuffer> {
+    id<MTLCommandBuffer> cb = [command_queue_ commandBuffer];
+    if (REXCVAR_GET(metal_presenter_debug_markers) && cb) {
+      cb.label = @"XeniaPresenter";
+    }
+    return cb;
+  };
+
+  // drawable == nil: frame generation, paint into an offscreen target for the present thread (or deferred
+  // immediate-mode acquisition right before the render pass).
+  auto paint_one = [&](id<CAMetalDrawable> target_drawable, id<MTLCommandBuffer> command_buffer,
+                       id<MTLTexture> source_guest_texture, bool fi_generated,
+                       bool acquire_late) -> PaintResult {
+  if (!command_buffer) {
+    REXLOG_WARN("Metal DriverPaintAndPresent failed to create command buffer");
     return PaintResult::kNotPresented;
   }
-  uint32_t drawable_width = static_cast<uint32_t>(drawable_texture.width);
-  uint32_t drawable_height = static_cast<uint32_t>(drawable_texture.height);
+  id<MTLTexture> drawable_texture = nil;
+  uint32_t drawable_width = 0;
+  uint32_t drawable_height = 0;
+  uint32_t target_pixel_format = uint32_t(layer_pixel_format);
+  if (acquire_late) {
+    drawable_width = uint32_t(layer_drawable_size.width);
+    drawable_height = uint32_t(layer_drawable_size.height);
+  } else {
+    drawable_texture =
+        target_drawable ? target_drawable.texture
+                        : (__bridge id<MTLTexture>)frame_interp::AcquireTarget(
+                              static_cast<void*>(device_), uint32_t(layer_drawable_size.width),
+                              uint32_t(layer_drawable_size.height));
+    if (!drawable_texture) {
+      REXLOG_WARN("Metal DriverPaintAndPresent failed to get drawable texture");
+      return PaintResult::kNotPresented;
+    }
+    drawable_width = static_cast<uint32_t>(drawable_texture.width);
+    drawable_height = static_cast<uint32_t>(drawable_texture.height);
+    target_pixel_format = uint32_t(drawable_texture.pixelFormat);
+  }
 
   struct GuestOutputPaintConstants {
     float rect_offset[2];
@@ -952,15 +1020,22 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
   GuestOutputPaintConstants constants = {};
   GuestOutputPaintConstantsFragment fragment_constants = {};
   bool draw_guest_output = false;
+  bool guest_output_covers_drawable = false;
   bool use_dither = false;
   id<MTLTexture> paint_texture = nil;
 
-  if (guest_output_texture) {
+  auto prepare_guest_output = [&](uint32_t target_w, uint32_t target_h, uint32_t target_fmt) {
+    draw_guest_output = false;
+    guest_output_covers_drawable = false;
+    use_dither = false;
+    paint_texture = nil;
+    if (!source_guest_texture || !target_w || !target_h) {
+      return;
+    }
     GuestOutputPaintFlow guest_output_flow =
-        GetGuestOutputPaintFlow(guest_output_properties, drawable_width, drawable_height,
-                                drawable_width, drawable_height, guest_output_paint_config);
-    if (guest_output_flow.has_effect &&
-        EnsureGuestOutputPaintResources(uint32_t(drawable_texture.pixelFormat))) {
+        GetGuestOutputPaintFlow(guest_output_properties, target_w, target_h,
+                                target_w, target_h, guest_output_paint_config);
+    if (guest_output_flow.has_effect && EnsureGuestOutputPaintResources(target_fmt)) {
       GuestOutputPaintEffect effect = guest_output_flow.effect;
       use_dither = effect == GuestOutputPaintEffect::kBilinearDither;
       if (effect != GuestOutputPaintEffect::kBilinear &&
@@ -975,15 +1050,13 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
         use_dither = false;
       }
 
-      int32_t output_x = 0;
-      int32_t output_y = 0;
-      output_x = guest_output_flow.output_x;
-      output_y = guest_output_flow.output_y;
+      const int32_t output_x = guest_output_flow.output_x;
+      const int32_t output_y = guest_output_flow.output_y;
       const std::pair<uint32_t, uint32_t>& output_size =
           guest_output_flow.effect_output_size;
 
-      float x_to_ndc = 2.0f / float(drawable_width);
-      float y_to_ndc = 2.0f / float(drawable_height);
+      float x_to_ndc = 2.0f / float(target_w);
+      float y_to_ndc = 2.0f / float(target_h);
       constants.rect_offset[0] = -1.0f + float(output_x) * x_to_ndc;
       constants.rect_offset[1] = 1.0f - float(output_y) * y_to_ndc;
       constants.rect_size[0] = float(output_size.first) * x_to_ndc;
@@ -1000,7 +1073,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
       fragment_constants.output_size_inv[0] = bilinear_constants.output_size_inv[0];
       fragment_constants.output_size_inv[1] = bilinear_constants.output_size_inv[1];
 
-      paint_texture = guest_output_texture;
+      paint_texture = source_guest_texture;
       bool metalfx_applied = false;
       const MetalUpscaleMode upscale_mode =
           REXCVAR_GET(metal_presenter_use_metalfx) ? MetalUpscaleMode::kMetalFX : GetMetalUpscaleMode();
@@ -1051,7 +1124,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
           const bool markers = REXCVAR_GET(metal_presenter_debug_markers);
           if (markers) [command_buffer pushDebugGroup:@"MetalFX"];
           if (id<MTLTexture> upscaled = spatial_scaler_->Encode(
-                  command_buffer, guest_output_texture, input_width, input_height, target_width, target_height,
+                  command_buffer, source_guest_texture, input_width, input_height, target_width, target_height,
                   REXCVAR_GET(metal_presenter_metalfx_color_processing) >= 1)) {
             paint_texture = upscaled;
             metalfx_applied = true;
@@ -1062,13 +1135,41 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
       if (g_present_filter.load(std::memory_order_relaxed) != (metalfx_applied ? 2 : 1)) {
         g_present_filter.store(metalfx_applied ? 2 : 1, std::memory_order_relaxed);
       }
+      guest_output_covers_drawable =
+          output_x == 0 && output_y == 0 && output_size.first == target_w && output_size.second == target_h;
       draw_guest_output = true;
+    }
+  };
+
+  prepare_guest_output(drawable_width, drawable_height, target_pixel_format);
+
+  if (acquire_late) {
+    if (!acquire_drawable()) {
+      return PaintResult::kNotPresented;
+    }
+    target_drawable = drawable;
+    drawable_texture = target_drawable.texture;
+    if (!drawable_texture) {
+      REXLOG_WARN("Metal DriverPaintAndPresent failed to get drawable texture");
+      return PaintResult::kNotPresented;
+    }
+    const uint32_t actual_w = static_cast<uint32_t>(drawable_texture.width);
+    const uint32_t actual_h = static_cast<uint32_t>(drawable_texture.height);
+    const uint32_t actual_fmt = uint32_t(drawable_texture.pixelFormat);
+    if (actual_w != drawable_width || actual_h != drawable_height || actual_fmt != target_pixel_format) {
+      drawable_width = actual_w;
+      drawable_height = actual_h;
+      target_pixel_format = actual_fmt;
+      prepare_guest_output(drawable_width, drawable_height, target_pixel_format);
     }
   }
 
   MTLRenderPassDescriptor* render_pass_desc = [MTLRenderPassDescriptor renderPassDescriptor];
   render_pass_desc.colorAttachments[0].texture = drawable_texture;
-  render_pass_desc.colorAttachments[0].loadAction = MTLLoadActionClear;
+  // Skip the tile clear load when the guest output covers every pixel of the drawable; keep Clear when
+  // letterbox/pillarbox bars are visible (e.g. 16:9 guest output on a 19.5:9 iPhone display).
+  const bool skip_clear = draw_guest_output && paint_texture && guest_output_covers_drawable;
+  render_pass_desc.colorAttachments[0].loadAction = skip_clear ? MTLLoadActionDontCare : MTLLoadActionClear;
   render_pass_desc.colorAttachments[0].storeAction = MTLStoreActionStore;
   render_pass_desc.colorAttachments[0].clearColor =
       MTLClearColorMake(0.0, 0.0, 0.0, 1.0);  // Black background
@@ -1189,7 +1290,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
     }
   }
 
-  if (!drawable) {
+  if (!target_drawable) {
     // Frame generation: the present thread copies this target into a drawable and presents it.
     if (!fi_generated && draw_guest_output && measured_frame_id && metal::frame_log::Enabled()) {
       metal::frame_log::Record("present_submit", measured_frame_id);
@@ -1217,7 +1318,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
                                          vsync_lock_drawable_wait);
     if (new_frame) {
 #if !TARGET_OS_SIMULATOR
-      [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+      [target_drawable addPresentedHandler:^(id<MTLDrawable> shown) {
         metal::vsync_lock::OnPresented(frame, shown.presentedTime);
       }];
 #endif
@@ -1235,7 +1336,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
     const uint64_t frame_id = measured_frame_id;
     metal::frame_log::Record("present_submit", frame_id);
 #if !TARGET_OS_SIMULATOR
-    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+    [target_drawable addPresentedHandler:^(id<MTLDrawable> shown) {
       metal::frame_log::Presented(frame_id, shown.presentedTime);
     }];
 #endif
@@ -1252,7 +1353,28 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
       }
     }];
   }
-  [command_buffer presentDrawable:drawable];
+  double present_min_duration_s = 0.0;
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+  if (!execute_ui_drawers && draw_guest_output && fi_await_submission &&
+      fi_await_submission != last_paced_submission_) {
+    last_paced_submission_ = fi_await_submission;
+    const double display_period = frame_interp::DisplayRefreshPeriod();
+    if (display_period > 0.0) {
+      promotion_pacer_.SetDisplayRefreshHz(1.0 / display_period);
+    }
+    present_min_duration_s =
+        promotion_pacer_.OnNewGuestFrame(CACurrentMediaTime(), drawable_wait_s, GetPaintConnectionVsync());
+  } else if (execute_ui_drawers) {
+    promotion_pacer_.Reset();
+  }
+#else
+  (void)drawable_wait_s;
+#endif
+  if (present_min_duration_s > 0.0) {
+    [command_buffer presentDrawable:target_drawable afterMinimumDuration:present_min_duration_s];
+  } else {
+    [command_buffer presentDrawable:target_drawable];
+  }
   [command_buffer commit];
   ReportPresentedFrame(fi_await_submission, false, g_present_filter.load(std::memory_order_relaxed) == 2);
 
@@ -1260,10 +1382,10 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
   };
 
   if (fi_generated_texture) {
-    paint_one(nil, command_buffer, (__bridge id<MTLTexture>)fi_generated_texture, true);
-    return paint_one(nil, [command_queue_ commandBuffer], guest_output_texture, false);
+    paint_one(nil, make_command_buffer(), (__bridge id<MTLTexture>)fi_generated_texture, true, false);
+    return paint_one(nil, make_command_buffer(), guest_output_texture, false, false);
   }
-  return paint_one(drawable, command_buffer, guest_output_texture, false);
+  return paint_one(drawable, make_command_buffer(), guest_output_texture, false, defer_drawable_acquire);
 }
 
 Presenter::SurfacePaintConnectResult
@@ -1360,24 +1482,32 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
         queried_h = static_cast<uint32_t>(ui_view.bounds.size.height * queried_scale + 0.5);
       }
       queried_hz = screen ? double(screen.maximumFramesPerSecond) : 60.0;
-      if (metal::vsync_lock::Enabled()) {
-        static bool vsync_lock_observing = false;
-        if (!vsync_lock_observing) {
-          vsync_lock_observing = true;
-          NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+      // Always track iOS display refresh changes (ProMotion 120 Hz <-> 60 Hz Low Power Mode) for frame
+      // generation and ProMotion pacing, even though vsync_lock is disabled on iOS.
+      static bool ios_refresh_observing = false;
+      if (!ios_refresh_observing) {
+        ios_refresh_observing = true;
+        NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+        auto update_ios_refresh = ^(NSNotification*) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-          [center addObserverForName:UIScreenModeDidChangeNotification
-                              object:nil
-                               queue:[NSOperationQueue mainQueue]
-                          usingBlock:^(NSNotification*) {
-                            UIWindow* win = ui_view ? ui_view.window : nil;
-                            UIScreen* s = current_screen(win);
-                            metal::vsync_lock::SetDisplayRefreshHz(
-                                s ? double(s.maximumFramesPerSecond) : 60.0);
-                          }];
+          UIScreen* s = [UIScreen mainScreen];
 #pragma clang diagnostic pop
-        }
+          const double hz = s ? double(s.maximumFramesPerSecond) : 60.0;
+          metal::vsync_lock::SetDisplayRefreshHz(hz);
+          frame_interp::SetDisplayRefreshHz(hz);
+        };
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [center addObserverForName:UIScreenModeDidChangeNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:update_ios_refresh];
+#pragma clang diagnostic pop
+        [center addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:update_ios_refresh];
       }
     };
 
@@ -1390,9 +1520,10 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
     backing_scale = queried_scale > 0.0 ? queried_scale : 1.0;
     new_surface_width = queried_w;
     new_surface_height = queried_h;
-    if (metal::vsync_lock::Enabled()) {
-      metal::vsync_lock::SetDisplayRefreshHz(queried_hz > 0.0 ? queried_hz : 60.0);
-    }
+    const double active_hz = queried_hz > 0.0 ? queried_hz : 60.0;
+    metal::vsync_lock::SetDisplayRefreshHz(active_hz);
+    frame_interp::SetDisplayRefreshHz(active_hz);
+    promotion_pacer_.SetDisplayRefreshHz(active_hz);
   }
   surface_width_in_points_ = new_surface_width;
   surface_height_in_points_ = new_surface_height;
@@ -1405,34 +1536,36 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
     NSWindow* ns_window = [delegate isKindOfClass:[NSView class]] ? [(NSView*)delegate window] : nil;
     if (ns_window) {
       backing_scale = ns_window.backingScaleFactor;
-      if (metal::vsync_lock::Enabled()) {
-        // Display refresh for the vsync phase lock: now, and whenever the window changes screen or the screen
-        // configuration changes (refresh rate). Observers are added once; the game has one window.
-        auto update_refresh = [ns_window] {
-          NSScreen* screen = ns_window.screen ? ns_window.screen : [NSScreen mainScreen];
-          metal::vsync_lock::SetDisplayRefreshHz(screen ? double(screen.maximumFramesPerSecond) : 60.0);
-        };
-        update_refresh();
-        static bool vsync_lock_observing = false;
-        if (!vsync_lock_observing) {
-          vsync_lock_observing = true;
-          NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
-          [center addObserverForName:NSWindowDidChangeScreenNotification
-                              object:ns_window
-                               queue:[NSOperationQueue mainQueue]
-                          usingBlock:^(NSNotification*) { update_refresh(); }];
-          [center addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                              object:nil
-                               queue:[NSOperationQueue mainQueue]
-                          usingBlock:^(NSNotification*) { update_refresh(); }];
-        }
+      // Display refresh for vsync phase lock and frame generation: now, and whenever the window changes
+      // screen or the screen configuration changes. Observers are added once; the game has one window.
+      auto update_refresh = [ns_window] {
+        NSScreen* screen = ns_window.screen ? ns_window.screen : [NSScreen mainScreen];
+        const double hz = screen ? double(screen.maximumFramesPerSecond) : 60.0;
+        metal::vsync_lock::SetDisplayRefreshHz(hz);
+        frame_interp::SetDisplayRefreshHz(hz);
+      };
+      update_refresh();
+      static bool vsync_lock_observing = false;
+      if (!vsync_lock_observing) {
+        vsync_lock_observing = true;
+        NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:NSWindowDidChangeScreenNotification
+                            object:ns_window
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification*) { update_refresh(); }];
+        [center addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification*) { update_refresh(); }];
       }
     } else if (metal_layer.bounds.size.width > 0.0) {
       backing_scale = CGFloat(new_surface_width) / metal_layer.bounds.size.width;
-    } else if (metal::vsync_lock::Enabled()) {
+    } else {
       // Off-screen layer (ui.sdl.headless): no window, drawables pace to the main display.
       NSScreen* screen = [NSScreen mainScreen];
-      metal::vsync_lock::SetDisplayRefreshHz(screen ? double(screen.maximumFramesPerSecond) : 60.0);
+      const double hz = screen ? double(screen.maximumFramesPerSecond) : 60.0;
+      metal::vsync_lock::SetDisplayRefreshHz(hz);
+      frame_interp::SetDisplayRefreshHz(hz);
     }
     if (!(backing_scale > 0.0)) {
       backing_scale = 1.0;
@@ -1505,6 +1638,9 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
 
 void MetalPresenter::DriverDisconnectPaintingFromSurface() {
   ResetFpsTelemetry();
+  promotion_pacer_.Reset();
+  fi_last_frame_id_ = 0;
+  last_paced_submission_ = 0;
   if (fi_layer_on_) {
     // Frame generation: queued presents target this layer; drop them and the history.
     frame_interp::StopPresentThread();
@@ -1571,6 +1707,7 @@ bool MetalPresenter::DriverRefreshGuestOutput(
   last_guest_output_mailbox_index_.store(mailbox_index, std::memory_order_relaxed);
   guest_output_submissions_[mailbox_index] = context.submission_id();
   guest_output_frame_ids_[mailbox_index] = metal::frame_log::CurrentFrame();
+  guest_output_interp_ids_[mailbox_index] = ++guest_output_interp_seq_;
   // CPU submission time; GPU completion and physical display time are distinct.
   timespec submitted{};
   clock_gettime(CLOCK_MONOTONIC, &submitted);

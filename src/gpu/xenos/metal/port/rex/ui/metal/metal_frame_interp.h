@@ -28,6 +28,11 @@ bool Enabled();
 int Enable(int op);
 // Frees the generator and its textures (the present thread must be stopped). Next use allocates again.
 void ReleaseResources();
+// Updates the active display refresh rate (Hz) used for vsync-grid scheduling (60, 120 ProMotion, etc.).
+// Called by the presenter on surface connect and screen refresh changes, independent of vsync_lock.
+void SetDisplayRefreshHz(double hz);
+// Current display refresh period in seconds used by frame generation pacing.
+double DisplayRefreshPeriod();
 // One line of totals (generated, scene cuts, drawable skips, GPU time) if anything was generated, then resets them.
 void LogTotals();
 double Now();

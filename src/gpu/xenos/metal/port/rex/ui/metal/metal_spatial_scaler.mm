@@ -55,6 +55,7 @@ id<MTLTexture> MetalSpatialScaler::Encode(id<MTLCommandBuffer> command_buffer, i
                                           uint32_t out_height, bool linear) {
 #if SS_METALFX
   if (!supported_ || !command_buffer || !input || !in_width || !in_height) return nil;
+  if (in_width > input.width || in_height > input.height) return nil;
   // MetalFX spatial only upscales.
   if (out_width < in_width || out_height < in_height || (out_width == in_width && out_height == in_height)) {
     return nil;
@@ -83,13 +84,20 @@ id<MTLTexture> MetalSpatialScaler::Encode(id<MTLCommandBuffer> command_buffer, i
       scaler_ = [desc newSpatialScalerWithDevice:device_];
       [desc release];
       if (scaler_) {
+        id<MTLFXSpatialScaler> spatial_scaler = (id<MTLFXSpatialScaler>)scaler_;
         MTLTextureDescriptor* out_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                                             width:out_width
                                                                                            height:out_height
                                                                                         mipmapped:NO];
-        out_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        // Honor the minimal usage MetalFX asks for (plus ShaderRead for the presenter pass) so Apple
+        // GPUs can retain lossless framebuffer compression when ShaderWrite is not required.
+        out_desc.usage = spatial_scaler.outputTextureUsage | MTLTextureUsageShaderRead;
         out_desc.storageMode = MTLStorageModePrivate;
         output_ = [device_ newTextureWithDescriptor:out_desc];
+        if (!output_) {
+          [scaler_ release];
+          scaler_ = nil;
+        }
       }
       failed_ = !scaler_ || !output_;
       if (failed_) {

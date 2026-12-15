@@ -156,10 +156,12 @@ constexpr int kTargets = 6;
 struct Target {
   id<MTLTexture> tex = nil;
   bool busy = false;
+  uint64_t gen = 0;
 };
 Target g_targets[kTargets];
 struct Job {
   int idx;
+  uint64_t target_gen;
   bool generated;
   double ready;
   uint64_t frame_id;
@@ -177,9 +179,11 @@ bool g_busy = false;  // the present thread is handling a job
 std::condition_variable g_tick_cv;
 uint64_t g_ticks = 0;
 
-void FreeTarget(int idx) {
+void FreeTarget(int idx, uint64_t gen) {
   std::lock_guard<std::mutex> lock(g_job_mutex);
-  g_targets[idx].busy = false;
+  if (idx >= 0 && idx < kTargets && g_targets[idx].gen == gen) {
+    g_targets[idx].busy = false;
+  }
 }
 
 // ---- Grid scheduling. Every present gets an explicit display time on the display's vsync grid (presentAtTime): per
@@ -203,12 +207,16 @@ int g_behind_run = 0;       // consecutive pairs that arrived a refresh earlier 
 int g_catchup_need = 3;     // behind_run that triggers a catch-up; doubles when a catch-up is followed by a slip
 int g_pairs_since_catchup = 1 << 20;
 std::atomic<double> g_grid_atomic{0.0};
+std::atomic<double> g_display_refresh_hz{0.0};
 std::atomic<double> g_sched_lead{0.0};  // commit -> display lead needed (learned), seconds
 std::atomic<uint32_t> g_sched_slips{0}, g_sched_late{0}, g_sched_pullins{0};
 std::atomic<uint64_t> g_presents_ok{0};
-double g_lead_floor = 0.0;  // lowest lead: two refreshes (or a lower REX_METAL_FRAME_INTERP_LEAD_MS)
+double g_lead_floor = 0.0;        // lowest lead: two refreshes (or a lower REX_METAL_FRAME_INTERP_LEAD_MS)
+double g_sched_lead_period = 0.0; // display period for which g_sched_lead was computed
 
 double Period() {
+  const double hz = g_display_refresh_hz.load(std::memory_order_relaxed);
+  if (hz >= 20.0 && hz <= 500.0) return 1.0 / hz;
   double period = 0, unused = 0;
   metal::vsync_lock::DisplayGrid(&unused, &period);
   return period > 0 ? period : 1.0 / 60.0;
@@ -216,7 +224,9 @@ double Period() {
 
 double SchedLead(double period) {
   double lead = g_sched_lead.load(std::memory_order_relaxed);
-  if (lead > 0) return lead;
+  if (lead > 0 && g_sched_lead_period > 0 && std::fabs(period - g_sched_lead_period) <= 0.0005) {
+    return lead;
+  }
   // Dev tuning: REX_METAL_FRAME_INTERP_LEAD_MS = initial lead.
   static const double ms = [] {
     const char* e = MetalDebugEnv("FRAME_INTERP_LEAD_MS");  // getenv-ok: once
@@ -225,6 +235,7 @@ double SchedLead(double period) {
   // Measured at 60 Hz: a 32 ms lead was a refresh late, 33.3+ on time.
   lead = ms > 0 ? ms / 1000.0 : 2 * period + 0.0015;
   g_lead_floor = std::min(2 * period, lead);
+  g_sched_lead_period = period;
   g_sched_lead.store(lead, std::memory_order_relaxed);
   return lead;
 }
@@ -237,9 +248,8 @@ int RefreshesPerFrame(double period) {
 }
 
 // Catch-up check for a generated job, before taking a drawable: true = skip it (its real frame takes its slot).
-bool SkipForCatchUp(const Job& job) {
+bool SkipForCatchUp(const Job& job, double period) {
   if (g_grid <= 0 || g_slot_vsync <= 0 || !job.generated) return false;
-  const double period = Period();
   const double ideal = CeilGrid(job.submitted + SchedLead(period), period);
   if (g_slot_vsync - ideal < 0.5 * period) {
     g_behind_run = 0;
@@ -256,12 +266,34 @@ bool SkipForCatchUp(const Job& job) {
   return true;
 }
 
+// Pre-drawable late-generated-frame skip: if a generated job has already missed its planned vsync
+// before we even call nextDrawable (while still in time for the pair's real frame), drop it now
+// without acquiring or potentially stalling on a drawable.
+bool SkipLateBeforeDrawable(const Job& job, double now, double period, double* deadline) {
+  *deadline = 0.0;
+  if (g_grid <= 0 || g_slot_vsync <= 0 || !job.generated || g_slip_run != 0) return false;
+  const int k = RefreshesPerFrame(period);
+  const int half = std::max(1, k / 2);
+  const double lead = SchedLead(period);
+  const double feasible = CeilGrid(now + lead, period);
+  if (feasible <= g_slot_vsync + 0.5 * period || feasible > g_slot_vsync + (half + 0.5) * period) {
+    return false;
+  }
+  ++g_slip_run;
+  *deadline = g_slot_vsync - lead;
+  g_sched_slips.fetch_add(1, std::memory_order_relaxed);
+  g_pair_open = true;
+  g_pair_target = g_slot_vsync;
+  g_pair_half = half;
+  g_slot_vsync += k * period;
+  return true;
+}
+
 // Display time for a job (0 = present as soon as possible, -1 = drop it). taken = when its drawable was taken.
-double ScheduleJob(const Job& job, double taken, double* deadline, bool* slipped) {
+double ScheduleJob(const Job& job, double taken, double period, double* deadline, bool* slipped) {
   *deadline = 0;
   *slipped = false;
   if (g_grid <= 0) return 0.0;
-  const double period = Period();
   const int k = RefreshesPerFrame(period);
   if (!job.generated && g_pair_open) {
     // The real frame of the pair: half a real interval after its generated frame (or in its slot after a skip).
@@ -385,30 +417,41 @@ void PresentThread() {
         // Back from the background (or stopping): the pair's display slot has long passed, so drop it and plan a
         // new cadence from the next one.
         g_reset_schedule.store(true);
-        FreeTarget(job.idx);
+        FreeTarget(job.idx, job.target_gen);
         continue;
       }
-      if (SkipForCatchUp(job)) {
+      const double period = Period();
+      if (SkipForCatchUp(job, period)) {
         g_dropped.fetch_add(1, std::memory_order_relaxed);
-        FreeTarget(job.idx);
+        FreeTarget(job.idx, job.target_gen);
         continue;
       }
       const double t0 = CACurrentMediaTime();
+      double early_deadline = 0.0;
+      if (SkipLateBeforeDrawable(job, t0, period, &early_deadline)) {
+        if (early_deadline > 0 && job.lock_frame) {
+          constexpr double kSafety = 0.002;
+          metal::vsync_lock::OnExternalSchedule(job.lock_frame, job.submitted, early_deadline - kSafety, true);
+        }
+        g_dropped.fetch_add(1, std::memory_order_relaxed);
+        FreeTarget(job.idx, job.target_gen);
+        continue;
+      }
       id<CAMetalDrawable> drawable = [job.layer nextDrawable];
       const double taken = CACurrentMediaTime();
       NoteDrawableWait(taken - t0);
       id<MTLTexture> src = g_targets[job.idx].tex;
-      if (!drawable || drawable.texture.width != src.width || drawable.texture.height != src.height ||
+      if (!drawable || !src || drawable.texture.width != src.width || drawable.texture.height != src.height ||
           drawable.texture.framebufferOnly) {
         // No drawable (or a stale one): skip this present; the next job (the pair's real frame) goes on.
         g_drawable_skips.fetch_add(1, std::memory_order_relaxed);
         if (!job.generated) g_pair_open = false;
-        FreeTarget(job.idx);
+        FreeTarget(job.idx, job.target_gen);
         continue;
       }
       double deadline = 0;
       bool slipped = false;
-      const double target = ScheduleJob(job, taken, &deadline, &slipped);
+      const double target = ScheduleJob(job, taken, period, &deadline, &slipped);
       if (target != 0 && deadline > 0 && job.lock_frame) {
         // The lock times the pair's arrival (the UI thread's submit of its first present), against a deadline
         // kSafety early: arrivals jitter by a millisecond or two (a late one costs a generated frame).
@@ -417,7 +460,7 @@ void PresentThread() {
       }
       if (target < 0) {
         g_dropped.fetch_add(1, std::memory_order_relaxed);
-        FreeTarget(job.idx);  // generated frame dropped (slip); the drawable goes back unpresented
+        FreeTarget(job.idx, job.target_gen);  // generated frame dropped (slip); the drawable goes back unpresented
         continue;
       }
       id<MTLCommandBuffer> cb = [job.queue commandBuffer];
@@ -449,10 +492,11 @@ void PresentThread() {
       (void)lock_frame;
 #endif
       const int idx = job.idx;
-      [cb addCompletedHandler:^(id<MTLCommandBuffer>) { FreeTarget(idx); }];
+      const uint64_t target_gen = job.target_gen;
+      [cb addCompletedHandler:^(id<MTLCommandBuffer>) { FreeTarget(idx, target_gen); }];
       if (target > 0) {
         // A tenth of a refresh before the vsync, so rounding can only land on it.
-        [cb presentDrawable:drawable atTime:target - 0.1 * Period()];
+        [cb presentDrawable:drawable atTime:target - 0.1 * period];
       } else {
         [cb presentDrawable:drawable];
       }
@@ -460,7 +504,7 @@ void PresentThread() {
         // Backgrounded while it waited for the drawable: never commit; the uncommitted buffer and its drawable are
         // released by the pool, so free the target here (its completed handler will not run).
         g_reset_schedule.store(true);
-        FreeTarget(idx);
+        FreeTarget(idx, target_gen);
         continue;
       }
       [cb commit];
@@ -547,6 +591,13 @@ void CollectSceneCut() {
 bool Enabled() { return g_on.load(std::memory_order_relaxed); }
 double Now() { return CACurrentMediaTime(); }
 
+void SetDisplayRefreshHz(double hz) {
+  if (!(hz >= 20.0 && hz <= 500.0)) hz = 60.0;
+  g_display_refresh_hz.store(hz, std::memory_order_relaxed);
+}
+
+double DisplayRefreshPeriod() { return Period(); }
+
 void* Process(void* device_v, void* queue_v, void* color_v, uint64_t frame_id, void* wait_event_v,
               uint64_t wait_value, double ready_s) {
   id<MTLDevice> device = (id<MTLDevice>)device_v;
@@ -571,9 +622,9 @@ void* Process(void* device_v, void* queue_v, void* color_v, uint64_t frame_id, v
   }
   const int cur = int(frame_id % 2), prev = int((frame_id + 1) % 2);
   const bool consecutive = frame_id > 1 && g_color_frame[prev] == frame_id - 1;
-  // Steady rate only: 20 to 125 FPS, no gap (pause, hitch, game switch) since the previous frame, and at least two
+  // Steady rate only: ~18 to 125 FPS, no gap (pause, hitch, game switch) since the previous frame, and at least two
   // display refreshes per guest frame (60 FPS needs a 120 Hz display), or there is no slot for the generated frame.
-  const bool steady = g_interval_ema >= 0.008 && g_interval_ema <= 0.050 && interval < 0.1 &&
+  const bool steady = g_interval_ema >= 0.008 && g_interval_ema <= 0.055 && interval < 0.1 &&
                       RefreshesPerFrame(Period()) >= 2;
   id<MTLCommandBuffer> cb = [queue commandBuffer];
   cb.label = @"FrameGen";
@@ -596,18 +647,18 @@ void* Process(void* device_v, void* queue_v, void* color_v, uint64_t frame_id, v
     [g_pending_cb release];  // still running: its scene-cut result goes uncounted
     g_pending_cb = [cb retain];
     g_pending_slot = slot;
-  }
-  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-    const double s = done.GPUStartTime, e = done.GPUEndTime;
-    if (generate && s > 0 && e >= s) {
-      const uint64_t us = uint64_t((e - s) * 1e6);
-      g_gpu_us_sum += us;
-      ++g_gpu_n;
-      uint64_t m = g_gpu_us_max.load();
-      while (us > m && !g_gpu_us_max.compare_exchange_weak(m, us)) {
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      const double s = done.GPUStartTime, e = done.GPUEndTime;
+      if (s > 0 && e >= s) {
+        const uint64_t us = uint64_t((e - s) * 1e6);
+        g_gpu_us_sum += us;
+        ++g_gpu_n;
+        uint64_t m = g_gpu_us_max.load();
+        while (us > m && !g_gpu_us_max.compare_exchange_weak(m, us)) {
+        }
       }
-    }
-  }];
+    }];
+  }
   [cb commit];
   return generate ? (void*)g_out : nullptr;
 }
@@ -642,24 +693,34 @@ void* AcquireTarget(void* device_v, uint32_t width, uint32_t height) {
                                                                                  width:width
                                                                                 height:height
                                                                              mipmapped:NO];
-    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    // Targets are rendered into and blitted to the drawable (never sampled by a shader),
+    // so RenderTarget-only usage preserves Apple GPU lossless framebuffer compression.
+    d.usage = MTLTextureUsageRenderTarget;
     d.storageMode = MTLStorageModePrivate;
     t.tex = [device newTextureWithDescriptor:d];
     if (!t.tex) return nullptr;
   }
   t.busy = true;
+  ++t.gen;
   return (void*)t.tex;
 }
 
 void SubmitPresent(void* layer_v, void* queue_v, void* target, bool generated, double ready_s, uint64_t frame_id,
                    uint64_t lock_frame) {
   CAMetalLayer* layer = (CAMetalLayer*)layer_v;
-  if (layer.framebufferOnly) layer.framebufferOnly = NO;  // the present thread copies into the drawable
-  // 3 drawables: each present is committed two refreshes ahead of its display time, so with 2 the present thread
-  // hands over only 20 presents/s (measured 2026-10-22: 30 unique/s, 136 ms latency).
-  if (layer.maximumDrawableCount != 3) {
-    layer.maximumDrawableCount = 3;
-    REXLOG_INFO("[present] maximumDrawableCount = 3 (frame generation)");
+  const bool need_fbo = layer.framebufferOnly;
+  const bool need_drawables = layer.maximumDrawableCount != 3;
+  if (need_fbo || need_drawables) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (need_fbo) layer.framebufferOnly = NO;  // the present thread copies into the drawable
+    // 3 drawables: each present is committed two refreshes ahead of its display time, so with 2 the present thread
+    // hands over only 20 presents/s (measured 2026-10-22: 30 unique/s, 136 ms latency).
+    if (need_drawables) {
+      layer.maximumDrawableCount = 3;
+      REXLOG_INFO("[present] maximumDrawableCount = 3 (frame generation)");
+    }
+    [CATransaction commit];
   }
   std::lock_guard<std::mutex> lock(g_job_mutex);
   int idx = -1;
@@ -680,7 +741,7 @@ void SubmitPresent(void* layer_v, void* queue_v, void* target, bool generated, d
     g_jobs.erase(it);
     g_dropped.fetch_add(1, std::memory_order_relaxed);
   }
-  g_jobs.push_back(Job{idx, generated, ready_s, frame_id, lock_frame, CACurrentMediaTime(), layer,
+  g_jobs.push_back(Job{idx, g_targets[idx].gen, generated, ready_s, frame_id, lock_frame, CACurrentMediaTime(), layer,
                        (id<MTLCommandQueue>)queue_v});
   g_job_cv.notify_one();
 }
@@ -741,6 +802,15 @@ void ReleaseResources() {
   for (id<MTLTexture>* t : {&g_color[0], &g_color[1], &g_out}) {
     [*t release];
     *t = nil;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_job_mutex);
+    for (Target& t : g_targets) {
+      [t.tex release];
+      t.tex = nil;
+      t.busy = false;
+      ++t.gen;
+    }
   }
   g_color_frame[0] = g_color_frame[1] = 0;
   g_last_generated_frame = 0;
