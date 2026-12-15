@@ -50,7 +50,8 @@ std::string F(float value) {
   if (s.find_first_of(".en") == std::string::npos) {
     s += ".0";
   }
-  return "(" + s + "f)";
+  // Only a negative literal needs parentheses (after a binary operator).
+  return s[0] == '-' ? "(" + s + "f)" : s + "f";
 }
 
 std::string U(uint32_t value) { return fmt::format("{}u", value); }
@@ -107,7 +108,77 @@ constexpr uint32_t kSlotUAVSpace0 = 5;  // shared memory as UAV
 constexpr uint32_t kSlotCBVVertexFloat = 11;
 constexpr uint32_t kSlotCBVVertexFetch = 13;
 constexpr uint32_t kSlotCBVVertexDescriptorIndices = 14;
-constexpr uint32_t kSlotCount = 32;
+
+bool IsIdentChar(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
+
+// Whether `ident` (which may contain '.') occurs in `code` as a whole token.
+bool UsesIdent(const std::string& code, const std::string& ident) {
+  for (size_t pos = code.find(ident); pos != std::string::npos;
+       pos = code.find(ident, pos + 1)) {
+    size_t end = pos + ident.size();
+    if ((pos == 0 || !IsIdentChar(code[pos - 1])) &&
+        (end == code.size() || !IsIdentChar(code[end]))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The top-level argument buffer (XeTop) and the descriptor structs `code`
+// uses: members it never reads become plain 8-byte slots (same layout), and
+// the slots after the last one it reads are left out.
+std::string TopDeclaration(const std::string& code) {
+  static const struct {
+    uint32_t slot;
+    const char* type;
+    const char* name;
+  } kMembers[] = {
+      {kSlotSRVSpace0, "constant XeBuf*", "srv0"},
+      {kSlotSRVSpace1, "constant XeTex2DA*", "t2d"},
+      {kSlotSRVSpace2, "constant XeTex3D*", "t3d"},
+      {kSlotSRVSpace3, "constant XeTexCube*", "tcube"},
+      {kSlotUAVSpace0, "constant XeBuf*", "uav0"},
+      {kSlotSampler, "constant XeSmp*", "smp"},
+      {kSlotCBVSystem, "constant uint*", "sys"},
+      {kSlotCBVVertexFloat, "constant float4*", "vs_float"},
+      {kSlotCBVBoolLoop, "constant uint*", "bool_loop"},
+      {kSlotCBVVertexFetch, "constant uint*", "vs_fetch"},
+      {kSlotCBVVertexDescriptorIndices, "constant uint*", "vs_desc"},
+      {kSlotCBVPixelFloat, "constant float4*", "ps_float"},
+      {kSlotCBVPixelFetch, "constant uint*", "ps_fetch"},
+      {kSlotCBVPixelDescriptorIndices, "constant uint*", "ps_desc"},
+  };
+  static const char* const kStructs[][2] = {
+      {"XeTex2DA", "struct XeTex2DA { uint64_t va; texture2d_array<float> t; uint64_t meta; };\n"},
+      {"XeTex3D", "struct XeTex3D { uint64_t va; texture3d<float> t; uint64_t meta; };\n"},
+      {"XeTexCube", "struct XeTexCube { uint64_t va; texturecube<float> t; uint64_t meta; };\n"},
+      {"XeSmp", "struct XeSmp { sampler s; uint64_t a; uint64_t b; };\n"},
+      // Raw buffer descriptor (shared memory): address, view, size in bytes.
+      {"XeBuf", "struct XeBuf { device uint* va; uint64_t view; uint64_t size; };\n"},
+  };
+  std::string members;
+  uint32_t next = 0;
+  for (const auto& m : kMembers) {
+    if (!UsesIdent(code, std::string("xe_tl.") + m.name)) {
+      continue;
+    }
+    if (m.slot > next) {
+      members += fmt::format(" uint64_t u{}[{}];", next, m.slot - next);
+    }
+    members += fmt::format(" {} {};", m.type, m.name);
+    next = m.slot + 1;
+  }
+  if (members.empty()) {
+    members = " uint64_t u0;";
+  }
+  std::string s;
+  for (const auto& st : kStructs) {
+    if (UsesIdent(code, st[0]) || UsesIdent(members, st[0])) {
+      s += st[1];
+    }
+  }
+  return s + "struct XeTop {" + members + " };\n";
+}
 
 }  // namespace
 
@@ -156,6 +227,8 @@ void MslShaderTranslator::Reset() {
   ShaderTranslator::Reset();
   fail_reason_.clear();
   body_.clear();
+  hoisted_.clear();
+  hoisted_names_.clear();
   indent_ = 1;
   temp_counter_ = 0;
   uses_position_ = false;
@@ -172,7 +245,7 @@ void MslShaderTranslator::Reset() {
   uses_helper_shared_memexport_ = false;
   uses_helper_bswap_ = false;
   uses_helper_mul_ = false;
-  uses_helper_dp_ = false;
+  uses_helper_dp_ = 0;
   uses_helper_pwl_to_linear_ = false;
   uses_helper_linear_to_pwl_ = false;
   uses_helper_tex_post_ = false;
@@ -239,6 +312,16 @@ void MslShaderTranslator::Close() {
 
 std::string MslShaderTranslator::NewTemp(const char* prefix) {
   return fmt::format("{}{}", prefix, temp_counter_++);
+}
+
+std::string MslShaderTranslator::Hoist(const char* type, const char* prefix,
+                                       const std::string& expr) {
+  auto [it, added] = hoisted_names_.try_emplace(std::string(type) + ' ' + expr);
+  if (added) {
+    it->second = NewTemp(prefix);
+    hoisted_ += fmt::format("  {} {} = {};\n", type, it->second, expr);
+  }
+  return it->second;
 }
 
 std::string MslShaderTranslator::SysU(size_t offset) const {
@@ -989,9 +1072,9 @@ void MslShaderTranslator::ProcessVertexFetchInstruction(
   std::string w = NewTemp("vw");
   Line("uint4 {} = uint4(0u);", w);
   int32_t base_words = instr.attributes.offset;
-  std::string end = NewTemp("vend");
-  Line("uint {} = (({} >> 2u) & 0xFFFFFFu) * 4u + ({} & {});", end, fc1, fc0,
-       U(~uint32_t(3)));
+  std::string end =
+      Hoist("uint", "vend", fmt::format("(({} >> 2u) & 0xFFFFFFu) * 4u + ({} & {})",
+                                        fc1, fc0, U(~uint32_t(3))));
   for (uint32_t i = 0; i < 4; ++i) {
     if (needed_words & (1u << i)) {
       int32_t byte_off = (base_words + int32_t(i)) * 4;
@@ -1026,6 +1109,32 @@ void MslShaderTranslator::ProcessVertexFetchInstruction(
   }
   std::string r = NewTemp("vr");
   Line("float4 {} = float4(0.0f);", r);
+  // r.<lanes> = f(r.<lanes>, k) once per distinct constant text k over the
+  // components in `lanes` (one vector line instead of one per component).
+  auto per_lane = [&](uint32_t lanes, auto&& k_of, auto&& emit) {
+    std::vector<std::pair<std::string, uint32_t>> groups;
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (!(lanes & (1u << i))) continue;
+      std::string k = k_of(i);
+      auto it = std::find_if(groups.begin(), groups.end(),
+                             [&](const auto& g) { return g.first == k; });
+      if (it == groups.end()) {
+        groups.emplace_back(k, 1u << i);
+      } else {
+        it->second |= 1u << i;
+      }
+    }
+    for (const auto& [k, m] : groups) {
+      emit(m == 0b1111u ? r : fmt::format("{}.{}", r, Mask(m)), rex::bit_count(m), k);
+    }
+  };
+  // A scalar constant as an n-wide operand.
+  auto splat = [](uint32_t n, const std::string& k) {
+    return n == 1 ? k : fmt::format("{}({})", FloatVecType(n), k);
+  };
+  auto scale = [&](const std::string& v, uint32_t, const std::string& k) {
+    Line("{} = {} * {};", v, v, k);
+  };
   uint32_t widths[4] = {}, offsets[4] = {};
   const char* word_of = "xxxx";
   using VF = xenos::VertexFormat;
@@ -1073,33 +1182,34 @@ void MslShaderTranslator::ProcessVertexFetchInstruction(
       if (instr.attributes.is_signed) {
         if (instr.attributes.signed_rf_mode ==
             xenos::SignedRepeatingFractionMode::kZeroClampMinusOne) {
+          uint32_t wide = 0;
           for (uint32_t i = 0; i < 4; ++i) {
-            if ((used_format & (1u << i)) && widths[i] > 2) {
-              Line("{}.{} = {}.{} * {};", r, kComp[i], r, kComp[i],
-                   F(1.0f / float((uint32_t(1) << (widths[i] - 1)) - 1)));
-            }
+            wide |= uint32_t(widths[i] > 2) << i;
           }
-          for (uint32_t i = 0; i < 4; ++i) {
-            if (used_format & (1u << i)) {
-              Line("{}.{} = fast::max({}.{}, -1.0f);", r, kComp[i], r,
-                   kComp[i]);
-            }
-          }
+          per_lane(used_format & wide, [&](uint32_t i) {
+            return F(1.0f / float((uint32_t(1) << (widths[i] - 1)) - 1));
+          }, scale);
+          per_lane(used_format, [](uint32_t) { return std::string(); },
+                   [&](const std::string& v, uint32_t n, const std::string&) {
+                     Line("{} = fast::max({}, {});", v, v, splat(n, "-1.0f"));
+                   });
         } else {
-          for (uint32_t i = 0; i < 4; ++i) {
-            if (!(used_format & (1u << i))) continue;
-            float zero = 1.0f / float((uint32_t(1) << widths[i]) - 1);
-            Line("{}.{} = fma({}.{}, {}, {});", r, kComp[i], r, kComp[i],
-                 F(2.0f * zero), F(zero));
-          }
+          per_lane(used_format, [&](uint32_t i) {
+            return std::to_string(widths[i]);
+          }, [&](const std::string& v, uint32_t n, const std::string& k) {
+            float zero = 1.0f / float((uint32_t(1) << std::stoul(k)) - 1);
+            Line("{} = fma({}, {}, {});", v, v, splat(n, F(2.0f * zero)),
+                 splat(n, F(zero)));
+          });
         }
       } else {
+        uint32_t wide = 0;
         for (uint32_t i = 0; i < 4; ++i) {
-          if ((used_format & (1u << i)) && widths[i] > 1) {
-            Line("{}.{} = {}.{} * {};", r, kComp[i], r, kComp[i],
-                 F(1.0f / float((uint32_t(1) << widths[i]) - 1)));
-          }
+          wide |= uint32_t(widths[i] > 1) << i;
         }
+        per_lane(used_format & wide, [&](uint32_t i) {
+          return F(1.0f / float((uint32_t(1) << widths[i]) - 1));
+        }, scale);
       }
     }
   } else {
@@ -1157,12 +1267,9 @@ void MslShaderTranslator::ProcessVertexFetchInstruction(
     }
   }
   if (instr.attributes.exp_adjust) {
-    for (uint32_t i = 0; i < 4; ++i) {
-      if (used_format & (1u << i)) {
-        Line("{}.{} = {}.{} * {};", r, kComp[i], r, kComp[i],
-             F(std::ldexp(1.0f, instr.attributes.exp_adjust)));
-      }
-    }
+    per_lane(used_format, [&](uint32_t) {
+      return F(std::ldexp(1.0f, instr.attributes.exp_adjust));
+    }, scale);
   }
   StoreResult(instr.result, r);
 }
@@ -2249,7 +2356,8 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
                                                                        : 4;
       uint32_t mask = (1u << count) - 1;
       bool all_same = (identical() & mask) == mask;
-      uses_helper_dp_ = true;
+      // Bits 0/1 dp4, 2/3 dp3, 4/5 dp2add (odd: the _sq variant).
+      uses_helper_dp_ |= 1u << ((count == 4 ? 0 : count == 3 ? 2 : 4) + all_same);
       if (!all_same) {
         uses_helper_mul_ = true;
       }
@@ -2994,9 +3102,10 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
   const bool compact_2d = dim_2d && !weights;
   if (size_needed) {
     if (compact_2d) {
-      Line("float2 {} = float2(uint2(extract_bits({}, 0, 13), extract_bits({}, "
-           "13, 13)) + 1u);",
-           size, FetchWord(tf, 2), FetchWord(tf, 2));
+      size = Hoist("float2", "sz",
+                   fmt::format("float2(uint2(extract_bits({0}, 0, 13), "
+                               "extract_bits({0}, 13, 13)) + 1u)",
+                               FetchWord(tf, 2)));
     } else {
       Line("float4 {} = float4(0.0f);", size);
       if (dim_3d) {
@@ -3056,20 +3165,23 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
   } else {
     // Signs: unpack all 4 channels in one vector shift-and-mask (unused
     // channels masked to 0u so branch guards only reflect active channels).
-    std::string signs = NewTemp("sg");
+    std::string signs;
     size_t signs_offset = offsetof(SystemConstants, texture_swizzled_signs) +
                           sizeof(uint32_t) * (tf >> 2);
     uint32_t signs_shift = (tf & 3) * 8;
     if (nonzero == 0b1111u) {
-      Line("uint4 {} = (uint4({}) >> uint4({}u, {}u, {}u, {}u)) & 3u;", signs,
-           SysU(signs_offset), signs_shift, signs_shift + 2, signs_shift + 4,
-           signs_shift + 6);
+      signs = Hoist("uint4", "sg",
+                    fmt::format("(uint4({}) >> uint4({}u, {}u, {}u, {}u)) & 3u",
+                                SysU(signs_offset), signs_shift, signs_shift + 2,
+                                signs_shift + 4, signs_shift + 6));
     } else {
-      Line("uint4 {} = (uint4({}) >> uint4({}u, {}u, {}u, {}u)) & uint4({}u, {}u, {}u, {}u);",
-           signs, SysU(signs_offset), signs_shift, signs_shift + 2,
-           signs_shift + 4, signs_shift + 6,
-           (nonzero & 1u) ? 3u : 0u, (nonzero & 2u) ? 3u : 0u,
-           (nonzero & 4u) ? 3u : 0u, (nonzero & 8u) ? 3u : 0u);
+      signs = Hoist("uint4", "sg",
+                    fmt::format("(uint4({}) >> uint4({}u, {}u, {}u, {}u)) & "
+                                "uint4({}u, {}u, {}u, {}u)",
+                                SysU(signs_offset), signs_shift, signs_shift + 2,
+                                signs_shift + 4, signs_shift + 6,
+                                (nonzero & 1u) ? 3u : 0u, (nonzero & 2u) ? 3u : 0u,
+                                (nonzero & 4u) ? 3u : 0u, (nonzero & 8u) ? 3u : 0u));
     }
     // Coordinates.
     std::string coord = NewTemp("tc");
@@ -3124,8 +3236,8 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         if (!with_offsets) {
           Line("float2 {} = {};", coord, co.Masked(0b0011u));
         } else if (with_offsets == 0b0011u && !with_scaled) {
-          Line("float2 {} = {} + ({} / {});", coord, co.Masked(0b0011u), off2,
-               size);
+          Line("float2 {} = {} + {};", coord, co.Masked(0b0011u),
+               Hoist("float2", "to", fmt::format("{} / {}", off2, size)));
         } else {
           Line("float2 {} = float2(0.0f);", coord);
           if (with_offsets == 0b0011u) {
@@ -3340,7 +3452,11 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         grad_count =
             (instr.dimension == xenos::FetchOpDimension::kCube || dim_3d) ? 3
                                                                           : 2;
-        Line("float {} = fast::exp2({});", lod, lod_expr);
+        if (instr.attributes.use_register_lod) {
+          Line("float {} = fast::exp2({});", lod, lod_expr);
+        } else {
+          lod = Hoist("float", "lod", "fast::exp2(" + lod_expr + ")");
+        }
         if (compact_2d) {
           if (instr.attributes.use_register_gradients) {
             uses_local_grad_h_lod_ = true;
@@ -3385,8 +3501,10 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
             Line("{}.{} = dfdy({}.{}) * {};", gv, gm, coord, gm, lod);
           }
         }
-      } else {
+      } else if (instr.attributes.use_register_lod) {
         Line("float {} = {};", lod, lod_expr);
+      } else {
+        lod = Hoist("float", "lod", lod_expr);
       }
     }
     std::string lod_src = have_lod ? lod : "0.0f";
@@ -3396,16 +3514,17 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         instr.attributes.mip_filter,
         use_computed_lod ? instr.attributes.aniso_filter
                          : xenos::AnisoFilter::kDisabled);
-    std::string smp_v = NewTemp("smp");
 #if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-    Line("sampler {} = xe_smp[xe_desc[{}]].s;", smp_v, smp);
+    std::string smp_v =
+        Hoist("sampler", "smp", fmt::format("xe_smp[xe_desc[{}]].s", smp));
 #else
-    Line("sampler {} = xe_tl.smp[xe_desc[{}]].s;", smp_v, smp);
+    std::string smp_v =
+        Hoist("sampler", "smp", fmt::format("xe_tl.smp[xe_desc[{}]].s", smp));
 #endif
 
-    std::string is_signed = NewTemp("isg");
-    Line("bool4 {} = {} == uint4({}u);", is_signed, signs,
-         uint32_t(xenos::TextureSign::kSigned));
+    std::string is_signed =
+        Hoist("bool4", "isg", fmt::format("{} == uint4({}u)", signs,
+                                          uint32_t(xenos::TextureSign::kSigned)));
     uint32_t first;
     rex::bit_scan_forward(nonzero, &first);
     const bool single_channel = (nonzero == (1u << first));
@@ -3820,15 +3939,10 @@ void MslShaderTranslator::EmitAlphaToMaskSample(bool initialize,
                                                 const std::string& offset,
                                                 float offset_scale,
                                                 const std::string& coverage) {
-  std::string t = NewTemp("a2m");
-  Line("uint {} = (xe_oc0.w >= fma({}, {}, {})) ? 0xFFFFFFFFu : 0u;", t, offset,
-       F(-offset_scale), F(threshold_base));
-  if (initialize) {
-    Line("{} = {} & {};", coverage, t, U(uint32_t(1) << sample_index));
-  } else {
-    Line("{} = {} | ({} & {});", coverage, coverage, t,
-         U(uint32_t(1) << sample_index));
-  }
+  // (all-ones mask & bit) folded into one select of the bit.
+  Line("{} {} (xe_oc0.w >= fma({}, {}, {})) ? {} : 0u;", coverage,
+       initialize ? "=" : "|=", offset, F(-offset_scale), F(threshold_base),
+       U(uint32_t(1) << sample_index));
 }
 
 void MslShaderTranslator::CompletePixelShader() {
@@ -4125,18 +4239,23 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
          "x = select(x, float4(0.0f), (as_type<uint4>(x) & 0x7FFFFFFFu) >= 0x7F800000u); "
          "return x - floor(x); }\n";
   }
-  if (uses_helper_mul_ || uses_helper_dp_) {
+  if (uses_helper_mul_ || (uses_helper_dp_ & 0b010101u)) {
     // Xenos Shader Model 3 multiplication: +-0 or denormal * anything = +0.
     s += "template <typename T> static inline T xe_mul(T a, T b) { "
          "return select(a * b, T(0.0f), fast::min(abs(a), abs(b)) == 0.0f); }\n";
   }
-  if (uses_helper_dp_) {
-    s += "static inline float xe_dp4(float4 a, float4 b) { float4 p = xe_mul(a, b); return ((p.x + p.y) + p.z) + p.w; }\n";
-    s += "static inline float xe_dp4_sq(float4 a) { float4 p = a * a; return ((p.x + p.y) + p.z) + p.w; }\n";
-    s += "static inline float xe_dp3(float3 a, float3 b) { float3 p = xe_mul(a, b); return (p.x + p.y) + p.z; }\n";
-    s += "static inline float xe_dp3_sq(float3 a) { float3 p = a * a; return (p.x + p.y) + p.z; }\n";
-    s += "static inline float xe_dp2add(float2 a, float2 b, float c) { float2 p = xe_mul(a, b); return (p.x + p.y) + c; }\n";
-    s += "static inline float xe_dp2add_sq(float2 a, float c) { float2 p = a * a; return (p.x + p.y) + c; }\n";
+  static const char* const kDpHelpers[] = {
+      "static inline float xe_dp4(float4 a, float4 b) { float4 p = xe_mul(a, b); return ((p.x + p.y) + p.z) + p.w; }\n",
+      "static inline float xe_dp4_sq(float4 a) { float4 p = a * a; return ((p.x + p.y) + p.z) + p.w; }\n",
+      "static inline float xe_dp3(float3 a, float3 b) { float3 p = xe_mul(a, b); return (p.x + p.y) + p.z; }\n",
+      "static inline float xe_dp3_sq(float3 a) { float3 p = a * a; return (p.x + p.y) + p.z; }\n",
+      "static inline float xe_dp2add(float2 a, float2 b, float c) { float2 p = xe_mul(a, b); return (p.x + p.y) + c; }\n",
+      "static inline float xe_dp2add_sq(float2 a, float c) { float2 p = a * a; return (p.x + p.y) + c; }\n",
+  };
+  for (uint32_t i = 0; i < 6; ++i) {
+    if (uses_helper_dp_ & (1u << i)) {
+      s += kDpHelpers[i];
+    }
   }
   if (uses_helper_bswap_) {
     s += "template <typename T> static inline T xe_bswap(T v, uint e) { "
@@ -4193,88 +4312,28 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
         F(32.0f / 255.0f), F(64.0f / 255.0f), F(128.0f / 255.0f),
         F(1.0f / 255.0f));
   }
-  s += "struct XeTex2DA { uint64_t va; texture2d_array<float> t; uint64_t meta; };\n";
-  s += "struct XeTex3D { uint64_t va; texture3d<float> t; uint64_t meta; };\n";
-  s += "struct XeTexCube { uint64_t va; texturecube<float> t; uint64_t meta; };\n";
-  s += "struct XeSmp { sampler s; uint64_t a; uint64_t b; };\n";
-  // Raw buffer descriptor (shared memory): address, view, size in bytes.
-  s += "struct XeBuf { device uint* va; uint64_t view; uint64_t size; };\n";
-  s += "struct XeTop;\n";
-  s += "struct XeTop {\n";
-  for (uint32_t i = 0; i < kSlotCount; ++i) {
-    switch (i) {
-      case kSlotSRVSpace1:
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-        s += "  uint64_t unused_t2d;\n";
-#else
-        s += "  constant XeTex2DA* t2d;\n";
-#endif
-        break;
-      case kSlotSRVSpace2:
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-        s += "  uint64_t unused_t3d;\n";
-#else
-        s += "  constant XeTex3D* t3d;\n";
-#endif
-        break;
-      case kSlotSRVSpace3:
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-        s += "  uint64_t unused_tcube;\n";
-#else
-        s += "  constant XeTexCube* tcube;\n";
-#endif
-        break;
-      case kSlotSampler:
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-        s += "  uint64_t unused_smp;\n";
-#else
-        s += "  constant XeSmp* smp;\n";
-#endif
-        break;
-      case kSlotCBVSystem:
-        s += "  constant uint* sys;\n";
-        break;
-      case kSlotCBVBoolLoop:
-        s += "  constant uint* bool_loop;\n";
-        break;
-      case kSlotCBVPixelFloat:
-        s += "  constant float4* ps_float;\n";
-        break;
-      case kSlotCBVPixelFetch:
-        s += "  constant uint* ps_fetch;\n";
-        break;
-      case kSlotCBVPixelDescriptorIndices:
-        s += "  constant uint* ps_desc;\n";
-        break;
-      case kSlotSRVSpace0:
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-        s += "  uint64_t unused_srv0;\n";
-#else
-        s += "  constant XeBuf* srv0;\n";
-#endif
-        break;
-      case kSlotUAVSpace0:
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-        s += "  uint64_t unused_uav0;\n";
-#else
-        s += "  constant XeBuf* uav0;\n";
-#endif
-        break;
-      case kSlotCBVVertexFloat:
-        s += "  constant float4* vs_float;\n";
-        break;
-      case kSlotCBVVertexFetch:
-        s += "  constant uint* vs_fetch;\n";
-        break;
-      case kSlotCBVVertexDescriptorIndices:
-        s += "  constant uint* vs_desc;\n";
-        break;
-      default:
-        s += fmt::format("  uint64_t unused{};\n", i);
-        break;
-    }
-  }
-  s += "};\n";
+  // The argument buffer declaration, filled in by finish() with only what the code uses.
+  const size_t top_at = s.size();
+  // The constant-buffer aliases at the top of the entry function (alias_at),
+  // likewise only those the code reads.
+  size_t alias_at = std::string::npos;
+  auto finish = [&](const char* stage) {
+    const std::string code = s.substr(alias_at);
+    std::string aliases;
+    auto alias = [&](const char* type, const char* name, const std::string& member) {
+      if (UsesIdent(code, name)) {
+        aliases += fmt::format("  constant {}* {} = xe_tl.{};\n", type, name, member);
+      }
+    };
+    alias("uint", "xe_sys", "sys");
+    alias("uint", "xe_bool_loop", "bool_loop");
+    alias("float4", "xe_float", std::string(stage) + "_float");
+    alias("uint", "xe_fetch", std::string(stage) + "_fetch");
+    alias("uint", "xe_desc", std::string(stage) + "_desc");
+    s.insert(alias_at, aliases);
+    s.insert(top_at, TopDeclaration(s.substr(top_at)));
+    return std::vector<uint8_t>(s.begin(), s.end());
+  };
   if (uses_helper_shared_load_) {
     // Bounds-checked dword load from the shared memory (out of range reads 0,
     // like the converter's code).
@@ -4444,13 +4503,7 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
            "xe_base_vertex [[base_vertex]], constant XeTop& xe_tl [[buffer(2)]]{}) {{\n",
            kSimHeapEntryParams);
     }
-    s += "  constant uint* xe_sys = xe_tl.sys;\n";
-    s += "  constant uint* xe_bool_loop = xe_tl.bool_loop;\n";
-    s += "  constant float4* xe_float = xe_tl.vs_float;\n";
-    s += "  constant uint* xe_fetch = xe_tl.vs_fetch;\n";
-    s += "  constant uint* xe_desc = xe_tl.vs_desc;\n";
-    s += "  (void)xe_sys; (void)xe_bool_loop; (void)xe_float; (void)xe_fetch; "
-         "(void)xe_desc;\n";
+    alias_at = s.size();
     for (uint32_t t : declared_flag_targets_) {
       s += fmt::format("  bool xe_j{} = false;\n", t);
     }
@@ -4483,6 +4536,7 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
     if (uses_local_grad_h_lod_) s += "  float4 xe_grad_h_lod = float4(0.0f);\n";
     if (uses_local_grad_v_) s += "  float4 xe_grad_v = float4(0.0f);\n";
     s += "  XeVOut xe_out;\n";
+    s += hoisted_;
     s += body_;
     s += "  return xe_out;\n}\n";
     if (config_.points_mesh && !domain) {
@@ -4595,7 +4649,7 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
       s += "  if (xe_kill) { xe_r.pos = float4(0.0f); }\n";
       s += "  return xe_r;\n}\n";
     }
-    return std::vector<uint8_t>(s.begin(), s.end());
+    return finish("vs");
   }
   // Inputs: packed interpolators (TEXCOORDn), position, front face.
   s += "struct XeIn {\n";
@@ -4643,13 +4697,7 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
   }
   s += fmt::format(", constant XeTop& xe_tl [[buffer(2)]]{}) {{\n",
                    kSimHeapEntryParams);
-  s += "  constant uint* xe_sys = xe_tl.sys;\n";
-  s += "  constant uint* xe_bool_loop = xe_tl.bool_loop;\n";
-  s += "  constant float4* xe_float = xe_tl.ps_float;\n";
-  s += "  constant uint* xe_fetch = xe_tl.ps_fetch;\n";
-  s += "  constant uint* xe_desc = xe_tl.ps_desc;\n";
-  s += "  (void)xe_sys; (void)xe_bool_loop; (void)xe_float; (void)xe_fetch; "
-       "(void)xe_desc;\n";
+  alias_at = s.size();
   for (uint32_t t : declared_flag_targets_) {
     s += fmt::format("  bool xe_j{} = false;\n", t);
   }
@@ -4668,13 +4716,14 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
        (pos = body.find("xe_in.front_face", pos)) != std::string::npos;) {
     body.replace(pos, 16, "xe_front_face");
   }
+  s += hoisted_;
   s += body;
   if (any_out) {
     s += "  return xe_out;\n";
   }
   s += "}\n";
   (void)shader;
-  return std::vector<uint8_t>(s.begin(), s.end());
+  return finish("ps");
 }
 
 }  // namespace metal

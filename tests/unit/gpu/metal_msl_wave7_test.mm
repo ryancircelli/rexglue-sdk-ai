@@ -280,7 +280,9 @@ TEST_CASE("Texture 2D fetch uses float2 coords/grads, xe_tex_post, branchless PW
   CHECK(Contains(res.source, "xe_linear_to_pwl3("));
   // Baked fetch words must be substituted and recorded in baked_used.
   CHECK(res.baked_used.size() == 2);
-  CHECK(Contains(res.source, "xe_tex_post(t0, sg3, 6u, 0u)"));
+  // (The signs variable is hoisted, so its number is not fixed.)
+  CHECK(Contains(res.source, "t0 = xe_tex_post(t0, sg"));
+  CHECK(Contains(res.source, ", 6u, 0u);"));
   // Single-channel fetch uses clean if/else without select.
   CHECK(Contains(res.source, "else {\n      t"));
 
@@ -660,5 +662,347 @@ kernel void sample_q16(texture2d<float> t [[texture(0)]], device uint* out [[buf
     const float threshold = std::bit_cast<float>(0x3F008100u);
     CHECK(std::bit_cast<float>(out[128]) >= threshold);
     CHECK(std::bit_cast<float>(out[127]) < threshold);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 8: constant-only fetch setup hoisted and shared, argument buffer and
+// helpers declared on demand, merged per-lane vertex unpack, folded
+// alpha-to-mask sample bits.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+size_t Count(const std::string& haystack, const std::string& needle) {
+  size_t n = 0;
+  for (size_t pos = haystack.find(needle); pos != std::string::npos;
+       pos = haystack.find(needle, pos + 1)) {
+    ++n;
+  }
+  return n;
+}
+
+// Slot of each XeTop member: every member and every uint64_t array element is
+// one 8-byte slot.
+std::vector<std::pair<std::string, uint32_t>> TopSlots(const std::string& source) {
+  std::vector<std::pair<std::string, uint32_t>> slots;
+  const size_t begin = source.find("struct XeTop {");
+  if (begin == std::string::npos) {
+    return slots;
+  }
+  const size_t end = source.find("};", begin);
+  std::string body = source.substr(begin + 14, end - begin - 14);
+  uint32_t slot = 0;
+  for (size_t pos = 0; pos < body.size();) {
+    size_t semi = body.find(';', pos);
+    if (semi == std::string::npos) break;
+    std::string decl = body.substr(pos, semi - pos);
+    pos = semi + 1;
+    size_t bracket = decl.find('[');
+    if (bracket != std::string::npos) {
+      slot += uint32_t(std::stoul(decl.substr(bracket + 1)));
+      continue;
+    }
+    size_t name = decl.find_last_of(" *");
+    slots.emplace_back(decl.substr(name + 1), slot++);
+  }
+  return slots;
+}
+
+uint32_t SlotOf(const std::vector<std::pair<std::string, uint32_t>>& slots,
+                const std::string& name) {
+  for (const auto& [n, s] : slots) {
+    if (n == name) return s;
+  }
+  return UINT32_MAX;
+}
+
+std::vector<uint32_t> TwoFetchesSameConstant() {
+  // tfetch2D r0, r0.xy, tf0; tfetch2D r1, r1.xy, tf0; add oC0, r0, r1
+  std::vector<uint32_t> ucode;
+  AppendCfPair(ucode, MakeExec(2, 2, 0b0101u, false), MakeAlloc(0));
+  AppendCfPair(ucode, MakeExec(4, 1, 0, true), {0, 0});
+  AppendTexFetch2D(ucode, 0, 03210u, 0, 0, true);
+  AppendTexFetch2D(ucode, 1, 03210u, 1, 0, true);
+  AppendAlu(ucode, 0 /* kAdd */, 0, 0b1111, true, 0, 0, true, 1, 0, true);
+  return ucode;
+}
+
+}  // namespace
+
+TEST_CASE("Wave 8: fetch-constant setup is declared once at function scope and shared",
+          "[gpu][metal][msl_opt][msl_wave8]") {
+  auto res = TranslateUcode(xenos::ShaderType::kPixel, TwoFetchesSameConstant(), 0x3u);
+  INFO("Reason: " << res.reason);
+  REQUIRE(res.ok);
+  INFO(res.source);
+  // Two fetches of tf0: one size, signs, sign mask, LOD and sampler.
+  CHECK(Count(res.source, "float2 sz") == 1);
+  CHECK(Count(res.source, "  uint4 sg") == 1);  // (not the helper's parameter)
+  CHECK(Count(res.source, "bool4 isg") == 1);
+  CHECK(Count(res.source, "float lod") == 1);
+  CHECK(Count(res.source, "sampler smp") == 1);
+  CHECK(Count(res.source, " = xe_tl.smp[xe_desc[") == 1);
+  // ...declared before the guest program, the per-fetch coordinates inside it.
+  const size_t program = res.source.find("  do {");
+  REQUIRE(program != std::string::npos);
+  CHECK(res.source.find("float2 sz") < program);
+  CHECK(res.source.find("sampler smp") < program);
+  CHECK(res.source.find("float2 tc") > program);
+  CHECK(Count(res.source, "xe_tex_post(t") == 2);  // one call per fetch
+  RequireCompilesOnMetal(res.source);
+}
+
+TEST_CASE("Wave 8: the argument buffer declares only used members, at their slots",
+          "[gpu][metal][msl_opt][msl_wave8]") {
+  // ALU only: no texture or sampler descriptors at all.
+  std::vector<uint32_t> alu;
+  AppendCfPair(alu, MakeExec(2, 1, 0, false), MakeAlloc(0));
+  AppendCfPair(alu, MakeExec(3, 1, 0, true), {0, 0});
+  AppendAlu(alu, 0 /* kAdd */, 1, 0b1111, false, 0, 0, true, 0, 0, false);
+  AppendAlu(alu, 2 /* kMax */, 0, 0b1111, true, 1, 0, true, 1, 0, true);
+  auto plain = TranslateUcode(xenos::ShaderType::kPixel, alu, 0x1u);
+  REQUIRE(plain.ok);
+  INFO(plain.source);
+  CHECK_FALSE(Contains(plain.source, "texture2d_array"));
+  CHECK_FALSE(Contains(plain.source, "texture3d"));
+  CHECK_FALSE(Contains(plain.source, "texturecube"));
+  CHECK_FALSE(Contains(plain.source, "struct XeSmp"));
+  CHECK_FALSE(Contains(plain.source, "(void)xe_"));
+  CHECK_FALSE(Contains(plain.source, "xe_bool_loop"));
+  auto plain_slots = TopSlots(plain.source);
+  CHECK(SlotOf(plain_slots, "sys") == 10);
+  CHECK(SlotOf(plain_slots, "ps_float") == 21);
+  CHECK(SlotOf(plain_slots, "t2d") == UINT32_MAX);
+  RequireCompilesOnMetal(plain.source);
+
+  // 2D fetches: the 2D-array view and samplers, no 3D or cube view.
+  auto tex = TranslateUcode(xenos::ShaderType::kPixel, TwoFetchesSameConstant(), 0x3u);
+  REQUIRE(tex.ok);
+  CHECK(Contains(tex.source, "struct XeTex2DA"));
+  CHECK_FALSE(Contains(tex.source, "struct XeTex3D"));
+  CHECK_FALSE(Contains(tex.source, "struct XeTexCube"));
+  auto slots = TopSlots(tex.source);
+  CHECK(SlotOf(slots, "t2d") == 1);
+  CHECK(SlotOf(slots, "smp") == 9);
+  CHECK(SlotOf(slots, "sys") == 10);
+  CHECK(SlotOf(slots, "ps_fetch") == 22);
+  CHECK(SlotOf(slots, "ps_desc") == 23);
+
+  // On the GPU: the slimmed declaration reads every member from the slot the
+  // command processor fills (32 slots of 8 bytes).
+  const size_t decl_begin = tex.source.find("struct XeTex2DA");
+  const size_t decl_end = tex.source.find("};", tex.source.find("struct XeTop {")) + 3;
+  std::string source = "#include <metal_stdlib>\nusing namespace metal;\n" +
+                       tex.source.substr(decl_begin, decl_end - decl_begin);
+  source += R"MSL(
+kernel void read_top(constant XeTop& xe_tl [[buffer(0)]], device uint* out [[buffer(1)]]) {
+  out[0] = xe_tl.sys[3];
+  out[1] = xe_tl.ps_fetch[1];
+  out[2] = xe_tl.ps_desc[0];
+  out[3] = uint(xe_tl.t2d[0].va);
+  out[4] = uint(xe_tl.smp[0].a);
+}
+)MSL";
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+      SKIP("no Metal device");
+    }
+    NSError* err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(source.c_str()) options:nil error:&err];
+    INFO("Compile error: " << (err ? err.localizedDescription.UTF8String : "none") << "\n" << source);
+    REQUIRE(lib != nil);
+    id<MTLComputePipelineState> pso = [device
+        newComputePipelineStateWithFunction:[lib newFunctionWithName:@"read_top"]
+                                      error:&err];
+    REQUIRE(pso != nil);
+    // Each slot points at a 64-byte buffer whose words are 0x<slot>00 + index.
+    std::vector<id<MTLBuffer>> pointees;
+    std::vector<uint64_t> top(32);
+    for (uint32_t slot = 0; slot < 32; ++slot) {
+      uint32_t words[16];
+      for (uint32_t i = 0; i < 16; ++i) words[i] = (slot << 8) | i;
+      id<MTLBuffer> b = [device newBufferWithBytes:words length:sizeof(words)
+                                           options:MTLResourceStorageModeShared];
+      pointees.push_back(b);
+      top[slot] = b.gpuAddress;
+    }
+    id<MTLBuffer> top_buf = [device newBufferWithBytes:top.data()
+                                                length:top.size() * sizeof(uint64_t)
+                                               options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [device newBufferWithLength:5 * sizeof(uint32_t)
+                                            options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:top_buf offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    for (id<MTLBuffer> b : pointees) {
+      [enc useResource:b usage:MTLResourceUsageRead];
+    }
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
+    const auto* o = static_cast<const uint32_t*>(out.contents);
+    CHECK(o[0] == ((10u << 8) | 3u));   // sys[3]
+    CHECK(o[1] == ((22u << 8) | 1u));   // ps_fetch[1]
+    CHECK(o[2] == ((23u << 8) | 0u));   // ps_desc[0]
+    CHECK(o[3] == ((1u << 8) | 0u));    // t2d[0].va (low word)
+    CHECK(o[4] == ((9u << 8) | 2u));    // smp[0].a: after the 8-byte sampler
+  }
+}
+
+TEST_CASE("Wave 8: only the dot-product helpers the shader calls are defined",
+          "[gpu][metal][msl_opt][msl_wave8]") {
+  // add r1, r0, c0; dp4 r0.w, r1, c1; mov oC0, r0
+  std::vector<uint32_t> ucode;
+  AppendCfPair(ucode, MakeExec(2, 2, 0, false), MakeAlloc(0));
+  AppendCfPair(ucode, MakeExec(4, 1, 0, true), {0, 0});
+  AppendAlu(ucode, 0 /* kAdd */, 1, 0b1111, false, 0, 0, true, 0, 0, false);
+  AppendAlu(ucode, 15 /* kDp4 */, 0, 0b1000, false, 1, 0, true, 1, 0, false);
+  AppendAlu(ucode, 2 /* kMax */, 0, 0b1111, true, 0, 0, true, 0, 0, true);
+  auto res = TranslateUcode(xenos::ShaderType::kPixel, ucode, 0x1u);
+  REQUIRE(res.ok);
+  CHECK(Contains(res.source, "static inline float xe_dp4(float4 a, float4 b)"));
+  CHECK(Contains(res.source, "xe_mul("));
+  CHECK_FALSE(Contains(res.source, "xe_dp4_sq"));
+  CHECK_FALSE(Contains(res.source, "xe_dp3"));
+  CHECK_FALSE(Contains(res.source, "xe_dp2add"));
+  // Alpha to coverage: one select per sample bit, no all-ones temporaries.
+  CHECK(Contains(res.source, "xe_a2m_cov = (xe_oc0.w >= fma(xe_a2m_o, (-0.0625f), 0.75f)) ? 1u : 0u;"));
+  CHECK(Contains(res.source, "xe_a2m_cov |= (xe_oc0.w >= fma(xe_a2m_o, (-0.0625f), 0.25f)) ? 2u : 0u;"));
+  CHECK_FALSE(Contains(res.source, "uint a2m"));
+  RequireCompilesOnMetal(res.source);
+}
+
+TEST_CASE("Wave 8: vertex fetch shares the buffer end and scales all lanes in one line",
+          "[gpu][metal][msl_opt][msl_wave8]") {
+  // vfetch r1, r0.x, vf0 (k_8_8_8_8 normalized, offset 0); vfetch_mini r2 (offset 1);
+  // mov oPos, r1; mov o0, r2
+  std::vector<uint32_t> ucode;
+  AppendCfPair(ucode, MakeExec(3, 2, 0b0101u, false), MakeAlloc(1));
+  AppendCfPair(ucode, MakeExec(5, 1, 0, false), MakeAlloc(2));
+  AppendCfPair(ucode, MakeExec(6, 1, 0, true), {0, 0});
+  AppendVertexFetch(ucode, 1, 0, 0, 0, 6 /* k_8_8_8_8 */, 0, 2, 03210u, false);
+  AppendVertexFetch(ucode, 2, 0, 0, 0, 6 /* k_8_8_8_8 */, 1, 2, 03210u, true);
+  AppendAlu(ucode, 2 /* kMax */, 62 /* oPos */, 0b1111, true, 1, 0, true, 1, 0, true);
+  AppendAlu(ucode, 2 /* kMax */, 0 /* o0 */, 0b1111, true, 2, 0, true, 2, 0, true);
+  auto res = TranslateUcode(xenos::ShaderType::kVertex, ucode, 0x1u);
+  INFO("Reason: " << res.reason);
+  REQUIRE(res.ok);
+  INFO(res.source);
+  CHECK(Count(res.source, "uint vend") == 1);
+  CHECK(Count(res.source, " * 0.00392156886f;") == 2);  // one line per fetch
+  CHECK_FALSE(Contains(res.source, ".x * 0.00392156886f"));
+  CHECK_FALSE(Contains(res.source, "texture2d_array"));
+  RequireCompilesOnMetal(res.source);
+}
+
+TEST_CASE("Wave 8: merged vector forms match the per-lane forms bit for bit on the GPU",
+          "[gpu][metal][msl_opt][msl_wave8]") {
+  // Each pair: the pre-Wave-8 per-component emission and the Wave 8 one.
+  static const char* kKernelSrc = R"MSL(
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+static inline bool same(float a, float b) {
+  return as_type<uint>(a) == as_type<uint>(b) || (isnan(a) && isnan(b));
+}
+static inline uint diff4(float4 a, float4 b) {
+  return uint(!same(a.x, b.x)) + uint(!same(a.y, b.y)) + uint(!same(a.z, b.z)) + uint(!same(a.w, b.w));
+}
+kernel void verify_wave8(device const float4* in [[buffer(0)]], device atomic_uint* bad [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+  float4 v = in[i];
+  uint n = 0u;
+  // Unsigned normalized scale (k_8_8_8_8).
+  float4 r = v;
+  r.x = r.x * 0.00392156886f; r.y = r.y * 0.00392156886f;
+  r.z = r.z * 0.00392156886f; r.w = r.w * 0.00392156886f;
+  float4 m = v;
+  m = m * 0.00392156886f;
+  n += diff4(r, m);
+  // Signed clamp-to-minus-one (k_2_10_10_10): scale xyz, clamp xyzw.
+  r = v;
+  r.x = r.x * 0.00195694715f; r.y = r.y * 0.00195694715f; r.z = r.z * 0.00195694715f;
+  r.x = fast::max(r.x, -1.0f); r.y = fast::max(r.y, -1.0f);
+  r.z = fast::max(r.z, -1.0f); r.w = fast::max(r.w, -1.0f);
+  m = v;
+  m.xyz = m.xyz * 0.00195694715f;
+  m = fast::max(m, float4(-1.0f));
+  n += diff4(r, m);
+  // Signed full range (fma with per-width constants, 10 and 2 bits).
+  r = v;
+  r.x = fma(r.x, 0.00195503421f, 0.000977517106f); r.y = fma(r.y, 0.00195503421f, 0.000977517106f);
+  r.z = fma(r.z, 0.00195503421f, 0.000977517106f); r.w = fma(r.w, 0.666666687f, 0.333333343f);
+  m = v;
+  m.xyz = fma(m.xyz, float3(0.00195503421f), float3(0.000977517106f));
+  m.w = fma(m.w, 0.666666687f, 0.333333343f);
+  n += diff4(r, m);
+  // Alpha to coverage bits.
+  uint a0 = (v.w >= fma(v.x, (-0.0625f), 0.75f)) ? 0xFFFFFFFFu : 0u;
+  uint cov_ref = a0 & 1u;
+  uint a1 = (v.w >= fma(v.y, (-0.0625f), 0.25f)) ? 0xFFFFFFFFu : 0u;
+  cov_ref = cov_ref | (a1 & 2u);
+  uint cov = (v.w >= fma(v.x, (-0.0625f), 0.75f)) ? 1u : 0u;
+  cov |= (v.w >= fma(v.y, (-0.0625f), 0.25f)) ? 2u : 0u;
+  n += uint(cov != cov_ref);
+  if (n != 0u) {
+    atomic_fetch_add_explicit(bad, n, memory_order_relaxed);
+  }
+}
+)MSL";
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+      SKIP("no Metal device");
+    }
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+      opts.languageVersion = MTLLanguageVersion3_2;
+      opts.mathMode = MTLMathModeSafe;
+    }
+    NSError* err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(kKernelSrc) options:opts error:&err];
+    INFO("Kernel compile error: " << (err ? err.localizedDescription.UTF8String : "none"));
+    REQUIRE(lib != nil);
+    id<MTLComputePipelineState> pso = [device
+        newComputePipelineStateWithFunction:[lib newFunctionWithName:@"verify_wave8"]
+                                      error:&err];
+    REQUIRE(pso != nil);
+    // Special values (zeros, denormals, extremes, infinities, NaN, integers as the
+    // vertex unpack produces them) and a deterministic spread of bit patterns.
+    const uint32_t specials[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu,
+                                 0x3F800000u, 0xBF800000u, 0x7F7FFFFFu, 0xFF7FFFFFu,
+                                 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x437F0000u,
+                                 0x43FF8000u, 0xC4000000u, 0x3F000000u, 0x40000000u};
+    constexpr uint32_t kCount = 1u << 16;
+    std::vector<uint32_t> bits(kCount * 4);
+    uint32_t x = 0x12345678u;
+    for (uint32_t i = 0; i < kCount * 4; ++i) {
+      x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+      bits[i] = (i % 3 == 0) ? specials[x & 15u] : (i % 3 == 1 ? std::bit_cast<uint32_t>(float(x & 1023u) - 512.0f) : x);
+    }
+    id<MTLBuffer> in = [device newBufferWithBytes:bits.data() length:bits.size() * 4
+                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bad = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    *static_cast<uint32_t*>(bad.contents) = 0;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:in offset:0 atIndex:0];
+    [enc setBuffer:bad offset:0 atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(kCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
+    CHECK(*static_cast<const uint32_t*>(bad.contents) == 0u);
   }
 }

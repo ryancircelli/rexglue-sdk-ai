@@ -129,7 +129,7 @@ class MslShaderTranslator : public ShaderTranslator {
                                  const std::vector<MslBakedDword>& baked);
 
   // Version of the emitted code; part of any cache key.
-  static constexpr uint32_t kVersion = 3;
+  static constexpr uint32_t kVersion = 4;
 
  protected:
   void Reset() override;
@@ -183,6 +183,9 @@ class MslShaderTranslator : public ShaderTranslator {
   void Open(const std::string& header);
   void Close();
   std::string NewTemp(const char* prefix);
+  // A constant-only value (fetch-constant decode, sampler): declared once at
+  // function scope and shared by every use with the same expression.
+  std::string Hoist(const char* type, const char* prefix, const std::string& expr);
 
   // System constant access by byte offset.
   std::string SysU(size_t offset) const;
@@ -241,6 +244,8 @@ class MslShaderTranslator : public ShaderTranslator {
 
   std::string fail_reason_;
   std::string body_;
+  std::string hoisted_;
+  std::map<std::string, std::string> hoisted_names_;
   uint32_t indent_ = 1;
   uint32_t temp_counter_ = 0;
 
@@ -260,7 +265,8 @@ class MslShaderTranslator : public ShaderTranslator {
   bool uses_helper_shared_memexport_ = false;
   bool uses_helper_bswap_ = false;
   bool uses_helper_mul_ = false;
-  bool uses_helper_dp_ = false;
+  // Bit per xe_dp* variant (kDp*).
+  uint32_t uses_helper_dp_ = 0;
   bool uses_helper_pwl_to_linear_ = false;
   bool uses_helper_linear_to_pwl_ = false;
   bool uses_helper_tex_post_ = false;
