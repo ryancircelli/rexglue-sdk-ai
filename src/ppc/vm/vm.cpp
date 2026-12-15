@@ -22,6 +22,9 @@
 #include <rex/ppc/vmx.h>
 
 #include <sys/mman.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -51,10 +54,13 @@ struct VmThread {
     uint32_t pc;
     const VmInsn* ip;
   };
+  const std::atomic<bool>* stop = nullptr;
   uint32_t top = 0;
   Ret ret[kRet];
 
-  VmThread() { std::memset(static_cast<void*>(ret), 0xFF, sizeof(ret)); }  // pc ~0 never matches
+  explicit VmThread(const std::atomic<bool>* s) : stop(s) {
+    std::memset(static_cast<void*>(ret), 0xFF, sizeof(ret));  // pc ~0 never matches
+  }
   void Push(uint32_t pc, const VmInsn* ip) {
     top = (top + 1) & (kRet - 1);
     ret[top] = {pc, ip};
@@ -94,14 +100,13 @@ constexpr size_t kArenaBytes = kArenaInsns * sizeof(VmInsn);
 // A taken branch. Any loop has an edge back to the same or an earlier VmInsn, so checking only
 // those edges stops every guest loop and costs nothing on straight-line code. Returning ends the
 // handler chain; Vm::Call then throws the stop.
-#define VM_BRANCH(t)                                \
-  if ((t) <= ip && StopRequested(ctx)) [[unlikely]] \
-    return;                                         \
+#define VM_BRANCH(t)                               \
+  if ((t) <= ip && StopRequested(th)) [[unlikely]] \
+    return;                                        \
   VM_GOTO(t)
 
-VM_INLINE bool StopRequested(const PPCContext* ctx) {
-  const std::atomic<bool>* stop = ctx->stop_requested;
-  return stop && stop->load(std::memory_order_relaxed);
+VM_INLINE bool StopRequested(const VmThread* th) {
+  return th->stop->load(std::memory_order_relaxed);
 }
 
 VM_INLINE PPCRegister& R(PPCContext* c, unsigned slot) {
@@ -302,6 +307,12 @@ VM_HANDLER(Jump) {
   VM_BRANCH(t);
 }
 
+/** Sets LR to imm without branching; used before an inlined leaf function body. */
+VM_HANDLER(SetLr) {
+  ctx->lr = ip->imm;
+  VM_NEXT();
+}
+
 /**
  * Leaves the region for the guest pc in the register bytes, then links itself into a direct Jump.
  * imm is 0 until linked, so a thread that sees the new fn before the new imm jumps to itself and
@@ -356,12 +367,31 @@ VM_HANDLER(TrapAlways) {
   VM_NEXT();
 }
 
-/** bl to guest code, followed by the Jump to the callee; the return point is the VmInsn after it.
- */
-VM_HANDLER(SetLr) {
+/** bl to guest code (wide record): ip holds return pc, ip+1 holds relative target once linked. */
+VM_HANDLER(CallDirectStub);
+
+VM_HANDLER(CallDirect) {
+  const int32_t rel = Simm(ip + 1);
+  if (rel == 0) [[unlikely]]
+    [[clang::musttail]] return CallDirectStub(ctx, base, ip, fwd, th, ffwd);
   ctx->lr = ip->imm;
   th->Push(ip->imm, ip + 2);
-  VM_NEXT();
+  const VmInsn* t = (ip + 1) + rel;
+  VM_BRANCH(t);
+}
+
+/** First execution of a cross-region bl: resolves and links ip+1, then patches ip to CallDirect. */
+[[gnu::noinline]] VM_HANDLER(CallDirectStub) {
+  Vm* vm = Owner(ip);
+  const VmInsn* t = vm->LookupLink(StubTarget(ip + 1));
+  auto* next = const_cast<VmInsn*>(ip + 1);
+  std::atomic_ref<uint32_t>(next->imm).store(
+      static_cast<uint32_t>(static_cast<int32_t>(t - (ip + 1))), std::memory_order_relaxed);
+  std::atomic_ref<HandlerFn>(const_cast<VmInsn*>(ip)->fn)
+      .store(&CallDirect, std::memory_order_release);
+  ctx->lr = ip->imm;
+  th->Push(ip->imm, ip + 2);
+  VM_BRANCH(t);
 }
 
 /** bl to host code: rb|rc host index, imm return address. */
@@ -398,6 +428,22 @@ VM_HANDLER(HostThunk) {
   VM_BRANCH(t);
 }
 
+/** Cold path for Indirect on return-stack and return-cache miss. Keeps Indirect frameless. */
+template <Src S, bool Link>
+[[gnu::noinline]] VM_HANDLER(IndirectSlow) {
+  const uint32_t target = (S == Src::kLr ? static_cast<uint32_t>(ctx->lr) : ctx->ctr.u32) & ~3u;
+  if constexpr (Link) {
+    ctx->lr = ip->imm;
+    th->Push(ip->imm, ip + 1);
+  }
+  Vm* vm = Owner(ip);
+  const VmInsn* t = vm->LookupIndirect(target);
+  std::atomic_ref<uint64_t> slot(vm->return_cache_[(target >> 2) & (Vm::kReturnCacheSize - 1)]);
+  slot.store(uint64_t{target} << 32 | static_cast<uint32_t>(t - ArenaBase(ip)),
+             std::memory_order_relaxed);
+  VM_BRANCH(t);
+}
+
 /** bclr and bcctr. ra BI, rb BO, imm return address for the link forms. */
 template <Src S, bool Link, bool Cond>
 VM_HANDLER(Indirect) {
@@ -407,17 +453,29 @@ VM_HANDLER(Indirect) {
     }
   }
   const uint32_t target = (S == Src::kLr ? static_cast<uint32_t>(ctx->lr) : ctx->ctr.u32) & ~3u;
+  if (target == kVmExitAddress) [[unlikely]] {
+    if constexpr (Link)
+      ctx->lr = ip->imm;
+    return;
+  }
+  const VmInsn* t = nullptr;
+  if constexpr (S == Src::kLr && !Link)
+    t = th->Pop(target);
+  if (!t) {
+    Vm* vm = Owner(ip);
+    const uint64_t e =
+        std::atomic_ref<uint64_t>(vm->return_cache_[(target >> 2) & (Vm::kReturnCacheSize - 1)])
+            .load(std::memory_order_relaxed);
+    if (static_cast<uint32_t>(e >> 32) == target && static_cast<uint32_t>(e)) [[likely]] {
+      t = ArenaBase(ip) + static_cast<uint32_t>(e);
+    } else {
+      [[clang::musttail]] return IndirectSlow<S, Link>(ctx, base, ip, fwd, th, ffwd);
+    }
+  }
   if constexpr (Link) {
     ctx->lr = ip->imm;
     th->Push(ip->imm, ip + 1);
   }
-  if (target == kVmExitAddress)
-    return;
-  const VmInsn* t = nullptr;
-  if constexpr (S == Src::kLr && !Link)
-    t = th->Pop(target);
-  if (!t)
-    t = ResolveIndirect(ip, target);
   VM_BRANCH(t);
 }
 
@@ -840,6 +898,7 @@ VM_HANDLER(Fence) {
 
 struct CmpBits {
   bool lt, gt, eq;
+  uint32_t field;
 };
 
 /** cmp family. rd CR field, ra slot, rb slot or rb|rc immediate. Writes the field in one store. */
@@ -871,12 +930,12 @@ VM_INLINE CmpBits DoCompare(PPCContext* ctx, const VmInsn* ip, uint64_t fwd) {
     if constexpr (std::is_same_v<T, uint64_t>)
       rhs = b.u64;
   }
-  const CmpBits c{lhs<rhs, lhs> rhs, lhs == rhs};
+  const bool lt = lhs < rhs, gt = lhs > rhs, eq = lhs == rhs;
   // lt, gt, eq, so as four bytes, the PPCCRRegister layout.
   const uint32_t field =
-      uint32_t{c.lt} | uint32_t{c.gt} << 8 | uint32_t{c.eq} << 16 | uint32_t{ctx->xer.so} << 24;
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
   std::memcpy(&CR(ctx, ip->rd), &field, sizeof(field));
-  return c;
+  return {lt, gt, eq, field};
 }
 static_assert(offsetof(PPCCRRegister, lt) == 0 && offsetof(PPCCRRegister, gt) == 1 &&
               offsetof(PPCCRRegister, eq) == 2 && offsetof(PPCCRRegister, so) == 3);
@@ -1266,11 +1325,43 @@ VM_HANDLER(Mtfsf) {
   VM_NEXT();
 }
 
+struct FpCmpBits {
+  bool lt, gt, eq, un;
+  uint32_t field;
+};
+
+/** Single-fcmp floating point compare packing lt, gt, eq, un into one 32-bit CR store. */
+VM_INLINE FpCmpBits DoFpCompare(PPCContext* ctx, unsigned crf, double a, double b) {
+#if defined(__aarch64__)
+  uint32_t lt, gt, eq, un;
+  asm("fcmp %d4, %d5\n"
+      "cset %w0, mi\n"
+      "cset %w1, gt\n"
+      "cset %w2, eq\n"
+      "cset %w3, vs\n"
+      : "=r"(lt), "=r"(gt), "=r"(eq), "=r"(un)
+      : "w"(a), "w"(b)
+      : "cc");
+  const uint32_t field = lt | (gt << 8) | (eq << 16) | (un << 24);
+  std::memcpy(&CR(ctx, crf), &field, sizeof(field));
+  return {lt != 0, gt != 0, eq != 0, un != 0, field};
+#else
+  const bool lt = a < b;
+  const bool gt = a > b;
+  const bool eq = a == b;
+  const bool un = !(lt | gt | eq);
+  const uint32_t field =
+      uint32_t{lt} | (uint32_t{gt} << 8) | (uint32_t{eq} << 16) | (uint32_t{un} << 24);
+  std::memcpy(&CR(ctx, crf), &field, sizeof(field));
+  return {lt, gt, eq, un, field};
+#endif
+}
+
 /** fcmpu/fcmpo: rd CR field. */
 template <unsigned W>
 VM_HANDLER(Fcmp) {
   ctx->fpscr.DisableFlushMode();
-  CR(ctx, ip->rd).Compare(Fpr<W, kFwRa>(ctx, ip, ffwd).f64, Fpr<W, kFwRb>(ctx, ip, ffwd).f64);
+  DoFpCompare(ctx, ip->rd, Fpr<W, kFwRa>(ctx, ip, ffwd).f64, Fpr<W, kFwRb>(ctx, ip, ffwd).f64);
   VM_NEXT();
 }
 
@@ -2052,19 +2143,1132 @@ VM_HANDLER(WordPair) {
   const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
   if constexpr (Plain) {
     // The MMIO path needs a stack frame; a separate handler keeps it off this one.
-    if (!IsPlain(ea0) || !IsPlain(ea1)) [[unlikely]]
+    if (!IsPlain(ea0 | ea1)) [[unlikely]]
       [[clang::musttail]] return WordPair<IsStore, W, false>(ctx, base, ip, fwd, th, ffwd);
   }
   if constexpr (IsStore) {
-    Store<uint32_t>(base, ea0, R(ctx, ip->rd).u32);
-    Store<uint32_t>(base, ea1, R(ctx, ip->rc).u32);
+    if constexpr (Plain) {
+      const uint32_t v0 = std::byteswap(R(ctx, ip->rd).u32);
+      const uint32_t v1 = std::byteswap(R(ctx, ip->rc).u32);
+      std::memcpy(base + ea0, &v0, 4);
+      std::memcpy(base + ea1, &v1, 4);
+    } else {
+      Store<uint32_t>(base, ea0, R(ctx, ip->rd).u32);
+      Store<uint32_t>(base, ea1, R(ctx, ip->rc).u32);
+    }
     VM_NEXT();
   } else {
-    R(ctx, ip->rd).u64 = Load<uint32_t>(base, ea0);
-    const uint64_t v = Load<uint32_t>(base, ea1);
-    R(ctx, ip->rc).u64 = v;
-    VM_NEXT_FWD(v);
+    uint32_t v0, v1;
+    if constexpr (Plain) {
+      std::memcpy(&v0, base + ea0, 4);
+      std::memcpy(&v1, base + ea1, 4);
+      v0 = std::byteswap(v0);
+      v1 = std::byteswap(v1);
+    } else {
+      v0 = Load<uint32_t>(base, ea0);
+      v1 = Load<uint32_t>(base, ea1);
+    }
+    R(ctx, ip->rd).u64 = v0;
+    R(ctx, ip->rc).u64 = v1;
+    VM_NEXT_FWD(v1);
   }
+}
+
+/** Mixed-width 2-load off one base: rd, rc dests, ra base, imm d0|(d1<<16). */
+template <typename T0, typename T1, unsigned W, bool Plain = true>
+VM_HANDLER(MixedLoadPair) {
+  const uint32_t a = Gpr<W, kFwRa>(ctx, ip, fwd).u32;
+  const uint32_t ea0 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
+  if constexpr (Plain) {
+    if (!IsPlain(ea0 | ea1)) [[unlikely]]
+      [[clang::musttail]] return MixedLoadPair<T0, T1, W, false>(ctx, base, ip, fwd, th, ffwd);
+    T0 raw0;
+    T1 raw1;
+    std::memcpy(&raw0, base + ea0, sizeof(T0));
+    std::memcpy(&raw1, base + ea1, sizeof(T1));
+    if constexpr (sizeof(T0) > 1)
+      raw0 = std::byteswap(raw0);
+    if constexpr (sizeof(T1) > 1)
+      raw1 = std::byteswap(raw1);
+    R(ctx, ip->rd).u64 = raw0;
+    const uint64_t v1 = raw1;
+    R(ctx, ip->rc).u64 = v1;
+    VM_NEXT_FWD(v1);
+  } else {
+    R(ctx, ip->rd).u64 = Load<T0>(base, ea0);
+    const uint64_t v1 = Load<T1>(base, ea1);
+    R(ctx, ip->rc).u64 = v1;
+    VM_NEXT_FWD(v1);
+  }
+}
+
+/**
+ * 4-load struct read off one base (wide record):
+ * ip:   rd=d0, ra=base, rb=d1, rc=d2, imm=disp0|(disp1<<16)
+ * ip+1: rd=d3, ra=widths (2 bits each: 0=u8, 1=u16, 2=u32), imm=disp2|(disp3<<16)
+ */
+[[gnu::noinline]] VM_HANDLER(StructLoad4Slow) {
+  const uint32_t a = R(ctx, ip->ra).u32;
+  const uint32_t eas[4] = {
+      a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)}),
+      a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)}),
+      a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm)}),
+      a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm >> 16)}),
+  };
+  const uint8_t dsts[4] = {ip->rd, ip->rb, ip->rc, (ip + 1)->rd};
+  const uint8_t widths = (ip + 1)->ra;
+  uint64_t last = 0;
+  for (unsigned idx = 0; idx < 4; ++idx) {
+    const unsigned w = (widths >> (2 * idx)) & 3u;
+    last = w == 0 ? Load<uint8_t>(base, eas[idx])
+           : w == 1 ? Load<uint16_t>(base, eas[idx])
+                    : Load<uint32_t>(base, eas[idx]);
+    R(ctx, dsts[idx]).u64 = last;
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, last, th, ffwd);
+}
+
+template <typename T0, typename T1, typename T2, typename T3, unsigned W>
+VM_HANDLER(StructLoad4) {
+  const uint32_t a = Gpr<W, kFwRa>(ctx, ip, fwd).u32;
+  const uint32_t ea0 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
+  const uint32_t ea2 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm)});
+  const uint32_t ea3 =
+      a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm >> 16)});
+  if (!IsPlain(ea0 | ea1 | ea2 | ea3)) [[unlikely]]
+    [[clang::musttail]] return StructLoad4Slow(ctx, base, ip, fwd, th, ffwd);
+  auto rd_plain = [&](auto tag, uint32_t ea) -> uint64_t {
+    using T = decltype(tag);
+    T v;
+    std::memcpy(&v, base + ea, sizeof(T));
+    if constexpr (sizeof(T) > 1)
+      v = std::byteswap(v);
+    return v;
+  };
+  R(ctx, ip->rd).u64 = rd_plain(T0{}, ea0);
+  R(ctx, ip->rb).u64 = rd_plain(T1{}, ea1);
+  R(ctx, ip->rc).u64 = rd_plain(T2{}, ea2);
+  const uint64_t v3 = rd_plain(T3{}, ea3);
+  R(ctx, (ip + 1)->rd).u64 = v3;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v3, th, ffwd);
+}
+
+/**
+ * 4-load struct read off one base fused with in-place op1 ; rlwinm ; op2 (wide 2-record):
+ *   load0 d0,off0(rP) ; load1 d1,off1(rP) ; load2 d2,off2(rP) ; load3 d3,off3(rP) ;
+ *   op1 d0, d0, d1 ; rlwinm d0, d0, sh, mask ; op2 d0, d0, d2
+ * ip:   rd=d0, ra=rP, rb=d1, rc=d2, imm=mask32
+ * ip+1: 16 bytes = { d3, sh, max_end, widths, off0, off1, off2, off3, ... }
+ */
+template <Alu Op1, Alu Op2>
+[[gnu::noinline]] VM_HANDLER(StructLoad4MixSlow) {
+  const uint32_t a = R(ctx, ip->ra).u32;
+  uint8_t meta[8];
+  std::memcpy(meta, ip + 1, sizeof(meta));
+  const uint8_t widths = meta[3];
+  uint64_t vals[4];
+  for (unsigned idx = 0; idx < 4; ++idx) {
+    const uint32_t ea = a + meta[4 + idx];
+    const unsigned w = (widths >> (2 * idx)) & 3u;
+    vals[idx] = w == 0 ? Load<uint8_t>(base, ea)
+                : w == 1 ? Load<uint16_t>(base, ea)
+                         : Load<uint32_t>(base, ea);
+  }
+  R(ctx, ip->rb).u64 = vals[1];
+  R(ctx, ip->rc).u64 = vals[2];
+  R(ctx, meta[0]).u64 = vals[3];
+  const uint64_t x = PairOp<Op1>(vals[0], vals[1]);
+  const uint64_t t =
+      __builtin_rotateleft64(static_cast<uint32_t>(x) | (x << 32), meta[1]) & ip->imm;
+  const uint64_t r = PairOp<Op2>(vals[2], t);
+  R(ctx, ip->rd).u64 = r;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, r, th, ffwd);
+}
+
+template <typename T0, typename T1, typename T2, typename T3, Alu Op1, Alu Op2, unsigned W>
+VM_HANDLER(StructLoad4Mix) {
+  const uint32_t a = Gpr<W, kFwRa>(ctx, ip, fwd).u32;
+  uint8_t meta[8];
+  std::memcpy(meta, ip + 1, sizeof(meta));
+  if (a > MMIOBlockBase(MMIOBlock::kGPU) - meta[2]) [[unlikely]]
+    [[clang::musttail]] return StructLoad4MixSlow<Op1, Op2>(ctx, base, ip, fwd, th, ffwd);
+  const uint8_t* p = base + a;
+  auto rd_plain = [&](auto tag, uint32_t off) -> uint64_t {
+    using T = decltype(tag);
+    T v;
+    std::memcpy(&v, p + off, sizeof(T));
+    if constexpr (sizeof(T) > 1)
+      v = std::byteswap(v);
+    return v;
+  };
+  const uint64_t v0 = rd_plain(T0{}, meta[4]);
+  const uint64_t v1 = rd_plain(T1{}, meta[5]);
+  const uint64_t v2 = rd_plain(T2{}, meta[6]);
+  const uint64_t v3 = rd_plain(T3{}, meta[7]);
+  R(ctx, ip->rb).u64 = v1;
+  R(ctx, ip->rc).u64 = v2;
+  R(ctx, meta[0]).u64 = v3;
+  const uint64_t x = PairOp<Op1>(v0, v1);
+  const uint64_t t =
+      __builtin_rotateleft64(static_cast<uint32_t>(x) | (x << 32), meta[1]) & ip->imm;
+  const uint64_t r = PairOp<Op2>(v2, t);
+  R(ctx, ip->rd).u64 = r;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, r, th, ffwd);
+}
+
+/**
+ * Scaled table gather + 2 ALU ops + store/store-update (wide 2-record):
+ *   rlwinm rT, rD, sh, mask ; lwzx rG, rTbl, rT ; op1 rD, rD, rG ; op2 rD, rD, rC ;
+ *   stw/stwu rD, disp16(rOut)
+ * ip:   rd=rD, ra=rTbl, rb=rC, rc=rOut, imm=mask32
+ * ip+1: 16 bytes = { rG, rT, sh, 0, disp16_lo, disp16_hi, ... }
+ */
+template <Alu Op1, Alu Op2, bool Update>
+[[gnu::noinline]] VM_HANDLER(GatherAluStoreSlow) {
+  const uint64_t s = R(ctx, ip->rd).u64;
+  uint8_t meta[8];
+  std::memcpy(meta, ip + 1, sizeof(meta));
+  int16_t disp16;
+  std::memcpy(&disp16, meta + 4, 2);
+  const uint64_t t =
+      __builtin_rotateleft64(static_cast<uint32_t>(s) | (s << 32), meta[2]) & ip->imm;
+  const uint32_t ea_tbl = R(ctx, ip->ra).u32 + static_cast<uint32_t>(t);
+  const uint32_t ea_out = R(ctx, ip->rc).u32 + static_cast<uint32_t>(int32_t{disp16});
+  R(ctx, meta[1]).u64 = t;
+  const uint64_t g = Load<uint32_t>(base, ea_tbl);
+  R(ctx, meta[0]).u64 = g;
+  const uint64_t v = PairOp<Op2>(PairOp<Op1>(s, g), R(ctx, ip->rb).u64);
+  R(ctx, ip->rd).u64 = v;
+  Store<uint32_t>(base, ea_out, static_cast<uint32_t>(v));
+  if constexpr (Update)
+    R(ctx, ip->rc).u32 = ea_out;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v, th, ffwd);
+}
+
+template <Alu Op1, Alu Op2, bool Update, unsigned W>
+VM_HANDLER(GatherAluStore) {
+  const uint64_t s = Gpr<W, kFwRd>(ctx, ip, fwd).u64;
+  uint8_t meta[8];
+  std::memcpy(meta, ip + 1, sizeof(meta));
+  int16_t disp16;
+  std::memcpy(&disp16, meta + 4, 2);
+  const uint64_t t =
+      __builtin_rotateleft64(static_cast<uint32_t>(s) | (s << 32), meta[2]) & ip->imm;
+  const uint32_t ea_tbl =
+      static_cast<uint32_t>(R(ctx, ip->ra).u64) + static_cast<uint32_t>(t);
+  const uint32_t ea_out =
+      static_cast<uint32_t>(R(ctx, ip->rc).u64) + static_cast<uint32_t>(int32_t{disp16});
+  if (!IsPlain(ea_tbl | ea_out)) [[unlikely]]
+    [[clang::musttail]] return GatherAluStoreSlow<Op1, Op2, Update>(ctx, base, ip, fwd, th, ffwd);
+  if (meta[1] != meta[0])
+    R(ctx, meta[1]).u64 = t;
+  uint32_t raw;
+  std::memcpy(&raw, base + ea_tbl, 4);
+  const uint64_t g = std::byteswap(raw);
+  R(ctx, meta[0]).u64 = g;
+  const uint64_t v = PairOp<Op2>(PairOp<Op1>(s, g), R(ctx, ip->rb).u64);
+  R(ctx, ip->rd).u64 = v;
+  const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
+  std::memcpy(base + ea_out, &be, 4);
+  if constexpr (Update)
+    R(ctx, ip->rc).u32 = ea_out;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v, th, ffwd);
+}
+
+/**
+ * Counted bdnz struct-walk + table-gather + stream-store + writeback loop (wide 3-record):
+ *   load0..3 d0..d3, off0..3(rP) ; op1 d0,d0,d1 ; rlwinm d0,d0,sh1,mask1 ; op2 d0,d0,d2 ;
+ *   rlwinm rT,d0,sh2,mask2 ; lwzx rG,rTbl,rT ; op3 d0,d0,rG ; op4 d0,d0,d3 ;
+ *   stw/stwu d0,disp_out(rOut) ; op5 rAcc,rAcc,d0 ; stw rAcc,disp_wb(rP) ;
+ *   addi rP,rP,stride ; bdnz loop
+ * ip:   rd=d0, ra=rP, rb=d1, rc=d2, imm=mask1
+ * ip+1: 16B = { d3, rTbl, rOut, rAcc, rG, rT, sh1, sh2, mask2(4B), off0..3(4B) }
+ * ip+2: 16B = { max_end, widths, disp_wb, 0, disp_out(2B), stride(2B), ops(4B), 0(4B) }
+ */
+[[gnu::noinline]] VM_HANDLER(CountedStructLoopSlow) {
+  uint8_t m1[16], m2[16];
+  std::memcpy(m1, ip + 1, 16);
+  std::memcpy(m2, ip + 2, 16);
+  uint32_t mask2, ops;
+  int16_t disp_out, stride;
+  std::memcpy(&mask2, m1 + 8, 4);
+  std::memcpy(&disp_out, m2 + 4, 2);
+  std::memcpy(&stride, m2 + 6, 2);
+  std::memcpy(&ops, m2 + 8, 4);
+  const uint32_t mask1 = ip->imm;
+  const uint8_t d0 = ip->rd, rP = ip->ra, d1 = ip->rb, d2 = ip->rc;
+  const uint8_t d3 = m1[0], rTbl = m1[1], rOut = m1[2], rAcc = m1[3], rG = m1[4], rT = m1[5];
+  const uint8_t sh1 = m1[6], sh2 = m1[7], widths = m2[1], disp_wb = m2[2];
+  const bool upd = ((ops >> 20) & 1u) != 0;
+  auto apply = [](unsigned k, uint64_t a, uint64_t b) -> uint64_t {
+    switch (k) {
+      case 0:
+        return a + b;
+      case 1:
+        return static_cast<uint64_t>(int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b));
+      case 2:
+        return a & b;
+      case 3:
+        return a | b;
+      default:
+        return a ^ b;
+    }
+  };
+  uint64_t p64 = R(ctx, rP).u64;
+  uint32_t out32 = R(ctx, rOut).u32;
+  const uint32_t tbl32 = R(ctx, rTbl).u32;
+  uint64_t acc = R(ctx, rAcc).u64;
+  uint64_t ctr = ctx->ctr.u64;
+  uint64_t v1 = 0, v2 = 0, v3 = 0, t2 = 0, g = 0, v = 0;
+  uint32_t iters = 0;
+  for (;;) {
+    const uint32_t p32 = static_cast<uint32_t>(p64);
+    uint64_t vals[4];
+    for (unsigned idx = 0; idx < 4; ++idx) {
+      const uint32_t ea = p32 + m1[12 + idx];
+      const unsigned w = (widths >> (2 * idx)) & 3u;
+      vals[idx] = w == 0 ? Load<uint8_t>(base, ea)
+                  : w == 1 ? Load<uint16_t>(base, ea)
+                           : Load<uint32_t>(base, ea);
+    }
+    v1 = vals[1];
+    v2 = vals[2];
+    v3 = vals[3];
+    const uint64_t x = apply(ops & 0xFu, vals[0], v1);
+    const uint64_t t1 = __builtin_rotateleft64(static_cast<uint32_t>(x) | (x << 32), sh1) & mask1;
+    const uint64_t m = apply((ops >> 4) & 0xFu, v2, t1);
+    t2 = __builtin_rotateleft64(static_cast<uint32_t>(m) | (m << 32), sh2) & mask2;
+    g = Load<uint32_t>(base, tbl32 + static_cast<uint32_t>(t2));
+    v = apply((ops >> 12) & 0xFu, apply((ops >> 8) & 0xFu, m, g), v3);
+    const uint32_t ea_out = out32 + static_cast<uint32_t>(int32_t{disp_out});
+    Store<uint32_t>(base, ea_out, static_cast<uint32_t>(v));
+    if (upd)
+      out32 = ea_out;
+    acc = apply((ops >> 16) & 0xFu, acc, v);
+    Store<uint32_t>(base, p32 + disp_wb, static_cast<uint32_t>(acc));
+    p64 += static_cast<uint64_t>(int64_t{stride});
+    --ctr;
+    if (static_cast<uint32_t>(ctr) == 0)
+      break;
+    if ((++iters & 1023u) == 0 && StopRequested(th)) [[unlikely]] {
+      R(ctx, rP).u64 = p64;
+      if (upd)
+        R(ctx, rOut).u32 = out32;
+      R(ctx, rAcc).u64 = acc;
+      ctx->ctr.u64 = ctr;
+      return;
+    }
+  }
+  R(ctx, d0).u64 = v;
+  R(ctx, d1).u64 = v1;
+  R(ctx, d2).u64 = v2;
+  R(ctx, d3).u64 = v3;
+  if (rT != rG)
+    R(ctx, rT).u64 = t2;
+  R(ctx, rG).u64 = g;
+  if (upd)
+    R(ctx, rOut).u32 = out32;
+  R(ctx, rAcc).u64 = acc;
+  R(ctx, rP).u64 = p64;
+  ctx->ctr.u64 = ctr;
+  [[clang::musttail]] return (ip + 3)->fn(ctx, base, ip + 3, p64, th, ffwd);
+}
+
+template <typename T2, typename T3, Alu Op1, Alu Op2, Alu Op3, Alu Op4, Alu Op5, bool StreamUpd>
+VM_HANDLER(CountedStructLoop) {
+  const uint8_t* m1 = reinterpret_cast<const uint8_t*>(ip + 1);
+  const uint8_t* m2 = reinterpret_cast<const uint8_t*>(ip + 2);
+  uint32_t mask2;
+  int16_t disp_out, stride;
+  std::memcpy(&mask2, m1 + 8, 4);
+  std::memcpy(&disp_out, m2 + 4, 2);
+  std::memcpy(&stride, m2 + 6, 2);
+  const uint64_t ctr = ctx->ctr.u64;
+  const uint32_t low = static_cast<uint32_t>(ctr);
+  // Leave the very last iteration (low == 1) to CountedStructLoopSlow so dead loop-internal temps
+  // (v1, v2, v3, t2, g, v) never need to stay live across iterations, keeping this handler frameless.
+  if (low == 1u) [[unlikely]] {
+    [[clang::musttail]] return CountedStructLoopSlow(ctx, base, ip, fwd, th, ffwd);
+  }
+  const uint32_t chunk = (low == 0 || low > 1025u) ? 1024u : (low - 1u);
+  const uint64_t p64 = R(ctx, ip->ra).u64;
+  const uint32_t p32 = static_cast<uint32_t>(p64);
+  const uint32_t out32 = static_cast<uint32_t>(R(ctx, m1[2]).u64);
+  const uint32_t tbl32 = static_cast<uint32_t>(R(ctx, m1[1]).u64);
+  const uint64_t p_hi =
+      uint64_t{p32} + uint64_t{chunk - 1} * static_cast<uint64_t>(stride) + m2[0];
+  const uint64_t tbl_hi = uint64_t{tbl32} + uint64_t{mask2} + 4u;
+  const uint64_t out_hi =
+      uint64_t{out32} + (StreamUpd ? uint64_t{chunk} : 1ull) * static_cast<uint64_t>(disp_out) + 4u;
+  const uint64_t max_hi = std::max(p_hi, std::max(tbl_hi, out_hi));
+  if (stride < 0 || disp_out < 0 || max_hi > MMIOBlockBase(MMIOBlock::kGPU)) [[unlikely]] {
+    [[clang::musttail]] return CountedStructLoopSlow(ctx, base, ip, fwd, th, ffwd);
+  }
+  const uint64_t new_p64 =
+      p64 + static_cast<uint64_t>(int64_t{stride} * static_cast<int64_t>(chunk));
+  R(ctx, ip->ra).u64 = new_p64;
+  if constexpr (StreamUpd)
+    R(ctx, m1[2]).u32 = out32 + static_cast<uint32_t>(disp_out) * chunk;
+  ctx->ctr.u64 = ctr - chunk;
+
+  uint8_t* pp = base + p32;
+  const uint8_t* tbl_ptr = base + tbl32;
+  uint8_t* out_ptr = base + out32;
+  uint64_t acc = R(ctx, m1[3]).u64;
+  uint32_t rem = chunk;
+  do {
+    uint32_t r0, r1;
+    T2 r2;
+    T3 r3;
+    std::memcpy(&r0, pp + m1[12], 4);
+    std::memcpy(&r1, pp + m1[13], 4);
+    std::memcpy(&r2, pp + m1[14], sizeof(T2));
+    std::memcpy(&r3, pp + m1[15], sizeof(T3));
+    const uint64_t v0 = std::byteswap(r0);
+    const uint64_t v1 = std::byteswap(r1);
+    const uint64_t v2 = sizeof(T2) > 1 ? std::byteswap(r2) : r2;
+    const uint64_t v3 = sizeof(T3) > 1 ? std::byteswap(r3) : r3;
+    const uint64_t x = PairOp<Op1>(v0, v1);
+    const uint64_t t1 =
+        __builtin_rotateleft64(static_cast<uint32_t>(x) | (x << 32), m1[6]) & ip->imm;
+    const uint64_t m = PairOp<Op2>(v2, t1);
+    uint32_t mk2;
+    std::memcpy(&mk2, m1 + 8, 4);
+    const uint64_t t2 = __builtin_rotateleft64(static_cast<uint32_t>(m) | (m << 32), m1[7]) & mk2;
+    uint32_t rg;
+    std::memcpy(&rg, tbl_ptr + t2, 4);
+    const uint64_t g = std::byteswap(rg);
+    const uint64_t v = PairOp<Op4>(PairOp<Op3>(m, g), v3);
+    const uint32_t be_v = std::byteswap(static_cast<uint32_t>(v));
+    int16_t dout, st;
+    std::memcpy(&dout, m2 + 4, 2);
+    std::memcpy(&st, m2 + 6, 2);
+    if constexpr (StreamUpd) {
+      out_ptr += dout;
+      std::memcpy(out_ptr, &be_v, 4);
+    } else {
+      std::memcpy(out_ptr + dout, &be_v, 4);
+    }
+    acc = PairOp<Op5>(acc, v);
+    const uint32_t be_acc = std::byteswap(static_cast<uint32_t>(acc));
+    std::memcpy(pp + m2[2], &be_acc, 4);
+    pp += st;
+  } while (--rem);
+  R(ctx, m1[3]).u64 = acc;
+  if (StopRequested(th)) [[unlikely]]
+    return;
+  VM_GOTO(ip);
+}
+
+/** 3 or 4 consecutive stw off one base (wide record): ip rd=s0,ra=base,rb=s1,rc=s2, ip+1 rd=s3. */
+template <bool Quad, bool Plain = true>
+VM_HANDLER(WordStoreMulti) {
+  const uint32_t a = R(ctx, ip->ra).u32;
+  const uint32_t ea0 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
+  const uint32_t ea2 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm)});
+  uint32_t ea3 = 0;
+  if constexpr (Quad)
+    ea3 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm >> 16)});
+  if constexpr (Plain) {
+    if (!IsPlain(ea0 | ea1 | ea2 | ea3)) [[unlikely]]
+      [[clang::musttail]] return WordStoreMulti<Quad, false>(ctx, base, ip, fwd, th, ffwd);
+    const uint32_t v0 = std::byteswap(R(ctx, ip->rd).u32);
+    const uint32_t v1 = std::byteswap(R(ctx, ip->rb).u32);
+    const uint32_t v2 = std::byteswap(R(ctx, ip->rc).u32);
+    std::memcpy(base + ea0, &v0, 4);
+    std::memcpy(base + ea1, &v1, 4);
+    std::memcpy(base + ea2, &v2, 4);
+    if constexpr (Quad) {
+      const uint32_t v3 = std::byteswap(R(ctx, (ip + 1)->rd).u32);
+      std::memcpy(base + ea3, &v3, 4);
+    }
+  } else {
+    Store<uint32_t>(base, ea0, R(ctx, ip->rd).u32);
+    Store<uint32_t>(base, ea1, R(ctx, ip->rb).u32);
+    Store<uint32_t>(base, ea2, R(ctx, ip->rc).u32);
+    if constexpr (Quad)
+      Store<uint32_t>(base, ea3, R(ctx, (ip + 1)->rd).u32);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/** 3 consecutive lwz off one base (wide record): ip rd=d0,ra=base,rb=d1,rc=d2, ip+1 imm=disp2. */
+template <unsigned W, bool Plain = true>
+VM_HANDLER(WordLoadTriple) {
+  const uint32_t a = Gpr<W, kFwRa>(ctx, ip, fwd).u32;
+  const uint32_t ea0 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
+  const uint32_t ea2 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm)});
+  if constexpr (Plain) {
+    if (!IsPlain(ea0 | ea1 | ea2)) [[unlikely]]
+      [[clang::musttail]] return WordLoadTriple<W, false>(ctx, base, ip, fwd, th, ffwd);
+    uint32_t v0, v1, v2;
+    std::memcpy(&v0, base + ea0, 4);
+    std::memcpy(&v1, base + ea1, 4);
+    std::memcpy(&v2, base + ea2, 4);
+    R(ctx, ip->rd).u64 = std::byteswap(v0);
+    R(ctx, ip->rb).u64 = std::byteswap(v1);
+    const uint64_t r2 = std::byteswap(v2);
+    R(ctx, ip->rc).u64 = r2;
+    [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, r2, th, ffwd);
+  } else {
+    R(ctx, ip->rd).u64 = Load<uint32_t>(base, ea0);
+    R(ctx, ip->rb).u64 = Load<uint32_t>(base, ea1);
+    const uint64_t r2 = Load<uint32_t>(base, ea2);
+    R(ctx, ip->rc).u64 = r2;
+    [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, r2, th, ffwd);
+  }
+}
+
+/**
+ * op1 rX, rA, rB ; rlwinm rT, rX, sh, mb, me (no wrap) ; op2 rD, rY, rT (wide record):
+ * ip:   rd=rD, ra=rA, rb=rB, rc=rY, imm=precomputed 32-bit mask
+ * ip+1: rd=rX, ra=rT, rb=sh
+ */
+template <Alu Op1, Alu Op2, bool InPlace, unsigned W>
+VM_HANDLER(AluRotateAlu) {
+  const uint64_t x = PairOp<Op1>(Gpr<W, kFwRa>(ctx, ip, fwd).u64, Gpr<W, kFwRb>(ctx, ip, fwd).u64);
+  const uint64_t t =
+      __builtin_rotateleft64(static_cast<uint32_t>(x) | (x << 32), (ip + 1)->rb) & ip->imm;
+  uint64_t y;
+  if constexpr (InPlace) {
+    y = Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  } else {
+    const uint8_t rx = (ip + 1)->rd, rt = (ip + 1)->ra;
+    R(ctx, rx).u64 = x;
+    R(ctx, rt).u64 = t;
+    y = ip->rc == rt ? t : ip->rc == rx ? x : Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  }
+  const uint64_t r = PairOp<Op2>(y, t);
+  R(ctx, ip->rd).u64 = r;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, r, th, ffwd);
+}
+
+/**
+ * Two consecutive rlwinm + xor/add/or/and into one register (wide record, e.g. xorshift/mix):
+ *   rlwinm rT, rD, sh0, mb0, me0 ; op rD, rD, rT ; rlwinm rT, rD, sh1, mb1, me1 ; op rD, rD, rT
+ * ip:   rd=rD, ra=rT, rb=sh0, rc=sh1, imm=mask0
+ * ip+1: imm=mask1
+ */
+template <Alu Op, unsigned W>
+VM_HANDLER(RotateAlu2) {
+  const uint64_t d0 = Gpr<W, kFwRd>(ctx, ip, fwd).u64;
+  const uint64_t t0 =
+      __builtin_rotateleft64(static_cast<uint32_t>(d0) | (d0 << 32), ip->rb) & ip->imm;
+  const uint64_t d1 = PairOp<Op>(d0, t0);
+  const uint64_t t1 =
+      __builtin_rotateleft64(static_cast<uint32_t>(d1) | (d1 << 32), ip->rc) & (ip + 1)->imm;
+  R(ctx, ip->ra).u64 = t1;
+  const uint64_t d2 = PairOp<Op>(d1, t1);
+  R(ctx, ip->rd).u64 = d2;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, d2, th, ffwd);
+}
+
+/**
+ * Two ALU ops where op2 reads op1's result into a different register (e.g. mullw rT; add rD,rD,rT):
+ * rd=rD, ra=rA, rb=rB, rc=rT. Writes both rT and rD.
+ */
+template <Alu Op1, Alu Op2, unsigned W>
+VM_HANDLER(AluPairDiff) {
+  const uint64_t t = PairOp<Op1>(Gpr<W, kFwRa>(ctx, ip, fwd).u64, Gpr<W, kFwRb>(ctx, ip, fwd).u64);
+  R(ctx, ip->rc).u64 = t;
+  const uint64_t r = PairOp<Op2>(Gpr<W, kFwRd>(ctx, ip, fwd).u64, t);
+  R(ctx, ip->rd).u64 = r;
+  VM_NEXT_FWD(r);
+}
+
+/**
+ * Single ALU op followed by stw/stwu of its result: rd=rD, ra=rA, rb=rB, rc=rP, imm=disp.
+ * Decoder guarantees rP != rD (and rP != 0).
+ */
+template <Alu Op, bool Update, unsigned W, bool Plain = true>
+VM_HANDLER(AluStore) {
+  const uint32_t ea = R(ctx, ip->rc).u32 + ip->imm;
+  if constexpr (Plain) {
+    if (!IsPlain(ea)) [[unlikely]]
+      [[clang::musttail]] return AluStore<Op, Update, W, false>(ctx, base, ip, fwd, th, ffwd);
+  }
+  const uint64_t v = PairOp<Op>(Gpr<W, kFwRa>(ctx, ip, fwd).u64, Gpr<W, kFwRb>(ctx, ip, fwd).u64);
+  R(ctx, ip->rd).u64 = v;
+  if constexpr (Plain) {
+    const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
+    std::memcpy(base + ea, &be, 4);
+  } else {
+    Store<uint32_t>(base, ea, static_cast<uint32_t>(v));
+  }
+  if constexpr (Update)
+    R(ctx, ip->rc).u32 = ea;
+  VM_NEXT_FWD(v);
+}
+
+/**
+ * Two ALU ops into rD followed by stw/stwu rD, disp(rP) (wide record):
+ * ip:   rd=rD, ra=rA, rb=rB, rc=rC, imm=disp
+ * ip+1: rd=rP (decoder guarantees rP != rD and rP != 0).
+ */
+template <Alu Op1, Alu Op2, bool Update, unsigned W, bool Plain = true>
+VM_HANDLER(AluPairStore) {
+  const uint8_t rp = (ip + 1)->rd;
+  const uint32_t ea = R(ctx, rp).u32 + ip->imm;
+  if constexpr (Plain) {
+    if (!IsPlain(ea)) [[unlikely]]
+      [[clang::musttail]] return AluPairStore<Op1, Op2, Update, W, false>(ctx, base, ip, fwd, th,
+                                                                          ffwd);
+  }
+  const uint64_t t = PairOp<Op1>(Gpr<W, kFwRa>(ctx, ip, fwd).u64, Gpr<W, kFwRb>(ctx, ip, fwd).u64);
+  const uint64_t v = PairOp<Op2>(t, Gpr<W, kFwRc>(ctx, ip, fwd).u64);
+  R(ctx, ip->rd).u64 = v;
+  if constexpr (Plain) {
+    const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
+    std::memcpy(base + ea, &be, 4);
+  } else {
+    Store<uint32_t>(base, ea, static_cast<uint32_t>(v));
+  }
+  if constexpr (Update)
+    R(ctx, rp).u32 = ea;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v, th, ffwd);
+}
+
+/** stwu rS, disp(rA) then bdnz target: rd=rS, ra=rA, rb|rc=disp16, imm=rel_target. */
+template <unsigned W, bool Plain = true>
+VM_HANDLER(StwuBdnz) {
+  const uint32_t ea =
+      Gpr<W, kFwRa>(ctx, ip, fwd).u32 + static_cast<uint32_t>(int32_t{Packed16(ip)});
+  if constexpr (Plain) {
+    if (!IsPlain(ea)) [[unlikely]]
+      [[clang::musttail]] return StwuBdnz<W, false>(ctx, base, ip, fwd, th, ffwd);
+    const uint32_t be = std::byteswap(Gpr<W, kFwRd>(ctx, ip, fwd).u32);
+    std::memcpy(base + ea, &be, 4);
+  } else {
+    Store<uint32_t>(base, ea, Gpr<W, kFwRd>(ctx, ip, fwd).u32);
+  }
+  R(ctx, ip->ra).u32 = ea;
+  --ctx->ctr.u64;
+  if (ctx->ctr.u32 != 0) {
+    const VmInsn* t = Rel(ip);
+    VM_BRANCH(t);
+  }
+  VM_NEXT();
+}
+
+/** Precomputed-mask RotateLwzx (wide record): ip rd=rD,ra=rT,rb=rS,rc=rX,imm=mask; ip+1 rb=sh. */
+template <unsigned W, bool Plain = true>
+VM_HANDLER(RotateLwzxFast) {
+  const PPCRegister s = Gpr<W, kFwRb>(ctx, ip, fwd);
+  const uint64_t t = __builtin_rotateleft64(s.u32 | (s.u64 << 32), (ip + 1)->rb) & ip->imm;
+  const uint32_t x = ip->rc == ip->ra ? static_cast<uint32_t>(t) : Gpr<W, kFwRc>(ctx, ip, fwd).u32;
+  const uint32_t ea = x + static_cast<uint32_t>(t);
+  if constexpr (Plain) {
+    // Check IsPlain before writing rT so the slow path sees the unmutated source if rT == rS.
+    if (!IsPlain(ea)) [[unlikely]]
+      [[clang::musttail]] return RotateLwzxFast<W, false>(ctx, base, ip, fwd, th, ffwd);
+    R(ctx, ip->ra).u64 = t;
+    uint32_t raw;
+    std::memcpy(&raw, base + ea, 4);
+    const uint64_t v = std::byteswap(raw);
+    R(ctx, ip->rd).u64 = v;
+    [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v, th, ffwd);
+  } else {
+    R(ctx, ip->ra).u64 = t;
+    const uint64_t v = Load<uint32_t>(base, ea);
+    R(ctx, ip->rd).u64 = v;
+    [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v, th, ffwd);
+  }
+}
+
+/**
+ * Contiguous block of N lfs/stfs/lfd/stfd off one base, consecutive FPRs fD..fD+N-1 at offsets
+ * d, d+stride, ..., d+(N-1)*stride. rd=first_fpr, ra=base_slot, rb=N, imm=base_disp.
+ */
+template <bool Single, bool IsStore>
+[[gnu::noinline]] VM_HANDLER(FpBlockSlow) {
+  ctx->fpscr.DisableFlushMode();
+  const uint32_t a = R(ctx, ip->ra).u32;
+  const uint32_t base_ea = a + ip->imm;
+  const uint32_t n = ip->rb;
+  constexpr uint32_t kStride = Single ? 4u : 8u;
+  double last = ffwd;
+  for (uint32_t k = 0; k < n; ++k) {
+    const uint32_t ea = base_ea + k * kStride;
+    if constexpr (IsStore) {
+      if constexpr (Single)
+        Store<uint32_t>(base, ea,
+                        std::bit_cast<uint32_t>(static_cast<float>(F(ctx, ip->rd + k).f64)));
+      else
+        Store<uint64_t>(base, ea, F(ctx, ip->rd + k).u64);
+    } else {
+      PPCRegister f;
+      if constexpr (Single)
+        f.f64 = static_cast<double>(std::bit_cast<float>(Load<uint32_t>(base, ea)));
+      else
+        f.u64 = Load<uint64_t>(base, ea);
+      F(ctx, ip->rd + k) = f;
+      last = f.f64;
+    }
+  }
+  if constexpr (IsStore) {
+    VM_NEXT();
+  } else {
+    VM_NEXT_FFWD(last);
+  }
+}
+
+template <bool Single, bool IsStore, unsigned N, unsigned W>
+VM_HANDLER(FpBlock) {
+  ctx->fpscr.DisableFlushMode();
+  const uint32_t ea = Gpr<W, kFwRa>(ctx, ip, fwd).u32 + ip->imm;
+  constexpr uint32_t kStride = Single ? 4u : 8u;
+  if (ea > MMIOBlockBase(MMIOBlock::kGPU) - N * kStride) [[unlikely]]
+    [[clang::musttail]] return FpBlockSlow<Single, IsStore>(ctx, base, ip, fwd, th, ffwd);
+  PPCRegister* fbase = &F(ctx, ip->rd);
+  if constexpr (IsStore) {
+#if defined(__aarch64__)
+    if constexpr (Single && (N == 4 || N == 6)) {
+      const float64x2_t d01 = vld1q_f64(&fbase[0].f64);
+      const float64x2_t d23 = vld1q_f64(&fbase[2].f64);
+      const float32x4_t f03 = vcvt_high_f32_f64(vcvt_f32_f64(d01), d23);
+      vst1q_u8(base + ea, vrev32q_u8(vreinterpretq_u8_f32(f03)));
+      if constexpr (N == 6) {
+        const float64x2_t d45 = vld1q_f64(&fbase[4].f64);
+        const float32x2_t f45 = vcvt_f32_f64(d45);
+        vst1_u8(base + ea + 16, vrev32_u8(vreinterpret_u8_f32(f45)));
+      }
+      VM_NEXT();
+    }
+#endif
+    for (unsigned k = 0; k < N; ++k) {
+      if constexpr (Single) {
+        const uint32_t be =
+            std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(fbase[k].f64)));
+        std::memcpy(base + ea + k * 4, &be, 4);
+      } else {
+        const uint64_t be = std::byteswap(fbase[k].u64);
+        std::memcpy(base + ea + k * 8, &be, 8);
+      }
+    }
+    VM_NEXT();
+  } else {
+#if defined(__aarch64__)
+    if constexpr (Single && (N == 4 || N == 6)) {
+      const float32x4_t f03 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(base + ea)));
+      const float64x2_t d01 = vcvt_f64_f32(vget_low_f32(f03));
+      const float64x2_t d23 = vcvt_high_f64_f32(f03);
+      vst1q_f64(&fbase[0].f64, d01);
+      vst1q_f64(&fbase[2].f64, d23);
+      if constexpr (N == 6) {
+        const float32x2_t f45 = vreinterpret_f32_u8(vrev32_u8(vld1_u8(base + ea + 16)));
+        const float64x2_t d45 = vcvt_f64_f32(f45);
+        vst1q_f64(&fbase[4].f64, d45);
+        VM_NEXT_FFWD(vgetq_lane_f64(d45, 1));
+      } else {
+        VM_NEXT_FFWD(vgetq_lane_f64(d23, 1));
+      }
+    }
+#endif
+    double last = 0.0;
+    for (unsigned k = 0; k < N; ++k) {
+      if constexpr (Single) {
+        uint32_t raw;
+        std::memcpy(&raw, base + ea + k * 4, 4);
+        last = static_cast<double>(std::bit_cast<float>(std::byteswap(raw)));
+        fbase[k].f64 = last;
+      } else {
+        uint64_t raw;
+        std::memcpy(&raw, base + ea + k * 8, 8);
+        fbase[k].u64 = std::byteswap(raw);
+        last = fbase[k].f64;
+      }
+    }
+    VM_NEXT_FFWD(last);
+  }
+}
+
+/**
+ * Contiguous N single-precision stfs off rA followed by addi rA,rA,step ; bdnz target (wide):
+ * ip:   rd=first_fpr, ra=base_slot, rb=N, imm=base_disp (low 16) | step (high 16)
+ * ip+1: imm=relative target
+ */
+[[gnu::noinline]] VM_HANDLER(FpBlockStoreBdnzSlow) {
+  ctx->fpscr.DisableFlushMode();
+  const uint64_t a = R(ctx, ip->ra).u64;
+  const uint32_t base_ea =
+      static_cast<uint32_t>(a) + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint64_t step = static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm >> 16)});
+  const uint32_t n = ip->rb;
+  for (uint32_t k = 0; k < n; ++k) {
+    Store<uint32_t>(base, base_ea + k * 4,
+                    std::bit_cast<uint32_t>(static_cast<float>(F(ctx, ip->rd + k).f64)));
+  }
+  const uint64_t na = a + step;
+  R(ctx, ip->ra).u64 = na;
+  fwd = na;
+  --ctx->ctr.u64;
+  if (ctx->ctr.u32 != 0) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+template <unsigned N>
+VM_HANDLER(FpBlockStoreBdnz) {
+  ctx->fpscr.DisableFlushMode();
+  const uint64_t a = R(ctx, ip->ra).u64;
+  const uint32_t ea =
+      static_cast<uint32_t>(a) + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  if (ea > MMIOBlockBase(MMIOBlock::kGPU) - N * 4u) [[unlikely]]
+    [[clang::musttail]] return FpBlockStoreBdnzSlow(ctx, base, ip, fwd, th, ffwd);
+  const PPCRegister* fbase = &F(ctx, ip->rd);
+#if defined(__aarch64__)
+  if constexpr (N == 4 || N == 6) {
+    const float64x2_t d01 = vld1q_f64(&fbase[0].f64);
+    const float64x2_t d23 = vld1q_f64(&fbase[2].f64);
+    const float32x4_t f03 = vcvt_high_f32_f64(vcvt_f32_f64(d01), d23);
+    vst1q_u8(base + ea, vrev32q_u8(vreinterpretq_u8_f32(f03)));
+    if constexpr (N == 6) {
+      const float64x2_t d45 = vld1q_f64(&fbase[4].f64);
+      const float32x2_t f45 = vcvt_f32_f64(d45);
+      vst1_u8(base + ea + 16, vrev32_u8(vreinterpret_u8_f32(f45)));
+    }
+  } else
+#endif
+  {
+    for (unsigned k = 0; k < N; ++k) {
+      const uint32_t be = std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(fbase[k].f64)));
+      std::memcpy(base + ea + k * 4, &be, 4);
+    }
+  }
+  const uint64_t step = static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm >> 16)});
+  const uint64_t na = a + step;
+  R(ctx, ip->ra).u64 = na;
+  fwd = na;
+  --ctx->ctr.u64;
+  if (ctx->ctr.u32 != 0) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/** Evaluates one single-precision FP op (or fneg) from packed register numbers. */
+template <Fp Op>
+VM_INLINE double EvalFpS(PPCContext* ctx, uint8_t rd, uint8_t ra, uint8_t rb, uint8_t rc) {
+  PPCRegister& d = F(ctx, rd);
+  if constexpr (Op == Fp::kNeg) {
+    d.u64 = F(ctx, rb).u64 ^ 0x8000000000000000ull;
+    return d.f64;
+  } else {
+    double r = 0.0;
+    if constexpr (Op == Fp::kAdd)
+      r = F(ctx, ra).f64 + F(ctx, rb).f64;
+    if constexpr (Op == Fp::kSub)
+      r = F(ctx, ra).f64 - F(ctx, rb).f64;
+    if constexpr (Op == Fp::kMul)
+      r = F(ctx, ra).f64 * F(ctx, rc).f64;
+    if constexpr (Op == Fp::kMadd)
+      r = std::fma(F(ctx, ra).f64, F(ctx, rc).f64, F(ctx, rb).f64);
+    const double s = static_cast<double>(static_cast<float>(r));
+    d.f64 = s;
+    return s;
+  }
+}
+
+/** Two consecutive single-precision FP ops in one 16-byte record: op0 in rd..rc, op1 in imm. */
+template <Fp Op0, Fp Op1>
+VM_HANDLER(FpPairArith) {
+  ctx->fpscr.DisableFlushMode();
+  EvalFpS<Op0>(ctx, ip->rd, ip->ra, ip->rb, ip->rc);
+  const uint32_t m = ip->imm;
+  const double last = EvalFpS<Op1>(ctx, m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF, m >> 24);
+  VM_NEXT_FFWD(last);
+}
+
+/** Three consecutive single-precision FP ops in a 2-record wide op: op0 ip, op1 ip->imm, op2 ip+1. */
+template <Fp Op0, Fp Op1, Fp Op2>
+VM_HANDLER(FpTripleArith) {
+  ctx->fpscr.DisableFlushMode();
+  EvalFpS<Op0>(ctx, ip->rd, ip->ra, ip->rb, ip->rc);
+  const uint32_t m = ip->imm;
+  EvalFpS<Op1>(ctx, m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF, m >> 24);
+  const VmInsn* n = ip + 1;
+  const double last = EvalFpS<Op2>(ctx, n->rd, n->ra, n->rb, n->rc);
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, last);
+}
+
+/**
+ * Six consecutive single-precision FP ops in one 2-record wide op (e.g. 2x 3D vector updates):
+ * ip: rd..rc = op0, imm = op1; ip+1 (16 bytes): four packed uint32_t words for op2..op5.
+ */
+template <Fp Op0, Fp Op1, Fp Op2, Fp Op3, Fp Op4, Fp Op5>
+VM_HANDLER(FpArith6) {
+  ctx->fpscr.DisableFlushMode();
+  auto run_packed = [&](auto tag_op, uint32_t m) -> double {
+    return EvalFpS<tag_op.value>(ctx, m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF, m >> 24);
+  };
+  EvalFpS<Op0>(ctx, ip->rd, ip->ra, ip->rb, ip->rc);
+  run_packed(std::integral_constant<Fp, Op1>{}, ip->imm);
+  uint32_t p[4];
+  std::memcpy(p, ip + 1, sizeof(p));
+  run_packed(std::integral_constant<Fp, Op2>{}, p[0]);
+  run_packed(std::integral_constant<Fp, Op3>{}, p[1]);
+  run_packed(std::integral_constant<Fp, Op4>{}, p[2]);
+  const double last = run_packed(std::integral_constant<Fp, Op5>{}, p[3]);
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, last);
+}
+
+/**
+ * Fused FP compare-and-skip block (wide 2-record op):
+ *   fcmpu/fcmpo crF, fA, fB ; bc crF, +(16 or 20) ; fp0 ; fp1 ; fp2 ; [addi/li rD, rS, simm]
+ * On the common skip path (taken), jumps straight to ip+2 with zero extra FP work; on the body
+ * path, executes fp0..fp2 + optional addi inline without extra dispatches or int->FP stalls.
+ */
+template <Fp Op0, Fp Op1, Fp Op2>
+VM_HANDLER(FcmpSkipFp3Addi) {
+  ctx->fpscr.DisableFlushMode();
+  const uint8_t meta = ip->rd;
+  const FpCmpBits c = DoFpCompare(ctx, meta & 7u, F(ctx, ip->ra).f64, F(ctx, ip->rb).f64);
+  const unsigned shift = ((meta >> 3) & 3u) * 8u;
+  const bool taken = (((c.field >> shift) & 1u) != 0) == (((meta >> 5) & 1u) != 0);
+  if (taken) [[likely]]
+    [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+  auto run_fp = [&](auto tag_op, uint32_t m) {
+    constexpr Fp Op = tag_op.value;
+    PPCRegister& d = F(ctx, m & 0xFF);
+    if constexpr (Op == Fp::kNeg) {
+      d.f64 = -F(ctx, (m >> 16) & 0xFF).f64;
+    } else {
+      double r = 0.0;
+      if constexpr (Op == Fp::kAdd)
+        r = F(ctx, (m >> 8) & 0xFF).f64 + F(ctx, (m >> 16) & 0xFF).f64;
+      if constexpr (Op == Fp::kSub)
+        r = F(ctx, (m >> 8) & 0xFF).f64 - F(ctx, (m >> 16) & 0xFF).f64;
+      if constexpr (Op == Fp::kMul)
+        r = F(ctx, (m >> 8) & 0xFF).f64 * F(ctx, m >> 24).f64;
+      if constexpr (Op == Fp::kMadd)
+        r = std::fma(F(ctx, (m >> 8) & 0xFF).f64, F(ctx, m >> 24).f64, F(ctx, (m >> 16) & 0xFF).f64);
+      d.f64 = static_cast<double>(static_cast<float>(r));
+    }
+  };
+  uint32_t p[3];
+  std::memcpy(p, ip + 1, sizeof(p));
+  run_fp(std::integral_constant<Fp, Op0>{}, ip->imm);
+  run_fp(std::integral_constant<Fp, Op1>{}, p[0]);
+  run_fp(std::integral_constant<Fp, Op2>{}, p[1]);
+  if (meta & 0x40u) {
+    const uint64_t src = (meta & 0x80u) ? 0 : R(ctx, (p[2] >> 16) & 0xFF).u64;
+    R(ctx, ip->rc).u64 = src + static_cast<uint64_t>(int64_t{static_cast<int16_t>(p[2])});
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/**
+ * Counted bdnz scalar-FP 6-element array update loop (wide 4-record):
+ *   lfs f0..f0+5, d_ld..d_ld+20(rP) ; fp0..fp5 ;
+ *   fcmpu/fcmpo crF, fA, fB ; bc crF, +(16 or 20) ; cfp0..cfp2 ; [addi/li rD, rS, simm] ;
+ *   stfs f0..f0+5, d_st..d_st+20(rP) ; addi rP, rP, stride ; bdnz loop
+ * ip:   rd=f0, ra=rP, rb=cmp_fa, rc=cmp_fb, imm=d_ld(u16)|(d_st<<16)
+ * ip+1: 16B = { fp0, fp1, fp2, fp3 }
+ * ip+2: 16B = { fp4, fp5, cfp0, cfp1 }
+ * ip+3: 16B = { cfp2(4B), addi_word(4B), meta(1B) | op_kinds(21b)<<8, stride(i16), max_end(u16) }
+ */
+[[gnu::noinline]] VM_HANDLER(CountedFpArrayLoopSlow) {
+  ctx->fpscr.DisableFlushMode();
+  uint32_t w1[4], w2[4], w3[4];
+  std::memcpy(w1, ip + 1, 16);
+  std::memcpy(w2, ip + 2, 16);
+  std::memcpy(w3, ip + 3, 16);
+  const int32_t d_ld = static_cast<int16_t>(ip->imm & 0xFFFF);
+  const int32_t d_st = static_cast<int16_t>(ip->imm >> 16);
+  const uint8_t meta = static_cast<uint8_t>(w3[2] & 0xFF);
+  const uint32_t op_kinds = w3[2] >> 8;
+  const int16_t stride = static_cast<int16_t>(w3[3] & 0xFFFF);
+  const uint32_t addi_word = w3[1];
+  const uint8_t addi_rd = static_cast<uint8_t>(addi_word >> 24);
+  const uint8_t addi_ra = static_cast<uint8_t>((addi_word >> 16) & 0xFF);
+  const int16_t addi_simm = static_cast<int16_t>(addi_word & 0xFFFF);
+  auto eval_kind = [&](unsigned k, uint32_t m) {
+    PPCRegister& d = F(ctx, m & 0xFF);
+    if (k == 4) {
+      d.f64 = -F(ctx, (m >> 16) & 0xFF).f64;
+    } else {
+      double r = 0.0;
+      if (k == 0)
+        r = F(ctx, (m >> 8) & 0xFF).f64 + F(ctx, (m >> 16) & 0xFF).f64;
+      else if (k == 1)
+        r = F(ctx, (m >> 8) & 0xFF).f64 - F(ctx, (m >> 16) & 0xFF).f64;
+      else if (k == 2)
+        r = F(ctx, (m >> 8) & 0xFF).f64 * F(ctx, m >> 24).f64;
+      else
+        r = std::fma(F(ctx, (m >> 8) & 0xFF).f64, F(ctx, m >> 24).f64, F(ctx, (m >> 16) & 0xFF).f64);
+      d.f64 = static_cast<double>(static_cast<float>(r));
+    }
+  };
+  uint64_t p64 = R(ctx, ip->ra).u64;
+  uint64_t ctr = ctx->ctr.u64;
+  PPCRegister* fbase = &F(ctx, ip->rd);
+  uint32_t iters = 0;
+  for (;;) {
+    const uint32_t p32 = static_cast<uint32_t>(p64);
+    for (unsigned k = 0; k < 6; ++k)
+      fbase[k].f64 = static_cast<double>(
+          std::bit_cast<float>(Load<uint32_t>(base, p32 + static_cast<uint32_t>(d_ld) + k * 4u)));
+    eval_kind((op_kinds >> 0) & 3u, w1[0]);
+    eval_kind((op_kinds >> 2) & 3u, w1[1]);
+    eval_kind((op_kinds >> 4) & 3u, w1[2]);
+    eval_kind((op_kinds >> 6) & 3u, w1[3]);
+    eval_kind((op_kinds >> 8) & 3u, w2[0]);
+    eval_kind((op_kinds >> 10) & 3u, w2[1]);
+    const FpCmpBits c = DoFpCompare(ctx, meta & 7u, F(ctx, ip->rb).f64, F(ctx, ip->rc).f64);
+    const unsigned shift = ((meta >> 3) & 3u) * 8u;
+    const bool taken = (((c.field >> shift) & 1u) != 0) == (((meta >> 5) & 1u) != 0);
+    if (!taken) {
+      eval_kind((op_kinds >> 12) & 7u, w2[2]);
+      eval_kind((op_kinds >> 15) & 7u, w2[3]);
+      eval_kind((op_kinds >> 18) & 7u, w3[0]);
+      if (meta & 0x40u) {
+        const uint64_t src = (meta & 0x80u) ? 0 : R(ctx, addi_ra).u64;
+        R(ctx, addi_rd).u64 = src + static_cast<uint64_t>(int64_t{addi_simm});
+      }
+    }
+    for (unsigned k = 0; k < 6; ++k)
+      Store<uint32_t>(base, p32 + static_cast<uint32_t>(d_st) + k * 4u,
+                      std::bit_cast<uint32_t>(static_cast<float>(fbase[k].f64)));
+    p64 += static_cast<uint64_t>(int64_t{stride});
+    --ctr;
+    if (static_cast<uint32_t>(ctr) == 0)
+      break;
+    if ((++iters & 1023u) == 0 && StopRequested(th)) [[unlikely]] {
+      R(ctx, ip->ra).u64 = p64;
+      ctx->ctr.u64 = ctr;
+      return;
+    }
+  }
+  R(ctx, ip->ra).u64 = p64;
+  ctx->ctr.u64 = ctr;
+  [[clang::musttail]] return (ip + 4)->fn(ctx, base, ip + 4, p64, th, ffwd);
+}
+
+template <Fp Op0, Fp Op1, Fp Op2, Fp Op3, Fp Op4, Fp Op5, Fp C0, Fp C1, Fp C2>
+VM_HANDLER(CountedFpArrayLoop) {
+  ctx->fpscr.DisableFlushMode();
+  const uint8_t* raw3 = reinterpret_cast<const uint8_t*>(ip + 3);
+  const int32_t d_ld = static_cast<int16_t>(ip->imm & 0xFFFF);
+  const int32_t d_st = static_cast<int16_t>(ip->imm >> 16);
+  int16_t stride;
+  uint16_t max_end;
+  std::memcpy(&stride, raw3 + 12, 2);
+  std::memcpy(&max_end, raw3 + 14, 2);
+  const uint64_t ctr = ctx->ctr.u64;
+  const uint32_t low = static_cast<uint32_t>(ctr);
+  const uint32_t chunk = (low == 0 || low > 1024u) ? 1024u : low;
+  const uint64_t p64 = R(ctx, ip->ra).u64;
+  const uint32_t p32 = static_cast<uint32_t>(p64);
+  const uint64_t p_hi =
+      uint64_t{p32} + uint64_t{chunk - 1} * static_cast<uint64_t>(stride) + max_end;
+  if (d_ld < 0 || d_st < 0 || stride < 0 || p_hi > MMIOBlockBase(MMIOBlock::kGPU)) [[unlikely]] {
+    [[clang::musttail]] return CountedFpArrayLoopSlow(ctx, base, ip, fwd, th, ffwd);
+  }
+  R(ctx, ip->ra).u64 = p64 + static_cast<uint64_t>(int64_t{stride} * static_cast<int64_t>(chunk));
+  ctx->ctr.u64 = ctr - chunk;
+
+  uint8_t* pp = base + p32;
+  uint32_t rem = chunk;
+  auto run_fp = [&](auto tag_op, uint32_t m) {
+    constexpr Fp Op = tag_op.value;
+    PPCRegister& d = F(ctx, m & 0xFF);
+    if constexpr (Op == Fp::kNeg) {
+      d.f64 = -F(ctx, (m >> 16) & 0xFF).f64;
+    } else {
+      double r = 0.0;
+      if constexpr (Op == Fp::kAdd)
+        r = F(ctx, (m >> 8) & 0xFF).f64 + F(ctx, (m >> 16) & 0xFF).f64;
+      if constexpr (Op == Fp::kSub)
+        r = F(ctx, (m >> 8) & 0xFF).f64 - F(ctx, (m >> 16) & 0xFF).f64;
+      if constexpr (Op == Fp::kMul)
+        r = F(ctx, (m >> 8) & 0xFF).f64 * F(ctx, m >> 24).f64;
+      if constexpr (Op == Fp::kMadd)
+        r = std::fma(F(ctx, (m >> 8) & 0xFF).f64, F(ctx, m >> 24).f64,
+                     F(ctx, (m >> 16) & 0xFF).f64);
+      d.f64 = static_cast<double>(static_cast<float>(r));
+    }
+  };
+  do {
+    const int32_t ld_off = static_cast<int16_t>(ip->imm & 0xFFFF);
+    PPCRegister* fbase = &F(ctx, ip->rd);
+    uint8_t* ld_p = pp + ld_off;
+#if defined(__aarch64__)
+    {
+      const float32x4_t f03 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(ld_p)));
+      vst1q_f64(&fbase[0].f64, vcvt_f64_f32(vget_low_f32(f03)));
+      vst1q_f64(&fbase[2].f64, vcvt_high_f64_f32(f03));
+      const float32x2_t f45 = vreinterpret_f32_u8(vrev32_u8(vld1_u8(ld_p + 16)));
+      vst1q_f64(&fbase[4].f64, vcvt_f64_f32(f45));
+    }
+#else
+    for (unsigned k = 0; k < 6; ++k) {
+      uint32_t raw;
+      std::memcpy(&raw, ld_p + k * 4, 4);
+      fbase[k].f64 = static_cast<double>(std::bit_cast<float>(std::byteswap(raw)));
+    }
+#endif
+      const uint8_t* raw1 = reinterpret_cast<const uint8_t*>(ip + 1);
+      auto load_u32 = [](const uint8_t* p) -> uint32_t {
+        uint32_t u;
+        std::memcpy(&u, p, 4);
+        return u;
+      };
+      run_fp(std::integral_constant<Fp, Op0>{}, load_u32(raw1 + 0));
+      run_fp(std::integral_constant<Fp, Op1>{}, load_u32(raw1 + 4));
+      run_fp(std::integral_constant<Fp, Op2>{}, load_u32(raw1 + 8));
+      run_fp(std::integral_constant<Fp, Op3>{}, load_u32(raw1 + 12));
+      run_fp(std::integral_constant<Fp, Op4>{}, load_u32(raw1 + 16));
+      run_fp(std::integral_constant<Fp, Op5>{}, load_u32(raw1 + 20));
+      const uint8_t meta = raw3[8];
+      const FpCmpBits c = DoFpCompare(ctx, meta & 7u, F(ctx, ip->rb).f64, F(ctx, ip->rc).f64);
+      const unsigned shift = ((meta >> 3) & 3u) * 8u;
+      if ((((c.field >> shift) & 1u) != 0) != (((meta >> 5) & 1u) != 0)) [[unlikely]] {
+        run_fp(std::integral_constant<Fp, C0>{}, load_u32(raw1 + 24));
+        run_fp(std::integral_constant<Fp, C1>{}, load_u32(raw1 + 28));
+        run_fp(std::integral_constant<Fp, C2>{}, load_u32(raw3 + 0));
+        if (meta & 0x40u) {
+          const uint32_t addi_word = load_u32(raw3 + 4);
+          const uint64_t src = (meta & 0x80u) ? 0 : R(ctx, (addi_word >> 16) & 0xFF).u64;
+          R(ctx, addi_word >> 24).u64 =
+              src + static_cast<uint64_t>(int64_t{static_cast<int16_t>(addi_word)});
+        }
+      }
+    const int32_t st_off = static_cast<int16_t>(ip->imm >> 16);
+    uint8_t* st_p = pp + st_off;
+#if defined(__aarch64__)
+    {
+      const float64x2_t d01 = vld1q_f64(&fbase[0].f64);
+      const float64x2_t d23 = vld1q_f64(&fbase[2].f64);
+      const float32x4_t f03 = vcvt_high_f32_f64(vcvt_f32_f64(d01), d23);
+      vst1q_u8(st_p, vrev32q_u8(vreinterpretq_u8_f32(f03)));
+      const float64x2_t d45 = vld1q_f64(&fbase[4].f64);
+      const float32x2_t f45 = vcvt_f32_f64(d45);
+      vst1_u8(st_p + 16, vrev32_u8(vreinterpret_u8_f32(f45)));
+    }
+#else
+    for (unsigned k = 0; k < 6; ++k) {
+      const uint32_t be =
+          std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(fbase[k].f64)));
+      std::memcpy(st_p + k * 4, &be, 4);
+    }
+#endif
+    int16_t st;
+    std::memcpy(&st, raw3 + 12, 2);
+    pp += st;
+  } while (--rem);
+  if (ctx->ctr.u32 == 0) {
+    [[clang::musttail]] return (ip + 4)->fn(ctx, base, ip + 4, R(ctx, ip->ra).u64, th, ffwd);
+  }
+  if (StopRequested(th)) [[unlikely]]
+    return;
+  VM_GOTO(ip);
 }
 
 /** Two lfs/lfd or two stfs/stfd off one base, laid out as WordPair with FPR numbers. */
@@ -2150,6 +3354,255 @@ VM_HANDLER(LoadCmpBranch) {
 }
 
 /**
+ * Sentinel-terminated update-load scan loop (0, 1, or 2 commutative ALU ops), wide record:
+ *   lbzu/lhzu/lwzu rV, disp(rP) ; cmp(l)wi crF, rV, imm ; beq/bne exit ; [op1 rD,rD,rV] ;
+ *   [op2 rD,rD,rK] ; b loop
+ * (or for Ops==0, also the 3-insn form lbzu/lhzu/lwzu ; cmp(l)wi ; bne/beq loop).
+ * ip:   rd=rV, ra=rP, rb=crF|(signed<<4), rc=rD, imm=disp|(cmp_imm<<16).
+ * ip+1: rd=rK, ra=ops|(sense_exit<<4), rb=op1|(op2<<4), imm=relative target to exit.
+ */
+template <typename T>
+[[gnu::noinline]] VM_HANDLER(ScanAluLoopSlow) {
+  const uint32_t disp = static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const bool is_signed = (ip->rb & 0x10) != 0;
+  const uint32_t crf = ip->rb & 7;
+  const uint32_t r_val =
+      is_signed ? static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)})
+                : (ip->imm >> 16);
+  const unsigned ops = (ip + 1)->ra & 0xF;
+  const bool sense_exit = ((ip + 1)->ra & 0x10) != 0;
+  const unsigned op1 = (ip + 1)->rb & 0xF;
+  const unsigned op2 = ((ip + 1)->rb >> 4) & 0xF;
+  auto apply = [](unsigned k, uint64_t a, uint64_t b) -> uint64_t {
+    switch (k) {
+      case 0:
+        return a + b;
+      case 1:
+        return static_cast<uint64_t>(int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b));
+      case 2:
+        return a & b;
+      case 3:
+        return a | b;
+      default:
+        return a ^ b;
+    }
+  };
+  uint32_t ea = R(ctx, ip->ra).u32;
+  uint64_t acc = ops >= 1 ? R(ctx, ip->rc).u64 : 0;
+  const uint64_t k = ops == 2 ? R(ctx, (ip + 1)->rd).u64 : 0;
+  uint64_t v = 0;
+  uint32_t iters = 0;
+  for (;;) {
+    ea += disp;
+    v = Load<T>(base, ea);
+    const bool eq = static_cast<uint32_t>(v) == r_val;
+    if (eq == sense_exit)
+      break;
+    if (ops >= 1)
+      acc = apply(op1, acc, v);
+    if (ops == 2)
+      acc = apply(op2, acc, k);
+    if ((++iters & 1023u) == 0 && StopRequested(th)) [[unlikely]] {
+      R(ctx, ip->ra).u32 = ea;
+      if (ops >= 1)
+        R(ctx, ip->rc).u64 = acc;
+      return;
+    }
+  }
+  R(ctx, ip->rd).u64 = v;
+  R(ctx, ip->ra).u32 = ea;
+  if (ops >= 1)
+    R(ctx, ip->rc).u64 = acc;
+  bool lt, gt, eq;
+  if (is_signed) {
+    const int32_t l = static_cast<int32_t>(v), r = static_cast<int32_t>(r_val);
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  } else {
+    const uint32_t l = static_cast<uint32_t>(v), r = r_val;
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  std::memcpy(&CR(ctx, crf), &field, sizeof(field));
+  fwd = v;
+  const VmInsn* t = Rel(ip + 1);
+  VM_BRANCH(t);
+}
+
+template <typename T, unsigned Ops, Alu Op1, Alu Op2, bool SenseExit>
+VM_HANDLER(ScanAluLoop) {
+  const int32_t disp_s = static_cast<int16_t>(ip->imm);
+  const uint32_t ea0 = static_cast<uint32_t>(R(ctx, ip->ra).u64);
+  const uint32_t next_ea = ea0 + static_cast<uint32_t>(disp_s);
+  if (disp_s <= 0 || disp_s > 16 ||
+      next_ea > MMIOBlockBase(MMIOBlock::kGPU) - 1024u * static_cast<uint32_t>(disp_s))
+      [[unlikely]] {
+    [[clang::musttail]] return ScanAluLoopSlow<T>(ctx, base, ip, fwd, th, ffwd);
+  }
+  const bool is_signed = (ip->rb & 0x10) != 0;
+  const uint32_t r_val =
+      is_signed ? static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)})
+                : (ip->imm >> 16);
+  uint64_t acc = Ops >= 1 ? R(ctx, ip->rc).u64 : 0;
+  const uint64_t k = Ops == 2 ? R(ctx, (ip + 1)->rd).u64 : 0;
+  const uint8_t* p = base + next_ea;
+  uint32_t rem = 1024u;
+  uint64_t v = 0;
+  do {
+    T raw;
+    std::memcpy(&raw, p, sizeof(T));
+    if constexpr (sizeof(T) > 1)
+      raw = std::byteswap(raw);
+    v = raw;
+    if ((static_cast<uint32_t>(v) == r_val) == SenseExit) {
+      R(ctx, ip->rd).u64 = v;
+      R(ctx, ip->ra).u32 = static_cast<uint32_t>(p - base);
+      if constexpr (Ops >= 1)
+        R(ctx, ip->rc).u64 = acc;
+      bool lt, gt, eq;
+      if (is_signed) {
+        const int32_t l = static_cast<int32_t>(v), r = static_cast<int32_t>(r_val);
+        lt = l < r;
+        gt = l > r;
+        eq = l == r;
+      } else {
+        const uint32_t l = static_cast<uint32_t>(v), r = r_val;
+        lt = l < r;
+        gt = l > r;
+        eq = l == r;
+      }
+      const uint32_t field =
+          uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+      std::memcpy(&CR(ctx, ip->rb & 7), &field, sizeof(field));
+      fwd = v;
+      const VmInsn* t = Rel(ip + 1);
+      VM_BRANCH(t);
+    }
+    if constexpr (Ops >= 1)
+      acc = PairOp<Op1>(acc, v);
+    if constexpr (Ops == 2)
+      acc = PairOp<Op2>(acc, k);
+    p += disp_s;
+  } while (--rem);
+  R(ctx, ip->ra).u32 = static_cast<uint32_t>(p - base) - static_cast<uint32_t>(disp_s);
+  if constexpr (Ops >= 1)
+    R(ctx, ip->rc).u64 = acc;
+  if (StopRequested(th)) [[unlikely]]
+    return;
+  [[clang::musttail]] return ScanAluLoop<T, Ops, Op1, Op2, SenseExit>(ctx, base, ip, fwd, th, ffwd);
+}
+
+/**
+ * Pointer-chasing loop (wide record):
+ *   lwz rP, disp(rP) ; cmp(l)wi crF, rP, imm ; bne/beq loop
+ * (or beq/bne exit ; [addi rC, rC, step] ; b loop).
+ * ip:   rd=rP, ra=rC (if Count), rb=crF|(signed<<4), rc=count_flag, imm=disp|(cmp_imm<<16).
+ * ip+1: rd=step_lo, ra=step_hi (16-bit signed step), imm=relative target to exit.
+ */
+template <bool Count, bool SenseExit, bool Plain = true>
+VM_HANDLER(PtrChaseLoop) {
+  const uint32_t disp = static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const bool is_signed = (ip->rb & 0x10) != 0;
+  const uint32_t crf = ip->rb & 7;
+  const uint32_t r_val =
+      is_signed ? static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)})
+                : (ip->imm >> 16);
+  uint32_t p = R(ctx, ip->rd).u32;
+  uint64_t cnt = Count ? R(ctx, ip->ra).u64 : 0;
+  uint16_t step_u16;
+  std::memcpy(&step_u16, &(ip + 1)->rd, 2);
+  const uint64_t step = static_cast<uint64_t>(int64_t{static_cast<int16_t>(step_u16)});
+  uint32_t iters = 0;
+  for (;;) {
+    const uint32_t ea = p + disp;
+    if constexpr (Plain) {
+      if (!IsPlain(ea)) [[unlikely]] {
+        R(ctx, ip->rd).u64 = p;
+        if constexpr (Count)
+          R(ctx, ip->ra).u64 = cnt;
+        [[clang::musttail]] return PtrChaseLoop<Count, SenseExit, false>(ctx, base, ip, fwd, th,
+                                                                         ffwd);
+      }
+      uint32_t raw;
+      std::memcpy(&raw, base + ea, 4);
+      p = std::byteswap(raw);
+    } else {
+      p = Load<uint32_t>(base, ea);
+    }
+    if ((p == r_val) == SenseExit)
+      break;
+    if constexpr (Count)
+      cnt += step;
+    if ((++iters & 1023u) == 0 && StopRequested(th)) [[unlikely]] {
+      R(ctx, ip->rd).u64 = p;
+      if constexpr (Count)
+        R(ctx, ip->ra).u64 = cnt;
+      return;
+    }
+  }
+  R(ctx, ip->rd).u64 = p;
+  if constexpr (Count)
+    R(ctx, ip->ra).u64 = cnt;
+  bool lt, gt, eq;
+  if (is_signed) {
+    const int32_t l = static_cast<int32_t>(p), r = static_cast<int32_t>(r_val);
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  } else {
+    const uint32_t l = p, r = r_val;
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  std::memcpy(&CR(ctx, crf), &field, sizeof(field));
+  fwd = p;
+  const VmInsn* t = Rel(ip + 1);
+  VM_BRANCH(t);
+}
+
+/**
+ * ALU op + stw rD, disp(rP) + addi rP, rP, step + bdnz target (wide record):
+ * ip:   rd=rD, ra=rA, rb=rB, rc=rP, imm=disp (low 16) | step (high 16)
+ * ip+1: imm=relative target
+ * Decoder guarantees rP != 0 and rP != rD.
+ */
+template <Alu Op, unsigned W, bool Plain = true>
+VM_HANDLER(AluStoreStepBdnz) {
+  const uint64_t p = R(ctx, ip->rc).u64;
+  const uint32_t ea =
+      static_cast<uint32_t>(p) + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  if constexpr (Plain) {
+    if (!IsPlain(ea)) [[unlikely]]
+      [[clang::musttail]] return AluStoreStepBdnz<Op, W, false>(ctx, base, ip, fwd, th, ffwd);
+  }
+  const uint64_t v = PairOp<Op>(Gpr<W, kFwRa>(ctx, ip, fwd).u64, Gpr<W, kFwRb>(ctx, ip, fwd).u64);
+  R(ctx, ip->rd).u64 = v;
+  if constexpr (Plain) {
+    const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
+    std::memcpy(base + ea, &be, 4);
+  } else {
+    Store<uint32_t>(base, ea, static_cast<uint32_t>(v));
+  }
+  const uint64_t step = static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm >> 16)});
+  const uint64_t np = p + step;
+  R(ctx, ip->rc).u64 = np;
+  fwd = np;
+  --ctx->ctr.u64;
+  if (ctx->ctr.u32 != 0) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/**
  * If conversion of cmp(l)w(i) crF ; bc on a bit of crF to pc + 8 ; addi or li rD: the compare,
  * then rD = taken ? rD : rA + simm (0 + simm for li), with no host branch. rd, ra, rb|rc as for
  * Cmp; imm the simm (low half), rD's slot (bits 16-23) and rA's slot (bits 24-31).
@@ -2158,21 +3611,187 @@ template <typename T, bool Imm, unsigned Bit, bool Sense, bool Li, unsigned W>
 VM_HANDLER(CmpSkipAddi) {
   const CmpBits c = DoCompare<T, Imm, W>(ctx, ip, fwd);
   const bool taken = (Bit == 0 ? c.lt : Bit == 1 ? c.gt : c.eq) == Sense;
-  PPCRegister& d = R(ctx, (ip->imm >> 16) & 0xFF);
-  const uint64_t src = Li ? 0 : R(ctx, ip->imm >> 24).u64;
-  const uint64_t v =
-      taken ? d.u64 : src + static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t imm = ip->imm;
+  PPCRegister& d = R(ctx, (imm >> 16) & 0xFF);
+  const uint64_t old_v = d.u64;
+  const uint64_t src = Li ? 0 : R(ctx, imm >> 24).u64;
+  uint64_t new_v = src + static_cast<uint64_t>(int64_t{static_cast<int16_t>(imm)});
+  // Force both operands materialized so the compiler emits a branchless csel.
+  asm("" : "+r"(new_v));
+  const uint64_t v = taken ? old_v : new_v;
   d.u64 = v;
   VM_NEXT_FWD(v);
+}
+
+/**
+ * addi rD,rA,simm ; cmp(l)wi crF,rD,imm ; bc on a bit of crF: wide record.
+ * rd rD, ra rA, rb crF, imm = simm (low 16) | cmp_imm (high 16); ip+1 holds relative target.
+ */
+template <bool SignedCmp, unsigned Bit, bool Sense, unsigned W>
+VM_HANDLER(AddiCmpBranch) {
+  const uint64_t v =
+      Gpr<W, kFwRa>(ctx, ip, fwd).u64 + static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm)});
+  R(ctx, ip->rd).u64 = v;
+  bool lt, gt, eq;
+  if constexpr (SignedCmp) {
+    const int32_t l = static_cast<int32_t>(v), r = static_cast<int16_t>(ip->imm >> 16);
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  } else {
+    const uint32_t l = static_cast<uint32_t>(v), r = ip->imm >> 16;
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  std::memcpy(&CR(ctx, ip->rb), &field, sizeof(field));
+  fwd = v;
+  if ((Bit == 0 ? lt : Bit == 1 ? gt : eq) == Sense) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/** Two consecutive mr (or rD,rS,rS): rd=d0, ra=s0, rb=d1, rc=s1. Handles s1 == d0 aliasing. */
+template <unsigned W>
+VM_HANDLER(MrPair) {
+  const uint64_t v0 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  R(ctx, ip->rd).u64 = v0;
+  const uint64_t v1 = ip->rc == ip->rd ? v0 : Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  R(ctx, ip->rb).u64 = v1;
+  VM_NEXT_FWD(v1);
+}
+
+/** MrPair fused with SetLr (imm = return pc), used immediately before an inlined leaf call. */
+template <unsigned W>
+VM_HANDLER(MrPairSetLr) {
+  ctx->lr = ip->imm;
+  const uint64_t v0 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  R(ctx, ip->rd).u64 = v0;
+  const uint64_t v1 = ip->rc == ip->rd ? v0 : Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  R(ctx, ip->rb).u64 = v1;
+  VM_NEXT_FWD(v1);
+}
+
+/**
+ * 2-insn branchless if-conversion (wide record):
+ *   cmp(l)w(i) crF ; bc crF, +12 ; addi/li rD1, rS1, simm ; op2 rD2, rX, rY
+ * ip:   rd=crF, ra=rA, rb=rB (or rb|rc=cmp_imm), imm=simm16 | rD1<<16 | rS1<<24
+ * ip+1: rd=rD2, ra=rX, rb=rY, rc=(1<<bit) | (sense<<3) | (li<<4)
+ */
+template <typename T, bool Imm, Alu Op2, unsigned W>
+VM_HANDLER(CmpSkipAddiAlu) {
+  const CmpBits c = DoCompare<T, Imm, W>(ctx, ip, fwd);
+  const VmInsn* n = ip + 1;
+  const uint8_t flags = n->rc;
+  const bool taken = (((c.field >> (flags & 0x1Fu)) & 1u) != 0) == (((flags >> 5) & 1u) != 0);
+  const uint32_t imm = ip->imm;
+  PPCRegister& d1 = R(ctx, (imm >> 16) & 0xFF);
+  const uint64_t old1 = d1.u64;
+  const uint64_t src1 = (flags & 0x40u) ? 0 : R(ctx, imm >> 24).u64;
+  uint64_t new1 = src1 + static_cast<uint64_t>(int64_t{static_cast<int16_t>(imm)});
+  asm("" : "+r"(new1));
+  d1.u64 = taken ? old1 : new1;
+  PPCRegister& d2 = R(ctx, n->rd);
+  const uint64_t old2 = d2.u64;
+  uint64_t new2 = PairOp<Op2>(R(ctx, n->ra).u64, R(ctx, n->rb).u64);
+  asm("" : "+r"(new2));
+  const uint64_t v2 = taken ? old2 : new2;
+  d2.u64 = v2;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v2, th, ffwd);
+}
+
+/**
+ * mr rM, rS ; addi rD, rA, simm ; cmp(l)wi crF, rD, cmp_imm ; bc crF, target (wide record):
+ * ip:   rd=rD, ra=rA, rb=crF, rc=rS, imm=simm16 | (cmp_imm<<16)
+ * ip+1: rd=rM, ra=(bit*8) | (sense<<5), imm=relative target
+ */
+template <bool SignedCmp, unsigned W>
+VM_HANDLER(MrAddiCmpBranch) {
+  const VmInsn* n = ip + 1;
+  const uint64_t mv = Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  R(ctx, n->rd).u64 = mv;
+  const uint64_t v =
+      R(ctx, ip->ra).u64 + static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm)});
+  R(ctx, ip->rd).u64 = v;
+  bool lt, gt, eq;
+  if constexpr (SignedCmp) {
+    const int32_t l = static_cast<int32_t>(v), r = static_cast<int16_t>(ip->imm >> 16);
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  } else {
+    const uint32_t l = static_cast<uint32_t>(v), r = ip->imm >> 16;
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  std::memcpy(&CR(ctx, ip->rb), &field, sizeof(field));
+  fwd = v;
+  const uint8_t flags = n->ra;
+  if ((((field >> (flags & 0x1Fu)) & 1u) != 0) == (((flags >> 5) & 1u) != 0)) {
+    const VmInsn* t = Rel(n);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/** srawi rT,rS,sh (no Rc) then add/or/xor/and rD,rX,rT: rd=rD, ra=rT, rb=rS, rc=rX, imm=sh. */
+template <Alu Op, unsigned W>
+VM_HANDLER(SrawiAlu) {
+  const PPCRegister s = Gpr<W, kFwRb>(ctx, ip, fwd);
+  const uint32_t sh = ip->imm;
+  ctx->xer.ca = (s.s32 < 0) & ((s.u32 & ((1u << sh) - 1)) != 0);
+  const uint64_t t = static_cast<uint64_t>(int64_t{s.s32 >> sh});
+  R(ctx, ip->ra).u64 = t;
+  const uint64_t x = ip->rc == ip->ra ? t : Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  uint64_t r = 0;
+  if constexpr (Op == Alu::kAdd)
+    r = x + t;
+  if constexpr (Op == Alu::kOr)
+    r = x | t;
+  if constexpr (Op == Alu::kXor)
+    r = x ^ t;
+  if constexpr (Op == Alu::kAnd)
+    r = x & t;
+  R(ctx, ip->rd).u64 = r;
+  VM_NEXT_FWD(r);
+}
+
+/**
+ * rlwinm rT1,rS,sh1,mask ; op1 rD,rX,rT1 ; srawi rT2,rD,sh2 ; op2 rD,rD,rT2 (wide 2-record):
+ * ip:   rd=rD, ra=rS, rb=rX, rc=sh1, imm=mask1
+ * ip+1: rd=rT1, ra=rT2, rb=sh2, imm=ca_mask2 ((1u<<sh2)-1)
+ * Decoder guarantees rT1 != rX, rT1 != rD, rT2 != rD.
+ */
+template <Alu Op1, Alu Op2, unsigned W>
+VM_HANDLER(RotateAluSrawiAlu) {
+  const VmInsn* n = ip + 1;
+  const PPCRegister s = Gpr<W, kFwRa>(ctx, ip, fwd);
+  const uint64_t t1 = __builtin_rotateleft64(s.u32 | (s.u64 << 32), ip->rc) & ip->imm;
+  R(ctx, n->rd).u64 = t1;
+  const uint64_t d1 = PairOp<Op1>(Gpr<W, kFwRb>(ctx, ip, fwd).u64, t1);
+  const int32_t d1s = static_cast<int32_t>(d1);
+  ctx->xer.ca = (d1s < 0) & ((static_cast<uint32_t>(d1) & n->imm) != 0);
+  const uint64_t t2 = static_cast<uint64_t>(int64_t{d1s >> n->rb});
+  R(ctx, n->ra).u64 = t2;
+  const uint64_t r = PairOp<Op2>(d1, t2);
+  R(ctx, ip->rd).u64 = r;
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, r, th, ffwd);
 }
 
 /** fcmpu/fcmpo then bc on a bit of the same field: rd CR field, ra frA, rb frB, imm target. */
 template <unsigned Bit, bool Sense, unsigned W>
 VM_HANDLER(FcmpBranch) {
   ctx->fpscr.DisableFlushMode();
-  PPCCRRegister& cr = CR(ctx, ip->rd);
-  cr.Compare(Fpr<W, kFwRa>(ctx, ip, ffwd).f64, Fpr<W, kFwRb>(ctx, ip, ffwd).f64);
-  const bool bit = Bit == 0 ? cr.lt : Bit == 1 ? cr.gt : Bit == 2 ? cr.eq : cr.un;
+  const FpCmpBits c =
+      DoFpCompare(ctx, ip->rd, Fpr<W, kFwRa>(ctx, ip, ffwd).f64, Fpr<W, kFwRb>(ctx, ip, ffwd).f64);
+  const bool bit = Bit == 0 ? c.lt : Bit == 1 ? c.gt : Bit == 2 ? c.eq : c.un;
   if (bit == Sense) {
     const VmInsn* t = Rel(ip);
     VM_BRANCH(t);
@@ -3174,7 +4793,7 @@ bool LowerOne(uint32_t w, uint32_t pc, Lowered& out, std::vector<Lowered>& extra
           out.insn = MakePacked(&HostCall, 0, 0, static_cast<uint32_t>(idx), pc + 4);
           return true;
         }
-        out.insn = Make(&SetLr, 0, 0, 0, 0, pc + 4);
+        out.insn = Make(&CallDirect, 0, 0, 0, 0, pc + 4);
         Lowered j;
         j.jump = j.has_target = true;
         j.target = target;
@@ -3823,9 +5442,1277 @@ HandlerFn CmpBranchFor(bool is_signed, bool imm, unsigned bit, bool sense) {
  * Fuses words w0, w1 and w2 into a wide record, out then op. Returns false if no superinstruction
  * covers the triple.
  */
+/**
+ * Matches a self-contained sentinel scan loop starting at words[i]:
+ *   lbzu/lhzu/lwzu rV, disp(rP) ; cmp(l)wi crF, rV, imm ; beq/bne exit ; [0..2 ALU ops] ; b loop
+ * (or 3-insn lbzu/lhzu/lwzu ; cmp(l)wi ; bne/beq loop).
+ * On success writes wide record (out, op) and sets consumed to the number of guest words fused.
+ */
+bool TryFuseScanLoop(const std::vector<uint32_t>& words, const std::vector<bool>& leader, size_t i,
+                     uint32_t pc0, Lowered& out, Lowered& op, size_t& consumed) {
+  const size_t n = words.size();
+  if (i + 2 >= n || leader[i + 1] || leader[i + 2])
+    return false;
+  const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2];
+  const uint32_t op0 = Op(w0);
+  // Pointer-chasing loop: lwz rP, disp(rP) ; cmp(l)wi crF, rP, imm ; bne/beq ...
+  if (op0 == 32 && RA(w0) != 0 && RD(w0) == RA(w0) && (Op(w1) == 10 || Op(w1) == 11) &&
+      !((w1 >> 21) & 1) && RA(w1) == RD(w0) && Op(w2) == 16 && !(w2 & 3) &&
+      (RD(w2) & 0x14) == 0x04) {
+    const uint32_t crf = RD(w1) >> 2, bi = RA(w2);
+    if (bi >> 2 == crf && (bi & 3) == 2) {
+      const bool is_signed = Op(w1) == 11;
+      const bool w2_sense = (RD(w2) & 0x08) != 0;
+      const uint32_t w2_target = pc0 + 8 + Simm16(w2 & ~3u);
+      const uint32_t rP = RD(w0);
+      auto is_back = [&](size_t idx) {
+        if (idx >= n)
+          return false;
+        const uint32_t w = words[idx];
+        if (Op(w) != 18 || (w & 3))
+          return false;
+        int32_t li = static_cast<int32_t>(w & 0x03FFFFFC);
+        li = (li << 6) >> 6;
+        return pc0 + static_cast<uint32_t>(4 * (idx - i)) + li == pc0;
+      };
+      auto emit_ptr = [&](bool count, bool sense_exit, uint32_t rC, uint32_t step16,
+                          uint32_t exit_t, size_t cnt) {
+        out = Lowered{};
+        HandlerFn fn = count ? (sense_exit ? &PtrChaseLoop<true, true> : &PtrChaseLoop<true, false>)
+                             : (sense_exit ? &PtrChaseLoop<false, true>
+                                           : &PtrChaseLoop<false, false>);
+        out.insn = Make(fn, GprSlot(rP), count ? GprSlot(rC) : 0u, crf | (is_signed ? 0x10u : 0u),
+                        count ? 1u : 0u, Uimm16(w0) | (Uimm16(w1) << 16));
+        out.fwd_out = kFwdUnknown;
+        out.ffwd_out = kFwdKeep;
+        op = Lowered{};
+        op.insn = Make(&Fault, step16 & 0xFF, (step16 >> 8) & 0xFF, 0, 0, 0);
+        op.has_target = true;
+        op.target = exit_t;
+        consumed = cnt;
+        return true;
+      };
+      if (w2_target == pc0)
+        return emit_ptr(false, !w2_sense, 0, 0, pc0 + 12, 3);
+      if (i + 3 < n && !leader[i + 3] && is_back(i + 3))
+        return emit_ptr(false, w2_sense, 0, 0, w2_target, 4);
+      if (i + 4 < n && !leader[i + 3] && !leader[i + 4] && is_back(i + 4)) {
+        const uint32_t w3 = words[i + 3];
+        if (Op(w3) == 14 && RA(w3) != 0 && RD(w3) == RA(w3) && RD(w3) != rP)
+          return emit_ptr(true, w2_sense, RD(w3), Uimm16(w3), w2_target, 5);
+      }
+    }
+    return false;
+  }
+  if (op0 != 35 && op0 != 41 && op0 != 33)
+    return false;
+  const uint32_t rV = RD(w0), rP = RA(w0);
+  if (rP == 0 || rV == rP)
+    return false;
+  if ((Op(w1) != 10 && Op(w1) != 11) || ((w1 >> 21) & 1) || RA(w1) != rV)
+    return false;
+  if (Op(w2) != 16 || (w2 & 3) || (RD(w2) & 0x14) != 0x04)
+    return false;
+  const uint32_t crf = RD(w1) >> 2, bi = RA(w2);
+  if (bi >> 2 != crf || (bi & 3) != 2)  // eq bit only
+    return false;
+  const bool is_signed = Op(w1) == 11;
+  const bool w2_sense = (RD(w2) & 0x08) != 0;  // true=beq, false=bne
+  const uint32_t w2_target = pc0 + 8 + Simm16(w2 & ~3u);
+
+  const auto pair_op = [](uint32_t w, uint32_t& d, uint32_t& s1, uint32_t& s2) {
+    if (Op(w) != 31 || RcBit(w) || (w & 0x400))
+      return -1;
+    const uint32_t xo = Xo10(w);
+    const int k = xo == 266 ? 0 : xo == 235 ? 1 : xo == 28 ? 2 : xo == 444 ? 3 : xo == 316 ? 4 : -1;
+    const bool logical = k >= 2;
+    d = logical ? RA(w) : RD(w);
+    s1 = logical ? RD(w) : RA(w);
+    s2 = RB(w);
+    return k;
+  };
+  const auto is_back_b = [&](size_t idx) {
+    if (idx >= n)
+      return false;
+    const uint32_t w = words[idx];
+    if (Op(w) != 18 || (w & 3))
+      return false;
+    int32_t li = static_cast<int32_t>(w & 0x03FFFFFC);
+    li = (li << 6) >> 6;
+    const uint32_t b_pc = pc0 + static_cast<uint32_t>(4 * (idx - i));
+    return b_pc + li == pc0;
+  };
+
+  auto emit = [&](HandlerFn fn, unsigned ops, bool sense_exit, uint32_t rD, uint32_t rK, int k1,
+                  int k2, uint32_t exit_target, size_t count) {
+    out = Lowered{};
+    out.insn = Make(fn, GprSlot(rV), GprSlot(rP), crf | (is_signed ? 0x10u : 0u),
+                    ops >= 1 ? GprSlot(rD) : 0u, Uimm16(w0) | (Uimm16(w1) << 16));
+    out.fwd_out = kFwdUnknown;
+    out.ffwd_out = kFwdKeep;
+    op = Lowered{};
+    op.insn = Make(&Fault, ops == 2 ? GprSlot(rK) : 0u, ops | (sense_exit ? 0x10u : 0u),
+                   (k1 >= 0 ? static_cast<uint32_t>(k1) : 0u) |
+                       ((k2 >= 0 ? static_cast<uint32_t>(k2) : 0u) << 4),
+                   0, 0);
+    op.has_target = true;
+    op.target = exit_target;
+    consumed = count;
+    return true;
+  };
+
+  // Case A: 3-insn tight scan (lbzu/lhzu/lwzu ; cmp(l)wi ; bne/beq loop)
+  if (w2_target == pc0) {
+    const bool sense_exit = !w2_sense;
+    HandlerFn fn = nullptr;
+    if (op0 == 35)
+      fn = sense_exit ? &ScanAluLoop<uint8_t, 0, Alu::kAdd, Alu::kAdd, true>
+                      : &ScanAluLoop<uint8_t, 0, Alu::kAdd, Alu::kAdd, false>;
+    else if (op0 == 41)
+      fn = sense_exit ? &ScanAluLoop<uint16_t, 0, Alu::kAdd, Alu::kAdd, true>
+                      : &ScanAluLoop<uint16_t, 0, Alu::kAdd, Alu::kAdd, false>;
+    else
+      fn = sense_exit ? &ScanAluLoop<uint32_t, 0, Alu::kAdd, Alu::kAdd, true>
+                      : &ScanAluLoop<uint32_t, 0, Alu::kAdd, Alu::kAdd, false>;
+    return emit(fn, 0, sense_exit, 0, 0, 0, 0, pc0 + 12, 3);
+  }
+
+  // Case B: 4-insn scan (lbzu/lhzu/lwzu ; cmp(l)wi ; beq/bne exit ; b loop)
+  if (i + 3 < n && !leader[i + 3] && is_back_b(i + 3)) {
+    const bool sense_exit = w2_sense;
+    HandlerFn fn = nullptr;
+    if (op0 == 35)
+      fn = sense_exit ? &ScanAluLoop<uint8_t, 0, Alu::kAdd, Alu::kAdd, true>
+                      : &ScanAluLoop<uint8_t, 0, Alu::kAdd, Alu::kAdd, false>;
+    else if (op0 == 41)
+      fn = sense_exit ? &ScanAluLoop<uint16_t, 0, Alu::kAdd, Alu::kAdd, true>
+                      : &ScanAluLoop<uint16_t, 0, Alu::kAdd, Alu::kAdd, false>;
+    else
+      fn = sense_exit ? &ScanAluLoop<uint32_t, 0, Alu::kAdd, Alu::kAdd, true>
+                      : &ScanAluLoop<uint32_t, 0, Alu::kAdd, Alu::kAdd, false>;
+    return emit(fn, 0, sense_exit, 0, 0, 0, 0, w2_target, 4);
+  }
+
+  // Case C: 5-insn 1-ALU scan (lbzu/lwzu ; cmp(l)wi ; beq/bne exit ; op1 rD,rD,rV ; b loop)
+  if (i + 4 < n && !leader[i + 3] && !leader[i + 4] && is_back_b(i + 4) &&
+      (op0 == 35 || op0 == 33)) {
+    uint32_t d1, a1, b1;
+    const int k1 = pair_op(words[i + 3], d1, a1, b1);
+    if (k1 >= 0 && k1 != 1 && d1 != rP && d1 != rV &&
+        ((a1 == d1 && b1 == rV) || (b1 == d1 && a1 == rV))) {
+      const bool sense_exit = w2_sense;
+      const auto pick1 = [&](auto tag) -> HandlerFn {
+        using T = decltype(tag);
+        static constexpr HandlerFn kT[5][2] = {
+            {&ScanAluLoop<T, 1, Alu::kAdd, Alu::kAdd, false>,
+             &ScanAluLoop<T, 1, Alu::kAdd, Alu::kAdd, true>},
+            {nullptr, nullptr},
+            {&ScanAluLoop<T, 1, Alu::kAnd, Alu::kAdd, false>,
+             &ScanAluLoop<T, 1, Alu::kAnd, Alu::kAdd, true>},
+            {&ScanAluLoop<T, 1, Alu::kOr, Alu::kAdd, false>,
+             &ScanAluLoop<T, 1, Alu::kOr, Alu::kAdd, true>},
+            {&ScanAluLoop<T, 1, Alu::kXor, Alu::kAdd, false>,
+             &ScanAluLoop<T, 1, Alu::kXor, Alu::kAdd, true>}};
+        return kT[k1][sense_exit];
+      };
+      HandlerFn fn = op0 == 35 ? pick1(uint8_t{}) : pick1(uint32_t{});
+      if (fn)
+        return emit(fn, 1, sense_exit, d1, 0, k1, 0, w2_target, 5);
+    }
+  }
+
+  // Case D: 6-insn 2-ALU scan (lbzu ; cmp(l)wi ; beq/bne exit ; op1 rD,rD,rV ; op2 rD,rD,rK ; b)
+  if (i + 5 < n && !leader[i + 3] && !leader[i + 4] && !leader[i + 5] && is_back_b(i + 5) &&
+      op0 == 35) {
+    uint32_t d1, a1, b1, d2, a2, b2;
+    const int k1 = pair_op(words[i + 3], d1, a1, b1);
+    const int k2 = pair_op(words[i + 4], d2, a2, b2);
+    if ((k1 == 0 || k1 == 4) && (k2 == 0 || k2 == 1 || k2 == 4) && d1 != rP && d1 != rV &&
+        ((a1 == d1 && b1 == rV) || (b1 == d1 && a1 == rV)) && d2 == d1 &&
+        ((a2 == d1) != (b2 == d1))) {
+      const uint32_t rK = a2 == d1 ? b2 : a2;
+      if (rK != rP && rK != rV && rK != d1) {
+        const bool sense_exit = w2_sense;
+        const int i1 = k1 == 0 ? 0 : 1;
+        const int i2 = k2 == 0 ? 0 : k2 == 1 ? 1 : 2;
+        static constexpr HandlerFn kT[2][3][2] = {
+            {{&ScanAluLoop<uint8_t, 2, Alu::kAdd, Alu::kAdd, false>,
+              &ScanAluLoop<uint8_t, 2, Alu::kAdd, Alu::kAdd, true>},
+             {&ScanAluLoop<uint8_t, 2, Alu::kAdd, Alu::kMullw, false>,
+              &ScanAluLoop<uint8_t, 2, Alu::kAdd, Alu::kMullw, true>},
+             {&ScanAluLoop<uint8_t, 2, Alu::kAdd, Alu::kXor, false>,
+              &ScanAluLoop<uint8_t, 2, Alu::kAdd, Alu::kXor, true>}},
+            {{&ScanAluLoop<uint8_t, 2, Alu::kXor, Alu::kAdd, false>,
+              &ScanAluLoop<uint8_t, 2, Alu::kXor, Alu::kAdd, true>},
+             {&ScanAluLoop<uint8_t, 2, Alu::kXor, Alu::kMullw, false>,
+              &ScanAluLoop<uint8_t, 2, Alu::kXor, Alu::kMullw, true>},
+             {&ScanAluLoop<uint8_t, 2, Alu::kXor, Alu::kXor, false>,
+              &ScanAluLoop<uint8_t, 2, Alu::kXor, Alu::kXor, true>}}};
+        return emit(kT[i1][i2][sense_exit], 2, sense_exit, d1, rK, k1, k2, w2_target, 6);
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Matches a self-contained counted bdnz struct-walk + table-gather + stream-store + writeback loop
+ * (16 insns -> 3-record wide op) starting at words[i].
+ */
+bool TryFuseCountedStructLoop(const std::vector<uint32_t>& words, const std::vector<bool>& leader,
+                              size_t i, uint32_t pc0, Lowered& out, Lowered& op1, Lowered& op2,
+                              size_t& consumed) {
+  const size_t n = words.size();
+  if (i + 15 >= n)
+    return false;
+  for (size_t k = 1; k < 16; ++k) {
+    if (leader[i + k])
+      return false;
+  }
+  const auto pair_op = [](uint32_t w, uint32_t& d, uint32_t& s1, uint32_t& s2) {
+    if (Op(w) != 31 || RcBit(w) || (w & 0x400))
+      return -1;
+    const uint32_t xo = Xo10(w);
+    const int k = xo == 266 ? 0 : xo == 235 ? 1 : xo == 28 ? 2 : xo == 444 ? 3 : xo == 316 ? 4 : -1;
+    const bool logical = k >= 2;
+    d = logical ? RA(w) : RD(w);
+    s1 = logical ? RD(w) : RA(w);
+    s2 = RB(w);
+    return k;
+  };
+  const auto load_kind = [](uint32_t w) -> int {
+    const uint32_t o = Op(w);
+    return o == 34 ? 0 : o == 40 ? 1 : o == 32 ? 2 : -1;
+  };
+  const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2], w3 = words[i + 3];
+  const uint32_t w4 = words[i + 4], w5 = words[i + 5], w6 = words[i + 6];
+  const uint32_t w7 = words[i + 7], w8 = words[i + 8];
+  const uint32_t w9 = words[i + 9], w10 = words[i + 10], w11 = words[i + 11];
+  const uint32_t w12 = words[i + 12], w13 = words[i + 13], w14 = words[i + 14], w15 = words[i + 15];
+
+  // w15: bdnz pc0
+  if (Op(w15) != 16 || (w15 & 3) || (RD(w15) & 0x16) != 0x10)
+    return false;
+  if (pc0 + 60u + Simm16(w15 & ~3u) != pc0)
+    return false;
+
+  // w0..w3: 4 loads off rP
+  const int k0 = load_kind(w0), k1 = load_kind(w1), k2 = load_kind(w2), k3 = load_kind(w3);
+  const uint32_t rP = RA(w0);
+  const int32_t o0 = Simm16(w0), o1 = Simm16(w1), o2 = Simm16(w2), o3 = Simm16(w3);
+  if (k0 != 2 || k1 != 2 || rP == 0 || RA(w1) != rP || RA(w2) != rP || RA(w3) != rP ||
+      !((k2 == 2 && k3 == 2) || (k2 == 1 && (k3 == 0 || k3 == 1))) || o0 < 0 || o0 > 240 ||
+      o1 < 0 || o1 > 240 || o2 < 0 || o2 > 240 || o3 < 0 || o3 > 240)
+    return false;
+  const uint32_t d0 = RD(w0), d1 = RD(w1), d2 = RD(w2), d3 = RD(w3);
+
+  // w4..w6: op1 d0,d0,d1 ; rlwinm d0,d0,sh1 ; op2 d0,d0,d2
+  uint32_t md4, ma4, mb4, md6, ma6, mb6;
+  const int c4 = pair_op(w4, md4, ma4, mb4), c6 = pair_op(w6, md6, ma6, mb6);
+  if (!((c4 == 0 || c4 == 4) && md4 == d0 &&
+        ((ma4 == d0 && mb4 == d1) || (mb4 == d0 && ma4 == d1)) && Op(w5) == 21 && !RcBit(w5) &&
+        RC(w5) <= ((w5 >> 1) & 0x1F) && RD(w5) == d0 && RA(w5) == d0 &&
+        (c6 == 0 || c6 == 4) && md6 == d0 &&
+        ((ma6 == d0 && mb6 == d2) || (mb6 == d0 && ma6 == d2))))
+    return false;
+
+  // w7..w8: rlwinm rT,d0,sh2,mask2 ; lwzx rG,rTbl,rT
+  if (Op(w7) != 21 || RcBit(w7) || RC(w7) > ((w7 >> 1) & 0x1F) || RD(w7) != d0 || Op(w8) != 31 ||
+      RcBit(w8) || (w8 & 0x400) || Xo10(w8) != 23 || RA(w8) == 0)
+    return false;
+  const uint32_t rT = RA(w7), rG = RD(w8);
+  if (RA(w8) != rT && RB(w8) != rT)
+    return false;
+  const uint32_t rTbl = RB(w8) == rT ? RA(w8) : RB(w8);
+
+  // w9..w11: op3 d0,d0,rG ; op4 d0,d0,d3 ; stw/stwu d0,disp_out(rOut)
+  uint32_t md9, ma9, mb9, md10, ma10, mb10;
+  const int c9 = pair_op(w9, md9, ma9, mb9), c10 = pair_op(w10, md10, ma10, mb10);
+  if (!((c9 == 0 || c9 == 4) && md9 == d0 &&
+        ((ma9 == d0 && mb9 == rG) || (mb9 == d0 && ma9 == rG)) && (c10 == 0 || c10 == 1) &&
+        md10 == d0 && ((ma10 == d0 && mb10 == d3) || (mb10 == d0 && ma10 == d3)) &&
+        (Op(w11) == 36 || Op(w11) == 37) && RD(w11) == d0 && RA(w11) != 0))
+    return false;
+  const uint32_t rOut = RA(w11);
+  const bool upd = Op(w11) == 37;
+
+  // w12..w14: op5 rAcc,rAcc,d0 ; stw rAcc,disp_wb(rP) ; addi rP,rP,stride
+  uint32_t md12, ma12, mb12;
+  const int c12 = pair_op(w12, md12, ma12, mb12);
+  if (!((c12 == 0 || c12 == 4) && ((ma12 == md12 && mb12 == d0) || (mb12 == md12 && ma12 == d0)) &&
+        Op(w13) == 36 && RD(w13) == md12 && RA(w13) == rP && Op(w14) == 14 && RD(w14) == rP &&
+        RA(w14) == rP))
+    return false;
+  const uint32_t rAcc = md12;
+  const int32_t disp_wb = Simm16(w13);
+  if (disp_wb < 0 || disp_wb > 240)
+    return false;
+
+  // Verify pairwise distinctness of all distinct register roles (rT == rG is allowed).
+  const uint32_t regs[] = {rP, d0, d1, d2, d3, rTbl, rOut, rAcc, rG};
+  for (size_t a = 0; a < std::size(regs); ++a)
+    for (size_t b = a + 1; b < std::size(regs); ++b)
+      if (regs[a] == regs[b])
+        return false;
+  if (rT != rG) {
+    for (uint32_t r : regs)
+      if (rT == r)
+        return false;
+  }
+
+  // Pick hot specialization for common op tuples.
+  auto pick_fn = [&](auto t2, auto t3) -> HandlerFn {
+    using T2 = decltype(t2);
+    using T3 = decltype(t3);
+    if (c4 == 0 && c6 == 4 && c9 == 0 && c10 == 1 && c12 == 0)
+      return upd ? &CountedStructLoop<T2, T3, Alu::kAdd, Alu::kXor, Alu::kAdd, Alu::kMullw,
+                                      Alu::kAdd, true>
+                 : &CountedStructLoop<T2, T3, Alu::kAdd, Alu::kXor, Alu::kAdd, Alu::kMullw,
+                                      Alu::kAdd, false>;
+    if (c4 == 0 && c6 == 0 && c9 == 0 && c10 == 0 && c12 == 0)
+      return upd ? &CountedStructLoop<T2, T3, Alu::kAdd, Alu::kAdd, Alu::kAdd, Alu::kAdd,
+                                      Alu::kAdd, true>
+                 : &CountedStructLoop<T2, T3, Alu::kAdd, Alu::kAdd, Alu::kAdd, Alu::kAdd,
+                                      Alu::kAdd, false>;
+    if (c4 == 4 && c6 == 4 && c9 == 4 && c10 == 1 && c12 == 4)
+      return upd ? &CountedStructLoop<T2, T3, Alu::kXor, Alu::kXor, Alu::kXor, Alu::kMullw,
+                                      Alu::kXor, true>
+                 : &CountedStructLoop<T2, T3, Alu::kXor, Alu::kXor, Alu::kXor, Alu::kMullw,
+                                      Alu::kXor, false>;
+    return nullptr;
+  };
+  HandlerFn fn = k2 == 2 ? pick_fn(uint32_t{}, uint32_t{})
+                 : k3 == 0 ? pick_fn(uint16_t{}, uint8_t{})
+                           : pick_fn(uint16_t{}, uint16_t{});
+  if (!fn)
+    return false;
+
+  const uint32_t mask1 = static_cast<uint32_t>(MaskBits32(RC(w5), (w5 >> 1) & 0x1F));
+  const uint32_t mask2 = static_cast<uint32_t>(MaskBits32(RC(w7), (w7 >> 1) & 0x1F));
+  const uint32_t end0 = static_cast<uint32_t>(o0) + 4u;
+  const uint32_t end1 = static_cast<uint32_t>(o1) + 4u;
+  const uint32_t end2 = static_cast<uint32_t>(o2) + (k2 == 2 ? 4u : 2u);
+  const uint32_t end3 = static_cast<uint32_t>(o3) + (k3 == 2 ? 4u : k3 == 1 ? 2u : 1u);
+  const uint32_t end_wb = static_cast<uint32_t>(disp_wb) + 4u;
+  const uint32_t max_end = std::max({end0, end1, end2, end3, end_wb});
+
+  out = Lowered{};
+  out.insn = Make(fn, GprSlot(d0), GprSlot(rP), GprSlot(d1), GprSlot(d2), mask1);
+  out.fwd_out = static_cast<int>(GprSlot(rP));
+  out.ffwd_out = kFwdKeep;
+
+  uint8_t m1[16] = {
+      GprSlot(d3),   GprSlot(rTbl), GprSlot(rOut), GprSlot(rAcc),
+      GprSlot(rG),   GprSlot(rT),   static_cast<uint8_t>(RB(w5)), static_cast<uint8_t>(RB(w7)),
+      0,             0,             0,             0,
+      static_cast<uint8_t>(o0), static_cast<uint8_t>(o1),
+      static_cast<uint8_t>(o2), static_cast<uint8_t>(o3),
+  };
+  std::memcpy(m1 + 8, &mask2, 4);
+  op1 = Lowered{};
+  std::memcpy(&op1.insn, m1, 16);
+
+  uint8_t m2[16] = {};
+  m2[0] = static_cast<uint8_t>(max_end);
+  m2[1] = static_cast<uint8_t>(k0 | (k1 << 2) | (k2 << 4) | (k3 << 6));
+  m2[2] = static_cast<uint8_t>(disp_wb);
+  const int16_t disp_out = static_cast<int16_t>(Simm16(w11));
+  const int16_t stride = static_cast<int16_t>(Simm16(w14));
+  const uint32_t ops = static_cast<uint32_t>(c4 | (c6 << 4) | (c9 << 8) | (c10 << 12) |
+                                             (c12 << 16) | ((upd ? 1u : 0u) << 20));
+  std::memcpy(m2 + 4, &disp_out, 2);
+  std::memcpy(m2 + 6, &stride, 2);
+  std::memcpy(m2 + 8, &ops, 4);
+  op2 = Lowered{};
+  std::memcpy(&op2.insn, m2, 16);
+
+  consumed = 16;
+  return true;
+}
+
+/**
+ * Matches a self-contained counted bdnz scalar-FP 6-element array update loop (25-26 insns ->
+ * 4-record wide op) starting at words[i].
+ */
+bool TryFuseCountedFpLoop(const std::vector<uint32_t>& words, const std::vector<bool>& leader,
+                          size_t i, uint32_t pc0, Lowered& out, Lowered& op1, Lowered& op2,
+                          Lowered& op3, size_t& consumed) {
+  const size_t n = words.size();
+  if (i + 24 >= n)
+    return false;
+  const auto fp_kind = [](uint32_t w) -> int {
+    if (RcBit(w))
+      return -1;
+    if (Op(w) == 59) {
+      const uint32_t xo5 = (w >> 1) & 0x1F;
+      return xo5 == 21 ? 0 : xo5 == 20 ? 1 : xo5 == 25 ? 2 : xo5 == 29 ? 3 : -1;
+    }
+    if (Op(w) == 63 && Xo10(w) == 40)
+      return 4;
+    return -1;
+  };
+  const auto pack_fp = [](uint32_t w) -> uint32_t {
+    return RD(w) | (RA(w) << 8) | (RB(w) << 16) | (RC(w) << 24);
+  };
+  // w0..w5: 6 contiguous lfs off rP
+  const uint32_t w0 = words[i];
+  if (Op(w0) != 48 || RA(w0) == 0)
+    return false;
+  const uint32_t rP = RA(w0), f0 = RD(w0);
+  const int32_t d_ld = Simm16(w0);
+  if (f0 + 6 > 32 || d_ld < 0 || d_ld > 4000)
+    return false;
+  for (size_t k = 1; k < 6; ++k) {
+    if (leader[i + k])
+      return false;
+    const uint32_t wk = words[i + k];
+    if (Op(wk) != 48 || RA(wk) != rP || RD(wk) != f0 + k ||
+        Simm16(wk) != d_ld + static_cast<int32_t>(k) * 4)
+      return false;
+  }
+  // w6..w11: 6 single-precision FP arith ops
+  int fk[6];
+  for (size_t k = 0; k < 6; ++k) {
+    if (leader[i + 6 + k])
+      return false;
+    fk[k] = fp_kind(words[i + 6 + k]);
+    if (fk[k] < 0 || fk[k] > 3)
+      return false;
+  }
+  // w12..w16/17: fcmpu/fcmpo ; bc +(16 or 20) ; cfp0..cfp2 ; [addi/li]
+  if (leader[i + 12] || leader[i + 13] || leader[i + 14] || leader[i + 15] || leader[i + 16])
+    return false;
+  const uint32_t wc = words[i + 12], wb = words[i + 13];
+  if (Op(wc) != 63 || (Xo10(wc) != 0 && Xo10(wc) != 32) || (wc & 1) || Op(wb) != 16 || (wb & 3) ||
+      (RD(wb) & 0x14) != 0x04 || (RA(wb) >> 2) != (RD(wc) >> 2))
+    return false;
+  const int32_t bd = Simm16(wb & ~3u);
+  const bool has_addi = (bd == 20) && (i + 25 < n) && !leader[i + 17] && Op(words[i + 17]) == 14;
+  if (bd != 16 && !has_addi)
+    return false;
+  const size_t st_idx = has_addi ? 18 : 17;
+  if (i + st_idx + 7 >= n)
+    return false;
+  if (has_addi && RD(words[i + 17]) == rP)
+    return false;
+  const int ck0 = fp_kind(words[i + 14]), ck1 = fp_kind(words[i + 15]),
+            ck2 = fp_kind(words[i + 16]);
+  if (ck0 < 0 || ck1 < 0 || ck2 < 0)
+    return false;
+
+  // st_idx..st_idx+5: 6 contiguous stfs of f0..f0+5 off rP
+  // Note: st_idx IS the target of wb (so leader[i + st_idx] is expected to be true!).
+  const uint32_t ws0 = words[i + st_idx];
+  if (Op(ws0) != 52 || RA(ws0) != rP || RD(ws0) != f0)
+    return false;
+  const int32_t d_st = Simm16(ws0);
+  if (d_st < 0 || d_st > 4000)
+    return false;
+  for (size_t k = 1; k < 6; ++k) {
+    if (leader[i + st_idx + k])
+      return false;
+    const uint32_t wk = words[i + st_idx + k];
+    if (Op(wk) != 52 || RA(wk) != rP || RD(wk) != f0 + k ||
+        Simm16(wk) != d_st + static_cast<int32_t>(k) * 4)
+      return false;
+  }
+  // st_idx+6: addi rP, rP, stride ; st_idx+7: bdnz pc0
+  if (leader[i + st_idx + 6] || leader[i + st_idx + 7])
+    return false;
+  const uint32_t wa = words[i + st_idx + 6], wl = words[i + st_idx + 7];
+  if (Op(wa) != 14 || RD(wa) != rP || RA(wa) != rP || Op(wl) != 16 || (wl & 3) ||
+      (RD(wl) & 0x16) != 0x10)
+    return false;
+  if (pc0 + static_cast<uint32_t>(4 * (st_idx + 7)) + Simm16(wl & ~3u) != pc0)
+    return false;
+  // Make sure nothing OUTSIDE our internal branch wb targets st_idx!
+  for (size_t k = 0; k < n; ++k) {
+    if (k == i + 13)
+      continue;
+    uint32_t bt = 0;
+    const uint32_t kpc = pc0 - static_cast<uint32_t>(4 * i) + static_cast<uint32_t>(4 * k);
+    if (BranchTarget(words[k], kpc, bt) && bt == pc0 + static_cast<uint32_t>(4 * st_idx))
+      return false;
+  }
+
+  HandlerFn fn = nullptr;
+  if (fk[0] == 3 && fk[1] == 2 && fk[2] == 2 && fk[3] == 3 && fk[4] == 3 && fk[5] == 3 &&
+      ck0 == 4 && ck1 == 2 && ck2 == 1) {
+    fn = &CountedFpArrayLoop<Fp::kMadd, Fp::kMul, Fp::kMul, Fp::kMadd, Fp::kMadd, Fp::kMadd,
+                             Fp::kNeg, Fp::kMul, Fp::kSub>;
+  } else if (fk[0] == 3 && fk[1] == 3 && fk[2] == 3 && fk[3] == 3 && fk[4] == 3 && fk[5] == 3 &&
+             ck0 == 4 && ck1 == 2 && ck2 == 1) {
+    fn = &CountedFpArrayLoop<Fp::kMadd, Fp::kMadd, Fp::kMadd, Fp::kMadd, Fp::kMadd, Fp::kMadd,
+                             Fp::kNeg, Fp::kMul, Fp::kSub>;
+  } else if (fk[0] == 2 && fk[1] == 2 && fk[2] == 2 && fk[3] == 3 && fk[4] == 3 && fk[5] == 3 &&
+             ck0 == 4 && ck1 == 2 && ck2 == 0) {
+    fn = &CountedFpArrayLoop<Fp::kMul, Fp::kMul, Fp::kMul, Fp::kMadd, Fp::kMadd, Fp::kMadd,
+                             Fp::kNeg, Fp::kMul, Fp::kAdd>;
+  }
+  if (!fn)
+    return false;
+
+  const uint32_t crf = RD(wc) >> 2, bit = RA(wb) & 3;
+  const bool sense = (RD(wb) & 0x08) != 0;
+  const uint32_t w_add = has_addi ? words[i + 17] : 0;
+  const bool li = has_addi && RA(w_add) == 0;
+  const uint32_t meta =
+      crf | (bit << 3) | (sense ? 0x20u : 0u) | (has_addi ? 0x40u : 0u) | (li ? 0x80u : 0u);
+  const uint32_t op_kinds = static_cast<uint32_t>(
+      fk[0] | (fk[1] << 2) | (fk[2] << 4) | (fk[3] << 6) | (fk[4] << 8) | (fk[5] << 10) |
+      (ck0 << 12) | (ck1 << 15) | (ck2 << 18));
+  const uint32_t addi_word =
+      has_addi ? (Uimm16(w_add) | ((li ? 0u : GprSlot(RA(w_add))) << 16) |
+                  (GprSlot(RD(w_add)) << 24))
+               : 0u;
+  const uint16_t max_end = static_cast<uint16_t>(std::max(d_ld, d_st) + 24);
+  const uint32_t stride_max = static_cast<uint32_t>(Uimm16(wa)) | (uint32_t{max_end} << 16);
+
+  out = Lowered{};
+  out.insn = Make(fn, f0, GprSlot(rP), RA(wc), RB(wc), Uimm16(w0) | (Uimm16(ws0) << 16));
+  out.fwd_out = static_cast<int>(GprSlot(rP));
+  out.ffwd_out = kFwdUnknown;
+
+  const uint32_t p1[4] = {pack_fp(words[i + 6]), pack_fp(words[i + 7]), pack_fp(words[i + 8]),
+                          pack_fp(words[i + 9])};
+  const uint32_t p2[4] = {pack_fp(words[i + 10]), pack_fp(words[i + 11]), pack_fp(words[i + 14]),
+                          pack_fp(words[i + 15])};
+  const uint32_t p3[4] = {pack_fp(words[i + 16]), addi_word, meta | (op_kinds << 8), stride_max};
+  op1 = Lowered{};
+  op2 = Lowered{};
+  op3 = Lowered{};
+  std::memcpy(&op1.insn, p1, 16);
+  std::memcpy(&op2.insn, p2, 16);
+  std::memcpy(&op3.insn, p3, 16);
+  consumed = st_idx + 8;
+  return true;
+}
+
+/**
+ * Matches multi-instruction (2..4 insn) wide superinstructions at words[i]:
+ *   - 4-load struct read off one base (lwz/lhz/lbz) & 3/4-wide lwz/stw
+ *   - RotateAlu2 (two consecutive rlwinm+xor/add/or/and into one reg)
+ *   - AluRotateAlu (op1 ; rlwinm ; op2)
+ *   - AluPairStore (op1 ; op2 ; stw/stwu)
+ *   - RotateLwzxFast (precomputed mask rlwinm ; lwzx)
+ * Returns true on match, writing wide record (out, op) and setting consumed.
+ */
+bool TryFuseWide(const std::vector<uint32_t>& words, const std::vector<bool>& leader, size_t i,
+                 uint32_t pc0, Lowered& out, Lowered& op, size_t& consumed, int fwd) {
+  const size_t n = words.size();
+  const auto pair_op = [](uint32_t w, uint32_t& d, uint32_t& s1, uint32_t& s2) {
+    if (Op(w) != 31 || RcBit(w) || (w & 0x400))
+      return -1;
+    const uint32_t xo = Xo10(w);
+    const int k = xo == 266 ? 0 : xo == 235 ? 1 : xo == 28 ? 2 : xo == 444 ? 3 : xo == 316 ? 4 : -1;
+    const bool logical = k >= 2;
+    d = logical ? RA(w) : RD(w);
+    s1 = logical ? RD(w) : RA(w);
+    s2 = RB(w);
+    return k;
+  };
+  const auto load_kind = [](uint32_t w) -> int {
+    const uint32_t o = Op(w);
+    return o == 34 ? 0 : o == 40 ? 1 : o == 32 ? 2 : -1;  // 0=lbz, 1=lhz, 2=lwz
+  };
+
+  const auto fp_arith_kind = [](uint32_t w) -> int {
+    // 0=fadds, 1=fsubs, 2=fmuls, 3=fmadds, 4=fneg
+    if (RcBit(w))
+      return -1;
+    if (Op(w) == 59) {
+      const uint32_t xo5 = (w >> 1) & 0x1F;
+      return xo5 == 21 ? 0 : xo5 == 20 ? 1 : xo5 == 25 ? 2 : xo5 == 29 ? 3 : -1;
+    }
+    if (Op(w) == 63 && Xo10(w) == 40)
+      return 4;
+    return -1;
+  };
+  const auto pack_fp_regs = [](uint32_t w) -> uint32_t {
+    return RD(w) | (RA(w) << 8) | (RB(w) << 16) | (RC(w) << 24);
+  };
+
+  // 0. Contiguous N-wide stfs + addi rA,rA,step + bdnz target (N=6,4,3)
+  {
+    const uint32_t w0 = words[i];
+    if (Op(w0) == 52 && RA(w0) != 0) {
+      const uint32_t base_r = RA(w0), f0 = RD(w0);
+      const int32_t d0 = Simm16(w0);
+      size_t run = 1;
+      while (run < 6 && i + run < n && !leader[i + run] && f0 + run < 32) {
+        const uint32_t wk = words[i + run];
+        if (Op(wk) != 52 || RA(wk) != base_r || RD(wk) != f0 + run ||
+            Simm16(wk) != d0 + static_cast<int32_t>(run) * 4)
+          break;
+        ++run;
+      }
+      if ((run == 6 || run == 4 || run == 3) && i + run + 1 < n && !leader[i + run] &&
+          !leader[i + run + 1]) {
+        const uint32_t wa = words[i + run], wb = words[i + run + 1];
+        if (Op(wa) == 14 && RD(wa) == base_r && RA(wa) == base_r && Op(wb) == 16 && !(wb & 3) &&
+            (RD(wb) & 0x16) == 0x10) {
+          out = Lowered{};
+          out.insn = Make(run == 6   ? &FpBlockStoreBdnz<6>
+                          : run == 4 ? &FpBlockStoreBdnz<4>
+                                     : &FpBlockStoreBdnz<3>,
+                          f0, GprSlot(base_r), static_cast<uint32_t>(run), 0,
+                          Uimm16(w0) | (Uimm16(wa) << 16));
+          out.fwd_out = static_cast<int>(GprSlot(base_r));
+          out.ffwd_out = kFwdKeep;
+          op = Lowered{};
+          op.insn = Make(&Fault);
+          op.has_target = true;
+          op.target = pc0 + static_cast<uint32_t>(4 * (run + 1)) + Simm16(wb & ~3u);
+          consumed = run + 2;
+          return true;
+        }
+      }
+    }
+  }
+
+  // 0a. 6 consecutive single-precision FP ops in one 2-record wide op (e.g. 2x 3D vector updates)
+  if (i + 5 < n && !leader[i + 1] && !leader[i + 2] && !leader[i + 3] && !leader[i + 4] &&
+      !leader[i + 5]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2], w3 = words[i + 3],
+                   w4 = words[i + 4], w5 = words[i + 5];
+    const int f0 = fp_arith_kind(w0), f1 = fp_arith_kind(w1), f2 = fp_arith_kind(w2),
+              f3 = fp_arith_kind(w3), f4 = fp_arith_kind(w4), f5 = fp_arith_kind(w5);
+    HandlerFn fn = nullptr;
+    if (f0 == 3 && f1 == 2 && f2 == 2 && f3 == 3 && f4 == 3 && f5 == 3)
+      fn = &FpArith6<Fp::kMadd, Fp::kMul, Fp::kMul, Fp::kMadd, Fp::kMadd, Fp::kMadd>;
+    else if (f0 == 3 && f1 == 3 && f2 == 3 && f3 == 3 && f4 == 3 && f5 == 3)
+      fn = &FpArith6<Fp::kMadd, Fp::kMadd, Fp::kMadd, Fp::kMadd, Fp::kMadd, Fp::kMadd>;
+    else if (f0 == 2 && f1 == 2 && f2 == 2 && f3 == 3 && f4 == 3 && f5 == 3)
+      fn = &FpArith6<Fp::kMul, Fp::kMul, Fp::kMul, Fp::kMadd, Fp::kMadd, Fp::kMadd>;
+    else if (f0 == 0 && f1 == 0 && f2 == 0 && f3 == 3 && f4 == 3 && f5 == 3)
+      fn = &FpArith6<Fp::kAdd, Fp::kAdd, Fp::kAdd, Fp::kMadd, Fp::kMadd, Fp::kMadd>;
+    else if (f0 == 2 && f1 == 2 && f2 == 2 && f3 == 0 && f4 == 0 && f5 == 0)
+      fn = &FpArith6<Fp::kMul, Fp::kMul, Fp::kMul, Fp::kAdd, Fp::kAdd, Fp::kAdd>;
+    else if (f0 == 0 && f1 == 0 && f2 == 0 && f3 == 0 && f4 == 0 && f5 == 0)
+      fn = &FpArith6<Fp::kAdd, Fp::kAdd, Fp::kAdd, Fp::kAdd, Fp::kAdd, Fp::kAdd>;
+    if (fn) {
+      out = Lowered{};
+      out.insn = Make(fn, RD(w0), RA(w0), RB(w0), RC(w0), pack_fp_regs(w1));
+      out.fwd_out = kFwdKeep;
+      out.ffwd_out = static_cast<int>(RD(w5));
+      op = Lowered{};
+      const uint32_t p[4] = {pack_fp_regs(w2), pack_fp_regs(w3), pack_fp_regs(w4),
+                             pack_fp_regs(w5)};
+      std::memcpy(&op.insn, p, sizeof(p));
+      consumed = 6;
+      return true;
+    }
+  }
+
+  // 0a2. Branchless FP if-conversion: fcmpu/fcmpo crF ; bc crF, +(16 or 20) ; fp0..fp2 ; [addi/li]
+  if (i + 4 < n && !leader[i + 1] && !leader[i + 2] && !leader[i + 3] && !leader[i + 4]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1];
+    if (Op(w0) == 63 && (Xo10(w0) == 0 || Xo10(w0) == 32) && !(w0 & 1) && Op(w1) == 16 &&
+        !(w1 & 3) && (RD(w1) & 0x14) == 0x04 && (RA(w1) >> 2) == (RD(w0) >> 2)) {
+      const int32_t bd = Simm16(w1 & ~3u);
+      const bool has_addi = (bd == 20) && (i + 5 < n) && !leader[i + 5] && Op(words[i + 5]) == 14;
+      if (bd == 16 || has_addi) {
+        const uint32_t w2 = words[i + 2], w3 = words[i + 3], w4 = words[i + 4];
+        const int f0 = fp_arith_kind(w2), f1 = fp_arith_kind(w3), f2 = fp_arith_kind(w4);
+        HandlerFn fn = nullptr;
+        if (f0 == 4 && f1 == 2 && f2 == 1)
+          fn = &FcmpSkipFp3Addi<Fp::kNeg, Fp::kMul, Fp::kSub>;
+        else if (f0 == 4 && f1 == 2 && f2 == 0)
+          fn = &FcmpSkipFp3Addi<Fp::kNeg, Fp::kMul, Fp::kAdd>;
+        else if (f0 == 2 && f1 == 1 && f2 == 0)
+          fn = &FcmpSkipFp3Addi<Fp::kMul, Fp::kSub, Fp::kAdd>;
+        else if (f0 == 0 && f1 == 2 && f2 == 1)
+          fn = &FcmpSkipFp3Addi<Fp::kAdd, Fp::kMul, Fp::kSub>;
+        else if (f0 == 1 && f1 == 2 && f2 == 0)
+          fn = &FcmpSkipFp3Addi<Fp::kSub, Fp::kMul, Fp::kAdd>;
+        else if (f0 == 3 && f1 == 3 && f2 == 3)
+          fn = &FcmpSkipFp3Addi<Fp::kMadd, Fp::kMadd, Fp::kMadd>;
+        if (fn) {
+          const uint32_t crf = RD(w0) >> 2, bit = RA(w1) & 3;
+          const bool sense = (RD(w1) & 0x08) != 0;
+          const uint32_t w5 = has_addi ? words[i + 5] : 0;
+          const bool li = has_addi && RA(w5) == 0;
+          const uint32_t meta = crf | (bit << 3) | (sense ? 0x20u : 0u) |
+                                (has_addi ? 0x40u : 0u) | (li ? 0x80u : 0u);
+          out = Lowered{};
+          out.insn = Make(fn, meta, RA(w0), RB(w0), has_addi ? GprSlot(RD(w5)) : 0u,
+                          pack_fp_regs(w2));
+          out.fwd_out = has_addi ? kFwdUnknown : kFwdKeep;
+          out.ffwd_out = kFwdUnknown;
+          op = Lowered{};
+          const uint32_t p[4] = {
+              pack_fp_regs(w3),
+              pack_fp_regs(w4),
+              has_addi ? (Uimm16(w5) | ((li ? 0u : GprSlot(RA(w5))) << 16)) : 0u,
+              0u,
+          };
+          std::memcpy(&op.insn, p, sizeof(p));
+          consumed = has_addi ? 6 : 5;
+          return true;
+        }
+      }
+    }
+  }
+
+  // 0a3. StructLoad4Mix: 4-load struct read off rP + op1 d0,d0,d1 ; rlwinm d0,d0,sh ; op2 d0,d0,d2
+  if (i + 6 < n && !leader[i + 1] && !leader[i + 2] && !leader[i + 3] && !leader[i + 4] &&
+      !leader[i + 5] && !leader[i + 6]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2], w3 = words[i + 3],
+                   w4 = words[i + 4], w5 = words[i + 5], w6 = words[i + 6];
+    const int k0 = load_kind(w0), k1 = load_kind(w1), k2 = load_kind(w2), k3 = load_kind(w3);
+    const uint32_t base_r = RA(w0);
+    const int32_t o0 = Simm16(w0), o1 = Simm16(w1), o2 = Simm16(w2), o3 = Simm16(w3);
+    if (k0 == 2 && k1 == 2 && base_r != 0 && RA(w1) == base_r && RA(w2) == base_r &&
+        RA(w3) == base_r && ((k2 == 2 && k3 == 2) || (k2 == 1 && (k3 == 0 || k3 == 1))) &&
+        o0 >= 0 && o0 <= 240 && o1 >= 0 && o1 <= 240 && o2 >= 0 && o2 <= 240 && o3 >= 0 &&
+        o3 <= 240) {
+      const uint32_t d0 = RD(w0), d1 = RD(w1), d2 = RD(w2), d3 = RD(w3);
+      const bool distinct = d0 != base_r && d1 != base_r && d2 != base_r && d3 != base_r &&
+                            d0 != d1 && d0 != d2 && d0 != d3 && d1 != d2 && d1 != d3 && d2 != d3;
+      uint32_t md4, ma4, mb4, md6, ma6, mb6;
+      const int c4 = pair_op(w4, md4, ma4, mb4);
+      const int c6 = pair_op(w6, md6, ma6, mb6);
+      if (distinct && (c4 == 0 || c4 == 4) && md4 == d0 &&
+          ((ma4 == d0 && mb4 == d1) || (mb4 == d0 && ma4 == d1)) && Op(w5) == 21 && !RcBit(w5) &&
+          RC(w5) <= ((w5 >> 1) & 0x1F) && RD(w5) == d0 && RA(w5) == d0 &&
+          (c6 == 0 || c6 == 2 || c6 == 3 || c6 == 4) && md6 == d0 &&
+          ((ma6 == d0 && mb6 == d2) || (mb6 == d0 && ma6 == d2))) {
+        const uint32_t mask = static_cast<uint32_t>(MaskBits32(RC(w5), (w5 >> 1) & 0x1F));
+        const uint32_t end0 = static_cast<uint32_t>(o0) + 4u;
+        const uint32_t end1 = static_cast<uint32_t>(o1) + 4u;
+        const uint32_t end2 = static_cast<uint32_t>(o2) + (k2 == 2 ? 4u : 2u);
+        const uint32_t end3 = static_cast<uint32_t>(o3) + (k3 == 2 ? 4u : k3 == 1 ? 2u : 1u);
+        const uint32_t max_end = std::max(std::max(end0, end1), std::max(end2, end3));
+        out = Lowered{};
+        out.insn = Make(nullptr, GprSlot(d0), GprSlot(base_r), GprSlot(d1), GprSlot(d2), mask);
+        const auto pick = [&](auto W) -> HandlerFn {
+          constexpr unsigned V = W.value;
+          const int i4 = c4 == 0 ? 0 : 1;
+          const int i6 = c6 == 0 ? 0 : c6 == 2 ? 1 : c6 == 3 ? 2 : 3;
+          auto for_types = [&](auto t2, auto t3) -> HandlerFn {
+            using T2 = decltype(t2);
+            using T3 = decltype(t3);
+            static constexpr HandlerFn kT[2][4] = {
+                {&StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kAdd, Alu::kAdd, V>,
+                 &StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kAdd, Alu::kAnd, V>,
+                 &StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kAdd, Alu::kOr, V>,
+                 &StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kAdd, Alu::kXor, V>},
+                {&StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kXor, Alu::kAdd, V>,
+                 &StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kXor, Alu::kAnd, V>,
+                 &StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kXor, Alu::kOr, V>,
+                 &StructLoad4Mix<uint32_t, uint32_t, T2, T3, Alu::kXor, Alu::kXor, V>}};
+            return kT[i4][i6];
+          };
+          if (k2 == 2)
+            return for_types(uint32_t{}, uint32_t{});
+          if (k3 == 0)
+            return for_types(uint16_t{}, uint8_t{});
+          return for_types(uint16_t{}, uint16_t{});
+        };
+        out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, pick);
+        out.fwd_out = static_cast<int>(GprSlot(d0));
+        out.ffwd_out = kFwdKeep;
+        op = Lowered{};
+        const uint8_t widths = static_cast<uint8_t>(k0 | (k1 << 2) | (k2 << 4) | (k3 << 6));
+        const uint8_t meta[8] = {
+            GprSlot(d3),
+            static_cast<uint8_t>(RB(w5)),
+            static_cast<uint8_t>(max_end),
+            widths,
+            static_cast<uint8_t>(o0),
+            static_cast<uint8_t>(o1),
+            static_cast<uint8_t>(o2),
+            static_cast<uint8_t>(o3),
+        };
+        std::memset(&op.insn, 0, sizeof(op.insn));
+        std::memcpy(&op.insn, meta, sizeof(meta));
+        consumed = 7;
+        return true;
+      }
+    }
+  }
+
+  // 0a4. GatherAluStore: rlwinm rT,rD,sh,mask ; lwzx rG,rTbl,rT ; op1 rD,rD,rG ; op2 rD,rD,rC ;
+  //      stw/stwu rD, disp16(rOut)
+  if (i + 4 < n && !leader[i + 1] && !leader[i + 2] && !leader[i + 3] && !leader[i + 4]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2], w3 = words[i + 3],
+                   w4 = words[i + 4];
+    if (Op(w0) == 21 && !RcBit(w0) && RC(w0) <= ((w0 >> 1) & 0x1F) && Op(w1) == 31 && !RcBit(w1) &&
+        !(w1 & 0x400) && Xo10(w1) == 23 && RA(w1) != 0 && (Op(w4) == 36 || Op(w4) == 37) &&
+        RA(w4) != 0) {
+      const uint32_t rT = RA(w0), rS = RD(w0), rG = RD(w1);
+      const uint32_t s1 = RA(w1), s2 = RB(w1);
+      if (s1 == rT || s2 == rT) {
+        const uint32_t rTbl = s2 == rT ? s1 : s2;
+        uint32_t d2, a2, b2, d3, a3, b3;
+        const int c2 = pair_op(w2, d2, a2, b2);
+        const int c3 = pair_op(w3, d3, a3, b3);
+        const uint32_t rOut = RA(w4);
+        if ((c2 == 0 || c2 == 4) && (c3 == 0 || c3 == 1 || c3 == 4) && d2 == rS && d3 == rS &&
+            RD(w4) == rS && rTbl != rT && rTbl != rS && rG != rS && rT != rS && rOut != rS &&
+            rOut != rT && rOut != rG && ((a2 == rS && b2 == rG) || (b2 == rS && a2 == rG)) &&
+            ((a3 == rS) != (b3 == rS))) {
+          const uint32_t rC = a3 == rS ? b3 : a3;
+          if (rC != rS && rC != rT && rC != rG) {
+            const uint32_t mask = static_cast<uint32_t>(MaskBits32(RC(w0), (w0 >> 1) & 0x1F));
+            const bool upd = Op(w4) == 37;
+            const int i2 = c2 == 0 ? 0 : 1;
+            const int i3 = c3 == 0 ? 0 : c3 == 1 ? 1 : 2;
+            out = Lowered{};
+            out.insn = Make(nullptr, GprSlot(rS), GprSlot(rTbl), GprSlot(rC), GprSlot(rOut), mask);
+            out.insn.fn = PickFwd<kFwRd>(fwd, out.insn, [&](auto W) -> HandlerFn {
+              constexpr unsigned V = W.value;
+              static constexpr HandlerFn kT[2][2][3] = {
+                  {{&GatherAluStore<Alu::kAdd, Alu::kAdd, false, V>,
+                    &GatherAluStore<Alu::kAdd, Alu::kMullw, false, V>,
+                    &GatherAluStore<Alu::kAdd, Alu::kXor, false, V>},
+                   {&GatherAluStore<Alu::kXor, Alu::kAdd, false, V>,
+                    &GatherAluStore<Alu::kXor, Alu::kMullw, false, V>,
+                    &GatherAluStore<Alu::kXor, Alu::kXor, false, V>}},
+                  {{&GatherAluStore<Alu::kAdd, Alu::kAdd, true, V>,
+                    &GatherAluStore<Alu::kAdd, Alu::kMullw, true, V>,
+                    &GatherAluStore<Alu::kAdd, Alu::kXor, true, V>},
+                   {&GatherAluStore<Alu::kXor, Alu::kAdd, true, V>,
+                    &GatherAluStore<Alu::kXor, Alu::kMullw, true, V>,
+                    &GatherAluStore<Alu::kXor, Alu::kXor, true, V>}}};
+              return kT[upd][i2][i3];
+            });
+            out.fwd_out = static_cast<int>(GprSlot(rS));
+            out.ffwd_out = kFwdKeep;
+            op = Lowered{};
+            uint8_t meta[8] = {GprSlot(rG), GprSlot(rT), static_cast<uint8_t>(RB(w0)), 0, 0, 0, 0,
+                               0};
+            const int16_t disp16 = static_cast<int16_t>(Simm16(w4));
+            std::memcpy(meta + 4, &disp16, 2);
+            std::memset(&op.insn, 0, sizeof(op.insn));
+            std::memcpy(&op.insn, meta, sizeof(meta));
+            consumed = 5;
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // 0b. 3 consecutive single-precision FP ops: (fmadds,fmadds,fmadds), (fmadds,fmuls,fmuls),
+  //     (fmuls,fmuls,fmuls), (fmuls,fmuls,fmadds), (fneg,fmuls,fsubs), (fadds,fadds,fadds)
+  if (i + 2 < n && !leader[i + 1] && !leader[i + 2]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2];
+    const int f0 = fp_arith_kind(w0), f1 = fp_arith_kind(w1), f2 = fp_arith_kind(w2);
+    HandlerFn fn = nullptr;
+    if (f0 == 3 && f1 == 3 && f2 == 3)
+      fn = &FpTripleArith<Fp::kMadd, Fp::kMadd, Fp::kMadd>;
+    else if (f0 == 3 && f1 == 2 && f2 == 2)
+      fn = &FpTripleArith<Fp::kMadd, Fp::kMul, Fp::kMul>;
+    else if (f0 == 2 && f1 == 2 && f2 == 2)
+      fn = &FpTripleArith<Fp::kMul, Fp::kMul, Fp::kMul>;
+    else if (f0 == 2 && f1 == 2 && f2 == 3)
+      fn = &FpTripleArith<Fp::kMul, Fp::kMul, Fp::kMadd>;
+    else if (f0 == 4 && f1 == 2 && f2 == 1)
+      fn = &FpTripleArith<Fp::kNeg, Fp::kMul, Fp::kSub>;
+    else if (f0 == 0 && f1 == 0 && f2 == 0)
+      fn = &FpTripleArith<Fp::kAdd, Fp::kAdd, Fp::kAdd>;
+    if (fn) {
+      out = Lowered{};
+      out.insn = Make(fn, RD(w0), RA(w0), RB(w0), RC(w0), pack_fp_regs(w1));
+      out.fwd_out = kFwdKeep;
+      out.ffwd_out = static_cast<int>(RD(w2));
+      op = Lowered{};
+      op.insn = Make(&Fault, RD(w2), RA(w2), RB(w2), RC(w2), 0);
+      consumed = 3;
+      return true;
+    }
+  }
+
+  // 1. 4-load struct read off one base: (lwz,lwz,lwz,lwz), (lwz,lwz,lhz,lbz), (lwz,lwz,lhz,lhz)
+  if (i + 3 < n && !leader[i + 1] && !leader[i + 2] && !leader[i + 3]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2], w3 = words[i + 3];
+    // 1z0. RotateAluSrawiAlu: rlwinm rT1,rS,sh1,mask ; op1 rD,rX,rT1 ; srawi rT2,rD,sh2 ;
+    //      op2 rD,rD,rT2
+    if (Op(w0) == 21 && !RcBit(w0) && RC(w0) <= ((w0 >> 1) & 0x1F) && Op(w2) == 31 &&
+        Xo10(w2) == 824 && !RcBit(w2)) {
+      uint32_t d1, a1, b1, d3, a3, b3;
+      const int c1 = pair_op(w1, d1, a1, b1), c3 = pair_op(w3, d3, a3, b3);
+      const uint32_t t1 = RA(w0), s1 = RD(w0), t2 = RA(w2);
+      if ((c1 == 0 || c1 == 4) && (c3 == 0 || c3 == 4) && RD(w2) == d1 && d3 == d1 &&
+          (a1 == t1 || b1 == t1) && ((a3 == d1 && b3 == t2) || (b3 == d1 && a3 == t2))) {
+        const uint32_t rx = b1 == t1 ? a1 : b1;
+        if (t1 != rx && t1 != d1 && t2 != d1) {
+          const uint32_t mask1 = static_cast<uint32_t>(MaskBits32(RC(w0), (w0 >> 1) & 0x1F));
+          const uint32_t sh2 = RB(w2);
+          const uint32_t ca_mask2 = sh2 ? (0xFFFFFFFFu >> (32 - sh2)) : 0u;
+          out = Lowered{};
+          out.insn = Make(nullptr, GprSlot(d1), GprSlot(s1), GprSlot(rx), RB(w0), mask1);
+          const int i1 = c1 == 0 ? 0 : 1;
+          const int i3 = c3 == 0 ? 0 : 1;
+          out.insn.fn = PickFwd<kFwRa, kFwRb>(fwd, out.insn, [i1, i3](auto W) -> HandlerFn {
+            constexpr unsigned V = W.value;
+            static constexpr HandlerFn kT[2][2] = {
+                {&RotateAluSrawiAlu<Alu::kAdd, Alu::kAdd, V>,
+                 &RotateAluSrawiAlu<Alu::kAdd, Alu::kXor, V>},
+                {&RotateAluSrawiAlu<Alu::kXor, Alu::kAdd, V>,
+                 &RotateAluSrawiAlu<Alu::kXor, Alu::kXor, V>}};
+            return kT[i1][i3];
+          });
+          out.fwd_out = static_cast<int>(GprSlot(d1));
+          out.ffwd_out = kFwdKeep;
+          op = Lowered{};
+          op.insn = Make(&Fault, GprSlot(t1), GprSlot(t2), sh2, 0, ca_mask2);
+          consumed = 4;
+          return true;
+        }
+      }
+    }
+    // 1z1. CmpSkipAddiAlu: cmp(l)w(i) crF ; bc crF,+12 ; addi/li rD1 ; add/and/or/xor rD2,rX,rY
+    {
+      const bool cmp_imm = Op(w0) == 10 || Op(w0) == 11;
+      const bool cmp_reg = Op(w0) == 31 && (Xo10(w0) == 0 || Xo10(w0) == 32) && !(w0 & 1);
+      if ((cmp_imm || cmp_reg) && !((w0 >> 21) & 1) && Op(w1) == 16 && !(w1 & 3) &&
+          (RD(w1) & 0x14) == 0x04 && Simm16(w1 & ~3u) == 12 && Op(w2) == 14) {
+        const uint32_t crf = RD(w0) >> 2, bi = RA(w1);
+        const unsigned bit = bi & 3;
+        uint32_t d2, s1, s2;
+        const int c3 = pair_op(w3, d2, s1, s2);
+        if (bi >> 2 == crf && bit < 3 && (c3 == 0 || c3 == 2 || c3 == 3 || c3 == 4)) {
+          const bool sense = (RD(w1) & 0x08) != 0;
+          const bool li = RA(w2) == 0;
+          const bool is_signed = cmp_imm ? Op(w0) == 11 : Xo10(w0) == 0;
+          const uint32_t imm =
+              Uimm16(w2) | (GprSlot(RD(w2)) << 16) | (li ? 0u : (GprSlot(RA(w2)) << 24));
+          out = Lowered{};
+          out.insn = cmp_imm ? MakePacked(nullptr, crf, GprSlot(RA(w0)), Uimm16(w0), imm)
+                             : Make(nullptr, crf, GprSlot(RA(w0)), GprSlot(RB(w0)), 0, imm);
+          const auto make = [&](auto W) -> HandlerFn {
+            constexpr unsigned V = W.value;
+            const int oi = c3 == 0 ? 0 : c3 == 2 ? 1 : c3 == 3 ? 2 : 3;
+            static constexpr HandlerFn kT[2][2][4] = {
+                {{&CmpSkipAddiAlu<uint32_t, false, Alu::kAdd, V>,
+                  &CmpSkipAddiAlu<uint32_t, false, Alu::kAnd, V>,
+                  &CmpSkipAddiAlu<uint32_t, false, Alu::kOr, V>,
+                  &CmpSkipAddiAlu<uint32_t, false, Alu::kXor, V>},
+                 {&CmpSkipAddiAlu<uint32_t, true, Alu::kAdd, V>,
+                  &CmpSkipAddiAlu<uint32_t, true, Alu::kAnd, V>,
+                  &CmpSkipAddiAlu<uint32_t, true, Alu::kOr, V>,
+                  &CmpSkipAddiAlu<uint32_t, true, Alu::kXor, V>}},
+                {{&CmpSkipAddiAlu<int32_t, false, Alu::kAdd, V>,
+                  &CmpSkipAddiAlu<int32_t, false, Alu::kAnd, V>,
+                  &CmpSkipAddiAlu<int32_t, false, Alu::kOr, V>,
+                  &CmpSkipAddiAlu<int32_t, false, Alu::kXor, V>},
+                 {&CmpSkipAddiAlu<int32_t, true, Alu::kAdd, V>,
+                  &CmpSkipAddiAlu<int32_t, true, Alu::kAnd, V>,
+                  &CmpSkipAddiAlu<int32_t, true, Alu::kOr, V>,
+                  &CmpSkipAddiAlu<int32_t, true, Alu::kXor, V>}}};
+            return kT[is_signed][cmp_imm][oi];
+          };
+          out.insn.fn = cmp_imm ? PickFwd<kFwRa>(fwd, out.insn, make)
+                                : PickFwd<kFwRa, kFwRb>(fwd, out.insn, make);
+          out.fwd_out = static_cast<int>(GprSlot(d2));
+          out.ffwd_out = kFwdKeep;
+          op = Lowered{};
+          const uint32_t flags = (bit * 8u) | (sense ? 0x20u : 0u) | (li ? 0x40u : 0u);
+          op.insn = Make(&Fault, GprSlot(d2), GprSlot(s1), GprSlot(s2), flags, 0);
+          consumed = 4;
+          return true;
+        }
+      }
+    }
+    // 1z2. MrAddiCmpBranch: mr rM,rS ; addi rD,rA,simm ; cmp(l)wi crF,rD,imm ; bc crF, target
+    if (Op(w0) == 31 && Xo10(w0) == 444 && !RcBit(w0) && RD(w0) == RB(w0) && Op(w1) == 14 &&
+        RA(w1) != 0 && (Op(w2) == 10 || Op(w2) == 11) && !((w2 >> 21) & 1) && RA(w2) == RD(w1) &&
+        Op(w3) == 16 && !(w3 & 3) && (RD(w3) & 0x14) == 0x04) {
+      const uint32_t crf = RD(w2) >> 2, bi = RA(w3);
+      const unsigned bit = bi & 3;
+      if (bi >> 2 == crf && bit < 3) {
+        const bool sense = (RD(w3) & 0x08) != 0, is_signed = Op(w2) == 11;
+        out = Lowered{};
+        out.insn = Make(nullptr, GprSlot(RD(w1)), GprSlot(RA(w1)), crf, GprSlot(RD(w0)),
+                        Uimm16(w1) | (Uimm16(w2) << 16));
+        out.insn.fn = PickFwd<kFwRc>(fwd, out.insn, [is_signed](auto W) -> HandlerFn {
+          constexpr unsigned V = W.value;
+          return is_signed ? &MrAddiCmpBranch<true, V> : &MrAddiCmpBranch<false, V>;
+        });
+        out.fwd_out = static_cast<int>(GprSlot(RD(w1)));
+        out.ffwd_out = kFwdKeep;
+        op = Lowered{};
+        const uint32_t flags = (bit * 8u) | (sense ? 0x20u : 0u);
+        op.insn = Make(&Fault, GprSlot(RA(w0)), flags, 0, 0, 0);
+        op.has_target = true;
+        op.target = pc0 + 12 + Simm16(w3 & ~3u);
+        consumed = 4;
+        return true;
+      }
+    }
+    // 1a. AluStoreStepBdnz: op rD,rA,rB ; stw rD,d(rP) ; addi rP,rP,step ; bdnz target
+    uint32_t d0, a0, b0;
+    const int c0 = pair_op(w0, d0, a0, b0);
+    if ((c0 == 0 || c0 == 1 || c0 == 2 || c0 == 3 || c0 == 4) && Op(w1) == 36 && RD(w1) == d0 &&
+        RA(w1) != 0 && RA(w1) != d0 && Op(w2) == 14 && RD(w2) == RA(w1) && RA(w2) == RA(w1) &&
+        Op(w3) == 16 && !(w3 & 3) && (RD(w3) & 0x16) == 0x10) {
+      out = Lowered{};
+      out.insn = Make(nullptr, GprSlot(d0), GprSlot(a0), GprSlot(b0), GprSlot(RA(w1)),
+                      Uimm16(w1) | (Uimm16(w2) << 16));
+      out.insn.fn = PickFwd<kFwRa, kFwRb>(fwd, out.insn, [c0](auto W) -> HandlerFn {
+        constexpr unsigned V = W.value;
+        static constexpr HandlerFn kT[5] = {
+            &AluStoreStepBdnz<Alu::kAdd, V>, &AluStoreStepBdnz<Alu::kMullw, V>,
+            &AluStoreStepBdnz<Alu::kAnd, V>, &AluStoreStepBdnz<Alu::kOr, V>,
+            &AluStoreStepBdnz<Alu::kXor, V>};
+        return kT[c0];
+      });
+      out.fwd_out = static_cast<int>(GprSlot(RA(w1)));
+      out.ffwd_out = kFwdKeep;
+      op = Lowered{};
+      op.insn = Make(&Fault);
+      op.has_target = true;
+      op.target = pc0 + 12 + Simm16(w3 & ~3u);
+      consumed = 4;
+      return true;
+    }
+    const int k0 = load_kind(w0), k1 = load_kind(w1), k2 = load_kind(w2), k3 = load_kind(w3);
+    const uint32_t base_r = RA(w0);
+    if (k0 == 2 && k1 == 2 && base_r != 0 && RA(w1) == base_r && RA(w2) == base_r &&
+        RA(w3) == base_r && RD(w0) != base_r && RD(w1) != base_r && RD(w2) != base_r &&
+        ((k2 == 2 && k3 == 2) || (k2 == 1 && (k3 == 0 || k3 == 1)))) {
+      out = Lowered{};
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(base_r), GprSlot(RD(w1)), GprSlot(RD(w2)),
+                      Uimm16(w0) | (Uimm16(w1) << 16));
+      out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [&](auto W) -> HandlerFn {
+        constexpr unsigned V = W.value;
+        if (k2 == 2)
+          return &StructLoad4<uint32_t, uint32_t, uint32_t, uint32_t, V>;
+        if (k3 == 0)
+          return &StructLoad4<uint32_t, uint32_t, uint16_t, uint8_t, V>;
+        return &StructLoad4<uint32_t, uint32_t, uint16_t, uint16_t, V>;
+      });
+      out.fwd_out = static_cast<int>(GprSlot(RD(w3)));
+      out.ffwd_out = kFwdKeep;
+      const uint32_t widths =
+          static_cast<uint32_t>(k0 | (k1 << 2) | (k2 << 4) | (k3 << 6));
+      op = Lowered{};
+      op.insn = Make(&Fault, GprSlot(RD(w3)), widths, 0, 0, Uimm16(w2) | (Uimm16(w3) << 16));
+      consumed = 4;
+      return true;
+    }
+    // 1b. 4 consecutive stw off one base
+    if (Op(w0) == 36 && Op(w1) == 36 && Op(w2) == 36 && Op(w3) == 36 && base_r != 0 &&
+        RA(w1) == base_r && RA(w2) == base_r && RA(w3) == base_r) {
+      out = Lowered{};
+      out.insn = Make(&WordStoreMulti<true>, GprSlot(RD(w0)), GprSlot(base_r), GprSlot(RD(w1)),
+                      GprSlot(RD(w2)), Uimm16(w0) | (Uimm16(w1) << 16));
+      out.fwd_out = kFwdKeep;
+      out.ffwd_out = kFwdKeep;
+      op = Lowered{};
+      op.insn = Make(&Fault, GprSlot(RD(w3)), 0, 0, 0, Uimm16(w2) | (Uimm16(w3) << 16));
+      consumed = 4;
+      return true;
+    }
+    // 2. RotateAlu2: rlwinm rT,rD,sh0 ; op rD,rD,rT ; rlwinm rT,rD,sh1 ; op rD,rD,rT
+    if (Op(w0) == 21 && !RcBit(w0) && RC(w0) <= ((w0 >> 1) & 0x1F) && Op(w2) == 21 &&
+        !RcBit(w2) && RC(w2) <= ((w2 >> 1) & 0x1F)) {
+      uint32_t d1, a1, b1, d3, a3, b3;
+      const int c1 = pair_op(w1, d1, a1, b1), c3 = pair_op(w3, d3, a3, b3);
+      const uint32_t t0 = RA(w0), s0 = RD(w0), t1 = RA(w2), s1 = RD(w2);
+      if (c1 >= 0 && c1 != 1 && c1 == c3 && t0 == t1 && s0 == d1 && s1 == d1 && d3 == d1 &&
+          d1 != t0 && ((a1 == d1 && b1 == t0) || (b1 == d1 && a1 == t0)) &&
+          ((a3 == d1 && b3 == t1) || (b3 == d1 && a3 == t1))) {
+        const uint32_t m0 = static_cast<uint32_t>(MaskBits32(RC(w0), (w0 >> 1) & 0x1F));
+        const uint32_t m1 = static_cast<uint32_t>(MaskBits32(RC(w2), (w2 >> 1) & 0x1F));
+        out = Lowered{};
+        out.insn = Make(nullptr, GprSlot(d1), GprSlot(t0), RB(w0), RB(w2), m0);
+        out.insn.fn = PickFwd<kFwRd>(fwd, out.insn, [c1](auto W) -> HandlerFn {
+          constexpr unsigned V = W.value;
+          if (c1 == 0)
+            return &RotateAlu2<Alu::kAdd, V>;
+          if (c1 == 2)
+            return &RotateAlu2<Alu::kAnd, V>;
+          if (c1 == 3)
+            return &RotateAlu2<Alu::kOr, V>;
+          return &RotateAlu2<Alu::kXor, V>;
+        });
+        out.fwd_out = static_cast<int>(GprSlot(d1));
+        out.ffwd_out = kFwdKeep;
+        op = Lowered{};
+        op.insn = Make(&Fault, 0, 0, 0, 0, m1);
+        consumed = 4;
+        return true;
+      }
+    }
+  }
+
+  // 3. 3-wide lwz/stw off one base
+  if (i + 2 < n && !leader[i + 1] && !leader[i + 2]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2];
+    const uint32_t base_r = RA(w0);
+    if (Op(w0) == 32 && Op(w1) == 32 && Op(w2) == 32 && base_r != 0 && RA(w1) == base_r &&
+        RA(w2) == base_r && RD(w0) != base_r && RD(w1) != base_r) {
+      out = Lowered{};
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(base_r), GprSlot(RD(w1)), GprSlot(RD(w2)),
+                      Uimm16(w0) | (Uimm16(w1) << 16));
+      out.insn.fn = PickFwd<kFwRa>(
+          fwd, out.insn, [](auto W) -> HandlerFn { return &WordLoadTriple<W.value>; });
+      out.fwd_out = static_cast<int>(GprSlot(RD(w2)));
+      out.ffwd_out = kFwdKeep;
+      op = Lowered{};
+      op.insn = Make(&Fault, 0, 0, 0, 0, Uimm16(w2));
+      consumed = 3;
+      return true;
+    }
+    if (Op(w0) == 36 && Op(w1) == 36 && Op(w2) == 36 && base_r != 0 && RA(w1) == base_r &&
+        RA(w2) == base_r) {
+      out = Lowered{};
+      out.insn = Make(&WordStoreMulti<false>, GprSlot(RD(w0)), GprSlot(base_r), GprSlot(RD(w1)),
+                      GprSlot(RD(w2)), Uimm16(w0) | (Uimm16(w1) << 16));
+      out.fwd_out = kFwdKeep;
+      out.ffwd_out = kFwdKeep;
+      op = Lowered{};
+      op.insn = Make(&Fault, 0, 0, 0, 0, Uimm16(w2));
+      consumed = 3;
+      return true;
+    }
+    // 4. AluRotateAlu: op1 rX, rA, rB ; rlwinm rT, rX, sh, mb, me ; op2 rD, rY, rT
+    uint32_t d0, a0, b0, d2, a2, b2;
+    const int c0 = pair_op(w0, d0, a0, b0);
+    if ((c0 == 0 || c0 == 4) && Op(w1) == 21 && !RcBit(w1) && RC(w1) <= ((w1 >> 1) & 0x1F) &&
+        RD(w1) == d0) {
+      const uint32_t rt = RA(w1);
+      const int c2 = pair_op(w2, d2, a2, b2);
+      if ((c2 == 0 || c2 == 2 || c2 == 3 || c2 == 4) && (a2 == rt || b2 == rt)) {
+        const uint32_t ry = b2 == rt ? a2 : b2;
+        const bool in_place = (d0 == rt && rt == d2 && ry != d2);
+        const uint32_t mask = static_cast<uint32_t>(MaskBits32(RC(w1), (w1 >> 1) & 0x1F));
+        out = Lowered{};
+        out.insn = Make(nullptr, GprSlot(d2), GprSlot(a0), GprSlot(b0), GprSlot(ry), mask);
+        const auto pick = [&](auto W) -> HandlerFn {
+          constexpr unsigned V = W.value;
+          const int i0 = c0 == 0 ? 0 : 1;
+          const int i2 = c2 == 0 ? 0 : c2 == 2 ? 1 : c2 == 3 ? 2 : 3;
+          static constexpr HandlerFn kT[2][2][4] = {
+              {{&AluRotateAlu<Alu::kAdd, Alu::kAdd, false, V>,
+                &AluRotateAlu<Alu::kAdd, Alu::kAnd, false, V>,
+                &AluRotateAlu<Alu::kAdd, Alu::kOr, false, V>,
+                &AluRotateAlu<Alu::kAdd, Alu::kXor, false, V>},
+               {&AluRotateAlu<Alu::kXor, Alu::kAdd, false, V>,
+                &AluRotateAlu<Alu::kXor, Alu::kAnd, false, V>,
+                &AluRotateAlu<Alu::kXor, Alu::kOr, false, V>,
+                &AluRotateAlu<Alu::kXor, Alu::kXor, false, V>}},
+              {{&AluRotateAlu<Alu::kAdd, Alu::kAdd, true, V>,
+                &AluRotateAlu<Alu::kAdd, Alu::kAnd, true, V>,
+                &AluRotateAlu<Alu::kAdd, Alu::kOr, true, V>,
+                &AluRotateAlu<Alu::kAdd, Alu::kXor, true, V>},
+               {&AluRotateAlu<Alu::kXor, Alu::kAdd, true, V>,
+                &AluRotateAlu<Alu::kXor, Alu::kAnd, true, V>,
+                &AluRotateAlu<Alu::kXor, Alu::kOr, true, V>,
+                &AluRotateAlu<Alu::kXor, Alu::kXor, true, V>}}};
+          return kT[in_place][i0][i2];
+        };
+        out.insn.fn = (ry != rt && ry != d0) ? PickFwd<kFwRa, kFwRb, kFwRc>(fwd, out.insn, pick)
+                                             : PickFwd<kFwRa, kFwRb>(fwd, out.insn, pick);
+        out.fwd_out = static_cast<int>(GprSlot(d2));
+        out.ffwd_out = kFwdKeep;
+        op = Lowered{};
+        op.insn = Make(&Fault, GprSlot(d0), GprSlot(rt), RB(w1));
+        consumed = 3;
+        return true;
+      }
+    }
+    // 5. AluPairStore: op1 rD,rA,rB ; op2 rD,rD,rC ; stw/stwu rD, disp(rP)
+    uint32_t d1, a1, b1;
+    const int c1 = pair_op(w1, d1, a1, b1);
+    if ((c0 == 0 || c0 == 4) && (c1 == 0 || c1 == 1 || c1 == 4) && d1 == d0 &&
+        ((a1 == d0) != (b1 == d0)) && (Op(w2) == 36 || Op(w2) == 37) && RD(w2) == d0 &&
+        RA(w2) != 0 && RA(w2) != d0) {
+      const uint32_t rc_reg = a1 == d0 ? b1 : a1;
+      const bool upd = Op(w2) == 37;
+      out = Lowered{};
+      out.insn = Make(nullptr, GprSlot(d0), GprSlot(a0), GprSlot(b0), GprSlot(rc_reg),
+                      static_cast<uint32_t>(Simm16(w2)));
+      const int i0 = c0 == 0 ? 0 : 1;
+      const int i1 = c1 == 0 ? 0 : c1 == 1 ? 1 : 2;
+      out.insn.fn = PickFwd<kFwRa, kFwRb, kFwRc>(fwd, out.insn, [&](auto W) -> HandlerFn {
+        constexpr unsigned V = W.value;
+        static constexpr HandlerFn kT[2][2][3] = {
+            {{&AluPairStore<Alu::kAdd, Alu::kAdd, false, V>,
+              &AluPairStore<Alu::kAdd, Alu::kMullw, false, V>,
+              &AluPairStore<Alu::kAdd, Alu::kXor, false, V>},
+             {&AluPairStore<Alu::kXor, Alu::kAdd, false, V>,
+              &AluPairStore<Alu::kXor, Alu::kMullw, false, V>,
+              &AluPairStore<Alu::kXor, Alu::kXor, false, V>}},
+            {{&AluPairStore<Alu::kAdd, Alu::kAdd, true, V>,
+              &AluPairStore<Alu::kAdd, Alu::kMullw, true, V>,
+              &AluPairStore<Alu::kAdd, Alu::kXor, true, V>},
+             {&AluPairStore<Alu::kXor, Alu::kAdd, true, V>,
+              &AluPairStore<Alu::kXor, Alu::kMullw, true, V>,
+              &AluPairStore<Alu::kXor, Alu::kXor, true, V>}}};
+        return kT[upd][i0][i1];
+      });
+      out.fwd_out = static_cast<int>(GprSlot(d0));
+      out.ffwd_out = kFwdKeep;
+      op = Lowered{};
+      op.insn = Make(&Fault, GprSlot(RA(w2)));
+      consumed = 3;
+      return true;
+    }
+  }
+
+  // 6. RotateLwzxFast: rlwinm rT,rS,sh,mb,me (no wrap) ; lwzx rD,rX,rT (precomputed 32-bit mask)
+  if (i + 1 < n && !leader[i + 1]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1];
+    if (Op(w0) == 21 && !RcBit(w0) && RC(w0) <= ((w0 >> 1) & 0x1F) && Op(w1) == 31 && !RcBit(w1) &&
+        !(w1 & 0x400) && Xo10(w1) == 23 && RA(w1) != 0) {
+      const uint32_t t = RA(w0), s1 = RA(w1), s2 = RB(w1);
+      if (s1 == t || s2 == t) {
+        const uint32_t other = s2 == t ? s1 : s2;
+        const uint32_t mask = static_cast<uint32_t>(MaskBits32(RC(w0), (w0 >> 1) & 0x1F));
+        out = Lowered{};
+        out.insn = Make(nullptr, GprSlot(RD(w1)), GprSlot(t), GprSlot(RD(w0)), GprSlot(other), mask);
+        out.insn.fn = PickFwd<kFwRb, kFwRc>(
+            fwd, out.insn, [](auto W) -> HandlerFn { return &RotateLwzxFast<W.value>; });
+        out.fwd_out = static_cast<int>(GprSlot(RD(w1)));
+        out.ffwd_out = kFwdKeep;
+        op = Lowered{};
+        op.insn = Make(&Fault, 0, 0, RB(w0));
+        consumed = 2;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool TryFuse3(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t pc0, Lowered& out, Lowered& op,
               int fwd) {
-  // lbz/lbzu/lhz/lhzu/lwz/lwzu rX,d(rA) ; cmpwi/cmplwi crF,rX,imm ; bc BO=12/4 on a bit of crF
+  // 1. addi rD,rA,simm ; cmp(l)wi crF,rD,imm ; bc BO=12/4 on a bit of crF
+  if (Op(w0) == 14 && RA(w0) != 0 && (Op(w1) == 10 || Op(w1) == 11) && !((w1 >> 21) & 1) &&
+      RA(w1) == RD(w0) && Op(w2) == 16 && !(w2 & 3) && (RD(w2) & 0x14) == 0x04) {
+    const uint32_t crf = RD(w1) >> 2, bi = RA(w2);
+    const unsigned bit = bi & 3;
+    if (bi >> 2 == crf && bit < 3) {
+      const bool sense = RD(w2) & 0x08, is_signed = Op(w1) == 11;
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), crf, 0, Uimm16(w0) | Uimm16(w1) << 16);
+      out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [&](auto W) -> HandlerFn {
+        constexpr unsigned V = W.value;
+        using Fn = HandlerFn;
+#define VM_ACB(S)                                                                    \
+  {                                                                                  \
+    {&AddiCmpBranch<S, 0, false, V>, &AddiCmpBranch<S, 0, true, V>},                 \
+        {&AddiCmpBranch<S, 1, false, V>, &AddiCmpBranch<S, 1, true, V>}, {           \
+      &AddiCmpBranch<S, 2, false, V>, &AddiCmpBranch<S, 2, true, V>                  \
+    }                                                                                \
+  }
+        static constexpr Fn kTable[2][3][2] = {VM_ACB(false), VM_ACB(true)};
+#undef VM_ACB
+        return kTable[is_signed][bit][sense];
+      });
+      out.fwd_out = static_cast<int>(GprSlot(RD(w0)));
+      out.ffwd_out = kFwdKeep;
+      op = Lowered{};
+      op.insn = Make(&Fault, 0, 0, 0, 0, 0);
+      op.has_target = true;
+      op.target = pc0 + 8 + Simm16(w2 & ~3u);
+      return true;
+    }
+  }
+  // 2. lbz/lbzu/lhz/lhzu/lwz/lwzu rX,d(rA) ; cmpwi/cmplwi crF,rX,imm ; bc BO=12/4 on a bit of crF
   const uint32_t op0 = Op(w0);
   const bool load = op0 == 32 || op0 == 33 || op0 == 34 || op0 == 35 || op0 == 40 || op0 == 41;
   if (!load || RA(w0) == 0 || (Op(w1) != 10 && Op(w1) != 11) || ((w1 >> 21) & 1) ||
@@ -3973,6 +6860,16 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
     out.target = pc0 + 4 + Simm16(w1 & ~3u);
     return true;
   }
+  // 3b. stwu rS, disp(rA) ; bdnz target
+  if (Op(w0) == 37 && RA(w0) != 0 && Op(w1) == 16 && !(w1 & 3) && (RD(w1) & 0x16) == 0x10) {
+    out.insn = MakePacked(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), Uimm16(w0), 0);
+    out.insn.fn = PickFwd<kFwRd, kFwRa>(
+        fwd, out.insn, [](auto W) -> HandlerFn { return &StwuBdnz<W.value>; });
+    out.fwd_out = kFwdUnknown;
+    out.has_target = true;
+    out.target = pc0 + 4 + Simm16(w1 & ~3u);
+    return true;
+  }
   // 4. lwz/stw rD,d(rA) ; addi rA,rA,step
   if ((Op(w0) == 32 || Op(w0) == 36) && RA(w0) != 0 && Op(w1) == 14 && RD(w1) == RA(w0) &&
       RA(w1) == RA(w0)) {
@@ -4007,6 +6904,30 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
     out.ffwd_out = fpr && !store ? static_cast<int>(RD(w1)) : kFwdKeep;
     return true;
   }
+  // 4b2. Mixed narrow loads off one base: (lhz,lbz), (lhz,lhz), (lbz,lbz), (lwz,lhz), (lwz,lbz)
+  if (RA(w0) != 0 && RA(w1) == RA(w0) && RD(w0) != RA(w0) &&
+      (op0 == 32 || op0 == 34 || op0 == 40) &&
+      (Op(w1) == 34 || Op(w1) == 40)) {
+    const uint32_t op1 = Op(w1);
+    const uint32_t imm = Uimm16(w0) | (Uimm16(w1) << 16);
+    out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), 0, GprSlot(RD(w1)), imm);
+    out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [&](auto W) -> HandlerFn {
+      constexpr unsigned V = W.value;
+      if (op0 == 40 && op1 == 34)
+        return &MixedLoadPair<uint16_t, uint8_t, V>;
+      if (op0 == 40 && op1 == 40)
+        return &MixedLoadPair<uint16_t, uint16_t, V>;
+      if (op0 == 34 && op1 == 34)
+        return &MixedLoadPair<uint8_t, uint8_t, V>;
+      if (op0 == 32 && op1 == 40)
+        return &MixedLoadPair<uint32_t, uint16_t, V>;
+      if (op0 == 32 && op1 == 34)
+        return &MixedLoadPair<uint32_t, uint8_t, V>;
+      return &MixedLoadPair<uint8_t, uint16_t, V>;
+    });
+    out.fwd_out = static_cast<int>(GprSlot(RD(w1)));
+    return true;
+  }
   // 4c. fcmpu/fcmpo crF ; bc BO=12/4 on a bit of crF
   if (Op(w0) == 63 && (Xo10(w0) == 0 || Xo10(w0) == 32) && !(w0 & 1) && Op(w1) == 16 && !(w1 & 3) &&
       (RD(w1) & 0x14) == 0x04 && RA(w1) >> 2 == RD(w0) >> 2) {
@@ -4026,6 +6947,41 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
     out.ffwd_out = kFwdKeep;
     out.has_target = true;
     out.target = pc0 + 4 + Simm16(w1 & ~3u);
+    return true;
+  }
+  // 4d. Two consecutive single-precision FP ops (fadds, fsubs, fmuls, fmadds, fneg)
+  const auto fp_s_kind = [](uint32_t w) -> int {
+    if (RcBit(w))
+      return -1;
+    if (Op(w) == 59) {
+      const uint32_t xo5 = (w >> 1) & 0x1F;
+      return xo5 == 21 ? 0 : xo5 == 20 ? 1 : xo5 == 25 ? 2 : xo5 == 29 ? 3 : -1;
+    }
+    if (Op(w) == 63 && Xo10(w) == 40)
+      return 4;
+    return -1;
+  };
+  if (const int fk0 = fp_s_kind(w0), fk1 = fp_s_kind(w1); fk0 >= 0 && fk1 >= 0) {
+    static constexpr HandlerFn kFp2[5][5] = {
+        {&FpPairArith<Fp::kAdd, Fp::kAdd>, &FpPairArith<Fp::kAdd, Fp::kSub>,
+         &FpPairArith<Fp::kAdd, Fp::kMul>, &FpPairArith<Fp::kAdd, Fp::kMadd>,
+         &FpPairArith<Fp::kAdd, Fp::kNeg>},
+        {&FpPairArith<Fp::kSub, Fp::kAdd>, &FpPairArith<Fp::kSub, Fp::kSub>,
+         &FpPairArith<Fp::kSub, Fp::kMul>, &FpPairArith<Fp::kSub, Fp::kMadd>,
+         &FpPairArith<Fp::kSub, Fp::kNeg>},
+        {&FpPairArith<Fp::kMul, Fp::kAdd>, &FpPairArith<Fp::kMul, Fp::kSub>,
+         &FpPairArith<Fp::kMul, Fp::kMul>, &FpPairArith<Fp::kMul, Fp::kMadd>,
+         &FpPairArith<Fp::kMul, Fp::kNeg>},
+        {&FpPairArith<Fp::kMadd, Fp::kAdd>, &FpPairArith<Fp::kMadd, Fp::kSub>,
+         &FpPairArith<Fp::kMadd, Fp::kMul>, &FpPairArith<Fp::kMadd, Fp::kMadd>,
+         &FpPairArith<Fp::kMadd, Fp::kNeg>},
+        {&FpPairArith<Fp::kNeg, Fp::kAdd>, &FpPairArith<Fp::kNeg, Fp::kSub>,
+         &FpPairArith<Fp::kNeg, Fp::kMul>, &FpPairArith<Fp::kNeg, Fp::kMadd>,
+         &FpPairArith<Fp::kNeg, Fp::kNeg>}};
+    const uint32_t m1 = RD(w1) | (RA(w1) << 8) | (RB(w1) << 16) | (RC(w1) << 24);
+    out.insn = Make(kFp2[fk0][fk1], RD(w0), RA(w0), RB(w0), RC(w0), m1);
+    out.fwd_out = kFwdKeep;
+    out.ffwd_out = static_cast<int>(RD(w1));
     return true;
   }
   // 5. vspltw vT,vB,k ; vmulfp128/vmaddfp128 vD,vA,vT
@@ -4071,6 +7027,48 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
       return true;
     }
   }
+  // 6b. srawi rT,rS,sh (no Rc) ; add/or/xor/and rD,rX,rT (no Rc)
+  if (Op(w0) == 31 && Xo10(w0) == 824 && !RcBit(w0) && Op(w1) == 31 && !RcBit(w1) &&
+      !(w1 & 0x400)) {
+    const uint32_t t = RA(w0), xo = Xo10(w1);
+    const bool logical = xo == 444 || xo == 316 || xo == 28;
+    if (xo == 266 || logical) {
+      const uint32_t dst = logical ? RA(w1) : RD(w1);
+      const uint32_t s1 = logical ? RD(w1) : RA(w1), s2 = RB(w1);
+      if (s1 == t || s2 == t) {
+        const uint32_t other = s2 == t ? s1 : s2;
+        out.insn = Make(nullptr, GprSlot(dst), GprSlot(t), GprSlot(RD(w0)), GprSlot(other), RB(w0));
+        out.insn.fn = PickFwd<kFwRb, kFwRc>(fwd, out.insn, [xo](auto W) -> HandlerFn {
+          constexpr unsigned V = W.value;
+          if (xo == 266)
+            return &SrawiAlu<Alu::kAdd, V>;
+          if (xo == 444)
+            return &SrawiAlu<Alu::kOr, V>;
+          if (xo == 316)
+            return &SrawiAlu<Alu::kXor, V>;
+          return &SrawiAlu<Alu::kAnd, V>;
+        });
+        out.fwd_out = GprSlot(dst);
+        return true;
+      }
+    }
+  }
+  // 6c. Two consecutive mr (or rD,rS,rS without Rc)
+  const auto is_mr = [](uint32_t w, uint32_t& dst, uint32_t& src) {
+    if (Op(w) != 31 || Xo10(w) != 444 || RcBit(w) || RD(w) != RB(w))
+      return false;
+    dst = RA(w);
+    src = RD(w);
+    return true;
+  };
+  uint32_t md0, ms0, md1, ms1;
+  if (is_mr(w0, md0, ms0) && is_mr(w1, md1, ms1)) {
+    out.insn = Make(nullptr, GprSlot(md0), GprSlot(ms0), GprSlot(md1), GprSlot(ms1));
+    out.insn.fn = PickFwd<kFwRa, kFwRc>(
+        fwd, out.insn, [](auto W) -> HandlerFn { return &MrPair<W.value>; });
+    out.fwd_out = GprSlot(md1);
+    return true;
+  }
   // 7. Two of add/mullw/and/or/xor into one register, the second reading the first's result once.
   const auto pair_op = [](uint32_t w, uint32_t& d, uint32_t& s1, uint32_t& s2) {
     if (Op(w) != 31 || RcBit(w) || (w & 0x400))
@@ -4089,6 +7087,43 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
     out.insn = Make(nullptr, GprSlot(d0), GprSlot(a0), GprSlot(b0), GprSlot(a1 == d0 ? b1 : a1));
     out.insn.fn = PickFwd<kFwRa, kFwRb, kFwRc>(
         fwd, out.insn, [k0, k1](auto W) { return AluPairFor<W.value>(k0, k1); });
+    out.fwd_out = GprSlot(d0);
+    return true;
+  }
+  // 7b. Two ALU ops with different destinations (e.g. mullw rT,rA,rB ; add rD,rD,rT)
+  if ((k0 == 0 || k0 == 1 || k0 == 4) && (k1 == 0 || k1 == 4) && d1 != d0 &&
+      ((a1 == d1 && b1 == d0) || (b1 == d1 && a1 == d0))) {
+    out.insn = Make(nullptr, GprSlot(d1), GprSlot(a0), GprSlot(b0), GprSlot(d0));
+    const int i0 = k0 == 0 ? 0 : k0 == 1 ? 1 : 2;
+    const int i1 = k1 == 0 ? 0 : 1;
+    out.insn.fn = PickFwd<kFwRa, kFwRb, kFwRd>(fwd, out.insn, [i0, i1](auto W) -> HandlerFn {
+      constexpr unsigned V = W.value;
+      static constexpr HandlerFn kT[3][2] = {
+          {&AluPairDiff<Alu::kAdd, Alu::kAdd, V>, &AluPairDiff<Alu::kAdd, Alu::kXor, V>},
+          {&AluPairDiff<Alu::kMullw, Alu::kAdd, V>, &AluPairDiff<Alu::kMullw, Alu::kXor, V>},
+          {&AluPairDiff<Alu::kXor, Alu::kAdd, V>, &AluPairDiff<Alu::kXor, Alu::kXor, V>}};
+      return kT[i0][i1];
+    });
+    out.fwd_out = GprSlot(d1);
+    return true;
+  }
+  // 7c. ALU op followed by stw/stwu of its result (rP != rD and rP != 0)
+  if ((k0 == 0 || k0 == 1 || k0 == 2 || k0 == 3 || k0 == 4) &&
+      (Op(w1) == 36 || Op(w1) == 37) && RD(w1) == d0 && RA(w1) != 0 && RA(w1) != d0) {
+    const bool upd = Op(w1) == 37;
+    out.insn = Make(nullptr, GprSlot(d0), GprSlot(a0), GprSlot(b0), GprSlot(RA(w1)),
+                    static_cast<uint32_t>(Simm16(w1)));
+    out.insn.fn = PickFwd<kFwRa, kFwRb>(fwd, out.insn, [k0, upd](auto W) -> HandlerFn {
+      constexpr unsigned V = W.value;
+      static constexpr HandlerFn kT[2][5] = {
+          {&AluStore<Alu::kAdd, false, V>, &AluStore<Alu::kMullw, false, V>,
+           &AluStore<Alu::kAnd, false, V>, &AluStore<Alu::kOr, false, V>,
+           &AluStore<Alu::kXor, false, V>},
+          {&AluStore<Alu::kAdd, true, V>, &AluStore<Alu::kMullw, true, V>,
+           &AluStore<Alu::kAnd, true, V>, &AluStore<Alu::kOr, true, V>,
+           &AluStore<Alu::kXor, true, V>}};
+      return kT[upd][k0];
+    });
     out.fwd_out = GprSlot(d0);
     return true;
   }
@@ -4354,7 +7389,8 @@ bool Vm::Call(PPCContext& ctx, uint8_t* base, uint32_t pc) {
     entry = LookupLocked(pc);
   }
   ctx.lr = kVmExitAddress;
-  VmThread th;
+  static const std::atomic<bool> kNeverStop{false};
+  VmThread th(ctx.stop_requested ? ctx.stop_requested : &kNeverStop);
   entry->fn(&ctx, base, entry, 0, &th, 0.0);
   ctx.lr = saved_lr;
   if (ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) {
@@ -4390,12 +7426,21 @@ const VmInsn* Vm::Translate(uint32_t start) {
   const uint32_t end = start + static_cast<uint32_t>(4 * n);
 
   // Instructions something branches or returns to cannot be the tail of a fused pair.
+  std::vector<bool> is_branch_target(n + 1, false);
   std::vector<bool> is_target(n + 1, false);
+  std::vector<bool> in_loop(n, false);
   for (size_t i = 0; i < n; ++i) {
     uint32_t t;
     const uint32_t pc = start + static_cast<uint32_t>(4 * i);
-    if (BranchTarget(words[i], pc, t) && t >= start && t < end)
-      is_target[(t - start) / 4] = true;
+    if (BranchTarget(words[i], pc, t) && t >= start && t < end) {
+      const size_t ti = (t - start) / 4;
+      is_branch_target[ti] = true;
+      is_target[ti] = true;
+      if (t <= pc) {
+        for (size_t u = ti; u <= i; ++u)
+          in_loop[u] = true;
+      }
+    }
     if (LinksReturn(words[i]))
       is_target[i + 1] = true;
   }
@@ -4411,6 +7456,7 @@ const VmInsn* Vm::Translate(uint32_t start) {
 
   std::vector<Lowered> out;
   std::vector<int> guest_to_vm(n + 1, -1);
+  std::vector<bool> inlined_ret(n + 1, false);
   std::vector<Lowered> extra;
   const std::function<int(uint32_t)> host_fn = host_index;
   bool ended = false;
@@ -4420,7 +7466,7 @@ const VmInsn* Vm::Translate(uint32_t start) {
   for (size_t i = 0; i < n; ++i) {
     const uint32_t pc = start + static_cast<uint32_t>(4 * i);
     guest_to_vm[i] = static_cast<int>(out.size());
-    if (is_target[i])
+    if (is_branch_target[i] || (is_target[i] && !inlined_ret[i]))
       fwd = ffwd = kFwdUnknown;
     if (options_.count_insns && leader[i]) {
       size_t len = 1;
@@ -4430,7 +7476,267 @@ const VmInsn* Vm::Translate(uint32_t start) {
       c.insn = Make(&Count, 0, 0, 0, 0, static_cast<uint32_t>(len));
       out.push_back(c);
     }
-    Lowered l, l2;
+    // Small pure-leaf bl inlining inside loops: when a looped bl targets a short leaf function
+    // (<= 16 insns, ending in blr, no nested calls/traps/mtlr/backward branches, not a host hook),
+    // set LR and inline its fused body directly so bl/blr dispatch and return-stack traffic vanish.
+    if (options_.fuse && !options_.count_insns && in_loop[i] && Op(words[i]) == 18 &&
+        !(words[i] & 2) && (words[i] & 1)) {
+      int32_t li = static_cast<int32_t>(words[i] & 0x03FFFFFC);
+      li = (li << 6) >> 6;
+      const uint32_t target = pc + li;
+      const bool in_region = target >= start && target < end;
+      const uint32_t hi_base = start & ~0xFFFFu;
+      const bool safe_nearby =
+          !IsMmio(target) && IsPlain(target) == IsPlain(start) &&
+          (IsPlain(start)
+               ? (target >= 0x1000u && target <= MMIOBlockBase(MMIOBlock::kGPU) - 64u &&
+                  std::abs(static_cast<int64_t>(target) - static_cast<int64_t>(start)) <= 0x8000)
+               : (target >= hi_base && target <= hi_base + 0x10000u - 64u));
+      if ((in_region || safe_nearby) && host_index(target) < 0) {
+        constexpr size_t kMaxLeaf = 16;
+        std::vector<uint32_t> lw;
+        bool valid_leaf = false;
+        for (size_t k = 0; k <= kMaxLeaf; ++k) {
+          const uint32_t lpc = target + static_cast<uint32_t>(4 * k);
+          if (!in_region && IsPlain(start) && !IsPlain(lpc))
+            break;
+          const uint32_t wk =
+              (lpc >= start && lpc < end) ? words[(lpc - start) / 4] : Load<uint32_t>(base_, lpc);
+          if (wk == 0x4E800020u) {  // blr
+            valid_leaf = true;
+            break;
+          }
+          if (k == kMaxLeaf)
+            break;
+          if (LinksReturn(wk) || Op(wk) == 17 || Op(wk) == 2 || Op(wk) == 3 ||
+              (Op(wk) == 31 && (Xo10(wk) == 4 || Xo10(wk) == 68)) ||
+              (Op(wk) == 31 && Xo10(wk) == 467 && (RA(wk) | (RB(wk) << 5)) == 8) ||
+              (Op(wk) == 19 && (Xo10(wk) == 16 || Xo10(wk) == 528)) ||
+              ((Op(wk) == 16 || Op(wk) == 18) && (wk & 2)) || !CanLower(wk)) {
+            break;
+          }
+          lw.push_back(wk);
+        }
+        const size_t m = lw.size();
+        const uint32_t leaf_end = target + static_cast<uint32_t>(4 * m);
+        std::vector<bool> leaf_target(m + 1, false);
+        if (valid_leaf) {
+          for (size_t k = 0; k < m; ++k) {
+            uint32_t bt = 0;
+            const uint32_t lpc = target + static_cast<uint32_t>(4 * k);
+            if (BranchTarget(lw[k], lpc, bt)) {
+              if (bt <= lpc || bt > leaf_end) {
+                valid_leaf = false;
+                break;
+              }
+              leaf_target[(bt - target) / 4] = true;
+            }
+          }
+        }
+        if (valid_leaf) {
+          // Fuse SetLr into a preceding MrPair when the bl is not a branch target.
+          bool fused_lr = false;
+          if (!out.empty() && !is_branch_target[i] && !(is_target[i] && !inlined_ret[i])) {
+            auto& prev = out.back().insn;
+            if (prev.fn == &MrPair<kFwNone>) {
+              prev.fn = &MrPairSetLr<kFwNone>;
+              prev.imm = pc + 4;
+              fused_lr = true;
+            } else if (prev.fn == &MrPair<kFwRa>) {
+              prev.fn = &MrPairSetLr<kFwRa>;
+              prev.imm = pc + 4;
+              fused_lr = true;
+            } else if (prev.fn == &MrPair<kFwRc>) {
+              prev.fn = &MrPairSetLr<kFwRc>;
+              prev.imm = pc + 4;
+              fused_lr = true;
+            }
+          }
+          if (!fused_lr) {
+            Lowered sl;
+            sl.insn = Make(&SetLr, 0, 0, 0, 0, pc + 4);
+            sl.fwd_out = kFwdKeep;
+            sl.ffwd_out = kFwdKeep;
+            out.push_back(sl);
+          }
+          std::vector<Lowered> leaf_out;
+          std::vector<int> leaf_to_vm(m + 1, -1);
+          for (size_t k = 0; k < m; ++k) {
+            const uint32_t lpc = target + static_cast<uint32_t>(4 * k);
+            leaf_to_vm[k] = static_cast<int>(leaf_out.size());
+            if (leaf_target[k])
+              fwd = ffwd = kFwdUnknown;
+            Lowered ll, ll2;
+            size_t lc = 0;
+            if (TryFuseWide(lw, leaf_target, k, lpc, ll, ll2, lc, fwd)) {
+              fwd = FwdAfter(fwd, ll.fwd_out);
+              ffwd = FwdAfter(ffwd, ll.ffwd_out);
+              leaf_out.push_back(ll);
+              leaf_out.push_back(ll2);
+              stats_.fused += lc - 1;
+              k += lc - 1;
+              continue;
+            }
+            ll = Lowered{};
+            if (k + 2 < m && !leaf_target[k + 1] && !leaf_target[k + 2] &&
+                TryFuse3(lw[k], lw[k + 1], lw[k + 2], lpc, ll, ll2, fwd)) {
+              fwd = FwdAfter(fwd, ll.fwd_out);
+              leaf_out.push_back(ll);
+              leaf_out.push_back(ll2);
+              stats_.fused += 2;
+              k += 2;
+              continue;
+            }
+            ll = Lowered{};
+            if (k + 2 < m && !leaf_target[k + 1] && !leaf_target[k + 2] &&
+                TryIfConvert(lw[k], lw[k + 1], lw[k + 2], lpc, ll, fwd)) {
+              fwd = FwdAfter(fwd, ll.fwd_out);
+              leaf_out.push_back(ll);
+              stats_.fused += 2;
+              k += 2;
+              continue;
+            }
+            ll = Lowered{};
+            if (k + 1 < m && !leaf_target[k + 1] &&
+                TryFuse(lw[k], lw[k + 1], lpc, ll, fwd, ffwd)) {
+              fwd = FwdAfter(fwd, ll.fwd_out);
+              ffwd = FwdAfter(ffwd, ll.ffwd_out);
+              leaf_out.push_back(ll);
+              ++stats_.fused;
+              ++k;
+              continue;
+            }
+            ll = Lowered{};
+            extra.clear();
+            LowerOne(lw[k], lpc, ll, extra, host_fn, fwd, ffwd);
+            fwd = FwdAfter(fwd, ll.fwd_out);
+            ffwd = FfwdAfter(ffwd, lw[k], ll);
+            leaf_out.push_back(ll);
+            for (auto& e : extra) {
+              fwd = FwdAfter(fwd, e.fwd_out);
+              leaf_out.push_back(e);
+            }
+          }
+          leaf_to_vm[m] = static_cast<int>(leaf_out.size());
+          bool has_branch_to_end = false;
+          for (size_t k = 0; k < leaf_out.size(); ++k) {
+            if (!leaf_out[k].has_target)
+              continue;
+            const int dest = leaf_to_vm[(leaf_out[k].target - target) / 4];
+            if (dest == leaf_to_vm[m])
+              has_branch_to_end = true;
+            leaf_out[k].insn.imm = static_cast<uint32_t>(dest - static_cast<int>(k));
+            leaf_out[k].has_target = false;
+          }
+          if (has_branch_to_end)
+            fwd = ffwd = kFwdUnknown;
+          out.insert(out.end(), leaf_out.begin(), leaf_out.end());
+          inlined_ret[i + 1] = true;
+          ++stats_.fused;
+          continue;
+        }
+      }
+    }
+    Lowered l, l2, l3, l4;
+    size_t consumed = 0;
+    if (options_.fuse && !options_.count_insns &&
+        TryFuseCountedFpLoop(words, leader, i, pc, l, l2, l3, l4, consumed)) {
+      fwd = FwdAfter(fwd, l.fwd_out);
+      ffwd = FwdAfter(ffwd, l.ffwd_out);
+      out.push_back(l);
+      out.push_back(l2);
+      out.push_back(l3);
+      out.push_back(l4);
+      stats_.fused += consumed - 1;
+      i += consumed - 1;
+      continue;
+    }
+    l = Lowered{};
+    if (options_.fuse && !options_.count_insns &&
+        TryFuseCountedStructLoop(words, leader, i, pc, l, l2, l3, consumed)) {
+      fwd = FwdAfter(fwd, l.fwd_out);
+      ffwd = FwdAfter(ffwd, l.ffwd_out);
+      out.push_back(l);
+      out.push_back(l2);
+      out.push_back(l3);
+      stats_.fused += consumed - 1;
+      i += consumed - 1;
+      continue;
+    }
+    l = Lowered{};
+    if (options_.fuse && !options_.count_insns &&
+        TryFuseScanLoop(words, leader, i, pc, l, l2, consumed)) {
+      fwd = FwdAfter(fwd, l.fwd_out);
+      ffwd = FwdAfter(ffwd, l.ffwd_out);
+      out.push_back(l);
+      out.push_back(l2);
+      stats_.fused += consumed - 1;
+      i += consumed - 1;
+      continue;
+    }
+    l = Lowered{};
+    if (options_.fuse && TryFuseWide(words, leader, i, pc, l, l2, consumed, fwd)) {
+      fwd = FwdAfter(fwd, l.fwd_out);
+      ffwd = FwdAfter(ffwd, l.ffwd_out);
+      out.push_back(l);
+      out.push_back(l2);
+      stats_.fused += consumed - 1;
+      i += consumed - 1;
+      continue;
+    }
+    // Single-record contiguous FP load/store block (N=6,4,3 lfs/lfd/stfs/stfd off one base).
+    if (options_.fuse) {
+      const uint32_t w0 = words[i], o0 = Op(w0);
+      if ((o0 == 48 || o0 == 50 || o0 == 52 || o0 == 54) && RA(w0) != 0) {
+        const bool single = (o0 == 48 || o0 == 52);
+        const bool store = (o0 == 52 || o0 == 54);
+        const int32_t stride = single ? 4 : 8;
+        const uint32_t base_r = RA(w0), f0 = RD(w0);
+        const int32_t d0 = Simm16(w0);
+        size_t run = 1;
+        while (run < 6 && i + run < n && !leader[i + run] && f0 + run < 32) {
+          const uint32_t wk = words[i + run];
+          if (Op(wk) != o0 || RA(wk) != base_r || RD(wk) != f0 + run ||
+              Simm16(wk) != d0 + static_cast<int32_t>(run) * stride)
+            break;
+          ++run;
+        }
+        const size_t use = run >= 6 ? 6 : run >= 4 ? 4 : run >= 3 ? 3 : 0;
+        if (use) {
+          l = Lowered{};
+          l.insn = Make(nullptr, f0, GprSlot(base_r), static_cast<uint32_t>(use), 0,
+                        static_cast<uint32_t>(d0));
+          l.insn.fn = PickFwd<kFwRa>(fwd, l.insn, [&](auto W) -> HandlerFn {
+            constexpr unsigned V = W.value;
+            if (single) {
+              if (store)
+                return use == 6   ? &FpBlock<true, true, 6, V>
+                       : use == 4 ? &FpBlock<true, true, 4, V>
+                                  : &FpBlock<true, true, 3, V>;
+              return use == 6   ? &FpBlock<true, false, 6, V>
+                     : use == 4 ? &FpBlock<true, false, 4, V>
+                                : &FpBlock<true, false, 3, V>;
+            }
+            if (store)
+              return use == 6   ? &FpBlock<false, true, 6, V>
+                     : use == 4 ? &FpBlock<false, true, 4, V>
+                                : &FpBlock<false, true, 3, V>;
+            return use == 6   ? &FpBlock<false, false, 6, V>
+                   : use == 4 ? &FpBlock<false, false, 4, V>
+                              : &FpBlock<false, false, 3, V>;
+          });
+          l.fwd_out = kFwdKeep;
+          l.ffwd_out = store ? kFwdKeep : static_cast<int>(f0 + use - 1);
+          fwd = FwdAfter(fwd, l.fwd_out);
+          ffwd = FwdAfter(ffwd, l.ffwd_out);
+          out.push_back(l);
+          stats_.fused += use - 1;
+          i += use - 1;
+          continue;
+        }
+      }
+    }
+    l = Lowered{};
     if (options_.fuse && i + 2 < n && !leader[i + 1] && !leader[i + 2] &&
         TryFuse3(words[i], words[i + 1], words[i + 2], pc, l, l2, fwd)) {
       fwd = FwdAfter(fwd, l.fwd_out);
@@ -4535,6 +7841,8 @@ const VmInsn* Vm::Translate(uint32_t start) {
     if (l.target >= start && l.target < end && guest_to_vm[(l.target - start) / 4] >= 0)
       dest = guest_to_vm[(l.target - start) / 4];
     if (dest < 0 && l.jump) {
+      if (i > 0 && out[i - 1].insn.fn == &CallDirect)
+        out[i - 1].insn.fn = &CallDirectStub;
       l.insn = MakeStub(l.target);
       continue;
     }
@@ -4555,7 +7863,8 @@ const VmInsn* Vm::Translate(uint32_t start) {
     p[i] = out[i].insn;
   entries_[start] = p;
   for (size_t i = 0; i < n; ++i) {
-    if (is_target[i + 1] && i + 1 < n && guest_to_vm[i + 1] >= 0) {
+    if ((is_branch_target[i + 1] || (is_target[i + 1] && !inlined_ret[i + 1])) && i + 1 < n &&
+        guest_to_vm[i + 1] >= 0) {
       entries_.try_emplace(start + static_cast<uint32_t>(4 * (i + 1)), p + guest_to_vm[i + 1]);
     }
   }

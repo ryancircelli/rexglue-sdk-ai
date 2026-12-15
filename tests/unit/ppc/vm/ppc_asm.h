@@ -147,6 +147,7 @@ class Asm {
   void stwu(uint32_t s, int32_t o, uint32_t a) { Emit(D(37, s, a, o)); }
   void stb(uint32_t s, int32_t o, uint32_t a) { Emit(D(38, s, a, o)); }
   void lhz(uint32_t d, int32_t o, uint32_t a) { Emit(D(40, d, a, o)); }
+  void lhzu(uint32_t d, int32_t o, uint32_t a) { Emit(D(41, d, a, o)); }
   void lha(uint32_t d, int32_t o, uint32_t a) { Emit(D(42, d, a, o)); }
   void sth(uint32_t s, int32_t o, uint32_t a) { Emit(D(44, s, a, o)); }
   void lfs(uint32_t d, int32_t o, uint32_t a) { Emit(D(48, d, a, o)); }

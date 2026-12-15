@@ -861,3 +861,884 @@ TEST_CASE("Superinstructions match unfused lowering on aliasing and control flow
   CHECK(c.r1.u64 == kData + 0x8000);
   CHECK(Gpr(const_cast<PPCContext&>(c), 10).u64 == 2 * (0x12345678ull | 0x9ABCDEF1ull));
 }
+
+TEST_CASE("Wave 3 superinstructions match unfused lowering including aliasing edge cases",
+          "[ppc_vm]") {
+  GuestMemory mem[2];
+  PPCContext ctx[2];
+  uint64_t fused = 0;
+
+  auto build = [](ppcasm::Asm& a) {
+    a.mflr(28);
+    // 1. MrPair + aliasing chain (r6 reads r5 just written)
+    a.mr(5, 3);
+    a.mr(6, 5);
+    // 2. SrawiAlu with negative value (checks XER.CA and result)
+    a.li(7, -19);
+    a.srawi(8, 7, 2);
+    a.add(9, 7, 8);
+    // 3. StructLoad4 (lwz, lwz, lhz, lbz) + (lwz x4) + (lwz x3) + MixedLoadPair + WordStoreMulti
+    a.lwz(10, 0, 3);
+    a.lwz(11, 4, 3);
+    a.lhz(12, 8, 3);
+    a.lbz(13, 10, 3);
+    a.stw(10, 0, 4);
+    a.stw(11, 4, 4);
+    a.stw(12, 8, 4);
+    a.stw(13, 12, 4);
+    a.lwz(14, 0, 4);
+    a.lwz(15, 4, 4);
+    a.lwz(16, 8, 4);
+    a.stw(14, 16, 4);
+    a.stw(15, 20, 4);
+    a.stw(16, 24, 4);
+    a.lhz(17, 8, 3);
+    a.lbz(18, 10, 3);
+    // Aliasing: 2nd load overwrites base register -> must NOT fuse all 4
+    a.mr(19, 3);
+    a.lwz(20, 0, 19);
+    a.lwz(19, 12, 19);  // replaces base r19 with kData + 0x40
+    a.lhz(21, 0, 19);
+    a.lbz(22, 2, 19);
+    // 4. AluRotateAlu: in-place and distinct regs + aliasing (rY == rT)
+    a.add(10, 10, 11);
+    a.rlwinm(10, 10, 3, 0, 31);
+    a.xor_(10, 10, 12);
+    a.add(23, 14, 15);
+    a.rlwinm(24, 23, 5, 4, 27);
+    a.xor_(25, 24, 24);  // rY == rT aliasing
+    // 5. RotateAlu2 + aliasing (rD == rT)
+    a.rlwinm(8, 10, 7, 0, 24);
+    a.xor_(10, 10, 8);
+    a.rlwinm(8, 10, 11, 16, 31);
+    a.xor_(10, 10, 8);
+    // 6. AluPairDiff (MAC: mullw rT; add rD, rD, rT) + rD == rA aliasing
+    a.mullw(26, 10, 11);
+    a.add(14, 14, 26);
+    a.mullw(26, 15, 11);
+    a.add(15, 15, 26);
+    // 7. AluPairStore & AluStore + aliasing (rP == rD must NOT fuse)
+    a.addi(27, 4, 0x40);
+    a.add(10, 10, 14);
+    a.mullw(10, 10, 13);
+    a.stwu(10, 4, 27);
+    a.add(11, 11, 10);
+    a.stw(11, 8, 27);
+    // Aliasing: add writes r29, stw uses r29 as base -> must stay unfused and match!
+    a.mr(29, 4);
+    a.li(8, 0x60);
+    a.add(29, 29, 8);
+    a.stw(29, 0, 29);
+    // 8. AluStoreStepBdnz + StwuBdnz + AddiCmpBranch
+    a.li(8, 4);
+    a.mtctr(8);
+    a.addi(29, 4, 0x80);
+    a.Label("asb");
+    a.add(11, 11, 14);
+    a.stw(11, 0, 29);
+    a.addi(29, 29, 4);
+    a.bdnz("asb");
+    a.li(8, 3);
+    a.mtctr(8);
+    a.Label("stwu_loop");
+    a.stwu(11, 4, 29);
+    a.bdnz("stwu_loop");
+    a.li(8, 5);
+    a.Label("acb");
+    a.add(11, 11, 8);
+    a.addi(8, 8, -1);
+    a.cmpwi(0, 8, 0);
+    a.bne(0, "acb");
+    // 9. ScanAluLoop: 0-op (3-insn lbzu, lhzu, lwzu), 1-op (add), 2-op (xor+mullw & signed cmp)
+    a.addi(29, 3, 0x200 - 1);
+    a.Label("scan0");
+    a.lbzu(8, 1, 29);
+    a.cmplwi(0, 8, 0);
+    a.bne(0, "scan0");
+    a.addi(29, 3, 0x220 - 2);
+    a.Label("scanh");
+    a.lhzu(8, 2, 29);
+    a.cmplwi(0, 8, 0);
+    a.bne(0, "scanh");
+    a.addi(29, 3, 0x200 - 1);
+    a.li(30, 0);
+    a.Label("scan1");
+    a.lbzu(8, 1, 29);
+    a.cmplwi(0, 8, 0);
+    a.beq(0, "scan1_done");
+    a.add(30, 30, 8);
+    a.b("scan1");
+    a.Label("scan1_done");
+    a.addi(29, 3, 0x200 - 1);
+    a.li(31, 7);
+    a.li(26, 33);
+    a.Label("scan2");
+    a.lbzu(8, 1, 29);
+    a.cmpwi(2, 8, 0);
+    a.beq(2, "scan2_done");
+    a.add(31, 31, 8);
+    a.mullw(31, 31, 26);
+    a.b("scan2");
+    a.Label("scan2_done");
+    // 10. PtrChaseLoop: linked list walk with counter
+    a.addi(29, 3, 0x300);
+    a.li(26, 0);
+    a.Label("ptr_walk");
+    a.lwz(29, 0, 29);
+    a.cmplwi(3, 29, 0);
+    a.beq(3, "ptr_done");
+    a.addi(26, 26, 1);
+    a.b("ptr_walk");
+    a.Label("ptr_done");
+    // 11. FpBlock (N=6,4,3), FpTripleArith, FpPairArith (with dest->src aliasing), FpBlockStoreBdnz
+    a.li(8, 2);
+    a.mtctr(8);
+    a.addi(29, 3, 0x400);
+    a.Label("fploop");
+    a.lfs(1, 0, 29);
+    a.lfs(2, 4, 29);
+    a.lfs(3, 8, 29);
+    a.lfs(4, 12, 29);
+    a.lfs(5, 16, 29);
+    a.lfs(6, 20, 29);
+    a.fmadds(5, 1, 2, 5);
+    a.fmuls(4, 4, 3);
+    a.fmuls(6, 6, 3);
+    a.fmadds(1, 4, 2, 1);
+    a.fmadds(2, 5, 2, 2);
+    a.fmadds(3, 6, 2, 3);
+    a.fneg(5, 5);
+    a.fmuls(5, 5, 4);
+    a.fsubs(2, 6, 2);
+    a.fadds(1, 1, 2);
+    a.fmuls(1, 1, 3);
+    a.stfs(1, 0, 29);
+    a.stfs(2, 4, 29);
+    a.stfs(3, 8, 29);
+    a.stfs(4, 12, 29);
+    a.stfs(5, 16, 29);
+    a.stfs(6, 20, 29);
+    a.addi(29, 29, 24);
+    a.bdnz("fploop");
+    // Cross-region CallDirectStub test
+    a.bl_abs(kCode + 0x1000);
+    a.mtlr(28);
+    a.blr();
+  };
+
+  for (int f = 0; f < 2; ++f) {
+    ppcasm::Asm a(kCode);
+    build(a);
+    a.Place(mem[f].base);
+    // Remote callee at kCode + 0x1000
+    ppcasm::Asm callee(kCode + 0x1000);
+    callee.addi(30, 30, 123);
+    callee.blr();
+    callee.Place(mem[f].base);
+
+    mem[f].Put32(kData + 0, 0x13579BDF);
+    mem[f].Put32(kData + 4, 0x2468ACE0);
+    mem[f].Put16(kData + 8, 0xBEEF);
+    mem[f].base[kData + 10] = 0x5A;
+    mem[f].Put32(kData + 12, kData + 0x40);
+    mem[f].Put16(kData + 0x40, 0x4321);
+    mem[f].base[kData + 0x42] = 0x99;
+    std::memcpy(mem[f].base + kData + 0x200, "wave3-vm-test!", 15);
+    mem[f].Put16(kData + 0x220, 0x1111);
+    mem[f].Put16(kData + 0x222, 0x2222);
+    mem[f].Put16(kData + 0x224, 0);
+    // 4-node linked list
+    mem[f].Put32(kData + 0x300, kData + 0x310);
+    mem[f].Put32(kData + 0x310, kData + 0x320);
+    mem[f].Put32(kData + 0x320, kData + 0x330);
+    mem[f].Put32(kData + 0x330, 0);
+    // 2 particles x 6 floats
+    for (uint32_t k = 0; k < 12; ++k)
+      mem[f].PutF(kData + 0x400 + 4 * k, 0.25f * static_cast<float>(k + 1) - 1.25f);
+
+    ResetContext(ctx[f]);
+    ctx[f].r3.u64 = kData;
+    ctx[f].r4.u64 = kData + 0x1000;
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(ctx[f], mem[f].base, kCode));
+    if (f == 1)
+      fused = vm.stats().fused;
+  }
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(std::memcmp(mem[0].base, mem[1].base, GuestMemory::kSize) == 0);
+  CHECK(fused >= 35);
+  CHECK(ctx[1].r26.u64 == 3);
+}
+
+TEST_CASE("Wave 3 superinstructions match unfused on high (>= 0x80000000) non-plain addresses",
+          "[ppc_vm]") {
+  // Guest addresses >= 0x80000000 (XEX code/rodata and DLL segments) miss IsPlain() and tail-call
+  // the slow paths. Verify every slow path matches unfused lowering with zero double-mutation,
+  // including RotateLwzxFast when rT == rS (rlwinm r9, r9, 2, ... ; lwzx r10, r3, r9).
+  constexpr uint32_t kHiBase = 0x82000000u;
+  constexpr uint32_t kHiCode = kHiBase;
+  constexpr uint32_t kHiData = kHiBase + 0x4000u;
+  constexpr size_t kBufSize = 0x10000u;
+
+  std::vector<uint8_t> buf[2];
+  PPCContext ctx[2];
+  for (int f = 0; f < 2; ++f) {
+    buf[f].assign(kBufSize, 0);
+    uint8_t* fake_base = buf[f].data() - kHiBase;
+    auto put32 = [&](uint32_t ea, uint32_t v) {
+      const uint32_t be = std::byteswap(v);
+      std::memcpy(fake_base + ea, &be, 4);
+    };
+    auto put16 = [&](uint32_t ea, uint16_t v) {
+      const uint16_t be = std::byteswap(v);
+      std::memcpy(fake_base + ea, &be, 2);
+    };
+    auto putf = [&](uint32_t ea, float v) { put32(ea, std::bit_cast<uint32_t>(v)); };
+
+    // Table for RotateLwzxFast (r9 = 3 -> offset 12 -> 0xCAFEBABE, NOT offset 48)
+    for (uint32_t k = 0; k < 16; ++k)
+      put32(kHiData + 4 * k, 0x11110000u + k);
+    put32(kHiData + 12, 0xCAFEBABEu);
+    put16(kHiData + 0x48, 0xBEEF);
+    fake_base[kHiData + 0x4A] = 0x77;
+    std::memcpy(fake_base + kHiData + 0x100, "highmem", 8);
+    // Linked list at high addresses
+    put32(kHiData + 0x200, kHiData + 0x210);
+    put32(kHiData + 0x210, kHiData + 0x220);
+    put32(kHiData + 0x220, 0);
+    for (uint32_t k = 0; k < 6; ++k)
+      putf(kHiData + 0x300 + 4 * k, 1.5f + static_cast<float>(k));
+
+    ppcasm::Asm a(kHiCode);
+    // RotateLwzxFast with rT == rS (the exact in-place shift case)
+    a.li(9, 3);
+    a.rlwinm(9, 9, 2, 0, 29);
+    a.lwzx(10, 3, 9);
+    // StructLoad4 slow path (lwz, lwz, lhz, lbz)
+    a.lwz(11, 0, 3);
+    a.lwz(12, 4, 3);
+    a.lhz(13, 0x48, 3);
+    a.lbz(14, 0x4A, 3);
+    // WordLoadTriple + WordStoreMulti slow paths
+    a.lwz(15, 0, 3);
+    a.lwz(16, 4, 3);
+    a.lwz(17, 8, 3);
+    a.stw(15, 0x80, 3);
+    a.stw(16, 0x84, 3);
+    a.stw(17, 0x88, 3);
+    // AluPairStore + AluStore + AluStoreStepBdnz slow paths
+    a.addi(20, 3, 0x90);
+    a.add(11, 11, 12);
+    a.mullw(11, 11, 14);
+    a.stwu(11, 4, 20);
+    a.add(12, 12, 11);
+    a.stw(12, 8, 20);
+    a.li(8, 2);
+    a.mtctr(8);
+    a.addi(21, 3, 0xB0);
+    a.Label("hi_asb");
+    a.add(12, 12, 11);
+    a.stw(12, 0, 21);
+    a.addi(21, 21, 4);
+    a.bdnz("hi_asb");
+    // ScanAluLoop slow path
+    a.addi(22, 3, 0x100 - 1);
+    a.li(23, 0);
+    a.li(24, 33);
+    a.Label("hi_scan");
+    a.lbzu(25, 1, 22);
+    a.cmplwi(0, 25, 0);
+    a.beq(0, "hi_scan_done");
+    a.xor_(23, 23, 25);
+    a.mullw(23, 23, 24);
+    a.b("hi_scan");
+    a.Label("hi_scan_done");
+    // PtrChaseLoop slow path
+    a.addi(26, 3, 0x200);
+    a.li(27, 0);
+    a.Label("hi_ptr");
+    a.lwz(26, 0, 26);
+    a.cmplwi(1, 26, 0);
+    a.beq(1, "hi_ptr_done");
+    a.addi(27, 27, 1);
+    a.b("hi_ptr");
+    a.Label("hi_ptr_done");
+    // FpBlock + FpBlockStoreBdnz slow paths
+    a.li(8, 1);
+    a.mtctr(8);
+    a.addi(28, 3, 0x300);
+    a.Label("hi_fp");
+    a.lfs(1, 0, 28);
+    a.lfs(2, 4, 28);
+    a.lfs(3, 8, 28);
+    a.lfs(4, 12, 28);
+    a.lfs(5, 16, 28);
+    a.lfs(6, 20, 28);
+    a.stfs(1, 0x40, 28);
+    a.stfs(2, 0x44, 28);
+    a.stfs(3, 0x48, 28);
+    a.stfs(4, 0x4C, 28);
+    a.stfs(5, 0x50, 28);
+    a.stfs(6, 0x54, 28);
+    a.addi(28, 28, 24);
+    a.bdnz("hi_fp");
+    a.blr();
+    a.Place(fake_base);
+
+    ResetContext(ctx[f]);
+    ctx[f].r3.u64 = kHiData;
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(ctx[f], fake_base, kHiCode));
+  }
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(buf[0] == buf[1]);
+  CHECK(ctx[1].r10.u64 == 0xCAFEBABEu);
+  CHECK(ctx[1].r9.u64 == 12u);
+  CHECK(ctx[1].r27.u64 == 2u);
+}
+
+TEST_CASE("Wave 4 superinstructions and loop leaf inlining match unfused and handle aliasing",
+          "[ppc_vm]") {
+  GuestMemory mem[2];
+  PPCContext ctx[2];
+  uint64_t fused = 0;
+
+  auto build = [](ppcasm::Asm& a) {
+    a.mflr(28);
+
+    // 1. Loop leaf-call inlining: MrPairSetLr + SetLr + RotateAluSrawiAlu + CmpSkipAddiAlu +
+    //    MrAddiCmpBranch (both normal and aliased). Also checks LR after loop leaf calls.
+    a.li(14, 0x1357);
+    a.li(15, -19);
+    a.li(16, 12);
+    a.Label("leaf_loop");
+    a.mr(3, 14);
+    a.mr(4, 15);
+    a.bl("leaf_fn");
+    a.add(14, 14, 3);
+    a.bl("leaf_tiny");
+    a.mr(15, 3);
+    a.addi(16, 16, -1);
+    a.cmpwi(0, 16, 0);
+    a.bne(0, "leaf_loop");
+    a.mflr(27);  // Captures LR set by the inlined leaf_tiny call!
+
+    // Non-inlined leaf call (uses mflr/mtlr) inside loop + aliased MrAddiCmpBranch (rA == rD).
+    a.li(16, 4);
+    a.Label("alias_loop");
+    a.bl("non_leaf_fn");
+    a.mr(16, 16);
+    a.addi(16, 16, -1);
+    a.cmplwi(1, 16, 0);
+    a.bne(1, "alias_loop");
+
+    // 2. CmpSkipAddiAlu edge cases: taken/not-taken, addi & li, rX==rD1, rD1==rD2.
+    a.li(17, 10);
+    a.li(18, 25);
+    a.cmpwi(2, 17, 10);
+    a.beq(2, "csaa_skip1");
+    a.addi(17, 17, 5);
+    a.xor_(18, 17, 18);
+    a.Label("csaa_skip1");
+    a.cmpwi(2, 17, 99);
+    a.beq(2, "csaa_skip2");
+    a.addi(17, 17, 7);
+    a.xor_(18, 17, 18);  // rX == rD1 aliasing
+    a.Label("csaa_skip2");
+    a.cmpw(3, 17, 18);
+    a.bgt(3, "csaa_skip3");
+    a.li(17, 42);
+    a.add(17, 17, 18);  // li + rD1 == rD2 aliasing
+    a.Label("csaa_skip3");
+
+    // 3. CmpSkipAddi + bdnz loops: addi & li variants, plus external branch targeting bdnz.
+    a.li(19, 8);
+    a.mtctr(19);
+    a.li(20, 0);
+    a.li(21, -4);
+    a.Label("csab_loop");
+    a.addi(21, 21, 1);
+    a.cmpwi(4, 21, 0);
+    a.bge(4, "csab_skip");
+    a.addi(20, 20, 3);
+    a.Label("csab_skip");
+    a.bdnz("csab_loop");
+
+    a.li(19, 5);
+    a.mtctr(19);
+    a.li(22, 1);
+    a.Label("csab_li_loop");
+    a.cmpwi(5, 22, 3);
+    a.beq(5, "csab_li_skip");
+    a.li(22, 3);
+    a.Label("csab_li_skip");
+    a.bdnz("csab_li_loop");
+
+    // External branch targeting bdnz must NOT fuse CmpSkipAddiBdnz.
+    a.li(19, 4);
+    a.mtctr(19);
+    a.li(23, 0);
+    a.b("csab_ext_entry");
+    a.Label("csab_ext_loop");
+    a.cmpwi(6, 23, 2);
+    a.bge(6, "csab_ext_entry");
+    a.addi(23, 23, 1);
+    a.Label("csab_ext_entry");
+    a.bdnz("csab_ext_loop");
+
+    // 4. DoFpCompare edge cases: <, >, ==, -0.0 == +0.0, and NaN (unordered SO bit).
+    a.lfs(20, 0, 29);   // -1.5f
+    a.lfs(21, 4, 29);   // +2.5f
+    a.lfs(22, 8, 29);   // -0.0f
+    a.lfs(23, 12, 29);  // +0.0f
+    a.lfs(24, 16, 29);  // NaN
+    a.fcmpu(0, 20, 21);
+    a.fcmpu(1, 21, 20);
+    a.fcmpu(2, 22, 23);
+    a.fcmpu(3, 24, 21);
+    a.mfcr(24);
+    a.fcmpu(4, 24, 21);
+    a.bgt(4, "nan_taken");
+    a.addi(24, 24, 1);
+    a.Label("nan_taken");
+
+    // 5. Standalone StructLoad4Mix + GatherAluStore (both stwu and stw, rT==rG and rT!=rG).
+    a.mr(6, 30);  // struct array base
+    a.mr(7, 31);  // output base
+    a.lwz(8, 0, 6);
+    a.lwz(9, 4, 6);
+    a.lhz(10, 8, 6);
+    a.lbz(11, 10, 6);
+    a.add(8, 8, 9);
+    a.rlwinm(8, 8, 3, 0, 31);
+    a.xor_(8, 8, 10);
+    a.rlwinm(12, 8, 2, 20, 29);
+    a.lwzx(12, 12, 26);  // rT == rG (r12)
+    a.add(8, 8, 12);
+    a.mullw(8, 8, 11);
+    a.stwu(8, 4, 7);
+
+    // Distinct rT != rG + non-updating stw
+    a.rlwinm(12, 8, 2, 20, 29);
+    a.lwzx(13, 12, 26);  // rT (13) != rG (12)
+    a.xor_(8, 8, 13);
+    a.add(8, 8, 11);
+    a.stw(8, 8, 7);
+
+    // 6. CountedStructLoop: ctr == 1, ctr == 5 (stw), and ctr == 1030 (> 1024 chunk boundary, stwu).
+    auto emit_struct_loop = [&](const std::string& lbl, uint32_t count, bool stwu_out) {
+      a.li(5, static_cast<int32_t>(count));
+      a.mtctr(5);
+      a.li(11, 0);
+      a.Label(lbl);
+      a.lwz(8, 0, 6);
+      a.lwz(9, 4, 6);
+      a.lhz(10, 8, 6);
+      a.lbz(5, 10, 6);
+      a.add(8, 8, 9);
+      a.rlwinm(8, 8, 3, 0, 31);
+      a.xor_(8, 8, 10);
+      a.rlwinm(12, 8, 2, 20, 29);
+      a.lwzx(12, 12, 26);
+      a.add(8, 8, 12);
+      a.mullw(8, 8, 5);
+      if (stwu_out)
+        a.stwu(8, 4, 7);
+      else
+        a.stw(8, 4, 7);
+      a.add(11, 11, 8);
+      a.stw(11, 4, 6);
+      a.addi(6, 6, 12);
+      a.bdnz(lbl);
+    };
+    emit_struct_loop("csl_one", 1, true);
+    emit_struct_loop("csl_five_stw", 5, false);
+    emit_struct_loop("csl_chunk", 1030, true);
+
+    // 7. Standalone FpArith6 + FcmpSkipFp3Addi (taken & not-taken) + CountedFpArrayLoop
+    //    (ctr == 1, ctr == 1030 crossing chunk boundary, plus variant without addi).
+    a.lfs(10, 20, 29);  // dt = 0.25f
+    a.lfs(11, 24, 29);  // g = -0.5f
+    a.lfs(12, 28, 29);  // drag = 0.99f
+    a.lfs(13, 32, 29);  // damp = 0.75f
+    a.lfs(14, 36, 29);  // zero = 0.0f
+    a.addi(6, 29, 0x100);
+    auto emit_fp_loop = [&](const std::string& lbl, uint32_t count, bool with_addi) {
+      a.li(5, static_cast<int32_t>(count));
+      a.mtctr(5);
+      a.Label(lbl);
+      a.lfs(1, 0, 6);
+      a.lfs(2, 4, 6);
+      a.lfs(3, 8, 6);
+      a.lfs(4, 12, 6);
+      a.lfs(5, 16, 6);
+      a.lfs(6, 20, 6);
+      a.fmadds(5, 11, 10, 5);
+      a.fmuls(4, 4, 12);
+      a.fmuls(6, 6, 12);
+      a.fmadds(1, 4, 10, 1);
+      a.fmadds(2, 5, 10, 2);
+      a.fmadds(3, 6, 10, 3);
+      a.fcmpu(0, 2, 14);
+      a.bge(0, lbl + "_ok");
+      a.fneg(2, 2);
+      a.fneg(5, 5);
+      a.fmuls(5, 5, 13);
+      if (with_addi)
+        a.addi(25, 25, 1);
+      a.Label(lbl + "_ok");
+      a.stfs(1, 0, 6);
+      a.stfs(2, 4, 6);
+      a.stfs(3, 8, 6);
+      a.stfs(4, 12, 6);
+      a.stfs(5, 16, 6);
+      a.stfs(6, 20, 6);
+      a.addi(6, 6, 24);
+      a.bdnz(lbl);
+    };
+    a.li(25, 0);
+    emit_fp_loop("fp_one", 1, true);
+    emit_fp_loop("fp_noaddi", 4, false);
+    emit_fp_loop("fp_chunk", 1030, true);
+
+    // 8. Chunked ScanAluLoop crossing 1024-byte chunk boundary + negative-disp backward scan.
+    a.addi(6, 29, 0x7000 - 1);
+    a.li(9, 7);
+    a.li(10, 33);
+    a.Label("scan_long");
+    a.lbzu(8, 1, 6);
+    a.cmplwi(0, 8, 0);
+    a.beq(0, "scan_long_done");
+    a.xor_(9, 9, 8);
+    a.mullw(9, 9, 10);
+    a.b("scan_long");
+    a.Label("scan_long_done");
+
+    // Backward scan (disp == -1)
+    a.addi(6, 29, 0x7600 + 16);
+    a.li(12, 0);
+    a.Label("scan_back");
+    a.lbzu(8, -1, 6);
+    a.cmplwi(1, 8, 0);
+    a.beq(1, "scan_back_done");
+    a.add(12, 12, 8);
+    a.b("scan_back");
+    a.Label("scan_back_done");
+
+    a.mtlr(28);
+    a.blr();
+
+    // Helper leaf functions placed after caller return.
+    a.Label("leaf_fn");
+    a.rlwinm(5, 3, 7, 0, 24);
+    a.xor_(3, 3, 5);
+    a.srawi(5, 4, 3);
+    a.xor_(3, 3, 5);
+    a.cmpwi(7, 3, 0);
+    a.bge(7, "leaf_pos");
+    a.addi(3, 3, 17);
+    a.xor_(3, 3, 4);
+    a.Label("leaf_pos");
+    a.blr();
+
+    a.Label("leaf_tiny");
+    a.addi(3, 3, 5);
+    a.blr();
+
+    a.Label("non_leaf_fn");
+    a.mflr(29 - 10);  // r19 saves lr -> makes it non-leaf, must not inline
+    a.addi(14, 14, 1);
+    a.mtlr(19);
+    a.blr();
+  };
+
+  constexpr uint32_t kTable = kData;
+  constexpr uint32_t kStructs = kData + 0x2000;
+  constexpr uint32_t kOut = kData + 0x10000;
+  constexpr uint32_t kFpBase = kData + 0x20000;
+
+  for (int f = 0; f < 2; ++f) {
+    ppcasm::Asm a(kCode);
+    build(a);
+    a.Place(mem[f].base);
+
+    for (uint32_t k = 0; k < 1024; ++k)
+      mem[f].Put32(kTable + 4 * k, 0x9E3779B9u * (k + 1));
+    for (uint32_t k = 0; k < 1040; ++k) {
+      const uint32_t off = kStructs + 12 * k;
+      mem[f].Put32(off + 0, 0x10000001u * (k + 1));
+      mem[f].Put32(off + 4, 0x01010101u ^ (k * 17));
+      mem[f].Put16(off + 8, static_cast<uint16_t>((k * 37) & 0xFFFF));
+      mem[f].base[off + 10] = static_cast<uint8_t>((k * 13 + 3) & 0xFF);
+    }
+    // FP constants
+    mem[f].PutF(kFpBase + 0, -1.5f);
+    mem[f].PutF(kFpBase + 4, 2.5f);
+    mem[f].PutF(kFpBase + 8, -0.0f);
+    mem[f].PutF(kFpBase + 12, +0.0f);
+    mem[f].Put32(kFpBase + 16, 0x7FC00000u);  // quiet NaN
+    mem[f].PutF(kFpBase + 20, 0.25f);
+    mem[f].PutF(kFpBase + 24, -0.5f);
+    mem[f].PutF(kFpBase + 28, 0.99f);
+    mem[f].PutF(kFpBase + 32, 0.75f);
+    mem[f].PutF(kFpBase + 36, 0.0f);
+    // 1040 particles x 6 floats (mix of positive and negative y so bounce triggers often)
+    for (uint32_t k = 0; k < 1040; ++k) {
+      const uint32_t off = kFpBase + 0x100 + 24 * k;
+      mem[f].PutF(off + 0, 0.1f * static_cast<float>(k % 17));
+      mem[f].PutF(off + 4, (k % 3 == 0) ? -0.25f : 1.5f);
+      mem[f].PutF(off + 8, -0.3f * static_cast<float>(k % 11));
+      mem[f].PutF(off + 12, 0.5f);
+      mem[f].PutF(off + 16, (k % 3 == 0) ? -1.0f : 0.2f);
+      mem[f].PutF(off + 20, -0.4f);
+    }
+    // 1100-byte string crossing chunk boundary
+    for (uint32_t k = 0; k < 1100; ++k)
+      mem[f].base[kFpBase + 0x7000 + k] = static_cast<uint8_t>('A' + (k % 26));
+    mem[f].base[kFpBase + 0x7000 + 1100] = 0;
+    // Backward-scan buffer: NUL at +0, 15 non-zero bytes at +1..+15
+    mem[f].base[kFpBase + 0x7600] = 0;
+    for (uint32_t k = 1; k <= 15; ++k)
+      mem[f].base[kFpBase + 0x7600 + k] = static_cast<uint8_t>(k * 3);
+
+    ResetContext(ctx[f]);
+    ctx[f].r26.u64 = kTable;
+    ctx[f].r29.u64 = kFpBase;
+    ctx[f].r30.u64 = kStructs;
+    ctx[f].r31.u64 = kOut;
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(ctx[f], mem[f].base, kCode));
+    if (f == 1)
+      fused = vm.stats().fused;
+  }
+
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(std::memcmp(mem[0].base, mem[1].base, GuestMemory::kSize) == 0);
+  CHECK(fused >= 30);
+  CHECK(ctx[1].r25.u64 > 300);  // bounce counter incremented across chunks
+}
+
+TEST_CASE("Wave 4 superinstructions match unfused on high (>= 0x80000000) non-plain addresses",
+          "[ppc_vm]") {
+  constexpr uint32_t kHiBase = 0x82000000u;
+  constexpr uint32_t kHiCode = kHiBase;
+  constexpr uint32_t kHiData = kHiBase + 0x4000u;
+  constexpr size_t kBufSize = 0x20000u;
+
+  std::vector<uint8_t> buf[2];
+  PPCContext ctx[2];
+  for (int f = 0; f < 2; ++f) {
+    buf[f].assign(kBufSize, 0);
+    uint8_t* fake_base = buf[f].data() - kHiBase;
+    auto put32 = [&](uint32_t ea, uint32_t v) {
+      const uint32_t be = std::byteswap(v);
+      std::memcpy(fake_base + ea, &be, 4);
+    };
+    auto put16 = [&](uint32_t ea, uint16_t v) {
+      const uint16_t be = std::byteswap(v);
+      std::memcpy(fake_base + ea, &be, 2);
+    };
+    auto putf = [&](uint32_t ea, float v) { put32(ea, std::bit_cast<uint32_t>(v)); };
+
+    const uint32_t kTable = kHiData;
+    const uint32_t kStructs = kHiData + 0x2000;
+    const uint32_t kOut = kHiData + 0x3000;
+    const uint32_t kFp = kHiData + 0x4000;
+    const uint32_t kStr = kHiData + 0x5000;
+
+    for (uint32_t k = 0; k < 1024; ++k)
+      put32(kTable + 4 * k, 0xA5A50000u ^ (k * 2654435761u));
+    for (uint32_t k = 0; k < 8; ++k) {
+      put32(kStructs + 12 * k + 0, 0x12345678u + k * 7);
+      put32(kStructs + 12 * k + 4, 0x87654321u - k * 11);
+      put16(kStructs + 12 * k + 8, static_cast<uint16_t>(0x100 + k * 19));
+      fake_base[kStructs + 12 * k + 10] = static_cast<uint8_t>(5 + k);
+    }
+    putf(kFp + 0, 0.25f);
+    putf(kFp + 4, -0.5f);
+    putf(kFp + 8, 0.99f);
+    putf(kFp + 12, 0.75f);
+    putf(kFp + 16, 0.0f);
+    for (uint32_t k = 0; k < 4; ++k) {
+      const uint32_t off = kFp + 0x40 + 24 * k;
+      putf(off + 0, 1.0f + static_cast<float>(k));
+      putf(off + 4, (k & 1) ? -0.5f : 2.0f);
+      putf(off + 8, -0.75f);
+      putf(off + 12, 0.5f);
+      putf(off + 16, -1.25f);
+      putf(off + 20, 0.25f);
+    }
+    std::memcpy(fake_base + kStr, "high-address-wave4", 19);
+    fake_base[kStr + 0x40] = 0;
+    std::memcpy(fake_base + kStr + 0x41, "back", 4);
+
+    ppcasm::Asm a(kHiCode);
+    a.mflr(28);
+
+    // Inlined leaf call at high code address (checks high LR preservation).
+    a.li(14, 3);
+    a.li(15, 0x55);
+    a.Label("hi_leaf_loop");
+    a.mr(3, 15);
+    a.mr(4, 14);
+    a.bl("hi_leaf");
+    a.mr(15, 3);
+    a.addi(14, 14, -1);
+    a.cmpwi(0, 14, 0);
+    a.bne(0, "hi_leaf_loop");
+    a.mflr(27);
+
+    // Standalone StructLoad4MixSlow + GatherAluStoreSlow (stwu & stw)
+    a.mr(6, 30);
+    a.mr(7, 31);
+    a.lwz(8, 0, 6);
+    a.lwz(9, 4, 6);
+    a.lhz(10, 8, 6);
+    a.lbz(11, 10, 6);
+    a.add(8, 8, 9);
+    a.rlwinm(8, 8, 3, 0, 31);
+    a.xor_(8, 8, 10);
+    a.rlwinm(12, 8, 2, 20, 29);
+    a.lwzx(12, 12, 26);
+    a.add(8, 8, 12);
+    a.mullw(8, 8, 11);
+    a.stwu(8, 4, 7);
+
+    // CountedStructLoopSlow (stwu + stw)
+    a.li(5, 3);
+    a.mtctr(5);
+    a.li(11, 0);
+    a.Label("hi_csl1");
+    a.lwz(8, 0, 6);
+    a.lwz(9, 4, 6);
+    a.lhz(10, 8, 6);
+    a.lbz(5, 10, 6);
+    a.add(8, 8, 9);
+    a.rlwinm(8, 8, 3, 0, 31);
+    a.xor_(8, 8, 10);
+    a.rlwinm(12, 8, 2, 20, 29);
+    a.lwzx(12, 12, 26);
+    a.add(8, 8, 12);
+    a.mullw(8, 8, 5);
+    a.stwu(8, 4, 7);
+    a.add(11, 11, 8);
+    a.stw(11, 4, 6);
+    a.addi(6, 6, 12);
+    a.bdnz("hi_csl1");
+
+    a.li(5, 2);
+    a.mtctr(5);
+    a.Label("hi_csl2");
+    a.lwz(8, 0, 6);
+    a.lwz(9, 4, 6);
+    a.lhz(10, 8, 6);
+    a.lbz(5, 10, 6);
+    a.add(8, 8, 9);
+    a.rlwinm(8, 8, 3, 0, 31);
+    a.xor_(8, 8, 10);
+    a.rlwinm(12, 8, 2, 20, 29);
+    a.lwzx(12, 12, 26);
+    a.add(8, 8, 12);
+    a.mullw(8, 8, 5);
+    a.stw(8, 4, 7);
+    a.add(11, 11, 8);
+    a.stw(11, 4, 6);
+    a.addi(6, 6, 12);
+    a.bdnz("hi_csl2");
+
+    // CountedFpArrayLoopSlow (4 particles, mix of bounce and non-bounce)
+    a.lfs(10, 0, 29);
+    a.lfs(11, 4, 29);
+    a.lfs(12, 8, 29);
+    a.lfs(13, 12, 29);
+    a.lfs(14, 16, 29);
+    a.addi(6, 29, 0x40);
+    a.li(5, 4);
+    a.mtctr(5);
+    a.li(25, 0);
+    a.Label("hi_fp_loop");
+    a.lfs(1, 0, 6);
+    a.lfs(2, 4, 6);
+    a.lfs(3, 8, 6);
+    a.lfs(4, 12, 6);
+    a.lfs(5, 16, 6);
+    a.lfs(6, 20, 6);
+    a.fmadds(5, 11, 10, 5);
+    a.fmuls(4, 4, 12);
+    a.fmuls(6, 6, 12);
+    a.fmadds(1, 4, 10, 1);
+    a.fmadds(2, 5, 10, 2);
+    a.fmadds(3, 6, 10, 3);
+    a.fcmpu(0, 2, 14);
+    a.bge(0, "hi_fp_ok");
+    a.fneg(2, 2);
+    a.fneg(5, 5);
+    a.fmuls(5, 5, 13);
+    a.addi(25, 25, 1);
+    a.Label("hi_fp_ok");
+    a.stfs(1, 0, 6);
+    a.stfs(2, 4, 6);
+    a.stfs(3, 8, 6);
+    a.stfs(4, 12, 6);
+    a.stfs(5, 16, 6);
+    a.stfs(6, 20, 6);
+    a.addi(6, 6, 24);
+    a.bdnz("hi_fp_loop");
+
+    // ScanAluLoopSlow (forward + backward)
+    a.addi(6, 29, 0x1000 - 1);
+    a.li(16, 1);
+    a.li(17, 31);
+    a.Label("hi_scan_f");
+    a.lbzu(18, 1, 6);
+    a.cmplwi(2, 18, 0);
+    a.beq(2, "hi_scan_f_done");
+    a.xor_(16, 16, 18);
+    a.mullw(16, 16, 17);
+    a.b("hi_scan_f");
+    a.Label("hi_scan_f_done");
+
+    a.addi(6, 29, 0x1045);
+    a.li(19, 0);
+    a.Label("hi_scan_b");
+    a.lbzu(18, -1, 6);
+    a.cmplwi(3, 18, 0);
+    a.beq(3, "hi_scan_b_done");
+    a.add(19, 19, 18);
+    a.b("hi_scan_b");
+    a.Label("hi_scan_b_done");
+
+    a.mtlr(28);
+    a.blr();
+
+    a.Label("hi_leaf");
+    a.rlwinm(5, 3, 5, 0, 26);
+    a.xor_(3, 3, 5);
+    a.srawi(5, 4, 1);
+    a.add(3, 3, 5);
+    a.blr();
+
+    a.Place(fake_base);
+
+    ResetContext(ctx[f]);
+    ctx[f].r26.u64 = kTable;
+    ctx[f].r29.u64 = kFp;
+    ctx[f].r30.u64 = kStructs;
+    ctx[f].r31.u64 = kOut;
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(ctx[f], fake_base, kHiCode));
+  }
+
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(buf[0] == buf[1]);
+  CHECK(ctx[1].r25.u64 == 2u);
+  CHECK(ctx[1].r27.u64 > kHiCode);
+}

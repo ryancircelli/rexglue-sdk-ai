@@ -52,6 +52,7 @@ struct Options {
   int seconds = 0;  // 0: run until the title exits
   bool scan = false;
   bool count = false;
+  bool fuse = true;
   bool headless = false;
   bool gpu = false;
 };
@@ -238,7 +239,8 @@ class VmTitleApp : public rex::app::TitleApp {
     rex_ios_request_shutdown();
   }
 
-  rex::ppc::vm::RuntimeBridge bridge_{rex::ppc::vm::VmOptions{.count_insns = g_options.count}};
+  rex::ppc::vm::RuntimeBridge bridge_{
+      rex::ppc::vm::VmOptions{.fuse = g_options.fuse, .count_insns = g_options.count}};
   std::thread watchdog_;
   std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
 };
@@ -264,6 +266,8 @@ int VmTitleEntry(const rex::CLIArgList& args) {
       g_options.scan = g_options.headless = true;
     else if (a == "--vm-count")
       g_options.count = true;
+    else if (a == "--vm-no-fuse")
+      g_options.fuse = false;
     else if (a == "--vm-headless")
       g_options.headless = true;
     else if (a == "--vm-gpu")

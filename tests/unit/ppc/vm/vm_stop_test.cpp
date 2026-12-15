@@ -98,6 +98,25 @@ TEST_CASE("A stop request ends every shape of endless guest loop within 200 ms",
          a.mtlr(20);
          a.blr();
        }},
+      {"endless scan loop",
+       [](ppcasm::Asm& a) {
+         a.lis(3, 2);
+         a.Label("top");
+         a.lbzu(4, 0, 3);
+         a.cmplwi(0, 4, 1);
+         a.bne(0, "top");
+         a.blr();
+       }},
+      {"endless pointer chase loop",
+       [](ppcasm::Asm& a) {
+         a.lis(3, 2);
+         a.stw(3, 0, 3);
+         a.Label("top");
+         a.lwz(3, 0, 3);
+         a.cmplwi(0, 3, 0);
+         a.bne(0, "top");
+         a.blr();
+       }},
   };
   for (const Shape& shape : shapes) {
     DYNAMIC_SECTION(shape.name) {
