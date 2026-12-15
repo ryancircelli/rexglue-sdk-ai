@@ -875,6 +875,16 @@ if (APPLE AND REXGLUE_USE_METAL)
   rexglue_link_host_allocator(metal_msl_wave7_tests)
   add_dependencies(metal_msl_wave7_tests rexgpu-xenos-metal)
   add_test(NAME metal_msl_wave7_tests COMMAND metal_msl_wave7_tests)
+
+  # Apple TBDR memoryless render target rules (header-only, plus one real-GPU pass).
+  add_executable(metal_memoryless_rt_tests gpu/metal_memoryless_rt_test.mm)
+  target_include_directories(metal_memoryless_rt_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(metal_memoryless_rt_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
+  target_compile_options(metal_memoryless_rt_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
+  target_link_libraries(metal_memoryless_rt_tests PRIVATE rex::base Catch2::Catch2WithMain
+                        "-framework Metal" "-framework Foundation")
+  rexglue_link_host_allocator(metal_memoryless_rt_tests)
+  add_test(NAME metal_memoryless_rt_tests COMMAND metal_memoryless_rt_tests)
 endif ()
 
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.

@@ -375,6 +375,10 @@ uint32_t RtStoreDiag() {
 void SetAttachmentLoadStoreActions(
     MTL::RenderPassAttachmentDescriptor* attachment,
     AttachmentLoadStoreActions actions) {
+  assert_true(!attachment->texture() ||
+              attachment->texture()->storageMode() !=
+                  MTL::StorageModeMemoryless ||
+              IsMemorylessLoadStoreValid(actions.load, actions.store));
   attachment->setLoadAction(actions.load);
   attachment->setStoreAction(actions.store);
 }
@@ -4032,12 +4036,10 @@ MTL::Texture* MetalRenderTargetCache::CreateColorTexture(
   desc->setUsage(usage);
 
   MTL::Texture* texture = nullptr;
-  bool can_use_memoryless = transient_render_target_only &&
-                            !needs_pixel_format_view &&
-                            device_->supportsFamily(MTL::GPUFamilyApple1);
+  bool can_use_memoryless = CanUseMemorylessRenderTarget(
+      device_->supportsFamily(MTL::GPUFamilyApple1), usage,
+      !transient_render_target_only);
   if (can_use_memoryless) {
-    // Dummy fallback color targets are transient (load/store don't care) and
-    // never sampled - memoryless is optimal on Apple TBDR GPUs.
     desc->setStorageMode(MTL::StorageModeMemoryless);
     texture = device_->newTexture(desc);
   }
@@ -4107,7 +4109,9 @@ MTL::Texture* MetalRenderTargetCache::CreateTransientDepthTexture(
   desc->setUsage(MTL::TextureUsageRenderTarget);
 
   MTL::Texture* texture = nullptr;
-  bool can_use_memoryless = device_->supportsFamily(MTL::GPUFamilyApple1);
+  bool can_use_memoryless = CanUseMemorylessRenderTarget(
+      device_->supportsFamily(MTL::GPUFamilyApple1),
+      MTL::TextureUsageRenderTarget, /*contents_persist=*/false);
   if (can_use_memoryless) {
     desc->setStorageMode(MTL::StorageModeMemoryless);
     texture = device_->newTexture(desc);

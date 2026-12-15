@@ -42,6 +42,23 @@ namespace metal {
 class MetalCommandProcessor;
 class MetalHeapPool;
 
+// Apple TBDR: a render target may live only in tile memory when nothing outside
+// its own render pass touches it. Any usage beyond RenderTarget (sampling,
+// compute EDRAM dumps, pixel-format views for ownership transfers) or contents
+// kept across passes (every EDRAM-backed target) rules memoryless out.
+constexpr bool CanUseMemorylessRenderTarget(bool apple_gpu,
+                                            MTL::TextureUsage usage,
+                                            bool contents_persist) {
+  return apple_gpu && usage == MTL::TextureUsageRenderTarget &&
+         !contents_persist;
+}
+
+// A memoryless attachment has no backing memory to load from or store to.
+constexpr bool IsMemorylessLoadStoreValid(MTL::LoadAction load,
+                                          MTL::StoreAction store) {
+  return load != MTL::LoadActionLoad && store == MTL::StoreActionDontCare;
+}
+
 class MetalRenderTargetCache final : public RenderTargetCache {
  public:
   // Metal-specific render target - defined inside cache class to access
