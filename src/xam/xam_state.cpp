@@ -210,9 +210,17 @@ std::optional<QosListenEntry> XAMState::FindQosListen(u64 key_id) const {
 
 void XAMState::AttachInput(rex::hid::IInputSystem* input) {
   kernel::INotificationBroadcaster& notifier = title_.notifier;
+  connected_pad_mask_.store(0, std::memory_order_release);
   input_ = input;
   if (input_) {
     pad_watch_ = input_->OnConnectionChange([this, &notifier](u32 user, bool connected) {
+      if (user < rex::hid::IInputSystem::kMaxUsers) {
+        if (connected) {
+          connected_pad_mask_.fetch_or(1u << user, std::memory_order_release);
+        } else {
+          connected_pad_mask_.fetch_and(~(1u << user), std::memory_order_release);
+        }
+      }
       if (connected) {
         OnPadConnected(user);
       }
@@ -220,6 +228,9 @@ void XAMState::AttachInput(rex::hid::IInputSystem* input) {
     });
     // Pads already connected raise no event.
     for (u32 user = 1; user < rex::hid::IInputSystem::kMaxUsers; ++user) {
+      if (input_->GetCapabilities(user)) {
+        connected_pad_mask_.fetch_or(1u << user, std::memory_order_release);
+      }
       if (input_->GetPadInfo(user)) {
         OnPadConnected(user);
       }
@@ -240,6 +251,7 @@ void XAMState::OnPadConnected(u32 user_index) {
 void XAMState::DetachInput() {
   pad_watch_ = {};
   input_ = nullptr;
+  connected_pad_mask_.store(0, std::memory_order_release);
 }
 
 void XAMState::SetUI(rex::ui::IUISystem* ui) {

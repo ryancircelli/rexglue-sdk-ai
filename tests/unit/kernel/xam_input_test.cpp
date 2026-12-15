@@ -11,11 +11,18 @@
 #include "rex_test.h"
 
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
+#include <rex/module.h>
+
+#include "kernel/kernel_fixture.h"
 #include "../hid/input_harness.h"
 #include "../ui/ui_harness.h"
 #include "xam/input_convert.h"
+#include "xam/xam_state.h"
 
 namespace {
 
@@ -197,5 +204,82 @@ REX_TEST_CASE("a split screen user with a connected pad has a device context",
           static_cast<i32>(rex::kernel::X_E_DEVICE_NOT_CONNECTED));
     CHECK(rex::xam::DeviceContextResult(nullptr, 2) ==
           static_cast<i32>(rex::kernel::X_E_DEVICE_NOT_CONNECTED));
+  });
+}
+
+REX_TEST_CASE("XamUserGetDeviceContext tracks live pad hotplug lock-free",
+              "[kernel][xam][input][sync_xam_bench]") {
+  using namespace rex::test_input;
+  g_fake = {};
+  g_fake[0].devices = {MakePad(1, 0), MakePad(3, 2)};
+  g_fake[0].states[1] = Buttons(0);
+  g_fake[0].states[3] = Buttons(0);
+  ++g_fake[0].revision;
+
+  FakeProvider provider;
+  setenv("REX_CVAR_HID__DRIVERS", "fake_a", 1);
+  rex::test::KernelFixture fixture({}, {&provider});
+  unsetenv("REX_CVAR_HID__DRIVERS");
+
+  auto* input = REX_INTERFACE(rex::hid::IInputSystem);
+  REQUIRE(input != nullptr);
+
+  fixture.RunOnGuestThread([input](rex::test::Caller& c) {
+    auto& xam = rex::xam::CurrentXAM();
+    xam.AttachInput(input);
+
+    const u32 out = c.Alloc(4);
+    CHECK(c.XAM("XamUserGetDeviceContext", {0, 0, out}) == rex::kernel::X_E_SUCCESS);
+    CHECK(c.XAM("XamUserGetDeviceContext", {0xFF, 0, out}) == rex::kernel::X_E_SUCCESS);
+    CHECK(c.XAM("XamUserGetDeviceContext", {2, 0, out}) == rex::kernel::X_E_SUCCESS);
+    CHECK(c.XAM("XamUserGetDeviceContext", {1, 0, out}) == rex::kernel::X_E_DEVICE_NOT_CONNECTED);
+    CHECK(c.XAM("XamUserGetDeviceContext", {3, 0, out}) == rex::kernel::X_E_DEVICE_NOT_CONNECTED);
+    CHECK(c.XAM("XamUserGetDeviceContext", {4, 0, out}) == rex::kernel::X_E_DEVICE_NOT_CONNECTED);
+
+    // Hotplug pad on slot 1 and unplug slot 2; GetState refreshes InputSystem and fires
+    // OnConnectionChange which updates XAMState's atomic mask.
+    g_fake[0].devices = {MakePad(1, 0), MakePad(2, 1)};
+    g_fake[0].states[2] = Buttons(0);
+    ++g_fake[0].revision;
+    (void)input->GetState(0);
+
+    CHECK(c.XAM("XamUserGetDeviceContext", {1, 0, out}) == rex::kernel::X_E_SUCCESS);
+    CHECK(c.XAM("XamUserGetDeviceContext", {2, 0, out}) == rex::kernel::X_E_DEVICE_NOT_CONNECTED);
+
+    // Benchmark 1M calls: direct DeviceContextResult (old path via GetCapabilities) vs
+    // XamUserGetDeviceContext (new lock-free cached mask path) with a real InputSystem attached.
+    const auto table = rex::kernel::GetExports(rex::kernel::ExportModule::kXAM);
+    const auto it =
+        std::ranges::find(table, "XamUserGetDeviceContext", &rex::kernel::ExportEntry::name);
+    REQUIRE(it != table.end());
+    PPCFunc* fn_devctx = it->fn;
+    PPCContext& ctx = c.GetContext();
+    u8* base = c.GetBase();
+
+    constexpr u32 kIters = 1'000'000;
+    const auto t0 = std::chrono::steady_clock::now();
+    i32 sink = 0;
+    for (u32 i = 0; i < kIters; ++i) {
+      sink ^= rex::xam::DeviceContextResult(input, i & 3u);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    for (u32 i = 0; i < kIters; ++i) {
+      ctx.r3.u64 = i & 3u;
+      ctx.r4.u64 = 0;
+      ctx.r5.u64 = out;
+      fn_devctx(ctx, base);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    (void)sink;
+    const double old_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double new_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    std::fprintf(stderr,
+                 "[sync_xam_bench] XamUserGetDeviceContext (real HID, users 0..3): "
+                 "old=%.2f ms (%.1f ns/op) -> new=%.2f ms (%.1f ns/op) | %.2fx faster\n",
+                 old_ms, (old_ms * 1e6) / kIters, new_ms, (new_ms * 1e6) / kIters,
+                 old_ms / new_ms);
+
+    xam.DetachInput();
+    CHECK(c.XAM("XamUserGetDeviceContext", {1, 0, out}) == rex::kernel::X_E_DEVICE_NOT_CONNECTED);
   });
 }

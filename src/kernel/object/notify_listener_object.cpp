@@ -33,27 +33,35 @@ void NotifyListenerObject::Enqueue(XNotificationID id, u32 data) {
     return;
   }
   std::lock_guard<std::mutex> lock(notifications_lock);
+  const bool was_empty = notifications.empty();
   notifications.push_back(std::pair<XNotificationID, u32>(id, data));
-  wait_handle->Set();
+  if (was_empty) {
+    wait_handle->Set();
+  }
 }
 
 bool NotifyListenerObject::Dequeue(XNotificationID* out_id, u32* out_data) {
-  std::lock_guard<std::mutex> lock(notifications_lock);
-  bool dequeued = false;
-  if (!notifications.empty()) {
-    dequeued = true;
-    auto it = notifications.begin();
-    *out_id = it->first;
-    *out_data = it->second;
-    notifications.erase(it);
-    if (notifications.empty()) {
-      wait_handle->Reset();
-    }
+  if (!notifications.HasPending()) {
+    return false;
   }
-  return dequeued;
+  std::lock_guard<std::mutex> lock(notifications_lock);
+  if (notifications.empty()) {
+    return false;
+  }
+  auto it = notifications.begin();
+  *out_id = it->first;
+  *out_data = it->second;
+  notifications.erase(it);
+  if (notifications.empty()) {
+    wait_handle->Reset();
+  }
+  return true;
 }
 
 bool NotifyListenerObject::DequeueByID(XNotificationID id, u32* out_data) {
+  if (!notifications.HasPending()) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(notifications_lock);
   if (notifications.empty()) {
     return false;

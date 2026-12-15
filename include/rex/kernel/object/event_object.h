@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <memory>
+#include <thread>
 
 #include <rex/assert.h>
 #include <rex/kernel/object/object.h>
@@ -108,30 +109,59 @@ struct EventObject : IGuestEvent {
 
   static constexpr u64 kMaybeSignaled = 1ull << 0;
   static constexpr u64 kDefSignaled = 1ull << 1;
-  static constexpr u64 kWaiterOne = 1ull << 2;
-  static constexpr u64 kWaiterMask = 0xFFFFull << 2;
-  static constexpr u64 kSyncEpochStep = 1ull << 18;
+  static constexpr u64 kClaiming = 1ull << 2;
+  static constexpr u64 kWaiterOne = 1ull << 3;
+  static constexpr u64 kWaiterMask = 0xFFFFull << 3;
+  static constexpr u64 kSyncEpochStep = 1ull << 19;
+  static constexpr u64 kEpochMask = ~(kMaybeSignaled | kDefSignaled | kClaiming | kWaiterMask);
 
   /**
    * Single-word atomic fast-path state (bit 0 = maybe signaled, bit 1 = definitely signaled,
-   * bits 2..17 = active waiter count, bits 18..63 = mutation epoch). Packing waiters and signal
-   * bits into one 64-bit word eliminates TOCTOU/ABA races between Set/Reset/Pulse and Wait.
+   * bit 2 = exclusive auto-reset claim resetting host event, bits 3..18 = active waiter count,
+   * bits 19..63 = mutation epoch). Packing waiters, claim bit and signal bits into one 64-bit
+   * word eliminates TOCTOU/ABA races between Set/Reset/Pulse and Wait.
    */
   std::atomic<u64> sync_state{0};
 
-  u64 BeginSignalTransition() noexcept {
-    u64 cur = sync_state.load(std::memory_order_relaxed);
+  static void SpinForClaim(const std::atomic<u64>& state, u64& cur) noexcept {
+    while ((cur & kClaiming) != 0) [[unlikely]] {
+      std::this_thread::yield();
+      cur = state.load(std::memory_order_acquire);
+    }
+  }
+
+  u64 BeginSignalTransitionFrom(u64 cur) noexcept {
     u64 next = 0;
     do {
+      if ((cur & kClaiming) != 0) [[unlikely]] {
+        SpinForClaim(sync_state, cur);
+      }
       const u64 waiters = cur & kWaiterMask;
-      const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
+      const u64 epoch = (cur & kEpochMask) + kSyncEpochStep;
       next = epoch | waiters | kMaybeSignaled;
     } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
                                                std::memory_order_relaxed));
     return next;
   }
 
-  void FinishSignalTransition(u64 started) noexcept {
+  u64 BeginSignalTransition() noexcept {
+    return BeginSignalTransitionFrom(sync_state.load(std::memory_order_relaxed));
+  }
+
+  void FinishSignalTransition(u64 started, bool is_manual_reset) noexcept {
+    if (is_manual_reset) {
+      // Manual-reset waiters do not consume the signal, so kDefSignaled stays valid across
+      // concurrent waiter count changes as long as no state mutation advanced the epoch.
+      const u64 started_epoch = started & kEpochMask;
+      u64 cur = started;
+      while ((cur & kEpochMask) == started_epoch) {
+        if (sync_state.compare_exchange_weak(cur, cur | kDefSignaled, std::memory_order_seq_cst,
+                                             std::memory_order_relaxed)) {
+          break;
+        }
+      }
+      return;
+    }
     if ((started & kWaiterMask) == 0) {
       u64 expected = started;
       sync_state.compare_exchange_strong(expected, started | kDefSignaled,
@@ -139,35 +169,77 @@ struct EventObject : IGuestEvent {
     }
   }
 
-  u64 BeginClearTransition() noexcept {
-    u64 cur = sync_state.load(std::memory_order_relaxed);
+  void FinishSignalTransition(u64 started) noexcept {
+    FinishSignalTransition(started, manual_reset.load(std::memory_order_relaxed));
+  }
+
+  u64 BeginClearTransitionFrom(u64 cur) noexcept {
     u64 next = 0;
     do {
+      if ((cur & kClaiming) != 0) [[unlikely]] {
+        SpinForClaim(sync_state, cur);
+      }
       const u64 waiters = cur & kWaiterMask;
       const u64 maybe = cur & kMaybeSignaled;
-      const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
+      const u64 epoch = (cur & kEpochMask) + kSyncEpochStep;
       next = epoch | waiters | maybe;
     } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
                                                std::memory_order_relaxed));
     return next;
   }
 
+  u64 BeginClearTransition() noexcept {
+    return BeginClearTransitionFrom(sync_state.load(std::memory_order_relaxed));
+  }
+
   void FinishClearTransition(u64 started) noexcept {
-    u64 expected = started;
-    sync_state.compare_exchange_strong(expected, started & ~kMaybeSignaled,
-                                       std::memory_order_seq_cst, std::memory_order_relaxed);
+    const u64 started_epoch = started & kEpochMask;
+    u64 cur = started;
+    while ((cur & kEpochMask) == started_epoch) {
+      if (sync_state.compare_exchange_weak(cur, cur & ~kMaybeSignaled, std::memory_order_seq_cst,
+                                           std::memory_order_relaxed)) {
+        break;
+      }
+    }
+  }
+
+  /**
+   * Exclusively claims a definitely-signaled, zero-waiter auto-reset event so the caller can
+   * reset the host event directly instead of allocating a full host wait registration.
+   * The caller must load event.get() BEFORE calling this and call FinishClaimAutoReset() right
+   * after host->Reset().
+   */
+  bool TryClaimAutoReset(u64 cur, u64& out_claimed) noexcept {
+    if ((cur & (kDefSignaled | kWaiterMask | kClaiming)) != kDefSignaled) {
+      return false;
+    }
+    const u64 next = ((cur & kEpochMask) + kSyncEpochStep) | kMaybeSignaled | kClaiming;
+    if (!sync_state.compare_exchange_strong(cur, next, std::memory_order_seq_cst,
+                                            std::memory_order_relaxed)) {
+      return false;
+    }
+    out_claimed = next;
+    return true;
+  }
+
+  void FinishClaimAutoReset(u64 claimed) noexcept {
+    sync_state.store(claimed & ~(kClaiming | kMaybeSignaled | kDefSignaled),
+                     std::memory_order_seq_cst);
   }
 
   u64 EnterWait(bool is_manual_reset) noexcept {
     u64 cur = sync_state.load(std::memory_order_relaxed);
     u64 next = 0;
     do {
+      if ((cur & kClaiming) != 0) [[unlikely]] {
+        SpinForClaim(sync_state, cur);
+      }
       if (is_manual_reset) {
         next = cur + kWaiterOne;
       } else {
         const u64 waiters = ((cur & kWaiterMask) + kWaiterOne) & kWaiterMask;
         const u64 maybe = cur & kMaybeSignaled;
-        const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
+        const u64 epoch = (cur & kEpochMask) + kSyncEpochStep;
         next = epoch | waiters | maybe;
       }
     } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
@@ -181,10 +253,17 @@ struct EventObject : IGuestEvent {
     if ((observed_before & (kMaybeSignaled | kDefSignaled)) == 0) {
       return;
     }
-    u64 expected = observed_before;
-    sync_state.compare_exchange_strong(expected,
-                                       observed_before & ~(kMaybeSignaled | kDefSignaled),
-                                       std::memory_order_seq_cst, std::memory_order_relaxed);
+    const u64 observed_epoch = observed_before & kEpochMask;
+    u64 cur = observed_before;
+    while ((cur & kEpochMask) == observed_epoch) {
+      if ((cur & (kMaybeSignaled | kDefSignaled)) == 0) {
+        break;
+      }
+      if (sync_state.compare_exchange_weak(cur, cur & ~(kMaybeSignaled | kDefSignaled),
+                                           std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        break;
+      }
+    }
   }
 
   void NoteExternalSignal() noexcept { (void)BeginSignalTransition(); }
@@ -193,10 +272,15 @@ struct EventObject : IGuestEvent {
     u64 cur = sync_state.load(std::memory_order_relaxed);
     u64 next = 0;
     do {
+      if ((cur & kClaiming) != 0) [[unlikely]] {
+        SpinForClaim(sync_state, cur);
+      }
       const u64 waiters = cur & kWaiterMask;
-      const u64 epoch = (cur & ~(kMaybeSignaled | kDefSignaled | kWaiterMask)) + kSyncEpochStep;
-      const u64 flags =
-          signaled ? (waiters == 0 ? (kMaybeSignaled | kDefSignaled) : kMaybeSignaled) : 0ull;
+      const u64 epoch = (cur & kEpochMask) + kSyncEpochStep;
+      const u64 flags = signaled ? ((waiters == 0 || manual_reset.load(std::memory_order_relaxed))
+                                        ? (kMaybeSignaled | kDefSignaled)
+                                        : kMaybeSignaled)
+                                 : 0ull;
       next = epoch | waiters | flags;
     } while (!sync_state.compare_exchange_weak(cur, next, std::memory_order_seq_cst,
                                                std::memory_order_relaxed));

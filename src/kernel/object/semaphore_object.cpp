@@ -35,12 +35,17 @@ SemaphoreObject::SemaphoreObject(const X_KSEMAPHORE& header) {
 }
 
 bool SemaphoreObject::Release(i32 release_count, i32* out_previous_count) {
-  if (rex::thread::OnAudioDispatchThread()) {
+  if (release_count < 1) {
+    if (out_previous_count) {
+      *out_previous_count = 0;
+    }
+    return false;
+  }
+  if (!signalled_from_audio.load(std::memory_order_relaxed) &&
+      rex::thread::OnAudioDispatchThread()) {
     signalled_from_audio.store(true, std::memory_order_relaxed);
   }
-  if (release_count > 0) {
-    NoteExternalRelease();
-  }
+  NoteExternalRelease();
   i32 previous_count = 0;
   const bool success = semaphore->Release(release_count, &previous_count);
   if (out_previous_count) {

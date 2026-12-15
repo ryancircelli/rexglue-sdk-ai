@@ -47,8 +47,9 @@ class XAMExports final : public IXAMExports {
 /** Adds a body to the list XAMExports serves. REX_XAM_BODY creates one per body. */
 /**
  * REX_NET_SYSTEM_LINK_TRACE=true: logs the network and session exports' calls (name, r3-r6 in, r3 out), the first
- * 150 of each, for System Link debugging. Off, it is one cached flag test.
+ * 150 of each, for System Link debugging. Off, it is one inlined cached flag test.
  */
+extern const bool g_trace_xam_calls;
 bool TraceXamCalls() noexcept;
 void TraceXamCall(std::string_view name, const u64 (&in)[4], u64 out) noexcept;
 
@@ -86,13 +87,25 @@ class XAMBodyRegistrar {
   namespace {                                                                         \
   REX_FUNC(rex_xam_body_##name) {                                                     \
     REX_XAM_BODY_ZONE(name);                                                          \
-    if (!::rex::xam::TraceXamCalls()) {                                               \
+    if (!::rex::xam::g_trace_xam_calls) [[likely]] {                                  \
       rex::ppc::GuestToHostThunk<function>(ctx, base);                                \
       return;                                                                         \
     }                                                                                 \
     const u64 rex_xam_in[4] = {ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64};       \
     rex::ppc::GuestToHostThunk<function>(ctx, base);                                  \
     ::rex::xam::TraceXamCall(#name, rex_xam_in, ctx.r3.u64);                          \
+  }                                                                                   \
+  ::rex::xam::XAMBodyRegistrar rex_xam_registrar_##name{#name, &rex_xam_body_##name}; \
+  }
+
+/**
+ * Defines a fast constant-return body for a hot, non-traced XAM export without thunk overhead.
+ */
+#define REX_XAM_BODY_RETURN(name, value)                                              \
+  namespace {                                                                         \
+  REX_FUNC(rex_xam_body_##name) {                                                     \
+    REX_XAM_BODY_ZONE(name);                                                          \
+    ctx.r3.u64 = (value);                                                             \
   }                                                                                   \
   ::rex::xam::XAMBodyRegistrar rex_xam_registrar_##name{#name, &rex_xam_body_##name}; \
   }

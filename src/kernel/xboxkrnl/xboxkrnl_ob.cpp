@@ -113,14 +113,16 @@ u32 ObReferenceObjectByHandle_entry(u32 handle, u32 object_type_ptr, MappedU32 o
       "handle={:#x} type={:#x}",
       static_cast<u32>(handle), static_cast<u32>(object_type_ptr));
 
-  auto object = kernel::GetCurrent().GetObjectTable().Get(handle);
+  auto& runtime = kernel::GetCurrent();
+  auto& table = runtime.GetObjectTable();
+  auto object = table.Get(handle);
   if (!object) {
     return X_STATUS_INVALID_HANDLE;
   }
 
   u32 native_ptr = object.GetGuestAddress();
   if (object.GetType() == ObjectType::kThread) {
-    auto thread = kernel::GetCurrent().GetThreadRegistry().Find(
+    auto thread = runtime.GetThreadRegistry().Find(
         std::get<ThreadRef>(object.GetData()).thread_id);
     native_ptr = thread ? thread->GetGuestObject() : 0;
   }
@@ -133,7 +135,7 @@ u32 ObReferenceObjectByHandle_entry(u32 handle, u32 object_type_ptr, MappedU32 o
   }
 
   if (native_ptr) {
-    if (auto referenced = kernel::GetCurrent().GetObjectTable().Reference(object); !referenced) {
+    if (auto referenced = table.Reference(object); !referenced) {
       return ToXStatus(referenced);
     }
   } else {

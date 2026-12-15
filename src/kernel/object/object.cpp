@@ -46,29 +46,69 @@ struct WaitTarget {
 };
 
 bool IsSignalledFromAudio(const ObjectPin& object) {
-  if (const auto* ev = std::get_if<EventObject>(&object.GetData())) {
-    return ev->signalled_from_audio.load(std::memory_order_relaxed);
+  switch (object.GetType()) {
+    case ObjectType::kEvent:
+      return std::get<EventObject>(object.GetData())
+          .signalled_from_audio.load(std::memory_order_relaxed);
+    case ObjectType::kSemaphore:
+      return std::get<SemaphoreObject>(object.GetData())
+          .signalled_from_audio.load(std::memory_order_relaxed);
+    default:
+      return false;
   }
-  if (const auto* sem = std::get_if<SemaphoreObject>(&object.GetData())) {
-    return sem->signalled_from_audio.load(std::memory_order_relaxed);
-  }
-  return false;
 }
 
 void NoteSignalledIfAudio(const ObjectPin& object) {
-  if (!rex::thread::OnAudioDispatchThread()) {
-    return;
+  switch (object.GetType()) {
+    case ObjectType::kEvent: {
+      auto& ev = std::get<EventObject>(object.GetData());
+      if (!ev.signalled_from_audio.load(std::memory_order_relaxed) &&
+          rex::thread::OnAudioDispatchThread()) {
+        ev.signalled_from_audio.store(true, std::memory_order_relaxed);
+      }
+      break;
+    }
+    case ObjectType::kSemaphore: {
+      auto& sem = std::get<SemaphoreObject>(object.GetData());
+      if (!sem.signalled_from_audio.load(std::memory_order_relaxed) &&
+          rex::thread::OnAudioDispatchThread()) {
+        sem.signalled_from_audio.store(true, std::memory_order_relaxed);
+      }
+      break;
+    }
+    default:
+      break;
   }
-  if (auto* ev = std::get_if<EventObject>(&object.GetData())) {
-    ev->signalled_from_audio.store(true, std::memory_order_relaxed);
-  } else if (auto* sem = std::get_if<SemaphoreObject>(&object.GetData())) {
-    sem->signalled_from_audio.store(true, std::memory_order_relaxed);
+}
+
+void NoteFeederIfAudioEvent(const EventObject& ev) {
+  if (ev.signalled_from_audio.load(std::memory_order_relaxed) &&
+      !rex::thread::OnAudioDispatchThread()) {
+    rex::thread::NoteAudioFeeder();
+  }
+}
+
+void NoteFeederIfAudioSemaphore(const SemaphoreObject& sem) {
+  if (sem.signalled_from_audio.load(std::memory_order_relaxed) &&
+      !rex::thread::OnAudioDispatchThread()) {
+    rex::thread::NoteAudioFeeder();
   }
 }
 
 void NoteFeederIfAudioObject(const ObjectPin& object) {
-  if (!rex::thread::OnAudioDispatchThread() && IsSignalledFromAudio(object)) {
+  if (IsSignalledFromAudio(object) && !rex::thread::OnAudioDispatchThread()) {
     rex::thread::NoteAudioFeeder();
+  }
+}
+
+void NoteFeederIfAudioSpan(std::span<const ObjectPin> objects) {
+  for (const ObjectPin& object : objects) {
+    if (IsSignalledFromAudio(object)) {
+      if (!rex::thread::OnAudioDispatchThread()) {
+        rex::thread::NoteAudioFeeder();
+      }
+      return;
+    }
   }
 }
 
@@ -121,7 +161,9 @@ auto WaitGuest(u32 alertable, std::chrono::milliseconds timeout, Wait wait,
   }
   using clock = std::chrono::steady_clock;
   const bool infinite = timeout == std::chrono::milliseconds::max();
-  const auto deadline = infinite ? clock::time_point::max() : clock::now() + timeout;
+  const bool poll = timeout.count() == 0;
+  const auto deadline =
+      (infinite || poll) ? clock::time_point::max() : clock::now() + timeout;
   while (true) {
     auto result = wait(timeout);
     if (!is_callback(result)) {
@@ -131,7 +173,7 @@ auto WaitGuest(u32 alertable, std::chrono::milliseconds timeout, Wait wait,
     if (alertable) {
       return result;
     }
-    if (!infinite) {
+    if (!infinite && !poll) {
       timeout = std::max(std::chrono::ceil<std::chrono::milliseconds>(deadline - clock::now()),
                          std::chrono::milliseconds(0));
     }
@@ -143,9 +185,15 @@ bool IsCallback(rex::platform::WaitResult result) {
 }
 
 std::chrono::milliseconds TimeoutOf(u64* opt_timeout) {
-  return opt_timeout ? std::chrono::milliseconds(Clock::ScaleGuestDurationMillis(static_cast<u32>(
-                           TimeoutFromTicks(static_cast<i64>(*opt_timeout)).count())))
-                     : std::chrono::milliseconds::max();
+  if (!opt_timeout) {
+    return std::chrono::milliseconds::max();
+  }
+  const i64 ticks = static_cast<i64>(*opt_timeout);
+  if (ticks == 0) {
+    return std::chrono::milliseconds(0);
+  }
+  return std::chrono::milliseconds(
+      Clock::ScaleGuestDurationMillis(static_cast<u32>(TimeoutFromTicks(ticks).count())));
 }
 
 // timeout zero = a poll, which feeds the spin-wait backoff.
@@ -269,34 +317,142 @@ struct EventWaiterGuard {
 
 X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u32 wait_reason,
               [[maybe_unused]] u32 processor_mode, u32 alertable, u64* opt_timeout) {
-  WaitTarget target = TargetOf(runtime, object);
-  if (!target.handle) {
-    return X_STATUS_SUCCESS;
+  const ObjectType type = object.GetType();
+  EventObject* ev = nullptr;
+  SemaphoreObject* sem = nullptr;
+  MutantObject* mutant = nullptr;
+  ThreadPin thread_pin;
+  rex::platform::WaitHandle* wait_handle = nullptr;
+
+  switch (type) {
+    case ObjectType::kEvent: {
+      ev = &std::get<EventObject>(object.GetData());
+      const bool is_manual = ev->manual_reset.load(std::memory_order_relaxed);
+      const u64 st = ev->sync_state.load(std::memory_order_acquire);
+
+      // Fast path 1: already-signaled manual-reset event requires no wait-queue registration or
+      // host mutex. Consumes nothing, so a guest looping on it is polling: feed spin-wait backoff.
+      if (is_manual && (st & EventObject::kDefSignaled) != 0) {
+        KernelThread::CheckStop();
+        KernelThread::WriteKernelTime();
+        NoteFeederIfAudioEvent(*ev);
+        if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+          return X_STATUS_USER_APC;
+        }
+        NoteGuestPoll();
+        return X_STATUS_SUCCESS;
+      }
+
+      // Fast path 2: uncontended already-signaled auto-reset event. Claim exclusively and reset
+      // the host event directly, avoiding host WaitRegistration allocations and multi-mutex waits.
+      if (!is_manual &&
+          (st & (EventObject::kDefSignaled | EventObject::kWaiterMask | EventObject::kClaiming)) ==
+              EventObject::kDefSignaled) {
+        KernelThread::CheckStop();
+        KernelThread::WriteKernelTime();
+        NoteFeederIfAudioEvent(*ev);
+        if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+          return X_STATUS_USER_APC;
+        }
+        rex::platform::Event* host = ev->event.get();
+        u64 claimed = 0;
+        if (host && ev->TryClaimAutoReset(st, claimed)) {
+          host->Reset();
+          ev->FinishClaimAutoReset(claimed);
+          return X_STATUS_SUCCESS;
+        }
+      }
+
+      wait_handle = ev->event.get();
+      if (!wait_handle) {
+        return X_STATUS_SUCCESS;
+      }
+      break;
+    }
+    case ObjectType::kSemaphore: {
+      sem = &std::get<SemaphoreObject>(object.GetData());
+      wait_handle = sem->semaphore.get();
+      if (!wait_handle) {
+        return X_STATUS_SUCCESS;
+      }
+      break;
+    }
+    case ObjectType::kNotifyListener: {
+      auto& nl = std::get<NotifyListenerObject>(object.GetData());
+      if (nl.HasPending()) {
+        KernelThread::CheckStop();
+        KernelThread::WriteKernelTime();
+        if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+          return X_STATUS_USER_APC;
+        }
+        NoteGuestPoll();
+        return X_STATUS_SUCCESS;
+      }
+      wait_handle = nl.wait_handle.get();
+      if (!wait_handle) {
+        return X_STATUS_SUCCESS;
+      }
+      if (opt_timeout != nullptr && *opt_timeout == 0 && !nl.HasPending()) {
+        KernelThread::CheckStop();
+        KernelThread::WriteKernelTime();
+        if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+          return X_STATUS_USER_APC;
+        }
+        rex::platform::MaybeYield();
+        NoteGuestPoll();
+        return X_STATUS_TIMEOUT;
+      }
+      break;
+    }
+    case ObjectType::kMutant: {
+      mutant = &std::get<MutantObject>(object.GetData());
+      wait_handle = mutant->mutant.get();
+      if (!wait_handle) {
+        return X_STATUS_SUCCESS;
+      }
+      break;
+    }
+    case ObjectType::kTimer: {
+      wait_handle = std::get<TimerObject>(object.GetData()).timer.get();
+      if (!wait_handle) {
+        return X_STATUS_SUCCESS;
+      }
+      break;
+    }
+    case ObjectType::kFile: {
+      wait_handle = std::get<FileObject>(object.GetData()).async_event.get();
+      if (!wait_handle) {
+        return X_STATUS_SUCCESS;
+      }
+      break;
+    }
+    case ObjectType::kThread: {
+      thread_pin = runtime.GetThreadRegistry().Find(std::get<ThreadRef>(object.GetData()).thread_id);
+      wait_handle = thread_pin ? thread_pin->GetThread() : nullptr;
+      if (!wait_handle) {
+        return X_STATUS_SUCCESS;
+      }
+      break;
+    }
+    default:
+      return X_STATUS_SUCCESS;
   }
+
   const auto timeout = TimeoutOf(opt_timeout);
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
-  NoteFeederIfAudioObject(object);
-
-  auto* ev = std::get_if<EventObject>(&object.GetData());
-  auto* sem = std::get_if<SemaphoreObject>(&object.GetData());
-
-  // Fast path 1: already-signaled manual-reset event requires no wait-queue registration or mutex.
-  // The wait consumes nothing, so a guest that loops on it is polling: feed the spin-wait backoff.
-  if (ev && ev->manual_reset.load(std::memory_order_relaxed) &&
-      (ev->sync_state.load(std::memory_order_acquire) & EventObject::kDefSignaled) != 0) {
-    if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
-      return X_STATUS_USER_APC;
-    }
-    NoteGuestPoll();
-    return X_STATUS_SUCCESS;
+  if (ev) {
+    NoteFeederIfAudioEvent(*ev);
+  } else if (sem) {
+    NoteFeederIfAudioSemaphore(*sem);
   }
 
-  // Fast path 2: zero-timeout poll on a definitely-unsignaled event or empty semaphore.
+  // Fast path 3: zero-timeout poll on a definitely-unsignaled event or empty semaphore.
   if (timeout.count() == 0) {
     const bool definitely_unsignaled =
         (ev && (ev->sync_state.load(std::memory_order_seq_cst) &
-                (EventObject::kMaybeSignaled | EventObject::kDefSignaled)) == 0) ||
+                (EventObject::kMaybeSignaled | EventObject::kDefSignaled |
+                 EventObject::kClaiming)) == 0) ||
         (sem && (sem->sync_state.load(std::memory_order_seq_cst) &
                  SemaphoreObject::kMaybePositive) == 0);
     if (definitely_unsignaled) {
@@ -320,7 +476,7 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
     result = WaitGuest(
         alertable, timeout,
         [&](std::chrono::milliseconds left) {
-          return rex::platform::Wait(target.handle, true, left);
+          return rex::platform::Wait(wait_handle, true, left);
         },
         IsCallback);
     if (ev && (result == rex::platform::WaitResult::kTimeout ||
@@ -332,7 +488,11 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
   if (sem && result == rex::platform::WaitResult::kTimeout) {
     sem->NoteWaitTimedOut(sem_observed_before);
   }
-  NoteFeederIfAudioObject(object);
+  if (ev) {
+    NoteFeederIfAudioEvent(*ev);
+  } else if (sem) {
+    NoteFeederIfAudioSemaphore(*sem);
+  }
   KernelThread::CheckStop();
   const X_STATUS status = MapResult(result, timeout);
   // Same as fast path 1 when the event was only maybe-signaled; a wait that really blocked starts
@@ -340,8 +500,8 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
   if (status == X_STATUS_SUCCESS && ev && ev->manual_reset.load(std::memory_order_relaxed)) {
     NoteGuestPoll();
   }
-  if ((status == X_STATUS_SUCCESS || status == X_STATUS_ABANDONED_WAIT_0) && target.mutant &&
-      target.mutant->OnAcquired(target.handle)) {
+  if ((status == X_STATUS_SUCCESS || status == X_STATUS_ABANDONED_WAIT_0) && mutant &&
+      mutant->OnAcquired(wait_handle)) {
     return X_STATUS_ABANDONED_WAIT_0;
   }
   return status;
@@ -408,41 +568,286 @@ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
 X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects, u32 wait_type,
                       [[maybe_unused]] u32 wait_reason, [[maybe_unused]] u32 processor_mode,
                       u32 alertable, u64* opt_timeout) {
-  constexpr size_t kInlineWaitCount = 16;
   const size_t count = objects.size();
+  if (count == 1) {
+    return Wait(runtime, objects[0], wait_reason, processor_mode, alertable, opt_timeout);
+  }
+
+  const bool zero_timeout_hint = (opt_timeout != nullptr && *opt_timeout == 0);
+
+  // Pre-scan fast paths before building handle/target arrays or computing scaled timeouts.
+  if (count > 0) {
+    if (wait_type) {
+      // WaitAny fast path: already-signaled manual/auto-reset event or notify listener, or
+      // zero-timeout poll when all objects are definitely unsignaled.
+      bool all_earlier_unsignaled = true;
+      bool scan_complete = true;
+      for (size_t i = 0; i < count; ++i) {
+        switch (objects[i].GetType()) {
+          case ObjectType::kEvent: {
+            auto& ev = std::get<EventObject>(objects[i].GetData());
+            const bool is_manual = ev.manual_reset.load(std::memory_order_relaxed);
+            const u64 st = ev.sync_state.load(zero_timeout_hint ? std::memory_order_seq_cst
+                                                                : std::memory_order_acquire);
+            if (is_manual && (st & EventObject::kDefSignaled) != 0) {
+              KernelThread::CheckStop();
+              KernelThread::WriteKernelTime();
+              NoteFeederIfAudioSpan(objects);
+              if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+                return X_STATUS_USER_APC;
+              }
+              NoteGuestPoll();  // consumes nothing, like the single-object fast path
+              return static_cast<X_STATUS>(i);
+            }
+            if (!is_manual && all_earlier_unsignaled &&
+                (st & (EventObject::kDefSignaled | EventObject::kWaiterMask |
+                       EventObject::kClaiming)) == EventObject::kDefSignaled) {
+              KernelThread::CheckStop();
+              KernelThread::WriteKernelTime();
+              NoteFeederIfAudioSpan(objects);
+              if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+                return X_STATUS_USER_APC;
+              }
+              rex::platform::Event* host = ev.event.get();
+              u64 claimed = 0;
+              if (host && ev.TryClaimAutoReset(st, claimed)) {
+                host->Reset();
+                ev.FinishClaimAutoReset(claimed);
+                return static_cast<X_STATUS>(i);
+              }
+              all_earlier_unsignaled = false;
+            } else if ((st & (EventObject::kMaybeSignaled | EventObject::kDefSignaled |
+                              EventObject::kClaiming)) != 0) {
+              all_earlier_unsignaled = false;
+            }
+            break;
+          }
+          case ObjectType::kSemaphore: {
+            if (all_earlier_unsignaled) {
+              auto& sem = std::get<SemaphoreObject>(objects[i].GetData());
+              if ((sem.sync_state.load(std::memory_order_seq_cst) &
+                   SemaphoreObject::kMaybePositive) != 0) {
+                all_earlier_unsignaled = false;
+              }
+            }
+            break;
+          }
+          case ObjectType::kNotifyListener: {
+            auto& nl = std::get<NotifyListenerObject>(objects[i].GetData());
+            if (nl.HasPending()) {
+              KernelThread::CheckStop();
+              KernelThread::WriteKernelTime();
+              NoteFeederIfAudioSpan(objects);
+              if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+                return X_STATUS_USER_APC;
+              }
+              NoteGuestPoll();
+              return static_cast<X_STATUS>(i);
+            }
+            break;
+          }
+          case ObjectType::kMutant: {
+            if (!std::get<MutantObject>(objects[i].GetData()).mutant) {
+              scan_complete = false;
+            } else {
+              all_earlier_unsignaled = false;
+            }
+            break;
+          }
+          case ObjectType::kTimer: {
+            if (!std::get<TimerObject>(objects[i].GetData()).timer) {
+              scan_complete = false;
+            } else {
+              all_earlier_unsignaled = false;
+            }
+            break;
+          }
+          case ObjectType::kFile: {
+            if (!std::get<FileObject>(objects[i].GetData()).async_event) {
+              scan_complete = false;
+            } else {
+              all_earlier_unsignaled = false;
+            }
+            break;
+          }
+          default:
+            // kThread or non-waitable types may be idle (null handle) and satisfy WaitAny at index i.
+            scan_complete = false;
+            break;
+        }
+        if (!scan_complete) {
+          break;
+        }
+      }
+      if (scan_complete && zero_timeout_hint && all_earlier_unsignaled) {
+        KernelThread::CheckStop();
+        KernelThread::WriteKernelTime();
+        NoteFeederIfAudioSpan(objects);
+        if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+          return X_STATUS_USER_APC;
+        }
+        rex::platform::MaybeYield();
+        NoteGuestPoll();
+        return X_STATUS_TIMEOUT;
+      }
+    } else {
+      // WaitAll fast path: all objects are already-signaled non-consuming (manual-reset events /
+      // pending notify listeners / idle), or zero-timeout poll with any object definitely unsignaled.
+      bool all_definitely_signaled = true;
+      bool any_definitely_unsignaled = false;
+      bool any_waitable = false;
+      for (size_t i = 0; i < count; ++i) {
+        switch (objects[i].GetType()) {
+          case ObjectType::kEvent: {
+            any_waitable = true;
+            auto& ev = std::get<EventObject>(objects[i].GetData());
+            const bool is_manual = ev.manual_reset.load(std::memory_order_relaxed);
+            const u64 st = ev.sync_state.load(zero_timeout_hint ? std::memory_order_seq_cst
+                                                                : std::memory_order_acquire);
+            if (!is_manual || (st & EventObject::kDefSignaled) == 0) {
+              all_definitely_signaled = false;
+              if ((st & (EventObject::kMaybeSignaled | EventObject::kDefSignaled |
+                         EventObject::kClaiming)) == 0) {
+                any_definitely_unsignaled = true;
+              }
+            }
+            break;
+          }
+          case ObjectType::kSemaphore: {
+            any_waitable = true;
+            all_definitely_signaled = false;
+            if (zero_timeout_hint) {
+              auto& sem = std::get<SemaphoreObject>(objects[i].GetData());
+              if ((sem.sync_state.load(std::memory_order_seq_cst) &
+                   SemaphoreObject::kMaybePositive) == 0) {
+                any_definitely_unsignaled = true;
+              }
+            }
+            break;
+          }
+          case ObjectType::kNotifyListener: {
+            any_waitable = true;
+            auto& nl = std::get<NotifyListenerObject>(objects[i].GetData());
+            if (!nl.HasPending()) {
+              all_definitely_signaled = false;
+              any_definitely_unsignaled = true;
+            }
+            break;
+          }
+          case ObjectType::kMutant:
+          case ObjectType::kTimer:
+          case ObjectType::kFile:
+          case ObjectType::kThread:
+            any_waitable = true;
+            all_definitely_signaled = false;
+            break;
+          default:
+            // Non-waitable types have no host wait handle and are trivially satisfied in WaitAll.
+            break;
+        }
+      }
+      if (all_definitely_signaled) {
+        if (!any_waitable) {
+          return X_STATUS_SUCCESS;
+        }
+        KernelThread::CheckStop();
+        KernelThread::WriteKernelTime();
+        NoteFeederIfAudioSpan(objects);
+        if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+          return X_STATUS_USER_APC;
+        }
+        NoteGuestPoll();
+        return X_STATUS_SUCCESS;
+      }
+      if (zero_timeout_hint && any_definitely_unsignaled) {
+        KernelThread::CheckStop();
+        KernelThread::WriteKernelTime();
+        NoteFeederIfAudioSpan(objects);
+        if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
+          return X_STATUS_USER_APC;
+        }
+        rex::platform::MaybeYield();
+        NoteGuestPoll();
+        return X_STATUS_TIMEOUT;
+      }
+    }
+  }
+
+  constexpr size_t kInlineWaitCount = 16;
   const bool use_inline = count <= kInlineWaitCount;
 
-  std::array<WaitTarget, kInlineWaitCount> inline_targets{};
-  std::vector<WaitTarget> heap_targets;
-  if (!use_inline) {
-    heap_targets.resize(count);
-  }
-  WaitTarget* targets = use_inline ? inline_targets.data() : heap_targets.data();
-
-  std::array<rex::platform::WaitHandle*, kInlineWaitCount> inline_handles{};
+  // Stack storage without constructing/destroying 16 ThreadPin shared_ptrs in the common case.
+  rex::platform::WaitHandle* inline_handles[kInlineWaitCount];
+  rex::platform::WaitHandle* inline_target_handles[kInlineWaitCount];
+  MutantObject* inline_mutants[kInlineWaitCount];
   std::vector<rex::platform::WaitHandle*> heap_handles;
+  std::vector<rex::platform::WaitHandle*> heap_target_handles;
+  std::vector<MutantObject*> heap_mutants;
+  std::vector<ThreadPin> pinned_threads;
+  bool has_mutants = false;
+
   if (!use_inline) {
     heap_handles.reserve(count);
+    heap_target_handles.resize(count, nullptr);
+    heap_mutants.resize(count, nullptr);
   }
+  rex::platform::WaitHandle** target_handles =
+      use_inline ? inline_target_handles : heap_target_handles.data();
+  MutantObject** target_mutants = use_inline ? inline_mutants : heap_mutants.data();
   size_t wait_handle_count = 0;
 
   size_t idle_index = count;
   for (size_t i = 0; i < count; ++i) {
-    WaitTarget target = TargetOf(runtime, objects[i]);
-    if (!target.handle) {
+    rex::platform::WaitHandle* handle = nullptr;
+    MutantObject* mutant = nullptr;
+    switch (objects[i].GetType()) {
+      case ObjectType::kEvent:
+        handle = std::get<EventObject>(objects[i].GetData()).event.get();
+        break;
+      case ObjectType::kSemaphore:
+        handle = std::get<SemaphoreObject>(objects[i].GetData()).semaphore.get();
+        break;
+      case ObjectType::kMutant:
+        mutant = &std::get<MutantObject>(objects[i].GetData());
+        handle = mutant->mutant.get();
+        has_mutants = true;
+        break;
+      case ObjectType::kTimer:
+        handle = std::get<TimerObject>(objects[i].GetData()).timer.get();
+        break;
+      case ObjectType::kNotifyListener:
+        handle = std::get<NotifyListenerObject>(objects[i].GetData()).wait_handle.get();
+        break;
+      case ObjectType::kFile:
+        handle = std::get<FileObject>(objects[i].GetData()).async_event.get();
+        break;
+      case ObjectType::kThread: {
+        ThreadPin pin =
+            runtime.GetThreadRegistry().Find(std::get<ThreadRef>(objects[i].GetData()).thread_id);
+        handle = pin ? pin->GetThread() : nullptr;
+        if (pin) {
+          pinned_threads.push_back(std::move(pin));
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    target_handles[i] = handle;
+    target_mutants[i] = mutant;
+    if (!handle) {
       idle_index = std::min(idle_index, i);
     } else if (wait_type ? idle_index == count : true) {
       if (use_inline) {
-        inline_handles[wait_handle_count++] = target.handle;
+        inline_handles[wait_handle_count++] = handle;
       } else {
-        heap_handles.push_back(target.handle);
+        heap_handles.push_back(handle);
         ++wait_handle_count;
       }
     }
-    targets[i] = std::move(target);
   }
   rex::platform::WaitHandle** wait_handles =
-      use_inline ? inline_handles.data() : heap_handles.data();
+      use_inline ? inline_handles : heap_handles.data();
 
   if (!wait_type && wait_handle_count == 0) {
     return X_STATUS_SUCCESS;
@@ -450,82 +855,94 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
   const auto timeout = TimeoutOf(opt_timeout);
   KernelThread::CheckStop();
   KernelThread::WriteKernelTime();
-  auto note_audio_wait = [&] {
-    if (rex::thread::OnAudioDispatchThread()) {
-      return;
-    }
-    for (const ObjectPin& object : objects) {
-      if (IsSignalledFromAudio(object)) {
-        rex::thread::NoteAudioFeeder();
-        break;
-      }
-    }
+  NoteFeederIfAudioSpan(objects);
+
+  // Track active_waiters and observed epochs on all EventObjects and SemaphoreObjects.
+  struct EventWaitEntry {
+    EventObject* ev;
+    u64 observed;
+    size_t obj_index;
   };
-  note_audio_wait();
-
-  if (wait_type && idle_index == count) {
-    // Fast path for WaitAny: already-signaled manual-reset event or all-unsignaled zero poll.
-    bool all_definitely_unsignaled = (timeout.count() == 0);
-    for (size_t i = 0; i < count; ++i) {
-      if (auto* ev = std::get_if<EventObject>(&objects[i].GetData())) {
-        const u64 st = ev->sync_state.load(std::memory_order_seq_cst);
-        if (ev->manual_reset.load(std::memory_order_relaxed) &&
-            (st & EventObject::kDefSignaled) != 0) {
-          if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
-            return X_STATUS_USER_APC;
-          }
-          NoteGuestPoll();  // consumes nothing, like the single-object fast path
-          return static_cast<X_STATUS>(i);
-        }
-        if ((st & (EventObject::kMaybeSignaled | EventObject::kDefSignaled)) != 0) {
-          all_definitely_unsignaled = false;
-        }
-      } else if (auto* sem = std::get_if<SemaphoreObject>(&objects[i].GetData())) {
-        if ((sem->sync_state.load(std::memory_order_seq_cst) &
-             SemaphoreObject::kMaybePositive) != 0) {
-          all_definitely_unsignaled = false;
-        }
-      } else {
-        all_definitely_unsignaled = false;
-      }
-    }
-    if (all_definitely_unsignaled) {
-      if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
-        return X_STATUS_USER_APC;
-      }
-      rex::platform::MaybeYield();
-      NoteGuestPoll();
-      return X_STATUS_TIMEOUT;
-    }
-  }
-
-  // Track active_waiters on all EventObjects participating in this WaitMultiple.
-  std::array<EventObject*, kInlineWaitCount> inline_events{};
-  std::vector<EventObject*> heap_events;
+  struct SemWaitEntry {
+    SemaphoreObject* sem;
+    u32 observed;
+  };
+  EventWaitEntry inline_events[kInlineWaitCount];
+  std::vector<EventWaitEntry> heap_events;
   size_t event_count = 0;
+
+  SemWaitEntry inline_sems[kInlineWaitCount];
+  std::vector<SemWaitEntry> heap_sems;
+  size_t sem_count = 0;
+
   for (size_t i = 0; i < count; ++i) {
-    if (auto* ev = std::get_if<EventObject>(&objects[i].GetData())) {
-      (void)ev->EnterWait(ev->manual_reset.load(std::memory_order_relaxed));
+    const ObjectType t = objects[i].GetType();
+    if (t == ObjectType::kEvent) {
+      auto* ev = &std::get<EventObject>(objects[i].GetData());
+      const u64 obs = ev->EnterWait(ev->manual_reset.load(std::memory_order_relaxed));
       if (event_count < kInlineWaitCount) {
-        inline_events[event_count++] = ev;
+        inline_events[event_count++] = {ev, obs, i};
       } else {
-        heap_events.push_back(ev);
+        heap_events.push_back({ev, obs, i});
+      }
+    } else if (t == ObjectType::kSemaphore) {
+      auto* sem = &std::get<SemaphoreObject>(objects[i].GetData());
+      const u32 obs = sem->sync_state.load(std::memory_order_seq_cst);
+      if (sem_count < kInlineWaitCount) {
+        inline_sems[sem_count++] = {sem, obs};
+      } else {
+        heap_sems.push_back({sem, obs});
       }
     }
   }
   struct MultiEventWaiterCleanup {
-    EventObject** inline_evs;
+    EventWaitEntry* inline_evs;
     size_t inline_count;
-    std::vector<EventObject*>& heap_evs;
+    std::vector<EventWaitEntry>& heap_evs;
     ~MultiEventWaiterCleanup() noexcept {
       for (size_t i = 0; i < inline_count; ++i) {
-        inline_evs[i]->LeaveWait();
+        inline_evs[i].ev->LeaveWait();
       }
-      for (EventObject* ev : heap_evs) {
-        ev->LeaveWait();
+      for (const EventWaitEntry& entry : heap_evs) {
+        entry.ev->LeaveWait();
       }
     }
-  } multi_cleanup{inline_events.data(), event_count, heap_events};
+  } multi_cleanup{inline_events, event_count, heap_events};
+
+  auto note_all_events_unsignaled = [&] {
+    for (size_t i = 0; i < event_count; ++i) {
+      inline_events[i].ev->NoteWaitUnsignaled(inline_events[i].observed);
+    }
+    for (const EventWaitEntry& entry : heap_events) {
+      entry.ev->NoteWaitUnsignaled(entry.observed);
+    }
+  };
+  auto note_all_sems_timed_out = [&] {
+    for (size_t i = 0; i < sem_count; ++i) {
+      inline_sems[i].sem->NoteWaitTimedOut(inline_sems[i].observed);
+    }
+    for (const SemWaitEntry& entry : heap_sems) {
+      entry.sem->NoteWaitTimedOut(entry.observed);
+    }
+  };
+  auto note_auto_event_consumed = [&](size_t obj_index) {
+    for (size_t i = 0; i < event_count; ++i) {
+      if (inline_events[i].obj_index == obj_index) {
+        if (!inline_events[i].ev->manual_reset.load(std::memory_order_relaxed)) {
+          inline_events[i].ev->NoteWaitUnsignaled(inline_events[i].observed);
+        }
+        return;
+      }
+    }
+    for (const EventWaitEntry& entry : heap_events) {
+      if (entry.obj_index == obj_index) {
+        if (!entry.ev->manual_reset.load(std::memory_order_relaxed)) {
+          entry.ev->NoteWaitUnsignaled(entry.observed);
+        }
+        return;
+      }
+    }
+  };
 
   if (wait_type) {
     std::pair<rex::platform::WaitResult, size_t> result{rex::platform::WaitResult::kSuccess,
@@ -545,16 +962,24 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
         result = polled;
       }
     }
-    note_audio_wait();
+    if (result.first == rex::platform::WaitResult::kTimeout) {
+      note_all_events_unsignaled();
+      note_all_sems_timed_out();
+    } else if (result.first == rex::platform::WaitResult::kSuccess &&
+               objects[result.second].GetType() == ObjectType::kEvent) {
+      note_auto_event_consumed(result.second);
+    }
+    NoteFeederIfAudioSpan(objects);
     KernelThread::CheckStop();
     switch (result.first) {
       case rex::platform::WaitResult::kSuccess:
-        if (auto* ev = std::get_if<EventObject>(&objects[result.second].GetData());
-            ev && ev->manual_reset.load(std::memory_order_relaxed)) {
+        if (objects[result.second].GetType() == ObjectType::kEvent &&
+            std::get<EventObject>(objects[result.second].GetData())
+                .manual_reset.load(std::memory_order_relaxed)) {
           NoteGuestPoll();  // as in the single-object wait
         }
-        if (targets[result.second].mutant &&
-            targets[result.second].mutant->OnAcquired(targets[result.second].handle)) {
+        if (has_mutants && target_mutants[result.second] &&
+            target_mutants[result.second]->OnAcquired(target_handles[result.second])) {
           return static_cast<X_STATUS>(X_STATUS_ABANDONED_WAIT_0 + result.second);
         }
         return static_cast<X_STATUS>(result.second);
@@ -567,8 +992,8 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
       case rex::platform::WaitResult::kFailed:
         return X_STATUS_UNSUCCESSFUL;
       default:
-        if (targets[result.second].mutant) {
-          (void)targets[result.second].mutant->OnAcquired(targets[result.second].handle);
+        if (has_mutants && target_mutants[result.second]) {
+          (void)target_mutants[result.second]->OnAcquired(target_handles[result.second]);
         }
         return static_cast<X_STATUS>(X_STATUS_ABANDONED_WAIT_0 + result.second);
     }
@@ -583,14 +1008,28 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
         },
         IsCallback);
   }
-  note_audio_wait();
+  if (result == rex::platform::WaitResult::kSuccess) {
+    for (size_t i = 0; i < event_count; ++i) {
+      if (!inline_events[i].ev->manual_reset.load(std::memory_order_relaxed)) {
+        inline_events[i].ev->NoteWaitUnsignaled(inline_events[i].observed);
+      }
+    }
+    for (const EventWaitEntry& entry : heap_events) {
+      if (!entry.ev->manual_reset.load(std::memory_order_relaxed)) {
+        entry.ev->NoteWaitUnsignaled(entry.observed);
+      }
+    }
+  }
+  NoteFeederIfAudioSpan(objects);
   KernelThread::CheckStop();
   switch (result) {
     case rex::platform::WaitResult::kSuccess: {
       bool abandoned = false;
-      for (size_t i = 0; i < count; ++i) {
-        if (targets[i].mutant && targets[i].mutant->OnAcquired(targets[i].handle)) {
-          abandoned = true;
+      if (has_mutants) {
+        for (size_t i = 0; i < count; ++i) {
+          if (target_mutants[i] && target_mutants[i]->OnAcquired(target_handles[i])) {
+            abandoned = true;
+          }
         }
       }
       return abandoned ? X_STATUS_ABANDONED_WAIT_0 : X_STATUS_SUCCESS;
@@ -602,9 +1041,11 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
       if (timeout.count() == 0) NoteGuestPoll();
       return X_STATUS_TIMEOUT;
     default:
-      for (size_t i = 0; i < count; ++i) {
-        if (targets[i].mutant) {
-          (void)targets[i].mutant->OnAcquired(targets[i].handle);
+      if (has_mutants) {
+        for (size_t i = 0; i < count; ++i) {
+          if (target_mutants[i]) {
+            (void)target_mutants[i]->OnAcquired(target_handles[i]);
+          }
         }
       }
       return X_STATUS_ABANDONED_WAIT_0;

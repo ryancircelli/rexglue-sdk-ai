@@ -1549,4 +1549,489 @@ REX_TEST_CASE("events: auto-reset ping-pong with concurrent Set never loses a wa
   });
 }
 
+REX_TEST_CASE("sync and xam hot-poll microbenchmarks (1M calls)", "[kernel][xam][sync_xam_bench]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto resolve = [](rex::kernel::ExportModule mod, std::string_view name) -> PPCFunc* {
+      const auto table = rex::kernel::GetExports(mod);
+      const auto it = std::ranges::find(table, name, &rex::kernel::ExportEntry::name);
+      REQUIRE(it != table.end());
+      REQUIRE(it->fn != nullptr);
+      return it->fn;
+    };
+    PPCFunc* fn_ke_set = resolve(rex::kernel::ExportModule::kXboxkrnl, "KeSetEvent");
+    PPCFunc* fn_nt_set = resolve(rex::kernel::ExportModule::kXboxkrnl, "NtSetEvent");
+    PPCFunc* fn_nt_clear = resolve(rex::kernel::ExportModule::kXboxkrnl, "NtClearEvent");
+    PPCFunc* fn_nt_wait1 = resolve(rex::kernel::ExportModule::kXboxkrnl, "NtWaitForSingleObjectEx");
+    PPCFunc* fn_ke_waitm = resolve(rex::kernel::ExportModule::kXboxkrnl, "KeWaitForMultipleObjects");
+    PPCFunc* fn_xnotify = resolve(rex::kernel::ExportModule::kXAM, "XNotifyGetNext");
+    PPCFunc* fn_xvoice = resolve(rex::kernel::ExportModule::kXAM, "XamVoiceIsActiveProcess");
+    PPCFunc* fn_xdevctx = resolve(rex::kernel::ExportModule::kXAM, "XamUserGetDeviceContext");
+
+    const std::string backoff = (*REX_SETTINGS().Find("spin_wait.backoff"))->GetText();
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.backoff", "false"));
+
+    PPCContext& ctx = c.GetContext();
+    u8* base = c.GetBase();
+    const u32 zero = c.AllocQuad(0);
+    const u32 timeout_1s = c.AllocQuad(-10'000'000);
+
+    // 1. KeSetEvent (redundant manual-reset) & NtClearEvent (redundant, 0 waiters and 1 waiter)
+    const u32 ke_sig = c.Alloc(0x10);
+    c.Kernel("KeInitializeEvent", {ke_sig, 0, 1});
+    const u32 nt_unsig = CreateNt(c, "NtCreateEvent", 0, 0, 0);
+    const u32 nt_unsig_waiter = CreateNt(c, "NtCreateEvent", 0, 0, 0);
+    auto waiter_started = std::make_shared<std::atomic<bool>>(false);
+    const u32 blocked_waiter = c.Spawn([nt_unsig_waiter, waiter_started](Caller& w) {
+      waiter_started->store(true, std::memory_order_release);
+      w.Kernel("NtWaitForSingleObjectEx", {nt_unsig_waiter, 1, 0, 0});
+    });
+    while (!waiter_started->load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    // 2. NtWaitForSingleObjectEx: manual signaled (fresh) and manual signaled (after waking waiter)
+    const u32 nt_sig = CreateNt(c, "NtCreateEvent", 0, 0, 1);
+    const u32 nt_sig_after_wake = CreateNt(c, "NtCreateEvent", 0, 0, 0);
+    auto wake_ready = std::make_shared<std::atomic<bool>>(false);
+    const u32 wake_thread = c.Spawn([nt_sig_after_wake, wake_ready](Caller& w) {
+      wake_ready->store(true, std::memory_order_release);
+      w.Kernel("NtWaitForSingleObjectEx", {nt_sig_after_wake, 1, 0, 0});
+    });
+    while (!wake_ready->load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    c.Kernel("NtSetEvent", {nt_sig_after_wake, 0});
+    CHECK(WaitHandleFor(c, wake_thread, -50'000'000) == 0);
+    c.Kernel("NtClose", {wake_thread});
+
+    // 3. Auto-reset event for uncontended Set + Wait
+    const u32 nt_auto = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+
+    // 4. KeWaitForMultipleObjects (4 events)
+    const u32 ke_u0 = c.Alloc(0x10);
+    const u32 ke_u1 = c.Alloc(0x10);
+    const u32 ke_u2 = c.Alloc(0x10);
+    const u32 ke_u3 = c.Alloc(0x10);
+    c.Kernel("KeInitializeEvent", {ke_u0, 0, 0});
+    c.Kernel("KeInitializeEvent", {ke_u1, 0, 0});
+    c.Kernel("KeInitializeEvent", {ke_u2, 0, 0});
+    c.Kernel("KeInitializeEvent", {ke_u3, 0, 0});
+    const u32 ke_s0 = c.Alloc(0x10);
+    const u32 ke_s1 = c.Alloc(0x10);
+    const u32 ke_s2 = c.Alloc(0x10);
+    const u32 ke_s3 = c.Alloc(0x10);
+    c.Kernel("KeInitializeEvent", {ke_s0, 0, 1});
+    c.Kernel("KeInitializeEvent", {ke_s1, 0, 1});
+    c.Kernel("KeInitializeEvent", {ke_s2, 0, 1});
+    c.Kernel("KeInitializeEvent", {ke_s3, 0, 1});
+    const u32 arr_any_sig = c.Alloc(16);
+    c.Store32(arr_any_sig + 0, ke_u0);
+    c.Store32(arr_any_sig + 4, ke_u1);
+    c.Store32(arr_any_sig + 8, ke_u2);
+    c.Store32(arr_any_sig + 12, ke_s3);
+    const u32 arr_all_unsig = c.Alloc(16);
+    c.Store32(arr_all_unsig + 0, ke_u0);
+    c.Store32(arr_all_unsig + 4, ke_u1);
+    c.Store32(arr_all_unsig + 8, ke_u2);
+    c.Store32(arr_all_unsig + 12, ke_u3);
+    const u32 arr_all_sig = c.Alloc(16);
+    c.Store32(arr_all_sig + 0, ke_s0);
+    c.Store32(arr_all_sig + 4, ke_s1);
+    c.Store32(arr_all_sig + 8, ke_s2);
+    c.Store32(arr_all_sig + 12, ke_s3);
+
+    // 5. XNotifyGetNext empty listener
+    const u32 listener = c.XAM("XamNotifyCreateListener", {~0ull, 0});
+    REQUIRE(listener != 0);
+    const u32 id_ptr = c.Alloc(4);
+    const u32 param_ptr = c.Alloc(4);
+    while (c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 1) {}
+
+    // 6. XamUserGetDeviceContext out ptr
+    const u32 dev_out = c.Alloc(4);
+
+    constexpr u32 kIters = 1'000'000;
+    constexpr u32 kAutoIters = 200'000;
+    auto bench = [](const char* label, u32 n, auto&& fn) {
+      const auto t0 = std::chrono::steady_clock::now();
+      fn();
+      const auto t1 = std::chrono::steady_clock::now();
+      const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      const double ns = (ms * 1e6) / n;
+      const double mops = (n / 1e6) / (ms / 1e3);
+      std::fprintf(stderr, "[sync_xam_bench] %-44s: %7.2f ms | %6.1f ns/op | %6.2f Mops/s\n", label,
+                   ms, ns, mops);
+    };
+
+    bench("KeSetEvent (signaled)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = ke_sig;
+        ctx.r4.u64 = 0;
+        ctx.r5.u64 = 0;
+        fn_ke_set(ctx, base);
+      }
+    });
+
+    bench("NtClearEvent (unsignaled, 0 waiters)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = nt_unsig;
+        fn_nt_clear(ctx, base);
+      }
+    });
+
+    bench("NtClearEvent (unsignaled, 1 waiter)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = nt_unsig_waiter;
+        fn_nt_clear(ctx, base);
+      }
+    });
+
+    bench("NtWaitForSingleObjectEx (manual sig)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = nt_sig;
+        ctx.r4.u64 = 1;
+        ctx.r5.u64 = 0;
+        ctx.r6.u64 = 0;
+        fn_nt_wait1(ctx, base);
+        if (ctx.r3.u32 != 0) FAIL("expected success");
+      }
+    });
+
+    bench("NtWaitForSingleObjectEx (sig after wake)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = nt_sig_after_wake;
+        ctx.r4.u64 = 1;
+        ctx.r5.u64 = 0;
+        ctx.r6.u64 = 0;
+        fn_nt_wait1(ctx, base);
+        if (ctx.r3.u32 != 0) FAIL("expected success");
+      }
+    });
+
+    bench("NtSetEvent+NtWaitSingle (auto-reset pair)", kAutoIters, [&] {
+      for (u32 i = 0; i < kAutoIters; ++i) {
+        ctx.r3.u64 = nt_auto;
+        ctx.r4.u64 = 0;
+        fn_nt_set(ctx, base);
+        ctx.r3.u64 = nt_auto;
+        ctx.r4.u64 = 1;
+        ctx.r5.u64 = 0;
+        ctx.r6.u64 = timeout_1s;
+        fn_nt_wait1(ctx, base);
+        if (ctx.r3.u32 != 0) FAIL("expected success");
+      }
+    });
+
+    bench("KeWaitForMultipleObjects (4, WaitAny sig)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = 4;
+        ctx.r4.u64 = arr_any_sig;
+        ctx.r5.u64 = 1;
+        ctx.r6.u64 = 0;
+        ctx.r7.u64 = 1;
+        ctx.r8.u64 = 0;
+        ctx.r9.u64 = zero;
+        ctx.r10.u64 = 0;
+        fn_ke_waitm(ctx, base);
+        if (ctx.r3.u32 != 3) FAIL("expected index 3");
+      }
+    });
+
+    bench("KeWaitForMultipleObjects (4, WaitAny poll)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = 4;
+        ctx.r4.u64 = arr_all_unsig;
+        ctx.r5.u64 = 1;
+        ctx.r6.u64 = 0;
+        ctx.r7.u64 = 1;
+        ctx.r8.u64 = 0;
+        ctx.r9.u64 = zero;
+        ctx.r10.u64 = 0;
+        fn_ke_waitm(ctx, base);
+        if (ctx.r3.u32 != kTimeout) FAIL("expected timeout");
+      }
+    });
+
+    bench("KeWaitForMultipleObjects (4, WaitAll sig)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = 4;
+        ctx.r4.u64 = arr_all_sig;
+        ctx.r5.u64 = 0;
+        ctx.r6.u64 = 0;
+        ctx.r7.u64 = 1;
+        ctx.r8.u64 = 0;
+        ctx.r9.u64 = zero;
+        ctx.r10.u64 = 0;
+        fn_ke_waitm(ctx, base);
+        if (ctx.r3.u32 != 0) FAIL("expected success");
+      }
+    });
+
+    bench("KeWaitForMultipleObjects (4, WaitAll poll)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = 4;
+        ctx.r4.u64 = arr_all_unsig;
+        ctx.r5.u64 = 0;
+        ctx.r6.u64 = 0;
+        ctx.r7.u64 = 1;
+        ctx.r8.u64 = 0;
+        ctx.r9.u64 = zero;
+        ctx.r10.u64 = 0;
+        fn_ke_waitm(ctx, base);
+        if (ctx.r3.u32 != kTimeout) FAIL("expected timeout");
+      }
+    });
+
+    bench("XNotifyGetNext (empty queue)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = listener;
+        ctx.r4.u64 = 0;
+        ctx.r5.u64 = id_ptr;
+        ctx.r6.u64 = param_ptr;
+        fn_xnotify(ctx, base);
+        if (ctx.r3.u32 != 0) FAIL("expected empty");
+      }
+    });
+
+    bench("XamVoiceIsActiveProcess", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        fn_xvoice(ctx, base);
+        if (ctx.r3.u32 != 0) FAIL("expected 0");
+      }
+    });
+
+    bench("XamUserGetDeviceContext (users 0..3)", kIters, [&] {
+      for (u32 i = 0; i < kIters; ++i) {
+        ctx.r3.u64 = i & 3u;
+        ctx.r4.u64 = 0;
+        ctx.r5.u64 = dev_out;
+        fn_xdevctx(ctx, base);
+      }
+    });
+
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.backoff", backoff));
+
+    c.Kernel("NtSetEvent", {nt_unsig_waiter, 0});
+    CHECK(WaitHandleFor(c, blocked_waiter, -50'000'000) == 0);
+    c.Kernel("NtClose", {blocked_waiter});
+    c.Kernel("NtClose", {nt_unsig_waiter});
+    c.Kernel("NtClose", {nt_unsig});
+    c.Kernel("NtClose", {nt_sig});
+    c.Kernel("NtClose", {nt_sig_after_wake});
+    c.Kernel("NtClose", {nt_auto});
+    c.Kernel("NtClose", {listener});
+  });
+}
+
+REX_TEST_CASE("waits: WaitAll, WaitAny, count=1, and NotifyListener fast paths preserve exact semantics",
+              "[kernel][events][waits]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 zero = c.AllocQuad(0);
+    const u32 man_sig = CreateNt(c, "NtCreateEvent", 0, 0, 1);
+    const u32 man_unsig = CreateNt(c, "NtCreateEvent", 0, 0, 0);
+    const u32 auto_sig = CreateNt(c, "NtCreateEvent", 0, 1, 1);
+    const u32 auto_unsig = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    const u32 sem_ptr = c.Alloc(4);
+    REQUIRE(c.Kernel("NtCreateSemaphore", {sem_ptr, 0, 0, 4}) == 0);
+    const u32 sem_empty = c.Load32(sem_ptr);
+
+    // WaitAll with a signaled auto-reset event + unsignaled event and zero timeout must NOT consume
+    // the auto-reset event.
+    const u32 pair = c.Alloc(8);
+    c.Store32(pair, auto_sig);
+    c.Store32(pair + 4, man_unsig);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 0, 1, 0, zero}) == kTimeout);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {auto_sig, 1, 0, zero}) == 0);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {auto_sig, 1, 0, zero}) == kTimeout);
+
+    // WaitAll with signaled manual-reset + empty semaphore and zero timeout returns timeout.
+    c.Store32(pair, man_sig);
+    c.Store32(pair + 4, sem_empty);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 0, 1, 0, zero}) == kTimeout);
+    // Releasing the semaphore lets WaitAll succeed.
+    CHECK(c.Kernel("NtReleaseSemaphore", {sem_empty, 1, 0}) == 0);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 0, 1, 0, zero}) == 0);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 0, 1, 0, zero}) == kTimeout);
+
+    // WaitAny with index 0 unsignaled and index 1 auto-reset signaled claims index 1 once.
+    CHECK(c.Kernel("NtSetEvent", {auto_unsig, 0}) == 0);
+    c.Store32(pair, man_unsig);
+    c.Store32(pair + 4, auto_unsig);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 1, 1, 0, zero}) == 1);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 1, 1, 0, zero}) == kTimeout);
+
+    // count == 1 delegation in NtWaitForMultipleObjectsEx for both WaitAny and WaitAll.
+    const u32 single = c.Alloc(4);
+    c.Store32(single, auto_unsig);
+    CHECK(c.Kernel("NtSetEvent", {auto_unsig, 0}) == 0);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {1, single, 1, 1, 0, zero}) == 0);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {1, single, 0, 1, 0, zero}) == kTimeout);
+
+    // NotifyListenerObject fast paths in Wait and WaitMultiple.
+    const u32 listener = c.XAM("XamNotifyCreateListener", {~0ull, 0});
+    REQUIRE(listener != 0);
+    const u32 id_ptr = c.Alloc(4);
+    const u32 param_ptr = c.Alloc(4);
+    while (c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 1) {}
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {listener, 1, 0, zero}) == kTimeout);
+    c.Store32(pair, man_unsig);
+    c.Store32(pair + 4, listener);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 1, 1, 0, zero}) == kTimeout);
+    c.GetRuntime().GetNotificationBroadcaster().BroadcastNotification(0x11, 42);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {listener, 1, 0, zero}) == 0);
+    CHECK(c.Kernel("NtWaitForMultipleObjectsEx", {2, pair, 1, 1, 0, zero}) == 1);
+    CHECK(c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 1);
+    CHECK(c.Load32(id_ptr) == 0x11);
+    CHECK(c.Load32(param_ptr) == 42);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {listener, 1, 0, zero}) == kTimeout);
+
+    c.Kernel("NtClose", {listener});
+    c.Kernel("NtClose", {sem_empty});
+    c.Kernel("NtClose", {auto_unsig});
+    c.Kernel("NtClose", {auto_sig});
+    c.Kernel("NtClose", {man_unsig});
+    c.Kernel("NtClose", {man_sig});
+  });
+}
+
+REX_TEST_CASE("events: multi-threaded auto-reset claim never double-wakes or loses wakes",
+              "[kernel][events][stress]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 work_ev = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    const u32 ack_ev = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    const u32 stop_ev = CreateNt(c, "NtCreateEvent", 0, 0, 0);
+
+    // 4 consumers compete on WaitAny({work_ev, stop_ev}) and single-object Wait(work_ev).
+    // Producer signals work_ev one token at a time and waits on ack_ev: if a single Set ever
+    // woke two consumers, token_available would go negative and double_wakes would increment.
+    constexpr int kTokens = 10'000;
+    auto token_available = std::make_shared<std::atomic<int>>(0);
+    auto consumed = std::make_shared<std::atomic<int>>(0);
+    auto double_wakes = std::make_shared<std::atomic<int>>(0);
+    auto waiter_err = std::make_shared<std::atomic<bool>>(false);
+
+    auto stopping = std::make_shared<std::atomic<bool>>(false);
+    std::array<u32, 4> consumers{};
+    for (int idx = 0; idx < 4; ++idx) {
+      consumers[idx] = c.Spawn(
+          [work_ev, ack_ev, stop_ev, idx, token_available, consumed, double_wakes, waiter_err,
+           stopping](Caller& w) {
+            const u32 handles = w.Alloc(8);
+            w.Store32(handles, work_ev);
+            w.Store32(handles + 4, stop_ev);
+            const u32 timeout_5s = w.AllocQuad(-50'000'000);
+            const u32 timeout_50ms = w.AllocQuad(-500'000);
+            while (true) {
+              u32 res = 0;
+              if ((idx & 1) == 0) {
+                res = w.Kernel("NtWaitForSingleObjectEx", {work_ev, 1, 0, timeout_50ms});
+                if (res == kTimeout) {
+                  if (stopping->load(std::memory_order_acquire)) {
+                    return;
+                  }
+                  continue;
+                }
+              } else {
+                res = w.Kernel("NtWaitForMultipleObjectsEx", {2, handles, 1, 1, 0, timeout_5s});
+                if (res == 1) {
+                  return;
+                }
+              }
+              if (res != 0) {
+                waiter_err->store(true, std::memory_order_release);
+                return;
+              }
+              const int prev = token_available->fetch_sub(1, std::memory_order_acq_rel);
+              if (prev != 1) {
+                double_wakes->fetch_add(1, std::memory_order_relaxed);
+              }
+              consumed->fetch_add(1, std::memory_order_relaxed);
+              w.Kernel("NtSetEvent", {ack_ev, 0});
+            }
+          });
+    }
+
+    const u32 timeout_5s = c.AllocQuad(-50'000'000);
+    for (int i = 0; i < kTokens; ++i) {
+      token_available->store(1, std::memory_order_release);
+      c.Kernel("NtSetEvent", {work_ev, 0});
+      REQUIRE(c.Kernel("NtWaitForSingleObjectEx", {ack_ev, 1, 0, timeout_5s}) == 0);
+    }
+    stopping->store(true, std::memory_order_release);
+    c.Kernel("NtSetEvent", {stop_ev, 0});
+    for (u32 h : consumers) {
+      CHECK(WaitHandleFor(c, h, -50'000'000) == 0);
+      c.Kernel("NtClose", {h});
+    }
+    CHECK_FALSE(waiter_err->load());
+    CHECK(double_wakes->load() == 0);
+    CHECK(consumed->load() == kTokens);
+
+    c.Kernel("NtClose", {stop_ev});
+    c.Kernel("NtClose", {ack_ev});
+    c.Kernel("NtClose", {work_ev});
+  });
+}
+
+REX_TEST_CASE("events: manual-reset Set after waking waiters preserves kDefSignaled under Clear/Set races",
+              "[kernel][events][stress]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 ev = CreateNt(c, "NtCreateEvent", 0, 0, 0);
+    auto phase = std::make_shared<std::atomic<int>>(0);
+    auto woken = std::make_shared<std::atomic<int>>(0);
+    auto err = std::make_shared<std::atomic<bool>>(false);
+
+    // 4 threads repeatedly block on manual-reset event, get woken together, then sync on barrier.
+    constexpr int kRounds = 500;
+    const u32 round_done = CreateNt(c, "NtCreateEvent", 0, 1, 0);
+    std::array<u32, 4> threads{};
+    for (int t = 0; t < 4; ++t) {
+      threads[t] = c.Spawn([ev, round_done, phase, woken, err](Caller& w) {
+        const u32 timeout_5s = w.AllocQuad(-50'000'000);
+        for (int r = 1; r <= kRounds; ++r) {
+          while (phase->load(std::memory_order_acquire) < r) {
+            std::this_thread::yield();
+          }
+          if (w.Kernel("NtWaitForSingleObjectEx", {ev, 1, 0, timeout_5s}) != 0) {
+            err->store(true, std::memory_order_release);
+            return;
+          }
+          if (woken->fetch_add(1, std::memory_order_acq_rel) + 1 == 4) {
+            w.Kernel("NtSetEvent", {round_done, 0});
+          }
+        }
+      });
+    }
+
+    const u32 timeout_5s = c.AllocQuad(-50'000'000);
+    const u32 query_out = c.Alloc(8);
+    for (int r = 1; r <= kRounds; ++r) {
+      woken->store(0, std::memory_order_release);
+      c.Kernel("NtClearEvent", {ev});
+      phase->store(r, std::memory_order_release);
+      if ((r & 3) == 0) {
+        std::this_thread::yield();
+      }
+      c.Kernel("NtSetEvent", {ev, 0});
+      REQUIRE(c.Kernel("NtWaitForSingleObjectEx", {round_done, 1, 0, timeout_5s}) == 0);
+      REQUIRE(c.Kernel("NtQueryEvent", {ev, query_out}) == 0);
+      CHECK(c.Load32(query_out + 4) == 1);
+    }
+
+    for (u32 h : threads) {
+      CHECK(WaitHandleFor(c, h, -50'000'000) == 0);
+      c.Kernel("NtClose", {h});
+    }
+    CHECK_FALSE(err->load());
+    c.Kernel("NtClose", {round_done});
+    c.Kernel("NtClose", {ev});
+  });
+}
+
 }  // namespace reinit_tests

@@ -370,3 +370,64 @@ REX_TEST_CASE("notifications: mask filters", "[kernel][notify]") {
     CHECK(c.Kernel("NtClose", {listener}) == 0);
   });
 }
+
+REX_TEST_CASE("notifications: concurrent broadcast and XNotifyGetNext drain never loses items",
+              "[kernel][notify][stress]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 listener = c.XAM("XamNotifyCreateListener", {0x1, 0});
+    REQUIRE(listener != 0);
+    const u32 id_ptr = c.Alloc(4);
+    const u32 param_ptr = c.Alloc(4);
+    while (c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 1) {}
+
+    constexpr u32 kCount = 5'000;
+    auto producer_done = std::make_shared<std::atomic<bool>>(false);
+    auto received = std::make_shared<std::atomic<u32>>(0);
+    auto in_order = std::make_shared<std::atomic<bool>>(true);
+
+    const u32 consumer = c.Spawn([listener, producer_done, received, in_order](Caller& w) {
+      const u32 wid = w.Alloc(4);
+      const u32 wparam = w.Alloc(4);
+      u32 expected = 0;
+      while (expected < kCount) {
+        if (w.XAM("XNotifyGetNext", {listener, 0, wid, wparam}) == 1) {
+          if (w.Load32(wid) != 0x11 || w.Load32(wparam) != expected) {
+            in_order->store(false, std::memory_order_release);
+          }
+          ++expected;
+          received->store(expected, std::memory_order_release);
+        } else if (producer_done->load(std::memory_order_acquire)) {
+          // One final check after observing producer_done.
+          if (w.XAM("XNotifyGetNext", {listener, 0, wid, wparam}) == 1) {
+            if (w.Load32(wid) != 0x11 || w.Load32(wparam) != expected) {
+              in_order->store(false, std::memory_order_release);
+            }
+            ++expected;
+            received->store(expected, std::memory_order_release);
+          } else {
+            break;
+          }
+        } else {
+          std::this_thread::yield();
+        }
+      }
+    });
+
+    auto& broadcaster = c.GetRuntime().GetNotificationBroadcaster();
+    for (u32 i = 0; i < kCount; ++i) {
+      broadcaster.BroadcastNotification(0x11, i);
+    }
+    producer_done->store(true, std::memory_order_release);
+
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {consumer, 1, 0, c.AllocQuad(-50'000'000)}) == 0);
+    CHECK(in_order->load());
+    CHECK(received->load() == kCount);
+    CHECK(c.XAM("XNotifyGetNext", {listener, 0, id_ptr, param_ptr}) == 0);
+    CHECK(c.Load32(id_ptr) == 0);
+    CHECK(c.Load32(param_ptr) == 0);
+
+    c.Kernel("NtClose", {consumer});
+    c.Kernel("NtClose", {listener});
+  });
+}

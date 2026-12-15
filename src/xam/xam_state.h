@@ -156,6 +156,11 @@ class XAMState : public rex::NonCopyable {
 
   rex::hid::IInputSystem* GetInput() const { return input_; }
 
+  /** Lock-free bitmask of controller slots with a connected pad (updated via OnConnectionChange). */
+  u32 GetConnectedPadMask() const noexcept {
+    return connected_pad_mask_.load(std::memory_order_acquire);
+  }
+
   u32 GetOnlineSchemaAddress() const { return online_schema_address_; }
 
   void SetOnlineSchemaAddress(u32 address) { online_schema_address_ = address; }
@@ -208,7 +213,10 @@ class XAMState : public rex::NonCopyable {
    *
    * @return The number of calls counted, this one included.
    */
-  int CountInputStateCall() { return ++input_state_calls_; }
+  int CountInputStateCall() {
+    const int cur = input_state_calls_.load(std::memory_order_relaxed);
+    return cur >= 5 ? cur + 1 : ++input_state_calls_;
+  }
 
  private:
   XAMTitle title_;
@@ -229,6 +237,7 @@ class XAMState : public rex::NonCopyable {
   std::unordered_map<u64, QosListenEntry> qos_listeners_;
   std::atomic<int> shown_prompts_{0};
   std::atomic<int> input_state_calls_{0};
+  std::atomic<u32> connected_pad_mask_{0};
   ScopeGuard pad_watch_;
   struct GuideWatch final : rex::ui::IUIEventListener {
     explicit GuideWatch(XAMState& state) : state(state) {}

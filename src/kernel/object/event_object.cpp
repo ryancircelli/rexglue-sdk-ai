@@ -45,8 +45,9 @@ EventObject::EventObject(const X_DISPATCH_HEADER& header) {
 }
 
 void EventObject::Query(u32* out_type, u32* out_state) {
+  const bool is_manual = manual_reset.load(std::memory_order_relaxed);
   if (out_type) {
-    *out_type = manual_reset ? 0x00 : 0x01;
+    *out_type = is_manual ? 0x00 : 0x01;
   }
   if (out_state) {
     const u64 state = sync_state.load(std::memory_order_seq_cst);
@@ -54,11 +55,11 @@ void EventObject::Query(u32* out_type, u32* out_state) {
       *out_state = 1;
       return;
     }
-    if ((state & kMaybeSignaled) == 0) {
+    if ((state & (kMaybeSignaled | kClaiming)) == 0) {
       *out_state = 0;
       return;
     }
-    const u64 before = BeginClearTransition();
+    const u64 before = BeginClearTransitionFrom(state);
     rex::platform::Event* host = event.get();
     auto result = rex::platform::Wait(host, false, std::chrono::milliseconds(0));
     if (result == rex::platform::WaitResult::kSuccess) {
@@ -66,7 +67,7 @@ void EventObject::Query(u32* out_type, u32* out_state) {
       if (!manual_reset.load(std::memory_order_relaxed)) {
         const u64 started = BeginSignalTransition();
         host->Set();
-        FinishSignalTransition(started);
+        FinishSignalTransition(started, false);
       }
     } else {
       *out_state = 0;
@@ -76,34 +77,41 @@ void EventObject::Query(u32* out_type, u32* out_state) {
 }
 
 i32 EventObject::Set() {
-  if (rex::thread::OnAudioDispatchThread()) {
+  if (!signalled_from_audio.load(std::memory_order_relaxed) &&
+      rex::thread::OnAudioDispatchThread()) {
     signalled_from_audio.store(true, std::memory_order_relaxed);
   }
   if (guest_header) {
     // Stored before the host signal, so FollowGuestHeader never sees this signal with a zero.
     guest_header->signal_state = 1;
   }
-  // Single-word atomic observation: only skip when both definitely signaled AND zero waiters
-  // hold simultaneously (no TOCTOU window).
+  const bool is_manual = manual_reset.load(std::memory_order_relaxed);
   const u64 cur = sync_state.load(std::memory_order_seq_cst);
-  if ((cur & (kDefSignaled | kWaiterMask)) == kDefSignaled) {
+  // Single-word atomic observation: skip redundant host Set() when definitely signaled (and for
+  // auto-reset events, zero waiters simultaneously, eliminating any TOCTOU window).
+  if (is_manual) {
+    if ((cur & (kDefSignaled | kClaiming)) == kDefSignaled) {
+      return 1;
+    }
+  } else if ((cur & (kDefSignaled | kWaiterMask | kClaiming)) == kDefSignaled) {
     return 1;
   }
-  const u64 started = BeginSignalTransition();
+  const u64 started = BeginSignalTransitionFrom(cur);
   event->Set();
-  FinishSignalTransition(started);
+  FinishSignalTransition(started, is_manual);
   return 1;
 }
 
 i32 EventObject::Pulse() {
-  if (rex::thread::OnAudioDispatchThread()) {
+  if (!signalled_from_audio.load(std::memory_order_relaxed) &&
+      rex::thread::OnAudioDispatchThread()) {
     signalled_from_audio.store(true, std::memory_order_relaxed);
   }
   const u64 cur = sync_state.load(std::memory_order_seq_cst);
-  if ((cur & kWaiterMask) == 0 && (cur & (kMaybeSignaled | kDefSignaled)) == 0) {
+  if ((cur & (kWaiterMask | kMaybeSignaled | kDefSignaled | kClaiming)) == 0) {
     return 1;
   }
-  const u64 started = BeginClearTransition();
+  const u64 started = BeginClearTransitionFrom(cur);
   if ((started & kWaiterMask) == 0) {
     event->Reset();
   } else {
@@ -118,10 +126,12 @@ i32 EventObject::Reset() {
     guest_header->signal_state = 0;
   }
   const u64 cur = sync_state.load(std::memory_order_seq_cst);
-  if ((cur & (kMaybeSignaled | kDefSignaled | kWaiterMask)) == 0) {
+  // Reset never wakes waiters, so an already definitely-unsignaled event can skip host Reset()
+  // even when waiters are blocked on it.
+  if ((cur & (kMaybeSignaled | kDefSignaled | kClaiming)) == 0) {
     return 1;
   }
-  const u64 started = BeginClearTransition();
+  const u64 started = BeginClearTransitionFrom(cur);
   event->Reset();
   FinishClearTransition(started);
   return 1;
@@ -132,12 +142,12 @@ void EventObject::FollowGuestHeader() {
     return;
   }
   const u64 cur = sync_state.load(std::memory_order_seq_cst);
-  if ((cur & (kMaybeSignaled | kDefSignaled)) == 0) {
+  if ((cur & (kMaybeSignaled | kDefSignaled | kClaiming)) == 0) {
     return;
   }
   // Clear kDefSignaled before probing so a concurrent Set() cannot assume the host event
   // remained signaled while we may consume an auto-reset signal.
-  const u64 before = BeginClearTransition();
+  const u64 before = BeginClearTransitionFrom(cur);
   rex::platform::Event* host = event.get();
   if (rex::platform::Wait(host, false, std::chrono::milliseconds(0)) !=
       rex::platform::WaitResult::kSuccess) {
@@ -146,12 +156,12 @@ void EventObject::FollowGuestHeader() {
   }
   // The probe consumed an auto reset signal: give it back when a Set stored a one meanwhile.
   if (guest_header->signal_state != 0) {
-    if (!manual_reset) {
+    if (!manual_reset.load(std::memory_order_relaxed)) {
       const u64 started = BeginSignalTransition();
       host->Set();
-      FinishSignalTransition(started);
+      FinishSignalTransition(started, false);
     }
-  } else if (manual_reset) {
+  } else if (manual_reset.load(std::memory_order_relaxed)) {
     const u64 started = BeginClearTransition();
     host->Reset();
     FinishClearTransition(started);

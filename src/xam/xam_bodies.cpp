@@ -1,8 +1,15 @@
 #include "xam/xam_bodies.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace rex::xam {
+
+const bool g_trace_xam_calls = [] {
+  const char* value = std::getenv("REX_NET_SYSTEM_LINK_TRACE");
+  return value && (std::strcmp(value, "true") == 0 || std::strcmp(value, "1") == 0);
+}();
 
 namespace {
 

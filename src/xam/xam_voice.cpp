@@ -43,7 +43,7 @@ u32 XamVoiceHeadsetPresent_entry([[maybe_unused]] MappedVoid voice_ptr) {
 }  // namespace xam
 }  // namespace rex
 
-REX_XAM_BODY(__imp__XamVoiceIsActiveProcess, rex::xam::XamVoiceIsActiveProcess_entry)
+REX_XAM_BODY_RETURN(__imp__XamVoiceIsActiveProcess, 0)
 REX_XAM_BODY(__imp__XamVoiceCreate, rex::xam::XamVoiceCreate_entry)
-REX_XAM_BODY(__imp__XamVoiceClose, rex::xam::XamVoiceClose_entry)
-REX_XAM_BODY(__imp__XamVoiceHeadsetPresent, rex::xam::XamVoiceHeadsetPresent_entry)
+REX_XAM_BODY_RETURN(__imp__XamVoiceClose, 0)
+REX_XAM_BODY_RETURN(__imp__XamVoiceHeadsetPresent, 0)

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -67,6 +68,67 @@ inline constexpr u32 kNotifyListenerObjectSize = 0x30;
 
 struct NotifyListenerObject : INotifyListenerQueue {
   /**
+   * Notification queue that keeps a per-listener atomic pending count in sync across Enqueue,
+   * Dequeue, DequeueByID, and direct savepoint restore mutations.
+   */
+  class TrackedNotificationQueue {
+   public:
+    using value_type = std::pair<XNotificationID, u32>;
+    using storage_type = std::vector<value_type>;
+    using iterator = storage_type::iterator;
+    using const_iterator = storage_type::const_iterator;
+
+    TrackedNotificationQueue() = default;
+    TrackedNotificationQueue(const TrackedNotificationQueue&) = delete;
+    TrackedNotificationQueue& operator=(const TrackedNotificationQueue&) = delete;
+    TrackedNotificationQueue(TrackedNotificationQueue&&) = delete;
+    TrackedNotificationQueue& operator=(TrackedNotificationQueue&&) = delete;
+
+    TrackedNotificationQueue& operator=(storage_type&& items) noexcept {
+      items_ = std::move(items);
+      pending_count_.store(static_cast<u32>(items_.size()), std::memory_order_release);
+      return *this;
+    }
+
+    void push_back(const value_type& value) {
+      items_.push_back(value);
+      pending_count_.store(static_cast<u32>(items_.size()), std::memory_order_release);
+    }
+
+    template <typename... Args>
+    value_type& emplace_back(Args&&... args) {
+      auto& ref = items_.emplace_back(std::forward<Args>(args)...);
+      pending_count_.store(static_cast<u32>(items_.size()), std::memory_order_release);
+      return ref;
+    }
+
+    iterator erase(const_iterator pos) {
+      auto it = items_.erase(pos);
+      pending_count_.store(static_cast<u32>(items_.size()), std::memory_order_release);
+      return it;
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return items_.empty(); }
+    [[nodiscard]] size_t size() const noexcept { return items_.size(); }
+    [[nodiscard]] const value_type& operator[](size_t index) const noexcept {
+      return items_[index];
+    }
+    [[nodiscard]] value_type& operator[](size_t index) noexcept { return items_[index]; }
+    [[nodiscard]] iterator begin() noexcept { return items_.begin(); }
+    [[nodiscard]] iterator end() noexcept { return items_.end(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return items_.begin(); }
+    [[nodiscard]] const_iterator end() const noexcept { return items_.end(); }
+
+    [[nodiscard]] bool HasPending() const noexcept {
+      return pending_count_.load(std::memory_order_acquire) != 0;
+    }
+
+   private:
+    storage_type items_;
+    std::atomic<u32> pending_count_{0};
+  };
+
+  /**
    * @param mask_in The bit mask of notification areas the listener receives.
    * @param max_version_in The highest notification version the listener receives.
    */
@@ -76,9 +138,12 @@ struct NotifyListenerObject : INotifyListenerQueue {
   std::unique_ptr<rex::platform::Event> wait_handle;
   std::mutex notifications_lock;
   /** Queued notifications in arrival order, each with its ID and data. */
-  std::vector<std::pair<XNotificationID, u32>> notifications;
+  TrackedNotificationQueue notifications;
   u64 mask = 0; /**< Bit mask of notification areas, bit N admits IDs whose mask_index is N. */
   u32 max_version = 0; /**< Highest notification version admitted, a higher version is discarded. */
+
+  /** Lock-free check whether this listener currently has any queued notification. */
+  [[nodiscard]] bool HasPending() const noexcept { return notifications.HasPending(); }
 
   /** Queues a notification when it matches the mask and version of the listener. */
   REX_KERNEL_API void Enqueue(XNotificationID id, u32 data);

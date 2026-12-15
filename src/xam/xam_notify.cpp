@@ -56,28 +56,31 @@ u32 XamNotifyCreateListenerInternal_entry(u64 mask, u32 is_system, u32 max_versi
 }
 
 u32 XNotifyGetNext_entry(u32 handle, u32 match_id, MappedU32 id_ptr, MappedU32 param_ptr) {
-  if (param_ptr) {
-    *param_ptr = 0;
-  }
-
   if (!id_ptr) {
-    return 0;
-  }
-  *id_ptr = 0;
-
-  auto listener = CurrentTitle().objects.Get<kernel::INotifyListenerQueue>(handle);
-  if (!listener) {
+    if (param_ptr) {
+      *param_ptr = 0;
+    }
     return 0;
   }
 
+  auto listener = CurrentTitle().objects.Get<kernel::NotifyListenerObject>(handle);
+  if (!listener || !listener->HasPending()) [[likely]] {
+    *id_ptr = 0;
+    if (param_ptr) {
+      *param_ptr = 0;
+    }
+    return 0;
+  }
+
+  kernel::INotifyListenerQueue* queue = listener.operator->();
   bool dequeued = false;
   u32 id = 0;
   u32 param = 0;
   if (match_id) {
     id = match_id;
-    dequeued = listener->DequeueByID(match_id, &param);
+    dequeued = queue->DequeueByID(match_id, &param);
   } else {
-    dequeued = listener->Dequeue(&id, &param);
+    dequeued = queue->Dequeue(&id, &param);
   }
 
   *id_ptr = dequeued ? id : 0;
