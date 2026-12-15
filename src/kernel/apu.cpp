@@ -321,12 +321,28 @@ void APU::WorkerMain() {
     }
   };
 
+  size_t rr_cursor = 0;
+  std::array<platform::WaitHandle*, kMaxClients + 1> wait_order{};
+  std::array<size_t, kMaxClients + 1> wait_indices{};
+
   while (worker_running_) {
-    auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
+    // Check shutdown/park first, then rotate across clients round-robin so a busy client
+    // with ready credits (e.g. client 0) cannot starve higher-index clients forever.
+    wait_order[0] = wait_handles_[kMaxClients];
+    wait_indices[0] = kMaxClients;
+    for (size_t i = 0; i < kMaxClients; ++i) {
+      const size_t client_idx = (rr_cursor + i) % kMaxClients;
+      wait_order[1 + i] = wait_handles_[client_idx];
+      wait_indices[1 + i] = client_idx;
+    }
+    auto result = platform::WaitAny(wait_order.data(), wait_order.size(), true,
                                     std::chrono::milliseconds(500));
     if (result.first == platform::WaitResult::kFailed) {
       REXAPU_WARN("Audio worker: WaitAny failed");
       continue;
+    }
+    if (result.first == platform::WaitResult::kSuccess) {
+      result.second = wait_indices[result.second];
     }
 
     if (result.first == platform::WaitResult::kSuccess && result.second == kMaxClients) {
@@ -351,6 +367,7 @@ void APU::WorkerMain() {
     bool pumped = false;
     if (result.first == platform::WaitResult::kSuccess) {
       const auto index = result.second;
+      rr_cursor = (index + 1) % kMaxClients;
       if (pacer_enabled_) {
         DecrementIfAvailable(available_credits_[index]);
         callbacks_in_flight_[index].fetch_add(1);
