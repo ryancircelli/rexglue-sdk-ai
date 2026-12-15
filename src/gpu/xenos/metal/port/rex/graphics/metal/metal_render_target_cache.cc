@@ -11741,9 +11741,13 @@ bool XferPrewarmEnabled() {
   return on;
 }
 constexpr char kXferKeysHeader[] = "XFERKEYS 1";
-// Depth-only (no colour attachment) transfers that Minecraft's first launch
-// built on the draw path and the shared default list lacks.
+// Transfers a cold first launch needs in its first second (seen on Minecraft):
+// built ahead of the default list, which reaches its own copies of the first
+// three only after the first draws asked for them.
 constexpr char kXferKeysAllTitles[] = R"KEYS(
+3 2 0 0 0 0 0 0 0 70 0 0 0 260 260 0
+5 2 0 0 0 0 0 0 1 70 0 0 0 260 260 0
+0 2 0 0 0 0 0 0 0 70 0 0 0 260 260 0
 3 2 0 0 0 0 0 0 0 0 0 0 0 260 260 0
 5 2 0 0 0 0 0 0 1 0 0 0 0 260 260 0
 )KEYS";
@@ -11848,10 +11852,10 @@ void MetalRenderTargetCache::StartTransferPrewarm(
   // PREWARM_DEFAULTS=0 drops the built-in list).
   const char* use_defaults = MetalDebugEnv("XFER_PREWARM_DEFAULTS");
   if (!(use_defaults && use_defaults[0] == '0')) {
+    std::istringstream first(kXferKeysAllTitles);
+    parse(first, true);
     std::istringstream in(kXferKeysDefault);
     parse(in, true);
-    std::istringstream extra(kXferKeysAllTitles);
-    parse(extra, true);
   }
   state->loaded = uint32_t(state->entries.size());
   xfer_prewarm_ = state;
