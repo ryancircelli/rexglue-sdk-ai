@@ -438,6 +438,29 @@ if (TARGET rexgpu-xenos-metal)
                                        "-framework MetalFX"
   )
   rexglue_link_host_allocator(metal_spatial_scaler_tests)
+
+  # Frame generation's present thread across an iOS background, built with the Metal driver's own settings.
+  add_executable(
+    metal_frame_interp_tests
+    gpu/metal_frame_interp_background_test.mm
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/metal/metal_frame_interp.mm
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/metal/metal_frame_generator.mm
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/metal_flags.cpp
+  )
+  target_include_directories(
+    metal_frame_interp_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>
+  )
+  target_compile_definitions(
+    metal_frame_interp_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>
+  )
+  target_compile_options(
+    metal_frame_interp_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>
+  )
+  target_link_libraries(
+    metal_frame_interp_tests PRIVATE rexbase Catch2::Catch2WithMain "-framework Foundation" "-framework Metal"
+                                     "-framework MetalFX" "-framework QuartzCore"
+  )
+  rexglue_link_host_allocator(metal_frame_interp_tests)
 endif ()
 
 # Links the rexkernel library, as the cross modules do, and none of the kernel objects.

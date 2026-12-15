@@ -23,6 +23,7 @@
 #include "rex/graphics/metal/metal_vsync_lock.h"
 #include "rex/logging.h"
 #include "rex/ui/metal/metal_frame_generator.h"
+#include <rex/ui/ios_host_surface_c.h>
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -335,6 +336,20 @@ void OnScheduledPresented(double target, double taken, double presented) {
   }
 }
 
+// iOS rejects command buffers committed in the background. Blocks while the host is backgrounded, but wakes for
+// StopPresentThread too (rex_ios_wait_while_backgrounded only wakes for resume or app shutdown, so it would hang a
+// teardown). Returns true if it waited.
+bool WaitForeground() {
+  bool waited = false;
+  std::unique_lock<std::mutex> lock(g_job_mutex);
+  while (!g_stop && rex_ios_is_backgrounded() && !rex_ios_is_shutdown_requested()) {
+    waited = true;
+    // shortcut: polls for resume every 50 ms since the lifecycle condition variable is private to librexbase.
+    g_job_cv.wait_for(lock, std::chrono::milliseconds(50));
+  }
+  return waited;
+}
+
 void PresentThread() {
   pthread_setname_np("FrameInterpPresent");
   for (;;) {
@@ -365,6 +380,13 @@ void PresentThread() {
         g_slip_run = g_behind_run = 0;
         g_catchup_need = 3;
         g_pairs_since_catchup = 1 << 20;
+      }
+      if (WaitForeground()) {
+        // Back from the background (or stopping): the pair's display slot has long passed, so drop it and plan a
+        // new cadence from the next one.
+        g_reset_schedule.store(true);
+        FreeTarget(job.idx);
+        continue;
       }
       if (SkipForCatchUp(job)) {
         g_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -433,6 +455,13 @@ void PresentThread() {
         [cb presentDrawable:drawable atTime:target - 0.1 * Period()];
       } else {
         [cb presentDrawable:drawable];
+      }
+      if (WaitForeground()) {
+        // Backgrounded while it waited for the drawable: never commit; the uncommitted buffer and its drawable are
+        // released by the pool, so free the target here (its completed handler will not run).
+        g_reset_schedule.store(true);
+        FreeTarget(idx);
+        continue;
       }
       [cb commit];
       {
@@ -531,7 +560,8 @@ void* Process(void* device_v, void* queue_v, void* color_v, uint64_t frame_id, v
     }
   }
   g_last_ready = ready_s;
-  if (!color || !Enabled()) return nullptr;
+  // UI thread: never wait for the foreground here; a background frame just gets no generated midpoint.
+  if (!color || !Enabled() || rex_ios_is_backgrounded()) return nullptr;
   MaybeLogStats();
   CollectSceneCut();
   const uint32_t w = uint32_t(color.width), h = uint32_t(color.height);

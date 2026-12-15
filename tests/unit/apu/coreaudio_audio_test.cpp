@@ -29,7 +29,9 @@
 namespace {
 
 using rex::f32;
+using rex::f64;
 using rex::u32;
+using rex::u64;
 using rex::apu::coreaudio::CoreAudioSystem;
 using rex::apu::coreaudio::SampleRing;
 
@@ -64,6 +66,62 @@ class SimDriver final : public rex::apu::IAudioDriver {
   CoreAudioSystem system;
   std::atomic<u32> opens{0};
 };
+
+struct VirtualRun {
+  u64 underruns = 0;
+  u32 max_queued = 0;  // deepest the ring got, in frames: the latency it added
+  u32 max_target = 0;
+  std::vector<f32> left;  // channel 0 of everything rendered
+};
+
+/**
+ * Runs the feeder and the device on a virtual clock, deterministic under any machine load: the
+ * device pulls 256 frames every 5.33 ms and the feeder pumps every half period, except that every
+ * `every_ms` one feeder wake-up comes late by the next delay in `late_ms`.
+ */
+VirtualRun RunVirtual(CoreAudioSystem& system, f64 seconds, std::span<const f64> late_ms,
+                      f64 every_ms) {
+  constexpr f64 kRenderMs = 256.0 * 1000.0 / rex::apu::kAudioSampleRate;
+  constexpr f64 kPumpMs = kRenderMs / 2;
+  VirtualRun run;
+  std::vector<f32> out(2 * 256);
+  f64 next_render = kRenderMs, next_pump = 0, next_late = every_ms;
+  size_t late = 0;
+  const u64 underruns_before = system.GetStats().underruns;
+  while (next_render < seconds * 1000.0) {
+    if (next_pump <= next_render) {
+      system.Pump();
+      const auto stats = system.GetStats();
+      run.max_queued = std::max(run.max_queued, stats.queued_frames);
+      run.max_target = std::max(run.max_target, stats.target_frames);
+      next_pump += kPumpMs;
+      if (!late_ms.empty() && next_pump >= next_late) {
+        next_pump += late_ms[late++ % late_ms.size()];
+        next_late += every_ms;
+      }
+    } else {
+      system.Render(out.data(), 256);
+      for (u32 i = 0; i < 256; ++i) {
+        run.left.push_back(out[2 * i]);
+      }
+      next_render += kRenderMs;
+    }
+  }
+  run.underruns = system.GetStats().underruns - underruns_before;
+  return run;
+}
+
+f32 MaxStep(std::span<const f32> samples) {
+  f32 step = 0.0f;
+  for (size_t i = 1; i < samples.size(); ++i) {
+    step = std::max(step, std::abs(samples[i] - samples[i - 1]));
+  }
+  return step;
+}
+
+void Constant(std::span<f32> samples, u32) {
+  std::ranges::fill(samples, 0.5f);
+}
 
 }  // namespace
 
@@ -186,7 +244,74 @@ REX_TEST_CASE("coreaudio system counts underruns", "[apu][coreaudio]") {
   system.Render(out.data(), 4096);
   CHECK(system.GetStats().underruns >= 1);
   CHECK(out.back() == 0.0f);
+  CHECK(system.GetStats().target_frames == 256);  // no max given: desktop keeps its fixed ring
   system.Stop();
+}
+
+REX_TEST_CASE("coreaudio iOS cushion rides out 15-25 ms feeder stalls", "[apu][coreaudio]") {
+  // A feeder wake-up 15 to 25 ms late, four times a second for a minute.
+  const std::array<f64, 6> late = {15.0, 20.0, 25.0, 18.0, 22.0, 25.0};
+  CoreAudioSystem ios;
+  ios.Open(2, &Constant, 1536, 256, 2048);
+  const VirtualRun run = RunVirtual(ios, 60.0, late, 250.0);
+  CHECK(run.underruns == 0);
+  CHECK(run.max_target == 1536);  // no underrun, so the cushion never grew
+  CHECK(run.max_queued <= 1536);  // 32 ms: latency bounded by the target
+  CHECK(std::ranges::all_of(run.left, [](f32 s) { return s == 0.5f; }));
+
+  // The 512-frame desktop ring the phone used before crackles under the same stalls.
+  CoreAudioSystem old;
+  old.Open(2, &Constant, 512, 256);
+  CHECK(RunVirtual(old, 60.0, late, 250.0).underruns > 100);
+}
+
+REX_TEST_CASE("coreaudio extreme stall fades, grows the cushion, then shrinks it back",
+              "[apu][coreaudio]") {
+  CoreAudioSystem system;
+  system.Open(2, &Constant, 1536, 256, 2048);
+  // Two 60 ms stalls: each empties the ring and grows the cushion one chunk, to the 2048 cap.
+  const std::array<f64, 1> stall = {60.0};
+  const VirtualRun run = RunVirtual(system, 2.0, stall, 900.0);
+  CHECK(run.underruns > 0);
+  CHECK(run.max_target == 2048);
+  CHECK(run.max_queued <= 2048);
+  // Into silence and back out as ramps: no step bigger than one fade increment of the signal.
+  CHECK(std::ranges::count(run.left, 0.0f) > 0);
+  CHECK(run.left.back() == 0.5f);
+  CHECK(MaxStep(run.left) <= 0.5f / CoreAudioSystem::kFadeFrames + 1e-6f);
+
+  // A clean stretch steps the cushion back to where it started, a chunk at a time.
+  const VirtualRun calm = RunVirtual(system, 70.0, {}, 0.0);
+  CHECK(calm.underruns == 0);
+  CHECK(system.GetStats().target_frames == 1536);
+  CHECK(MaxStep(calm.left) == 0.0f);
+}
+
+REX_TEST_CASE("coreaudio resume and an underrun mid-ramp stay click-free", "[apu][coreaudio]") {
+  CoreAudioSystem system;
+  system.Open(2, [](std::span<f32> samples, u32) { std::ranges::fill(samples, 1.0f); }, 256, 256);
+  std::vector<f32> out(2 * 256);
+  std::vector<f32> left;
+  auto render = [&](u32 frames) {
+    system.Render(out.data(), frames);
+    for (u32 i = 0; i < frames; ++i) {
+      left.push_back(out[2 * i]);
+    }
+  };
+  render(224);  // 32 frames left in the ring
+  system.Pause();
+  render(256);  // an interruption cuts at once: the session is already gone
+  const size_t resumed_at = left.size() - 1;
+  system.Resume();
+  render(256);  // ramps up over the 32 frames left, then runs dry half way and decays from there
+  CHECK(left[resumed_at + 32] == 0.5f);
+  CHECK(left[resumed_at + 64] == 0.0f);
+  system.Pump();
+  render(256);  // fades back in
+  CHECK(left.back() == 1.0f);
+  CHECK(system.GetStats().underruns == 1);
+  CHECK(MaxStep(std::span<const f32>(left).subspan(resumed_at)) <=
+        1.0f / CoreAudioSystem::kFadeFrames + 1e-6f);
 }
 
 REX_TEST_CASE("coreaudio system plays through the audio system across restarts",

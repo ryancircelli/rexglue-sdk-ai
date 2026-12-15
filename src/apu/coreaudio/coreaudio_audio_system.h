@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <thread>
@@ -47,6 +48,7 @@ struct RenderStats {
   u64 frames_rendered = 0;
   u64 underruns = 0;    /**< Render calls that found fewer frames than asked for. */
   u32 queued_frames = 0; /**< Frames waiting in the ring now. */
+  u32 target_frames = 0; /**< Frames the feeder keeps queued now; grows after underruns. */
 };
 
 /**
@@ -57,13 +59,28 @@ class CoreAudioSystem {
  public:
   ~CoreAudioSystem();
 
+  /** Rendered frames without an underrun before the target steps back toward its start. */
+  static constexpr u64 kShrinkAfterFrames = 30ull * kAudioSampleRate;
+  /** Frames a gain ramp takes, into silence on an underrun and back out on recovery. */
+  static constexpr u32 kFadeFrames = 64;
+
   /**
    * Primes the ring and starts the feeder.
    *
    * @param target_frames Frames the feeder keeps queued; the latency the ring adds.
    * @param period_frames Frames the device pulls per render call, sets the feeder's poll rate.
+   * @param max_target_frames Each underrun grows the target one mix chunk, up to this; 0 keeps it
+   *        fixed. A clean kShrinkAfterFrames steps it back down.
    */
-  void Start(u32 channels, AudioFill fill, u32 target_frames, u32 period_frames);
+  void Start(u32 channels, AudioFill fill, u32 target_frames, u32 period_frames,
+             u32 max_target_frames = 0);
+
+  /** Start without the feeder thread: the caller runs Pump itself (tests on a virtual clock). */
+  void Open(u32 channels, AudioFill fill, u32 target_frames, u32 period_frames,
+            u32 max_target_frames = 0);
+
+  /** One feeder pass: adapts the target to new underruns, then tops the ring up to it. */
+  void Pump();
 
   /** Joins the feeder. Returns once the fill no longer runs. The device must already be stopped. */
   void Stop();
@@ -86,7 +103,14 @@ class CoreAudioSystem {
   AudioFill fill_;
   std::vector<f32> chunk_;
   u32 channels_ = 0;
-  u32 target_samples_ = 0;
+  u32 base_target_frames_ = 0;
+  u32 max_target_frames_ = 0;
+  std::atomic<u32> target_frames_{0};
+  u64 seen_underruns_ = 0;
+  u64 quiet_since_ = 0;  // frames_rendered_ at the last target change or underrun
+  // Render thread only: the output envelope and the last real frame it fades from.
+  f32 gain_ = 1.0f;
+  std::array<f32, kAudioFrameChannels> hold_{};
   u32 poll_us_ = 1000;
   std::thread feeder_;
   std::atomic<bool> stop_{false};

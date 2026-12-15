@@ -30,6 +30,10 @@ constexpr std::array<DriverRegistration, 1> kDrivers = {
 // The device period asked for: 256 frames, about 5.3 ms at 48 kHz.
 constexpr u32 kPeriodFrames = 256;
 
+#if REX_PLATFORM_IOS
+constexpr u32 kIosCushionFrames = 1536;
+#endif
+
 Result<u32> Fail(const char* what, OSStatus status) {
   return Err<u32>(ErrorCategory::kPlatform, std::format("{} failed: OSStatus {}", what, status));
 }
@@ -292,8 +296,16 @@ Result<u32> CoreAudioDriver::OpenDevice(u32 channels, AudioFill fill) {
     return Fail("AudioUnitInitialize", status);
   }
 
+#if REX_PLATFORM_IOS
+  // Phones wake the feeder 10-25 ms late under thermal load. 1536 frames (32 ms) rides out a
+  // 25 ms late wake with no underrun; anything longer grows the cushion to 2048 (42.7 ms).
+  const u32 target = std::max(kIosCushionFrames, 2 * io_frames);
+  const u32 max_target = target + 2 * kAudioChannelSamples;
+#else
   const u32 target = 2 * std::max(io_frames, kPeriodFrames);
-  system_.Start(playing, std::move(fill), target, io_frames);
+  const u32 max_target = target;
+#endif
+  system_.Start(playing, std::move(fill), target, io_frames, max_target);
   channels_ = playing;
   lost_ = false;
   if (status = AudioOutputUnitStart(unit_); status != noErr) {

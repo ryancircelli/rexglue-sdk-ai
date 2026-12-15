@@ -438,6 +438,10 @@ bool MetalPresenter::CaptureGuestOutput(RawImage& image_out) {
 }
 
 bool MetalPresenter::CaptureGuestOutput(RawImage& image_out, CaptureTiming* timing) {
+  // Any thread, the UI thread included: skip rather than wait for the foreground.
+  if (rex_ios_is_backgrounded()) {
+    return false;
+  }
   uint32_t guest_output_mailbox_index;
   // Keep the acquired mailbox exclusively owned through readback and metadata.
   std::unique_lock<std::mutex> guest_output_consumer_lock(
@@ -1687,6 +1691,7 @@ destinationBytesPerImage:stride * height];
     [buffer release];
     finish(slot, ok);
   }];
+  rex_ios_wait_while_backgrounded();
   [command_buffer commit];
 }
 
@@ -1756,6 +1761,7 @@ bool MetalPresenter::UpdateGammaRamp(const void* table_data, size_t table_bytes,
     id<MTLBlitCommandEncoder> blit = [blit_cb blitCommandEncoder];
     [blit copyFromBuffer:staging sourceOffset:0 toBuffer:gamma_ramp_buffer_ destinationOffset:0 size:total_bytes];
     [blit endEncoding];
+    rex_ios_wait_while_backgrounded();
     [blit_cb commit];
     [blit_cb waitUntilCompleted];
   }
@@ -2235,6 +2241,7 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
       [copy_command_buffer encodeSignalEvent:(id<MTLSharedEvent>)shared_event_
                                        value:submission_id];
     }
+    rex_ios_wait_while_backgrounded();
     [copy_command_buffer commit];
   };
 
