@@ -41,8 +41,8 @@ KeyModifiers HeldModifiers(const bool (&key_down)[256]) {
   return mods;
 }
 
-bool IsBindPressed(const bool (&key_down)[256], const std::vector<KeyChord>& chords) {
-  const KeyModifiers live = HeldModifiers(key_down);
+bool IsBindPressed(const bool (&key_down)[256], KeyModifiers live,
+                   const std::vector<KeyChord>& chords) {
   return std::ranges::any_of(chords, [&](const KeyChord& chord) {
     const u16 index = static_cast<u16>(chord.key);
     return chord.modifiers == live && index < 256 && key_down[index];
@@ -229,7 +229,7 @@ Result<rex::hid::PadCapabilities> KeyboardMousePad::GetDeviceCapabilities(
 }
 
 bool KeyboardMousePad::IsPressed(size_t index) const {
-  return IsBindPressed(key_down_, binds_[index]);
+  return IsBindPressed(key_down_, HeldModifiers(key_down_), binds_[index]);
 }
 
 Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceID id) {
@@ -249,9 +249,10 @@ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceI
 
   std::lock_guard guard(mutex_);
 
-  rex::hid::PadState state;
-  u16 buttons = 0;
-  const std::array<std::pair<size_t, u16>, 15> button_binds = {{
+  const KeyModifiers live_mods = HeldModifiers(key_down_);
+  const auto pressed = [&](size_t index) { return IsBindPressed(key_down_, live_mods, binds_[index]); };
+
+  static constexpr std::array<std::pair<size_t, u16>, 15> kButtonBinds = {{
       {kBindA, rex::hid::kPadA},
       {kBindB, rex::hid::kPadB},
       {kBindX, rex::hid::kPadX},
@@ -268,40 +269,20 @@ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceI
       {kBindDPadLeft, rex::hid::kPadDPadLeft},
       {kBindDPadRight, rex::hid::kPadDPadRight},
   }};
-  for (const auto& [index, bit] : button_binds) {
-    if (IsPressed(index)) {
-      buttons |= bit;
+  u16 buttons = 0;
+  for (const auto& [index, bit] : kButtonBinds) {
+    if (pressed(index)) {
+      buttons = static_cast<u16>(buttons | bit);
     }
   }
 
-  i32 lx = 0;
-  i32 ly = 0;
-  i32 rx = 0;
-  i32 ry = 0;
-  if (IsPressed(kBindLStickLeft)) {
-    lx -= INT16_MAX;
-  }
-  if (IsPressed(kBindLStickRight)) {
-    lx += INT16_MAX;
-  }
-  if (IsPressed(kBindLStickUp)) {
-    ly += INT16_MAX;
-  }
-  if (IsPressed(kBindLStickDown)) {
-    ly -= INT16_MAX;
-  }
-  if (IsPressed(kBindRStickLeft)) {
-    rx -= INT16_MAX;
-  }
-  if (IsPressed(kBindRStickRight)) {
-    rx += INT16_MAX;
-  }
-  if (IsPressed(kBindRStickUp)) {
-    ry += INT16_MAX;
-  }
-  if (IsPressed(kBindRStickDown)) {
-    ry -= INT16_MAX;
-  }
+  const auto axis_value = [&](size_t pos_bind, size_t neg_bind) -> i32 {
+    return (pressed(pos_bind) ? INT16_MAX : 0) - (pressed(neg_bind) ? INT16_MAX : 0);
+  };
+  const i32 lx = axis_value(kBindLStickRight, kBindLStickLeft);
+  const i32 ly = axis_value(kBindLStickUp, kBindLStickDown);
+  i32 rx = axis_value(kBindRStickRight, kBindRStickLeft);
+  i32 ry = axis_value(kBindRStickUp, kBindRStickDown);
 
   if (settings_.mnk_mouse.Get()) {
     const f64 sensitivity = settings_.mnk_sensitivity.Get();
@@ -315,9 +296,10 @@ Result<rex::hid::PadState> KeyboardMousePad::GetDeviceState(rex::hid::PadDeviceI
     return static_cast<i16>(
         std::clamp(value, static_cast<i32>(INT16_MIN), static_cast<i32>(INT16_MAX)));
   };
+  rex::hid::PadState state;
   state.buttons = buttons;
-  state.left_trigger = IsPressed(kBindLeftTrigger) ? 0xFF : 0;
-  state.right_trigger = IsPressed(kBindRightTrigger) ? 0xFF : 0;
+  state.left_trigger = pressed(kBindLeftTrigger) ? 0xFF : 0;
+  state.right_trigger = pressed(kBindRightTrigger) ? 0xFF : 0;
   state.thumb_lx = clamp16(lx);
   state.thumb_ly = clamp16(ly);
   state.thumb_rx = clamp16(rx);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 #include <array>
+#include <cmath>
 #include <limits>
 #include <vector>
 
@@ -220,4 +221,90 @@ TEST_CASE("rumble callback is thread safe", "[hid][touch][rumble]") {
   CHECK(count.load() == 4 * 500);  // each user's sequence is strictly changing
   rex_touch_input_set_rumble_callback(nullptr, nullptr);
   rex_touch_input_clear();
+}
+
+TEST_CASE("TouchInputBridge lock-free polling delivers tear-free snapshots under concurrent writers",
+          "[hid][touch][concurrent]") {
+  TouchInputBridge bridge;
+  bridge.SetConnected(true);
+
+  std::atomic<bool> done{false};
+  std::atomic<u64> tears{0};
+  std::atomic<u64> total_reads{0};
+
+  std::thread writer([&] {
+    for (u32 i = 1; i <= 40000; ++i) {
+      const u16 lo = static_cast<u16>(i & 0xFFu);
+      const u16 hi = static_cast<u16>((i >> 8) & 0xFFu);
+      const f32 lt = static_cast<f32>(lo) / 255.0f;
+      const f32 rt = static_cast<f32>(hi) / 255.0f;
+      TouchPadState s{};
+      s.buttons = static_cast<u16>((hi << 8) | lo);
+      s.left_trigger = lt;
+      s.right_trigger = rt;
+      s.left_stick_x = lt;
+      s.left_stick_y = -lt;
+      s.right_stick_x = rt;
+      s.right_stick_y = -rt;
+      bridge.UpdateState(s);
+
+      const u16 motor = static_cast<u16>(i & 0xFFFFu);
+      [[maybe_unused]] auto vib_ok =
+          bridge.SetDeviceVibration(TouchInputBridge::kVirtualDeviceID,
+                                    PadVibration{motor, static_cast<u16>(~motor)});
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::vector<std::thread> poll_threads;
+  poll_threads.reserve(4);
+  for (u32 slot = 0; slot < 4; ++slot) {
+    poll_threads.emplace_back([&] {
+      PadState physical{};
+      physical.buttons = 0;
+      while (!done.load(std::memory_order_acquire)) {
+        const TouchPadState snap = bridge.GetTouchState();
+        const u16 lo = static_cast<u16>(snap.buttons & 0xFFu);
+        const u16 hi = static_cast<u16>((snap.buttons >> 8) & 0xFFu);
+        const long lt_q = std::lround(snap.left_trigger * 255.0f);
+        const long rt_q = std::lround(snap.right_trigger * 255.0f);
+        if (lt_q != lo || rt_q != hi || snap.left_stick_x != snap.left_trigger ||
+            snap.left_stick_y != -snap.left_trigger || snap.right_stick_x != snap.right_trigger ||
+            snap.right_stick_y != -snap.right_trigger) {
+          tears.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+
+        const auto dev = bridge.GetDeviceState(TouchInputBridge::kVirtualDeviceID);
+        if (!dev || dev->left_trigger != (dev->buttons & 0xFFu) ||
+            dev->right_trigger != ((dev->buttons >> 8) & 0xFFu)) {
+          tears.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+
+        const PadState merged = bridge.MergeWith(physical);
+        if (merged.left_trigger != (merged.buttons & 0xFFu) ||
+            merged.right_trigger != ((merged.buttons >> 8) & 0xFFu)) {
+          tears.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+
+        const PadVibration vib = bridge.GetVibration();
+        const bool valid_vib = (vib.left_motor == 0 && vib.right_motor == 0) ||
+                               (vib.right_motor == static_cast<u16>(~vib.left_motor));
+        if (!valid_vib) {
+          tears.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+        total_reads.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  writer.join();
+  for (auto& th : poll_threads) {
+    th.join();
+  }
+  CHECK(tears.load() == 0);
+  CHECK(total_reads.load() > 0);
 }

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -39,6 +40,9 @@
 #include <rex/platform/file.h>
 #include <rex/settings_registry.h>
 
+#include "hid/pad_snapshot.h"
+#include "hid/touch_normalize.h"
+
 namespace rex::hid::sdl3 {
 
 namespace {
@@ -58,55 +62,36 @@ constexpr u16 kCapsWireless = 0x0002;
 constexpr u16 kCapsNoNavigation = 0x0010;
 constexpr u16 kSupportedButtons = 0xF3FF | kPadGuide;
 constexpr PadDeviceID kTouchSlot0DeviceID{0x7F000001u};
-
-u8 NormalizeTouchTrigger(f32 value) {
-  if (!std::isfinite(value)) {
-    return 0;
-  }
-  const f32 clamped = std::clamp(value, 0.0f, 1.0f);
-  return static_cast<u8>(std::lround(clamped * 255.0f));
-}
-
-i16 NormalizeTouchAxis(f32 value) {
-  if (!std::isfinite(value)) {
-    return 0;
-  }
-  const f32 clamped = std::clamp(value, -1.0f, 1.0f);
-  const long scaled =
-      clamped >= 0.0f ? std::lround(clamped * 32767.0f) : std::lround(clamped * 32768.0f);
-  return static_cast<i16>(std::clamp(scaled, -32768L, 32767L));
-}
-
-i16 LargerTouchMagnitude(i16 a, i16 b) {
-  return std::abs(static_cast<int>(a)) >= std::abs(static_cast<int>(b)) ? a : b;
-}
+constexpr size_t kMaxFastSlots = 16;
+constexpr size_t kInvalidSlot = static_cast<size_t>(-1);
 
 PadState TouchSnapshotToPad(const RexTouchInputSnapshot& snap) {
-  PadState out{};
-  out.buttons = snap.buttons;
-  out.left_trigger = NormalizeTouchTrigger(snap.left_trigger);
-  out.right_trigger = NormalizeTouchTrigger(snap.right_trigger);
-  out.thumb_lx = NormalizeTouchAxis(snap.left_stick_x);
-  out.thumb_ly = NormalizeTouchAxis(snap.left_stick_y);
-  out.thumb_rx = NormalizeTouchAxis(snap.right_stick_x);
-  out.thumb_ry = NormalizeTouchAxis(snap.right_stick_y);
-  return out;
+  return detail::NormalizeTouchControls(snap.buttons, snap.left_trigger, snap.right_trigger,
+                                        snap.left_stick_x, snap.left_stick_y, snap.right_stick_x,
+                                        snap.right_stick_y);
 }
 
 PadState MergeTouchSnapshotWithPad(const PadState& physical, const RexTouchInputSnapshot& snap) {
   if (!snap.active) {
     return physical;
   }
-  const PadState virt = TouchSnapshotToPad(snap);
-  PadState merged{};
-  merged.buttons = static_cast<u16>(physical.buttons | virt.buttons);
-  merged.left_trigger = std::max(physical.left_trigger, virt.left_trigger);
-  merged.right_trigger = std::max(physical.right_trigger, virt.right_trigger);
-  merged.thumb_lx = LargerTouchMagnitude(physical.thumb_lx, virt.thumb_lx);
-  merged.thumb_ly = LargerTouchMagnitude(physical.thumb_ly, virt.thumb_ly);
-  merged.thumb_rx = LargerTouchMagnitude(physical.thumb_rx, virt.thumb_rx);
-  merged.thumb_ry = LargerTouchMagnitude(physical.thumb_ry, virt.thumb_ry);
-  return merged;
+  return detail::MergePadStates(physical, TouchSnapshotToPad(snap));
+}
+
+PadCapabilities MakeSDLGamepadCapabilities(u8 subtype, u16 flags) {
+  PadCapabilities caps{};
+  caps.subtype = subtype;
+  caps.flags = flags;
+  caps.supported.buttons = kSupportedButtons;
+  caps.supported.left_trigger = 0xFF;
+  caps.supported.right_trigger = 0xFF;
+  caps.supported.thumb_lx = static_cast<i16>(0xFFFFu);
+  caps.supported.thumb_ly = static_cast<i16>(0xFFFFu);
+  caps.supported.thumb_rx = static_cast<i16>(0xFFFFu);
+  caps.supported.thumb_ry = static_cast<i16>(0xFFFFu);
+  caps.motors.left_motor = 0xFFFF;
+  caps.motors.right_motor = 0xFFFF;
+  return caps;
 }
 
 Error NotConnected() {
@@ -218,11 +203,20 @@ i32 GetXInputSlot([[maybe_unused]] SDL_Gamepad* gamepad) {
 struct SDL3InputDriver::State {
   struct Controller {
     SDL_Gamepad* sdl = nullptr;
+    SDL_JoystickID instance_id = 0;
     PadDeviceID id = kInvalidPadDeviceID;
     PadState state;
     i32 xinput_slot = -1;
     // SDL buttons down (bit per SDL_GamepadButton): several share one XInput bit (paddles, misc, touchpad).
     u32 sdl_buttons_down = 0;
+    size_t fast_slot = kInvalidSlot;
+  };
+
+  struct FastSlot {
+    std::atomic<u64> seq{0};
+    std::atomic<u64> id{0};
+    std::atomic<u64> packed_lo{0};
+    std::atomic<u32> packed_hi{0};
   };
 
   IDriverContext* context = nullptr;
@@ -232,21 +226,35 @@ struct SDL3InputDriver::State {
   std::atomic<size_t> controller_count{0};  // mirrors controllers.size() so polls need no lock
   std::atomic<i64> last_pump_ns{0};
   std::atomic<size_t> unflushed{0};
+  std::atomic<bool> has_pending{false};
 
   std::mutex event_mutex;
   std::vector<SDL_Event> pending;
 
   std::mutex mutex;
+  std::vector<SDL_Event> drain_scratch;
   std::vector<Controller> controllers;
   u64 next_id = 1;
+
+  std::array<FastSlot, kMaxFastSlots> fast_slots{};
+  std::array<bool, kMaxFastSlots> fast_slot_used{};
+  std::atomic<u64> first_controller_id{0};
+  std::atomic<bool> overflow_slots{false};
 
   std::atomic<bool> events_up{false};
   std::atomic<bool> gamepad_up{false};
 
   static bool EventWatch(void* userdata, SDL_Event* event);
   void HandleEvent(const SDL_Event& event);
+  void DrainPendingLocked();
+  void DrainPendingEvents();
   std::unique_lock<std::mutex> DrainAndLock();
   void ProcessEventLocked(const SDL_Event& event);
+  void PublishSlotLocked(size_t slot_index, PadDeviceID id, const PadState& pad) noexcept;
+  void ClearAllFastSlotsLocked() noexcept;
+  size_t AllocFastSlotLocked() noexcept;
+  void UpdateFirstControllerLocked() noexcept;
+  bool TryReadFastSlot(PadDeviceID target, PadState& out) const noexcept;
   void OnJoystickAddedLocked(const SDL_Event& event);
   void OnGamepadAddedLocked(const SDL_Event& event);
   void OnGamepadRemovedLocked(const SDL_Event& event);
@@ -280,19 +288,111 @@ void SDL3InputDriver::State::HandleEvent(const SDL_Event& event) {
   }
   std::lock_guard<std::mutex> guard(event_mutex);
   pending.push_back(event);
+  has_pending.store(true, std::memory_order_release);
+}
+
+void SDL3InputDriver::State::DrainPendingLocked() {
+  if (!has_pending.load(std::memory_order_acquire)) {
+    return;
+  }
+  drain_scratch.clear();
+  {
+    std::lock_guard<std::mutex> guard(event_mutex);
+    drain_scratch.swap(pending);
+    has_pending.store(false, std::memory_order_relaxed);
+  }
+  for (const SDL_Event& event : drain_scratch) {
+    ProcessEventLocked(event);
+  }
+  drain_scratch.clear();
+}
+
+void SDL3InputDriver::State::DrainPendingEvents() {
+  std::lock_guard<std::mutex> guard(mutex);
+  DrainPendingLocked();
 }
 
 std::unique_lock<std::mutex> SDL3InputDriver::State::DrainAndLock() {
-  std::vector<SDL_Event> events;
-  {
-    std::lock_guard<std::mutex> guard(event_mutex);
-    events.swap(pending);
-  }
   std::unique_lock<std::mutex> guard(mutex);
-  for (const SDL_Event& event : events) {
-    ProcessEventLocked(event);
-  }
+  DrainPendingLocked();
   return guard;
+}
+
+void SDL3InputDriver::State::PublishSlotLocked(size_t slot_index, PadDeviceID id,
+                                               const PadState& pad) noexcept {
+  if (slot_index >= kMaxFastSlots) {
+    return;
+  }
+  FastSlot& slot = fast_slots[slot_index];
+  const u64 seq = slot.seq.load(std::memory_order_relaxed);
+  slot.seq.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  slot.id.store(id.value, std::memory_order_relaxed);
+  slot.packed_lo.store(detail::PackPadLo(pad), std::memory_order_relaxed);
+  slot.packed_hi.store(detail::PackPadHi(pad), std::memory_order_relaxed);
+  slot.seq.store(seq + 2, std::memory_order_release);
+}
+
+void SDL3InputDriver::State::ClearAllFastSlotsLocked() noexcept {
+  for (size_t i = 0; i < kMaxFastSlots; ++i) {
+    fast_slot_used[i] = false;
+    PublishSlotLocked(i, kInvalidPadDeviceID, PadState{});
+  }
+  first_controller_id.store(0, std::memory_order_release);
+  overflow_slots.store(false, std::memory_order_release);
+}
+
+size_t SDL3InputDriver::State::AllocFastSlotLocked() noexcept {
+  for (size_t i = 0; i < kMaxFastSlots; ++i) {
+    if (!fast_slot_used[i]) {
+      fast_slot_used[i] = true;
+      return i;
+    }
+  }
+  return kInvalidSlot;
+}
+
+void SDL3InputDriver::State::UpdateFirstControllerLocked() noexcept {
+  first_controller_id.store(controllers.empty() ? 0 : controllers.front().id.value,
+                            std::memory_order_release);
+  bool any_overflow = false;
+  for (Controller& c : controllers) {
+    if (c.fast_slot == kInvalidSlot) {
+      c.fast_slot = AllocFastSlotLocked();
+      if (c.fast_slot != kInvalidSlot) {
+        PublishSlotLocked(c.fast_slot, c.id, c.state);
+      } else {
+        any_overflow = true;
+      }
+    }
+  }
+  overflow_slots.store(any_overflow, std::memory_order_release);
+}
+
+bool SDL3InputDriver::State::TryReadFastSlot(PadDeviceID target, PadState& out) const noexcept {
+  for (const FastSlot& slot : fast_slots) {
+    if (slot.id.load(std::memory_order_acquire) != target.value) {
+      continue;
+    }
+    for (;;) {
+      const u64 s1 = slot.seq.load(std::memory_order_acquire);
+      if ((s1 & 1u) != 0) {
+        continue;
+      }
+      const u64 id_val = slot.id.load(std::memory_order_relaxed);
+      const u64 lo = slot.packed_lo.load(std::memory_order_relaxed);
+      const u32 hi = slot.packed_hi.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (slot.seq.load(std::memory_order_relaxed) == s1) {
+        if (id_val != target.value) {
+          break;
+        }
+        out = detail::UnpackPad(lo, hi);
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void SDL3InputDriver::State::ProcessEventLocked(const SDL_Event& event) {
@@ -341,8 +441,10 @@ void SDL3InputDriver::State::OnGamepadAddedLocked(const SDL_Event& event) {
   }
   Controller controller;
   controller.sdl = gamepad;
+  controller.instance_id = SDL_GetJoystickID(SDL_GetGamepadJoystick(gamepad));
   controller.id = PadDeviceID{next_id++};
   controller.xinput_slot = GetXInputSlot(gamepad);
+  controller.fast_slot = AllocFastSlotLocked();
   REXHID_DEBUG("SDL GamepadAdded: \"{}\", VendorID(0x{:04X}), ProductID(0x{:04X}), slot {}",
                SDL_GetGamepadName(gamepad), SDL_GetGamepadVendor(gamepad),
                SDL_GetGamepadProduct(gamepad), controller.xinput_slot);
@@ -355,8 +457,12 @@ void SDL3InputDriver::State::OnGamepadAddedLocked(const SDL_Event& event) {
     }
     SDL_SetGamepadPlayerIndex(gamepad, free_index);
   }
+  if (controller.fast_slot != kInvalidSlot) {
+    PublishSlotLocked(controller.fast_slot, controller.id, controller.state);
+  }
   controllers.push_back(controller);
   controller_count = controllers.size();
+  UpdateFirstControllerLocked();
 }
 
 void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
@@ -365,10 +471,16 @@ void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
     REXHID_WARN("SDL GamepadRemoved: ignored, instance {} not in use.", event.gdevice.which);
     return;
   }
+  const size_t freed_slot = controller->fast_slot;
   SDL_RumbleGamepad(controller->sdl, 0, 0, 0);
   SDL_CloseGamepad(controller->sdl);
   controllers.erase(controllers.begin() + (controller - controllers.data()));
   controller_count = controllers.size();
+  if (freed_slot != kInvalidSlot) {
+    fast_slot_used[freed_slot] = false;
+    PublishSlotLocked(freed_slot, kInvalidPadDeviceID, PadState{});
+  }
+  UpdateFirstControllerLocked();
 }
 
 void SDL3InputDriver::State::OnAxisLocked(const SDL_Event& event) {
@@ -397,8 +509,9 @@ void SDL3InputDriver::State::OnAxisLocked(const SDL_Event& event) {
       pad.right_trigger = static_cast<u8>(event.gaxis.value >> 7);
       break;
     default:
-      break;
+      return;
   }
+  PublishSlotLocked(controller->fast_slot, controller->id, pad);
 }
 
 void SDL3InputDriver::State::OnButtonLocked(const SDL_Event& event) {
@@ -438,20 +551,19 @@ void SDL3InputDriver::State::OnButtonLocked(const SDL_Event& event) {
   } else {
     controller->sdl_buttons_down &= ~bit;
   }
-  // Rebuilt from every SDL button down, so letting go of a paddle does not release the face button it shares.
+  // Rebuilt from held SDL buttons only, so releasing a paddle does not drop a shared face button.
   u16 buttons = 0;
-  for (size_t i = 0; i < kButtonLookup.size(); ++i) {
-    if (controller->sdl_buttons_down & (1u << i)) {
-      buttons = static_cast<u16>(buttons | kButtonLookup[i]);
-    }
+  for (u32 remaining = controller->sdl_buttons_down; remaining != 0; remaining &= remaining - 1) {
+    buttons = static_cast<u16>(buttons | kButtonLookup[static_cast<size_t>(std::countr_zero(remaining))]);
   }
   controller->state.buttons = buttons;
+  PublishSlotLocked(controller->fast_slot, controller->id, controller->state);
 }
 
 SDL3InputDriver::State::Controller* SDL3InputDriver::State::FindByInstance(
     SDL_JoystickID instance) {
   for (Controller& controller : controllers) {
-    if (SDL_GetJoystickID(SDL_GetGamepadJoystick(controller.sdl)) == instance) {
+    if (controller.instance_id == instance) {
       return &controller;
     }
   }
@@ -468,12 +580,14 @@ SDL3InputDriver::State::Controller* SDL3InputDriver::State::FindByID(PadDeviceID
 }
 
 void SDL3InputDriver::State::QueuePump(const std::shared_ptr<State>& self) {
-  if (!running || !events_up || pump_queued.exchange(true)) {
+  if (!running.load(std::memory_order_relaxed) || !events_up.load(std::memory_order_relaxed) ||
+      pump_queued.load(std::memory_order_relaxed) ||
+      pump_queued.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
   context->PostToUIThread([self]() {
     SDL_PumpEvents();
-    self->pump_queued = false;
+    self->pump_queued.store(false, std::memory_order_release);
   });
 }
 
@@ -525,6 +639,7 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
         }
         state->events_up = true;
         state->pending.reserve(64);
+        state->drain_scratch.reserve(64);
         SDL_AddEventWatch(&State::EventWatch, state.get());
 
         if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -576,6 +691,7 @@ void SDL3InputDriver::Shutdown() {
       }
       state->controllers.clear();
       state->controller_count = 0;
+      state->ClearAllFastSlotsLocked();
     }
     rex_touch_input_notify_rumble(0, 0, 0);  // stop the Taptic Engine too
     if (state->gamepad_up) {
@@ -663,22 +779,43 @@ Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
     return std::unexpected(NotConnected());
   }
   if (id == kTouchSlot0DeviceID) {
+    if (rex_touch_input_read(nullptr) == 0) {
+      return std::unexpected(NotConnected());
+    }
     RexTouchInputSnapshot snap{};
     if (!rex_touch_input_read(&snap)) {
       return std::unexpected(NotConnected());
     }
     return TouchSnapshotToPad(snap);
   }
-  if (!state_->gamepad_up) {
+  if (!state_->gamepad_up.load(std::memory_order_acquire)) {
     return std::unexpected(NotConnected());
   }
   state_->QueuePump(state_);
+  if (state_->has_pending.load(std::memory_order_acquire)) {
+    state_->DrainPendingEvents();
+  }
+  if (!state_->overflow_slots.load(std::memory_order_acquire)) {
+    PadState pad{};
+    if (!state_->TryReadFastSlot(id, pad)) {
+      return std::unexpected(NotConnected());
+    }
+    if (id.value == state_->first_controller_id.load(std::memory_order_acquire) &&
+        rex_touch_input_read(nullptr) != 0) {
+      RexTouchInputSnapshot snap{};
+      if (rex_touch_input_read(&snap)) {
+        return MergeTouchSnapshotWithPad(pad, snap);
+      }
+    }
+    return pad;
+  }
   auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
     return std::unexpected(NotConnected());
   }
-  if (!state_->controllers.empty() && controller == &state_->controllers.front()) {
+  if (!state_->controllers.empty() && controller == &state_->controllers.front() &&
+      rex_touch_input_read(nullptr) != 0) {
     RexTouchInputSnapshot snap{};
     if (rex_touch_input_read(&snap)) {
       return MergeTouchSnapshotWithPad(controller->state, snap);
@@ -695,18 +832,7 @@ Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
     if (!rex_touch_input_read(nullptr)) {
       return std::unexpected(NotConnected());
     }
-    PadCapabilities caps{};
-    caps.subtype = kSubtypeGamepad;
-    caps.supported.buttons = kSupportedButtons;
-    caps.supported.left_trigger = 0xFF;
-    caps.supported.right_trigger = 0xFF;
-    caps.supported.thumb_lx = static_cast<i16>(0xFFFFu);
-    caps.supported.thumb_ly = static_cast<i16>(0xFFFFu);
-    caps.supported.thumb_rx = static_cast<i16>(0xFFFFu);
-    caps.supported.thumb_ry = static_cast<i16>(0xFFFFu);
-    caps.motors.left_motor = 0xFFFF;
-    caps.motors.right_motor = 0xFFFF;
-    return caps;
+    return MakeSDLGamepadCapabilities(kSubtypeGamepad, 0);
   }
   if (!state_->gamepad_up) {
     return std::unexpected(NotConnected());
@@ -741,19 +867,7 @@ Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
     }
   }
 
-  PadCapabilities caps;
-  caps.subtype = GamepadSubtype(sdl);
-  caps.flags = flags;
-  caps.supported.buttons = kSupportedButtons;
-  caps.supported.left_trigger = 0xFF;
-  caps.supported.right_trigger = 0xFF;
-  caps.supported.thumb_lx = static_cast<i16>(0xFFFFu);
-  caps.supported.thumb_ly = static_cast<i16>(0xFFFFu);
-  caps.supported.thumb_rx = static_cast<i16>(0xFFFFu);
-  caps.supported.thumb_ry = static_cast<i16>(0xFFFFu);
-  caps.motors.left_motor = 0xFFFF;
-  caps.motors.right_motor = 0xFFFF;
-  return caps;
+  return MakeSDLGamepadCapabilities(GamepadSubtype(sdl), flags);
 }
 
 Result<void> SDL3InputDriver::SetDeviceVibration(PadDeviceID id, const PadVibration& vibration) {

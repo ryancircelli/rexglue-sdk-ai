@@ -15,11 +15,50 @@
 
 #include "hid/input_internal.h"
 
-namespace rex::hid::detail {
+namespace rex::hid {
 
 namespace {
 
 constexpr f64 kThumbstickMax = 32767.0;
+constexpr f64 kThumbstickMaxSq = kThumbstickMax * kThumbstickMax;
+
+}  // namespace
+
+void ApplyRadialDeadzone(i16& axis_x, i16& axis_y, f64 deadzone) {
+  if (!std::isfinite(deadzone) || deadzone <= 0.0) {
+    return;
+  }
+  if (deadzone >= 1.0) {
+    axis_x = 0;
+    axis_y = 0;
+    return;
+  }
+  const f64 x = static_cast<f64>(axis_x);
+  const f64 y = static_cast<f64>(axis_y);
+  const f64 r_sq = x * x + y * y;
+  const f64 dz_radius = kThumbstickMax * deadzone;
+  if (r_sq <= dz_radius * dz_radius) {
+    axis_x = 0;
+    axis_y = 0;
+    return;
+  }
+  if (r_sq >= kThumbstickMaxSq) {
+    return;
+  }
+  const f64 r = std::sqrt(r_sq);
+  const f64 scale = std::clamp((r - dz_radius) / (r * (1.0 - deadzone)), 0.0, 1.0);
+  axis_x = static_cast<i16>(std::lround(x * scale));
+  axis_y = static_cast<i16>(std::lround(y * scale));
+}
+
+void ApplyStickDeadzones(PadState& state, f64 left_deadzone, f64 right_deadzone) {
+  ApplyRadialDeadzone(state.thumb_lx, state.thumb_ly, left_deadzone);
+  ApplyRadialDeadzone(state.thumb_rx, state.thumb_ry, right_deadzone);
+}
+
+namespace detail {
+
+namespace {
 
 i16 LargerMagnitude(i16 a, i16 b) {
   return std::abs(static_cast<int>(a)) >= std::abs(static_cast<int>(b)) ? a : b;
@@ -27,22 +66,6 @@ i16 LargerMagnitude(i16 a, i16 b) {
 
 bool PastDeadzone(i16 axis) {
   return std::abs(static_cast<int>(axis)) >= kThumbDeadzone;
-}
-
-void ApplyRadial(f64 percentage, i16& axis_x, i16& axis_y) {
-  if (percentage <= 0.0 || percentage >= 1.0) {
-    return;
-  }
-  const f64 deadzone = kThumbstickMax * percentage;
-  const f64 theta = std::atan2(static_cast<f64>(axis_y), static_cast<f64>(axis_x));
-  const f64 cutoff_x = std::cos(theta) * deadzone;
-  const f64 cutoff_y = std::sin(theta) * deadzone;
-  if (axis_x > -cutoff_x && axis_x < cutoff_x) {
-    axis_x = 0;
-  }
-  if (axis_y > -cutoff_y && axis_y < cutoff_y) {
-    axis_y = 0;
-  }
 }
 
 }  // namespace
@@ -69,8 +92,7 @@ bool IsNeutral(const rex::hid::PadState& state) {
 }
 
 void ApplyDeadzones(rex::hid::PadState& state, f64 left, f64 right) {
-  ApplyRadial(left, state.thumb_lx, state.thumb_ly);
-  ApplyRadial(right, state.thumb_rx, state.thumb_ry);
+  ApplyStickDeadzones(state, left, right);
 }
 
 bool IsSamePad(const rex::hid::PadIdentity& a, const rex::hid::PadIdentity& b) {
@@ -85,24 +107,64 @@ void ActiveDeviceTracker::Observe(u32 user, const DeviceKey& key, const rex::hid
   if (user >= kMaxUsers || IsNeutral(state)) {
     return;
   }
-  active_[user] = key;
-  has_[user] = true;
+  Entry& entry = entries_[user];
+  if (entry.has.load(std::memory_order_acquire) &&
+      entry.source.load(std::memory_order_relaxed) == key.source &&
+      entry.id.load(std::memory_order_relaxed) == key.id.value) {
+    return;
+  }
+  std::lock_guard lock(entry.write_mutex);
+  const u64 seq = entry.seq.load(std::memory_order_relaxed);
+  entry.seq.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  entry.source.store(key.source, std::memory_order_relaxed);
+  entry.id.store(key.id.value, std::memory_order_relaxed);
+  entry.has.store(true, std::memory_order_relaxed);
+  entry.seq.store(seq + 2, std::memory_order_release);
 }
 
 bool ActiveDeviceTracker::GetActive(u32 user, DeviceKey& out) const {
-  if (user >= kMaxUsers || !has_[user]) {
+  if (user >= kMaxUsers) {
     return false;
   }
-  out = active_[user];
-  return true;
-}
-
-void ActiveDeviceTracker::Forget(const DeviceKey& key) {
-  for (u32 user = 0; user < kMaxUsers; ++user) {
-    if (has_[user] && active_[user] == key) {
-      has_[user] = false;
+  const Entry& entry = entries_[user];
+  for (;;) {
+    const u64 s1 = entry.seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) != 0) {
+      continue;
+    }
+    const bool has = entry.has.load(std::memory_order_relaxed);
+    const u32 source = entry.source.load(std::memory_order_relaxed);
+    const u64 id = entry.id.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (entry.seq.load(std::memory_order_relaxed) == s1) {
+      if (!has) {
+        return false;
+      }
+      out = DeviceKey{source, rex::hid::PadDeviceID{id}};
+      return true;
     }
   }
 }
 
-}  // namespace rex::hid::detail
+void ActiveDeviceTracker::Forget(const DeviceKey& key) {
+  for (u32 user = 0; user < kMaxUsers; ++user) {
+    Entry& entry = entries_[user];
+    if (!entry.has.load(std::memory_order_acquire)) {
+      continue;
+    }
+    std::lock_guard lock(entry.write_mutex);
+    if (entry.has.load(std::memory_order_relaxed) &&
+        entry.source.load(std::memory_order_relaxed) == key.source &&
+        entry.id.load(std::memory_order_relaxed) == key.id.value) {
+      const u64 seq = entry.seq.load(std::memory_order_relaxed);
+      entry.seq.store(seq + 1, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_release);
+      entry.has.store(false, std::memory_order_relaxed);
+      entry.seq.store(seq + 2, std::memory_order_release);
+    }
+  }
+}
+
+}  // namespace detail
+}  // namespace rex::hid

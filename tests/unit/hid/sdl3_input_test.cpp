@@ -10,6 +10,8 @@
 
 #include "rex_test.h"
 
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #include <rex/driver.h>
@@ -169,4 +171,58 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 SetDeviceVibration on virtual touch pad reac
   context.RunPosted();
   CHECK(seen.size() == 2);  // Shutdown stops rumble
   CHECK(seen[1] == std::make_pair<uint16_t, uint16_t>(0, 0));
+}
+
+REX_TEST_CASE_METHOD(Fixture, "sdl3 GetDeviceState is safe under concurrent virtual touch updates",
+                     "[hid][sdl3][touch][concurrent]") {
+  struct ClearGuard {
+    ~ClearGuard() { rex_touch_input_clear(); }
+  } guard;
+  rex_touch_input_clear();
+
+  auto driver = Create();
+  REQUIRE(driver);
+  TrackingContext context;
+  REQUIRE(driver->Initialize(context).has_value());
+
+  rex_touch_input_set(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1);
+  std::vector<rex::hid::PadDevice> devices;
+  driver->EnumerateDevices(devices);
+  REQUIRE_FALSE(devices.empty());
+  const rex::hid::PadDeviceID pad_id = devices.front().id;
+
+  std::atomic<bool> done{false};
+  std::atomic<u64> errors{0};
+  std::thread writer([&] {
+    for (u32 i = 1; i <= 5000; ++i) {
+      const f32 v = static_cast<f32>(i & 0xFFu) / 255.0f;
+      rex_touch_input_set(v, -v, -v, v, v, v, static_cast<uint16_t>(i & 0xFFu), 1);
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::vector<std::thread> poll_threads;
+  poll_threads.reserve(4);
+  for (u32 slot = 0; slot < 4; ++slot) {
+    poll_threads.emplace_back([&] {
+      while (!done.load(std::memory_order_acquire)) {
+        const auto st = driver->GetDeviceState(pad_id);
+        if (!st || st->left_trigger != st->right_trigger ||
+            st->left_trigger != (st->buttons & 0xFFu)) {
+          errors.fetch_add(1, std::memory_order_relaxed);
+          break;
+        }
+      }
+    });
+  }
+
+  writer.join();
+  for (auto& th : poll_threads) {
+    th.join();
+  }
+  CHECK(errors.load() == 0);
+
+  rex_touch_input_clear();
+  driver->Shutdown();
+  context.RunPosted();
 }

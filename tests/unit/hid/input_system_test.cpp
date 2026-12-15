@@ -13,8 +13,12 @@
 #include "input_harness.h"
 #include "../ui/ui_harness.h"
 
+#include <atomic>
+#include <cmath>
+#include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -493,5 +497,244 @@ REX_TEST_CASE("a pad that reconnects gets its player back", "[hid]") {
     set({pad(1, "A"), pad(8, "C"), pad(32, ""), pad(16, "B")});  // both come back, new ids
     CHECK(user_of(16) == 1);
     CHECK(user_of(32) == 2);
+  });
+}
+
+REX_TEST_CASE("scaled radial deadzone is symmetric across all four quadrants and axis swap",
+              "[hid][deadzone]") {
+  for (const f64 dz : {0.08, 0.15, 0.25}) {
+    const std::pair<i16, i16> samples[] = {
+        {1000, 0},      {3000, 2000},   {6000, 4000},  {10000, 0},
+        {12000, 12000}, {18000, 9000},  {24000, 6000}, {20000, 20000},
+    };
+    for (const auto [sx, sy] : samples) {
+      i16 x_pp = sx, y_pp = sy;
+      i16 x_np = static_cast<i16>(-sx), y_np = sy;
+      i16 x_pn = sx, y_pn = static_cast<i16>(-sy);
+      i16 x_nn = static_cast<i16>(-sx), y_nn = static_cast<i16>(-sy);
+      i16 x_sw = sy, y_sw = sx;
+
+      rex::hid::ApplyRadialDeadzone(x_pp, y_pp, dz);
+      rex::hid::ApplyRadialDeadzone(x_np, y_np, dz);
+      rex::hid::ApplyRadialDeadzone(x_pn, y_pn, dz);
+      rex::hid::ApplyRadialDeadzone(x_nn, y_nn, dz);
+      rex::hid::ApplyRadialDeadzone(x_sw, y_sw, dz);
+
+      CHECK(x_np == -x_pp);
+      CHECK(y_np == y_pp);
+      CHECK(x_pn == x_pp);
+      CHECK(y_pn == -y_pp);
+      CHECK(x_nn == -x_pp);
+      CHECK(y_nn == -y_pp);
+      CHECK(x_sw == y_pp);
+      CHECK(y_sw == x_pp);
+    }
+  }
+}
+
+REX_TEST_CASE("scaled radial deadzone enforces circular zero-drift floor", "[hid][deadzone]") {
+  constexpr f64 kDz = 0.10;  // radius = 3276.7
+
+  // Cardinal and diagonal drift inside the deadzone circle collapse to (0, 0) in all quadrants.
+  const std::pair<i16, i16> inside[] = {
+      {0, 0},         {3276, 0},      {-3276, 0},    {0, 3276},
+      {0, -3276},     {2316, 2316},   {-2316, 2316}, {2316, -2316},
+      {-2316, -2316}, {1500, -2800},
+  };
+  for (const auto [sx, sy] : inside) {
+    i16 x = sx;
+    i16 y = sy;
+    rex::hid::ApplyRadialDeadzone(x, y, kDz);
+    CHECK(x == 0);
+    CHECK(y == 0);
+  }
+
+  // Diagonal outside the circle (r = 3677 > 3276.7) survives even though each axis < 3276.
+  i16 dx = 2600;
+  i16 dy = -2600;
+  rex::hid::ApplyRadialDeadzone(dx, dy, kDz);
+  CHECK(dx > 0);
+  CHECK(dy == -dx);
+
+  // Deadzone 0 and NaN pass raw values through; deadzone 1.0 zeros the entire range.
+  i16 raw_x = 1234;
+  i16 raw_y = -2345;
+  rex::hid::ApplyRadialDeadzone(raw_x, raw_y, 0.0);
+  CHECK(raw_x == 1234);
+  CHECK(raw_y == -2345);
+  rex::hid::ApplyRadialDeadzone(raw_x, raw_y, std::numeric_limits<f64>::quiet_NaN());
+  CHECK(raw_x == 1234);
+  CHECK(raw_y == -2345);
+  rex::hid::ApplyRadialDeadzone(raw_x, raw_y, 1.0);
+  CHECK(raw_x == 0);
+  CHECK(raw_y == 0);
+}
+
+REX_TEST_CASE("scaled radial deadzone rescales smoothly with zero dead-band snap",
+              "[hid][deadzone]") {
+  constexpr f64 kDz = 0.20;  // radius = 6553.4
+
+  // Just outside boundary starts near 0 instead of snapping to 6554.
+  i16 edge_x = 6554;
+  i16 edge_y = 0;
+  rex::hid::ApplyRadialDeadzone(edge_x, edge_y, kDz);
+  CHECK(edge_x >= 0);
+  CHECK(edge_x <= 3);
+  CHECK(edge_y == 0);
+
+  // Midpoint between deadzone (0.2) and full deflection (1.0) maps to 0.5 of full range.
+  i16 mid_x = 19660;
+  i16 mid_y = 0;
+  rex::hid::ApplyRadialDeadzone(mid_x, mid_y, kDz);
+  CHECK(std::abs(mid_x - 16384) <= 1);
+  CHECK(mid_y == 0);
+
+  // Monotonicity and bounded step size across entire cardinal sweep [0..32767].
+  i16 prev = 0;
+  for (i32 raw = 0; raw <= 32767; ++raw) {
+    i16 x = static_cast<i16>(raw);
+    i16 y = 0;
+    rex::hid::ApplyRadialDeadzone(x, y, kDz);
+    REQUIRE(x >= prev);
+    REQUIRE(x - prev <= 2);
+    prev = x;
+  }
+  CHECK(prev == 32767);
+
+  // Monotonicity and bounded step size across 45-degree diagonal sweep [0..23170].
+  i16 prev_diag = 0;
+  for (i32 t = 0; t <= 23170; ++t) {
+    i16 x = static_cast<i16>(t);
+    i16 y = static_cast<i16>(t);
+    rex::hid::ApplyRadialDeadzone(x, y, kDz);
+    REQUIRE(x == y);
+    REQUIRE(x >= prev_diag);
+    REQUIRE(x - prev_diag <= 2);
+    prev_diag = x;
+  }
+  CHECK(prev_diag == 23170);
+}
+
+REX_TEST_CASE("scaled radial deadzone preserves full cardinal and diagonal deflection",
+              "[hid][deadzone]") {
+  const std::pair<i16, i16> full_cases[] = {
+      {32767, 0},     {-32768, 0},     {0, 32767},      {0, -32768},
+      {32767, 32767}, {-32768, -32768}, {23170, 23170}, {-23170, 23170},
+      {32767, 16000}, {-32768, -16000},
+  };
+  for (const f64 dz : {0.08, 0.15, 0.30}) {
+    for (const auto [sx, sy] : full_cases) {
+      i16 x = sx;
+      i16 y = sy;
+      rex::hid::ApplyRadialDeadzone(x, y, dz);
+      CHECK(x == sx);
+      CHECK(y == sy);
+    }
+  }
+}
+
+REX_TEST_CASE("hid.stick_deadzone combines with per-stick deadzones in a single pass",
+              "[hid][deadzone]") {
+  Run("fake_a", [](rex::hid::IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0)};
+    rex::hid::PadState raw{};
+    raw.thumb_lx = 1500;
+    raw.thumb_ly = -1500;
+    raw.thumb_rx = 20000;
+    raw.thumb_ry = -10000;
+    g_fake[0].states[1] = raw;
+
+    // Defaults are 0.0: raw behavior preserved.
+    CHECK(input.GetSettings().stick_deadzone.Get() == 0.0);
+    auto initial = input.GetState(0);
+    REQUIRE(initial.has_value());
+    CHECK(initial->state.thumb_lx == 1500);
+    CHECK(initial->state.thumb_ly == -1500);
+    CHECK(initial->state.thumb_rx == 20000);
+    CHECK(initial->state.thumb_ry == -10000);
+
+    // Enabling hid.stick_deadzone applies to both sticks once.
+    REQUIRE(input.GetSettings().stick_deadzone.Set(0.10));
+    auto with_shared = input.GetState(0);
+    REQUIRE(with_shared.has_value());
+    CHECK(with_shared->state.thumb_lx == 0);
+    CHECK(with_shared->state.thumb_ly == 0);
+    i16 exp_rx = 20000, exp_ry = -10000;
+    rex::hid::ApplyRadialDeadzone(exp_rx, exp_ry, 0.10);
+    CHECK(with_shared->state.thumb_rx == exp_rx);
+    CHECK(with_shared->state.thumb_ry == exp_ry);
+
+    // Raising right_stick_deadzone above stick_deadzone uses max() in a single pass (no double-apply).
+    REQUIRE(input.GetSettings().right_stick_deadzone.Set(0.25));
+    auto with_right = input.GetState(0);
+    REQUIRE(with_right.has_value());
+    CHECK(with_right->state.thumb_lx == 0);
+    CHECK(with_right->state.thumb_ly == 0);
+    i16 exp_rx2 = 20000, exp_ry2 = -10000;
+    rex::hid::ApplyRadialDeadzone(exp_rx2, exp_ry2, 0.25);
+    CHECK(with_right->state.thumb_rx == exp_rx2);
+    CHECK(with_right->state.thumb_ry == exp_ry2);
+  });
+}
+
+REX_TEST_CASE("InputSystem GetState and GetUIState are safe under concurrent polling",
+              "[hid][concurrent]") {
+  Run("fake_a", [](rex::hid::IInputSystem& input) {
+    g_fake[0].devices = {MakePad(1, 0), MakePad(2, 1), MakePad(3, 2), MakePad(4, 3)};
+    for (u64 i = 1; i <= 4; ++i) {
+      rex::hid::PadState s{};
+      s.buttons = static_cast<u16>(rex::hid::kPadA << (i - 1));
+      s.thumb_lx = static_cast<i16>(5000 * static_cast<i32>(i));
+      s.thumb_ly = static_cast<i16>(-4000 * static_cast<i32>(i));
+      g_fake[0].states[i] = s;
+    }
+    // Prime device refresh once before spawning concurrent pollers.
+    for (u32 u = 0; u < 4; ++u) {
+      REQUIRE(input.GetState(u).has_value());
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<u64> errors{0};
+
+    // Live deadzone updater running concurrently with pollers.
+    std::thread config_writer([&] {
+      const f64 values[] = {0.0, 0.08, 0.15, 0.25};
+      for (int iter = 0; iter < 400; ++iter) {
+        [[maybe_unused]] auto ok = input.GetSettings().stick_deadzone.Set(values[iter & 3]);
+      }
+      stop.store(true, std::memory_order_release);
+    });
+
+    std::vector<std::thread> pollers;
+    for (u32 u = 0; u < 4; ++u) {
+      pollers.emplace_back([&, u] {
+        u32 last_packet = 0;
+        const u16 expected_btn = static_cast<u16>(rex::hid::kPadA << u);
+        int polls = 0;
+        while (!stop.load(std::memory_order_acquire) || polls < 2000) {
+          auto reading = input.GetState(u);
+          if (!reading || reading->state.buttons != expected_btn ||
+              reading->packet < last_packet) {
+            errors.fetch_add(1, std::memory_order_relaxed);
+            break;
+          }
+          last_packet = reading->packet;
+          if ((polls & 15) == 0) {
+            auto ui_state = input.GetUIState(u);
+            if (!ui_state || ui_state->buttons != expected_btn) {
+              errors.fetch_add(1, std::memory_order_relaxed);
+              break;
+            }
+          }
+          ++polls;
+        }
+      });
+    }
+
+    config_writer.join();
+    for (auto& th : pollers) {
+      th.join();
+    }
+    CHECK(errors.load() == 0);
   });
 }

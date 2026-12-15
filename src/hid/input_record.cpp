@@ -5,6 +5,7 @@
  */
 
 #include "hid/input_record.h"
+#include "hid/pad_snapshot.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,10 +17,35 @@ namespace rex::hid {
 
 void InputRing::Record(const PadSample& s) {
   if (s.user >= 4) return;
+  const PadState pad{.buttons = s.buttons,
+                     .left_trigger = s.lt,
+                     .right_trigger = s.rt,
+                     .thumb_lx = s.lx,
+                     .thumb_ly = s.ly,
+                     .thumb_rx = s.rx,
+                     .thumb_ry = s.ry};
+  const u64 lo = detail::PackPadLo(pad);
+  const u32 hi = detail::PackPadHi(pad);
+  LastAtomic& fast = last_atomic_[s.user];
+  const u64 s1 = fast.seq.load(std::memory_order_acquire);
+  if (s1 != 0 && (s1 & 1u) == 0) {
+    const u64 r_lo = fast.lo.load(std::memory_order_relaxed);
+    const u32 r_hi = fast.hi.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (fast.seq.load(std::memory_order_relaxed) == s1 && r_lo == lo && r_hi == hi) {
+      return;
+    }
+  }
   std::lock_guard lock(mutex_);
   if (last_valid_[s.user] && last_[s.user].SameInputs(s)) return;
   last_[s.user] = s;
   last_valid_[s.user] = true;
+  const u64 seq = fast.seq.load(std::memory_order_relaxed);
+  fast.seq.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  fast.lo.store(lo, std::memory_order_relaxed);
+  fast.hi.store(hi, std::memory_order_relaxed);
+  fast.seq.store(seq + 2, std::memory_order_release);
   buf_[head_] = s;
   head_ = (head_ + 1) % kCapacity;
   count_ = std::min(count_ + 1, kCapacity);

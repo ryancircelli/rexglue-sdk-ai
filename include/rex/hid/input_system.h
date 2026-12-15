@@ -42,6 +42,8 @@ class REX_HID_API InputSettings final : public SettingOwner {
               Range{1, 4}, kStartupOnly);
   REX_SETTING(bool, vibration, true, "Allow vibration");
   REX_SETTING(bool, guide_button, false, "Pass the guide button to the title");
+  REX_SETTING(f64, stick_deadzone, 0.0, "Radial thumbstick deadzone floor for both sticks",
+              Range{0.0, 1.0});
   REX_SETTING(f64, left_stick_deadzone, 0.0, "Left stick deadzone", Range{0.0, 1.0});
   REX_SETTING(f64, right_stick_deadzone, 0.0, "Right stick deadzone", Range{0.0, 1.0});
   REX_SETTING(bool, mnk_mode, false, "Keyboard and mouse act as a pad");
@@ -275,5 +277,23 @@ REX_DECLARE_INTERFACE(IInputSystem, 3)
    */
   [[nodiscard]] virtual std::string InputSourceToString(const InputSource& source) const = 0;
 };
+
+/**
+ * Applies a scaled radial (circular) deadzone to a thumbstick pair in place.
+ *
+ * Deflections with radial magnitude <= deadzone collapse to (0, 0); deflections in
+ * (deadzone, 1.0) are smoothly rescaled across [0.0, 1.0] along the original direction vector
+ * with zero dead-band snap, and full cardinal/diagonal deflections are preserved.
+ *
+ * @param axis_x Stick X axis in [-32768, 32767], modified in place.
+ * @param axis_y Stick Y axis in [-32768, 32767], modified in place.
+ * @param deadzone Normalized deadzone radius in [0.0, 1.0]. Values <= 0 leave the stick unchanged.
+ */
+REX_HID_API void ApplyRadialDeadzone(i16& axis_x, i16& axis_y, f64 deadzone);
+
+/**
+ * Applies scaled radial deadzones to both sticks of a PadState in place.
+ */
+REX_HID_API void ApplyStickDeadzones(PadState& state, f64 left_deadzone, f64 right_deadzone);
 
 }  // namespace rex::hid

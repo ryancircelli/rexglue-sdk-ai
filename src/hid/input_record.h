@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -46,12 +47,19 @@ class InputRing {
   std::vector<PadSample> Window(u32 now_ms, u32 window_ms) const;
 
  private:
+  struct LastAtomic {
+    std::atomic<u64> seq{0};
+    std::atomic<u64> lo{0};
+    std::atomic<u32> hi{0};
+  };
+
   mutable std::mutex mutex_;
   std::vector<PadSample> buf_;
   size_t head_ = 0;
   size_t count_ = 0;
   std::array<PadSample, 4> last_{};
   std::array<bool, 4> last_valid_{};
+  std::array<LastAtomic, 4> last_atomic_{};
 };
 
 /** Milliseconds since the process start (the clock of PadSample::ms). */

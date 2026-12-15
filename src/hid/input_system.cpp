@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-
 #include <cstdlib>
+#include <shared_mutex>
 
 #include <rex/chrono.h>
 #include <rex/instance_env.h>
@@ -17,6 +17,7 @@
 #include "hid/input_internal.h"
 #include "hid/input_record.h"
 #include "hid/key_capture.h"
+#include "hid/pad_snapshot.h"
 
 namespace rex::hid {
 
@@ -47,6 +48,31 @@ struct ListenerList {
 struct ConnectionEvent {
   u32 user;
   bool connected;
+};
+
+struct ConnectionEventBatch {
+  std::array<ConnectionEvent, detail::kMaxUsers> items{};
+  size_t count = 0;
+
+  bool empty() const noexcept { return count == 0; }
+  void push_back(ConnectionEvent event) noexcept {
+    if (count < items.size()) {
+      items[count++] = event;
+    }
+  }
+  const ConnectionEvent* begin() const noexcept { return items.data(); }
+  const ConnectionEvent* end() const noexcept { return items.data() + count; }
+};
+
+struct alignas(64) UserPollState {
+  std::atomic<u64> seq{0};
+  std::atomic<u64> last_lo{0};
+  std::atomic<u32> last_hi{0};
+  std::atomic<u64> last_sig{0};
+  std::atomic<u32> packet{0};
+  std::atomic<bool> guide_was_down{false};
+  std::atomic<u16> consumed{0};
+  std::mutex update_mutex;
 };
 
 }  // namespace
@@ -98,7 +124,7 @@ struct InputSystem::State {
             std::make_unique<detail::KeyboardMousePad>(system.GetSettings(), bindings, focused)) {}
 
   InputSystem& owner;
-  std::mutex mutex;
+  std::shared_mutex topology_mutex;
   std::shared_ptr<ListenerList> listeners;
   InputRing ring;  // what the title read, for Report a Glitch
 
@@ -116,17 +142,14 @@ struct InputSystem::State {
   std::vector<detail::Device> left;  // pads that disconnected, oldest first, for their reconnect
   std::vector<detail::PadClaim> claims;  // only when the shared claim file can't be used
   std::array<std::vector<detail::DeviceKey>, detail::kMaxUsers> users;
+  std::array<u64, detail::kMaxUsers> user_signatures{};
   detail::ActiveDeviceTracker active;
   std::array<detail::KeystrokeSynth, detail::kMaxUsers> synth;
   std::array<bool, detail::kMaxUsers> connected{};
-  std::array<u16, detail::kMaxUsers> consumed{};
-  std::array<u32, detail::kMaxUsers> packet{};
-  std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
-  std::array<u64, detail::kMaxUsers> last_signature{};
+  std::array<UserPollState, detail::kMaxUsers> user_poll{};
   std::atomic<i32> ui_blocks{0};
   std::atomic<bool> title_read_logged{false};
-  std::array<bool, detail::kMaxUsers> guide_was_down{};
-  std::vector<u32> guide_presses;
+  std::atomic<u8> guide_press_mask{0};
   std::shared_ptr<ListenerList> guide_listeners = std::make_shared<ListenerList>();
 
   std::atomic<bool> focused{true};
@@ -153,14 +176,15 @@ struct InputSystem::State {
     return focused.load(std::memory_order_relaxed) && captured.load(std::memory_order_relaxed);
   }
 
-  void RefreshDevicesLocked(std::vector<ConnectionEvent>& events);
+  bool IsDevicesFreshLocked() const;
+  void RefreshDevicesLocked(ConnectionEventBatch& events);
   const detail::Device* FindDeviceLocked(const detail::DeviceKey& key) const;
   bool ChooseDeviceLocked(u32 user, detail::DeviceKey& out) const;
-  Result<rex::hid::PadState> ReadRawLocked(u32 user, bool mask_guide = true);
+  Result<rex::hid::PadState> ReadRawShared(u32 user, bool mask_guide = true);
   void FireGuidePresses();
-  Result<InputSystem::PadReading> ReadUserLocked(u32 user);
-  void UpdateConnectionsLocked(std::vector<ConnectionEvent>& events);
-  void Fire(const std::vector<ConnectionEvent>& events) const;
+  Result<InputSystem::PadReading> ReadUserShared(u32 user, bool* state_changed = nullptr);
+  void UpdateConnectionsLocked(ConnectionEventBatch& events);
+  void Fire(const ConnectionEventBatch& events) const;
 };
 
 const detail::Device* InputSystem::State::FindDeviceLocked(const detail::DeviceKey& key) const {
@@ -172,12 +196,20 @@ const detail::Device* InputSystem::State::FindDeviceLocked(const detail::DeviceK
   return nullptr;
 }
 
-void InputSystem::State::RefreshDevicesLocked(std::vector<ConnectionEvent>& events) {
-  bool current = !stale && revisions.size() == sources.size();
-  for (size_t i = 0; current && i < sources.size(); ++i) {
-    current = revisions[i] == sources[i]->GetDeviceRevision();
+bool InputSystem::State::IsDevicesFreshLocked() const {
+  if (stale || revisions.size() != sources.size()) {
+    return false;
   }
-  if (current) {
+  for (size_t i = 0; i < sources.size(); ++i) {
+    if (revisions[i] != sources[i]->GetDeviceRevision()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void InputSystem::State::RefreshDevicesLocked(ConnectionEventBatch& events) {
+  if (IsDevicesFreshLocked()) {
     return;
   }
   revisions.resize(sources.size());
@@ -220,10 +252,18 @@ void InputSystem::State::RefreshDevicesLocked(std::vector<ConnectionEvent>& even
   }
   devices = std::move(seen);
   users = detail::AssignUsers(devices, owner.GetSettings().shared_pads.Get());
+  for (u32 user = 0; user < detail::kMaxUsers; ++user) {
+    u64 signature = 0xCBF29CE484222325ull;
+    for (const detail::DeviceKey& key : users[user]) {
+      signature =
+          (signature ^ ((static_cast<u64>(key.source) << 32) ^ key.id.value)) * 0x100000001B3ull;
+    }
+    user_signatures[user] = signature;
+  }
   UpdateConnectionsLocked(events);
 }
 
-void InputSystem::State::UpdateConnectionsLocked(std::vector<ConnectionEvent>& events) {
+void InputSystem::State::UpdateConnectionsLocked(ConnectionEventBatch& events) {
   for (u32 user = 0; user < detail::kMaxUsers; ++user) {
     bool now = false;
     for (const detail::DeviceKey& key : users[user]) {
@@ -238,7 +278,7 @@ void InputSystem::State::UpdateConnectionsLocked(std::vector<ConnectionEvent>& e
       REXHID_INFO("New controller connected to user {}.", user);
     } else {
       REXHID_INFO("Controller disconnected from user {}.", user);
-      consumed[user] = 0;
+      user_poll[user].consumed.store(0, std::memory_order_release);
     }
     events.push_back({user, now});
   }
@@ -258,7 +298,7 @@ bool InputSystem::State::ChooseDeviceLocked(u32 user, detail::DeviceKey& out) co
   return true;
 }
 
-Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user, bool mask_guide) {
+Result<rex::hid::PadState> InputSystem::State::ReadRawShared(u32 user, bool mask_guide) {
   if (user >= detail::kMaxUsers || users[user].empty()) {
     return std::unexpected(NotFound("no pad is assigned to the user"));
   }
@@ -283,51 +323,89 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user, bool mask
   if (!any) {
     return std::unexpected(NotFound("no device answers for the user"));
   }
+  const auto& settings = owner.GetSettings();
   const bool guide_down = (merged.buttons & rex::hid::kPadGuide) != 0;
-  const bool title_gets_guide = owner.GetSettings().guide_button.Get();
-  if (!title_gets_guide && guide_down && !guide_was_down[user]) {
-    guide_presses.push_back(user);
+  const bool title_gets_guide = settings.guide_button.Get();
+  auto& was_down_atom = user_poll[user].guide_was_down;
+  if (was_down_atom.load(std::memory_order_relaxed) != guide_down) {
+    const bool was_down = was_down_atom.exchange(guide_down, std::memory_order_acq_rel);
+    if (!title_gets_guide && guide_down && !was_down) {
+      guide_press_mask.fetch_or(static_cast<u8>(1u << user), std::memory_order_release);
+    }
   }
-  guide_was_down[user] = guide_down;
   if (!title_gets_guide && mask_guide) {
     merged.buttons = static_cast<u16>(merged.buttons & ~rex::hid::kPadGuide);
   }
-  detail::ApplyDeadzones(merged, owner.GetSettings().left_stick_deadzone.Get(),
-                         owner.GetSettings().right_stick_deadzone.Get());
+  const f64 shared_deadzone = settings.stick_deadzone.Get();
+  const f64 left_deadzone = std::max(shared_deadzone, settings.left_stick_deadzone.Get());
+  const f64 right_deadzone = std::max(shared_deadzone, settings.right_stick_deadzone.Get());
+  detail::ApplyDeadzones(merged, left_deadzone, right_deadzone);
   return merged;
 }
 
-Result<InputSystem::PadReading> InputSystem::State::ReadUserLocked(u32 user) {
-  auto raw = ReadRawLocked(user);
+Result<InputSystem::PadReading> InputSystem::State::ReadUserShared(u32 user, bool* state_changed) {
+  auto raw = ReadRawShared(user);
   if (!raw) {
     return std::unexpected(raw.error());
   }
   rex::hid::PadState state = *raw;
-  if (ui_blocks.load() > 0) {
+  UserPollState& up = user_poll[user];
+  if (ui_blocks.load(std::memory_order_acquire) > 0) {
     state = {};
-  } else if (consumed[user] != 0) {
-    consumed[user] &= state.buttons;
-    state.buttons = static_cast<u16>(state.buttons & ~consumed[user]);
+  } else {
+    u16 consumed_mask = up.consumed.load(std::memory_order_acquire);
+    if (consumed_mask != 0) {
+      u16 next = static_cast<u16>(consumed_mask & state.buttons);
+      while (next != consumed_mask &&
+             !up.consumed.compare_exchange_weak(consumed_mask, next, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+        next = static_cast<u16>(consumed_mask & state.buttons);
+      }
+      state.buttons = static_cast<u16>(state.buttons & ~next);
+    }
   }
-  u64 signature = 0xCBF29CE484222325ull;
-  for (const detail::DeviceKey& key : users[user]) {
-    signature =
-        (signature ^ ((static_cast<u64>(key.source) << 32) ^ key.id.value)) * 0x100000001B3ull;
+  const u64 signature = user_signatures[user];
+  const u64 lo = detail::PackPadLo(state);
+  const u32 hi = detail::PackPadHi(state);
+
+  // Lock-free seqlock fast path when neither inputs nor device topology changed.
+  const u64 s1 = up.seq.load(std::memory_order_acquire);
+  if (s1 != 0 && (s1 & 1u) == 0) {
+    const u64 r_lo = up.last_lo.load(std::memory_order_relaxed);
+    const u32 r_hi = up.last_hi.load(std::memory_order_relaxed);
+    const u64 r_sig = up.last_sig.load(std::memory_order_relaxed);
+    const u32 r_pkt = up.packet.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (up.seq.load(std::memory_order_relaxed) == s1 && r_lo == lo && r_hi == hi &&
+        r_sig == signature) {
+      return InputSystem::PadReading{r_pkt, state};
+    }
   }
-  const rex::hid::PadState& before = last_state[user];
-  const bool same = before.buttons == state.buttons && before.left_trigger == state.left_trigger &&
-                    before.right_trigger == state.right_trigger &&
-                    before.thumb_lx == state.thumb_lx && before.thumb_ly == state.thumb_ly &&
-                    before.thumb_rx == state.thumb_rx && before.thumb_ry == state.thumb_ry;
-  if (!same || last_signature[user] != signature) {
-    ++packet[user];
-    last_state[user] = state;
-    last_signature[user] = signature;
+
+  std::lock_guard update_lock(up.update_mutex);
+  const u64 seq = up.seq.load(std::memory_order_relaxed);
+  const bool primed = seq != 0;
+  const bool same_state = primed && up.last_lo.load(std::memory_order_relaxed) == lo &&
+                          up.last_hi.load(std::memory_order_relaxed) == hi;
+  const bool same_sig = primed && up.last_sig.load(std::memory_order_relaxed) == signature;
+  u32 pkt = up.packet.load(std::memory_order_relaxed);
+  if (!same_state || !same_sig) {
+    ++pkt;
+    up.seq.store(seq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    up.last_lo.store(lo, std::memory_order_relaxed);
+    up.last_hi.store(hi, std::memory_order_relaxed);
+    up.last_sig.store(signature, std::memory_order_relaxed);
+    up.packet.store(pkt, std::memory_order_relaxed);
+    up.seq.store(seq + 2, std::memory_order_release);
   }
-  return InputSystem::PadReading{packet[user], state};
+  if (state_changed && !same_state) {
+    *state_changed = true;
+  }
+  return InputSystem::PadReading{pkt, state};
 }
 
-void InputSystem::State::Fire(const std::vector<ConnectionEvent>& events) const {
+void InputSystem::State::Fire(const ConnectionEventBatch& events) const {
   if (events.empty()) {
     return;
   }
@@ -347,12 +425,11 @@ void InputSystem::State::Fire(const std::vector<ConnectionEvent>& events) const 
 }
 
 void InputSystem::State::FireGuidePresses() {
-  std::vector<u32> presses;
-  {
-    std::lock_guard lock(mutex);
-    presses.swap(guide_presses);
+  if (guide_press_mask.load(std::memory_order_acquire) == 0) {
+    return;
   }
-  if (presses.empty()) {
+  const u8 mask = guide_press_mask.exchange(0, std::memory_order_acq_rel);
+  if (mask == 0) {
     return;
   }
   std::vector<std::shared_ptr<Listener>> snapshot;
@@ -360,7 +437,10 @@ void InputSystem::State::FireGuidePresses() {
     std::lock_guard lock(guide_listeners->mutex);
     snapshot = guide_listeners->list;
   }
-  for (const u32 user : presses) {
+  for (u32 user = 0; user < detail::kMaxUsers; ++user) {
+    if ((mask & (1u << user)) == 0) {
+      continue;
+    }
     for (const std::shared_ptr<Listener>& listener : snapshot) {
       std::lock_guard call(listener->call);
       if (listener->alive) {
@@ -429,7 +509,7 @@ void InputSystem::UnregisterBindings() {
 Result<void> InputSystem::Start(std::span<rex::hid::IInputDriver* const> selected) {
   State& state = *state_;
   state.keyboard_mouse->RefreshBinds();
-  std::lock_guard lock(state.mutex);
+  std::unique_lock lock(state.topology_mutex);
   state.sources.assign(selected.begin(), selected.end());
   state.keyboard_mouse_source = static_cast<u32>(state.sources.size());
   state.sources.push_back(state.keyboard_mouse.get());
@@ -442,31 +522,46 @@ Result<void> InputSystem::Start(std::span<rex::hid::IInputDriver* const> selecte
 
 void InputSystem::Stop() {
   State& state = *state_;
-  std::lock_guard lock(state.mutex);
+  std::unique_lock lock(state.topology_mutex);
   state.sources.clear();
   state.devices.clear();
   state.users = {};
+  state.user_signatures = {};
   state.revisions.clear();
   state.connected = {};
+  state.guide_press_mask.store(0, std::memory_order_relaxed);
   state.started = false;
 }
 
 Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
   State& state = *state_;
-  std::vector<ConnectionEvent> events;
+  ConnectionEventBatch events;
   Result<PadReading> result = std::unexpected(NotFound("input is not started"));
+  bool should_record_ring = false;
   {
-    std::lock_guard lock(state.mutex);
+    std::shared_lock shared(state.topology_mutex);
     if (state.started) {
-      state.RefreshDevicesLocked(events);
-      result = state.ReadUserLocked(user);
+      if (!state.IsDevicesFreshLocked()) {
+        shared.unlock();
+        {
+          std::unique_lock unique(state.topology_mutex);
+          if (state.started) {
+            state.RefreshDevicesLocked(events);
+          }
+        }
+        shared.lock();
+      }
+      if (state.started) {
+        result = state.ReadUserShared(user, &should_record_ring);
+      }
     }
   }
-  if (result && !state.title_read_logged.exchange(true)) {
+  if (result && !state.title_read_logged.load(std::memory_order_relaxed) &&
+      !state.title_read_logged.exchange(true, std::memory_order_relaxed)) {
     // The Guide button is only seen while the title reads pads; gate.py guide waits for this line.
     REXHID_INFO("[hid] title reads pad input; the Guide button opens the Guide from now on");
   }
-  if (result && user < 4) {
+  if (should_record_ring && result && user < detail::kMaxUsers) {
     const rex::hid::PadState& pad = result->state;
     state.ring.Record({.ms = ProcessMs(), .user = user, .buttons = pad.buttons,
                        .lt = pad.left_trigger, .rt = pad.right_trigger, .lx = pad.thumb_lx,
@@ -483,13 +578,24 @@ std::string InputSystem::RecentInputText(u32 window_ms) {
 
 Result<rex::hid::PadState> InputSystem::GetUIState(u32 user) {
   State& state = *state_;
-  std::vector<ConnectionEvent> events;
+  ConnectionEventBatch events;
   Result<rex::hid::PadState> result = std::unexpected(NotFound("input is not started"));
   {
-    std::lock_guard lock(state.mutex);
+    std::shared_lock shared(state.topology_mutex);
     if (state.started) {
-      state.RefreshDevicesLocked(events);
-      result = state.ReadRawLocked(user, false);
+      if (!state.IsDevicesFreshLocked()) {
+        shared.unlock();
+        {
+          std::unique_lock unique(state.topology_mutex);
+          if (state.started) {
+            state.RefreshDevicesLocked(events);
+          }
+        }
+        shared.lock();
+      }
+      if (state.started) {
+        result = state.ReadRawShared(user, false);
+      }
     }
   }
   state.Fire(events);
@@ -517,11 +623,11 @@ ScopeGuard InputSystem::OnGuidePress(MoveOnlyFunction<void(u32 user)> fn) {
 
 Result<rex::hid::PadCapabilities> InputSystem::GetCapabilities(u32 user) {
   State& state = *state_;
-  std::vector<ConnectionEvent> events;
+  ConnectionEventBatch events;
   Result<rex::hid::PadCapabilities> result =
       std::unexpected(NotFound("no pad is assigned to the user"));
   {
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.topology_mutex);
     if (state.started) {
       state.RefreshDevicesLocked(events);
       detail::DeviceKey chosen;
@@ -540,10 +646,10 @@ Result<rex::hid::PadCapabilities> InputSystem::GetCapabilities(u32 user) {
 
 Result<void> InputSystem::SetVibration(u32 user, const rex::hid::PadVibration& motors) {
   State& state = *state_;
-  std::vector<ConnectionEvent> events;
+  ConnectionEventBatch events;
   Result<void> result = std::unexpected(NotFound("no pad is assigned to the user"));
   {
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.topology_mutex);
     if (state.started) {
       state.RefreshDevicesLocked(events);
       rex::hid::PadVibration applied = motors;
@@ -586,10 +692,10 @@ Result<void> InputSystem::SetVibration(u32 user, const rex::hid::PadVibration& m
 
 Result<rex::hid::PadKeystroke> InputSystem::GetKeystroke(u32 user, KeystrokeSource sources) {
   State& state = *state_;
-  std::vector<ConnectionEvent> events;
+  ConnectionEventBatch events;
   Result<rex::hid::PadKeystroke> result = std::unexpected(NotFound("no keystroke is waiting"));
   {
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.topology_mutex);
     if (state.started) {
       state.RefreshDevicesLocked(events);
       const u32 first = user == kAnyUser ? 0 : user;
@@ -604,7 +710,7 @@ Result<rex::hid::PadKeystroke> InputSystem::GetKeystroke(u32 user, KeystrokeSour
           result = state.keyboard_mouse->TakeKeystroke();
         }
         if (!result && HasFlags(sources, KeystrokeSource::kPad)) {
-          auto reading = state.ReadUserLocked(candidate);
+          auto reading = state.ReadUserShared(candidate);
           if (reading) {
             result = state.synth[candidate].Next(reading->state, Clock::GetGuestUptimeMillis());
           }
@@ -621,10 +727,10 @@ Result<rex::hid::PadKeystroke> InputSystem::GetKeystroke(u32 user, KeystrokeSour
 
 Result<rex::hid::PadInfo> InputSystem::GetPadInfo(u32 user) {
   State& state = *state_;
-  std::vector<ConnectionEvent> events;
+  ConnectionEventBatch events;
   Result<rex::hid::PadInfo> result = std::unexpected(NotFound("no pad is assigned to the user"));
   {
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.topology_mutex);
     if (state.started && user < detail::kMaxUsers) {
       state.RefreshDevicesLocked(events);
       detail::DeviceKey chosen;
@@ -676,18 +782,18 @@ void InputSystem::AcquireUIBlock() {
 
 void InputSystem::ReleaseUIBlock() {
   State& state = *state_;
-  std::vector<ConnectionEvent> events;
+  ConnectionEventBatch events;
   {
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.topology_mutex);
     if (state.started) {
       state.RefreshDevicesLocked(events);
       for (u32 user = 0; user < detail::kMaxUsers; ++user) {
-        if (auto raw = state.ReadRawLocked(user)) {
-          state.consumed[user] |= raw->buttons;
+        if (auto raw = state.ReadRawShared(user)) {
+          state.user_poll[user].consumed.fetch_or(raw->buttons, std::memory_order_acq_rel);
         }
       }
     }
-    state.ui_blocks.fetch_sub(1);
+    state.ui_blocks.fetch_sub(1, std::memory_order_acq_rel);
   }
   state.Fire(events);
 }

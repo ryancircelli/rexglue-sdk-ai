@@ -6,61 +6,18 @@
 
 #include <rex/hid/touch_input.h>
 
-#include <algorithm>
-#include <cmath>
-#include <cstdlib>
+#include "hid/touch_normalize.h"
 
 namespace rex::hid {
 
-namespace {
-
-u8 NormalizeTrigger(f32 value) {
-  if (!std::isfinite(value)) {
-    return 0;
-  }
-  const f32 clamped = std::clamp(value, 0.0f, 1.0f);
-  return static_cast<u8>(std::lround(clamped * 255.0f));
-}
-
-i16 NormalizeAxis(f32 value) {
-  if (!std::isfinite(value)) {
-    return 0;
-  }
-  const f32 clamped = std::clamp(value, -1.0f, 1.0f);
-  const long scaled =
-      clamped >= 0.0f ? std::lround(clamped * 32767.0f) : std::lround(clamped * 32768.0f);
-  return static_cast<i16>(std::clamp(scaled, -32768L, 32767L));
-}
-
-i16 LargerMagnitude(i16 a, i16 b) {
-  return std::abs(static_cast<int>(a)) >= std::abs(static_cast<int>(b)) ? a : b;
-}
-
-}  // namespace
-
 PadState NormalizeTouchState(const TouchPadState& touch) {
-  PadState out{};
-  out.buttons = touch.buttons;
-  out.left_trigger = NormalizeTrigger(touch.left_trigger);
-  out.right_trigger = NormalizeTrigger(touch.right_trigger);
-  out.thumb_lx = NormalizeAxis(touch.left_stick_x);
-  out.thumb_ly = NormalizeAxis(touch.left_stick_y);
-  out.thumb_rx = NormalizeAxis(touch.right_stick_x);
-  out.thumb_ry = NormalizeAxis(touch.right_stick_y);
-  return out;
+  return detail::NormalizeTouchControls(touch.buttons, touch.left_trigger, touch.right_trigger,
+                                        touch.left_stick_x, touch.left_stick_y, touch.right_stick_x,
+                                        touch.right_stick_y);
 }
 
 PadState MergeTouchWithPad(const PadState& physical, const TouchPadState& touch) {
-  const PadState virtual_pad = NormalizeTouchState(touch);
-  PadState merged{};
-  merged.buttons = static_cast<u16>(physical.buttons | virtual_pad.buttons);
-  merged.left_trigger = std::max(physical.left_trigger, virtual_pad.left_trigger);
-  merged.right_trigger = std::max(physical.right_trigger, virtual_pad.right_trigger);
-  merged.thumb_lx = LargerMagnitude(physical.thumb_lx, virtual_pad.thumb_lx);
-  merged.thumb_ly = LargerMagnitude(physical.thumb_ly, virtual_pad.thumb_ly);
-  merged.thumb_rx = LargerMagnitude(physical.thumb_rx, virtual_pad.thumb_rx);
-  merged.thumb_ry = LargerMagnitude(physical.thumb_ry, virtual_pad.thumb_ry);
-  return merged;
+  return detail::MergePadStates(physical, NormalizeTouchState(touch));
 }
 
 TouchInputBridge& TouchInputBridge::Global() {
@@ -72,6 +29,20 @@ TouchInputBridge::TouchInputBridge() : TouchInputBridge(false) {}
 
 TouchInputBridge::TouchInputBridge(bool use_global_store)
     : use_global_store_(use_global_store) {}
+
+void TouchInputBridge::PublishTouchStateLocked(const TouchPadState& state) noexcept {
+  const u64 seq = seq_.load(std::memory_order_relaxed);
+  seq_.store(seq + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  state_buttons_.store(state.buttons, std::memory_order_relaxed);
+  state_lt_.store(state.left_trigger, std::memory_order_relaxed);
+  state_rt_.store(state.right_trigger, std::memory_order_relaxed);
+  state_lx_.store(state.left_stick_x, std::memory_order_relaxed);
+  state_ly_.store(state.left_stick_y, std::memory_order_relaxed);
+  state_rx_.store(state.right_stick_x, std::memory_order_relaxed);
+  state_ry_.store(state.right_stick_y, std::memory_order_relaxed);
+  seq_.store(seq + 2, std::memory_order_release);
+}
 
 void TouchInputBridge::SetConnected(bool connected) {
   if (use_global_store_) {
@@ -102,8 +73,9 @@ void TouchInputBridge::UpdateState(const TouchPadState& state) {
                         active);
     return;
   }
-  std::lock_guard lock(mutex_);
-  touch_state_ = state;
+  std::lock_guard lock(write_mutex_);
+  writer_state_ = state;
+  PublishTouchStateLocked(writer_state_);
 }
 
 void TouchInputBridge::SetButtons(u16 buttons) {
@@ -115,8 +87,9 @@ void TouchInputBridge::SetButtons(u16 buttons) {
                         1u);
     return;
   }
-  std::lock_guard lock(mutex_);
-  touch_state_.buttons = buttons;
+  std::lock_guard lock(write_mutex_);
+  writer_state_.buttons = buttons;
+  PublishTouchStateLocked(writer_state_);
 }
 
 void TouchInputBridge::SetTriggers(f32 left_trigger, f32 right_trigger) {
@@ -129,9 +102,10 @@ void TouchInputBridge::SetTriggers(f32 left_trigger, f32 right_trigger) {
                         1u);
     return;
   }
-  std::lock_guard lock(mutex_);
-  touch_state_.left_trigger = left_trigger;
-  touch_state_.right_trigger = right_trigger;
+  std::lock_guard lock(write_mutex_);
+  writer_state_.left_trigger = left_trigger;
+  writer_state_.right_trigger = right_trigger;
+  PublishTouchStateLocked(writer_state_);
 }
 
 void TouchInputBridge::SetSticks(f32 left_x, f32 left_y, f32 right_x, f32 right_y) {
@@ -146,11 +120,12 @@ void TouchInputBridge::SetSticks(f32 left_x, f32 left_y, f32 right_x, f32 right_
                         1u);
     return;
   }
-  std::lock_guard lock(mutex_);
-  touch_state_.left_stick_x = left_x;
-  touch_state_.left_stick_y = left_y;
-  touch_state_.right_stick_x = right_x;
-  touch_state_.right_stick_y = right_y;
+  std::lock_guard lock(write_mutex_);
+  writer_state_.left_stick_x = left_x;
+  writer_state_.left_stick_y = left_y;
+  writer_state_.right_stick_x = right_x;
+  writer_state_.right_stick_y = right_y;
+  PublishTouchStateLocked(writer_state_);
 }
 
 void TouchInputBridge::Reset() {
@@ -162,9 +137,12 @@ void TouchInputBridge::Reset() {
     }
     return;
   }
-  std::lock_guard lock(mutex_);
-  touch_state_ = {};
-  vibration_ = {};
+  {
+    std::lock_guard lock(write_mutex_);
+    writer_state_ = {};
+    PublishTouchStateLocked(writer_state_);
+  }
+  vibration_packed_.store(0u, std::memory_order_release);
 }
 
 TouchPadState TouchInputBridge::GetTouchState() const {
@@ -181,8 +159,24 @@ TouchPadState TouchInputBridge::GetTouchState() const {
     state.right_stick_y = snap.right_stick_y;
     return state;
   }
-  std::lock_guard lock(mutex_);
-  return touch_state_;
+  TouchPadState state{};
+  for (;;) {
+    const u64 s1 = seq_.load(std::memory_order_acquire);
+    if ((s1 & 1u) != 0) {
+      continue;
+    }
+    state.buttons = state_buttons_.load(std::memory_order_relaxed);
+    state.left_trigger = state_lt_.load(std::memory_order_relaxed);
+    state.right_trigger = state_rt_.load(std::memory_order_relaxed);
+    state.left_stick_x = state_lx_.load(std::memory_order_relaxed);
+    state.left_stick_y = state_ly_.load(std::memory_order_relaxed);
+    state.right_stick_x = state_rx_.load(std::memory_order_relaxed);
+    state.right_stick_y = state_ry_.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (seq_.load(std::memory_order_relaxed) == s1) {
+      return state;
+    }
+  }
 }
 
 PadState TouchInputBridge::GetPadState() const {
@@ -202,8 +196,8 @@ PadVibration TouchInputBridge::GetVibration() const {
     rex_touch_input_get_vibration(&vib.left_motor, &vib.right_motor);
     return vib;
   }
-  std::lock_guard lock(mutex_);
-  return vibration_;
+  const u32 packed = vibration_packed_.load(std::memory_order_acquire);
+  return PadVibration{static_cast<u16>(packed >> 16), static_cast<u16>(packed & 0xFFFFu)};
 }
 
 std::string_view TouchInputBridge::GetName() const {
@@ -276,8 +270,8 @@ Result<void> TouchInputBridge::SetDeviceVibration(PadDeviceID id, const PadVibra
     rex_touch_input_set_vibration(vibration.left_motor, vibration.right_motor);
     return Ok();
   }
-  std::lock_guard lock(mutex_);
-  vibration_ = vibration;
+  const u32 packed = (static_cast<u32>(vibration.left_motor) << 16) | vibration.right_motor;
+  vibration_packed_.store(packed, std::memory_order_release);
   return Ok();
 }
 

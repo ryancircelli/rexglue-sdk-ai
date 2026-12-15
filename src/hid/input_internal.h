@@ -93,7 +93,7 @@ void ApplyDeadzones(rex::hid::PadState& state, f64 left, f64 right);
  */
 bool IsSamePad(const rex::hid::PadIdentity& a, const rex::hid::PadIdentity& b);
 
-/** Tracks the device of each user that last moved its pad off rest. */
+/** Tracks the device of each user that last moved its pad off rest. Thread-safe and lock-free on reads. */
 class ActiveDeviceTracker {
  public:
   void Observe(u32 user, const DeviceKey& key, const rex::hid::PadState& state);
@@ -101,8 +101,14 @@ class ActiveDeviceTracker {
   void Forget(const DeviceKey& key);
 
  private:
-  std::array<DeviceKey, kMaxUsers> active_{};
-  std::array<bool, kMaxUsers> has_{};
+  struct Entry {
+    std::atomic<u64> seq{0};
+    std::atomic<u32> source{0};
+    std::atomic<u64> id{0};
+    std::atomic<bool> has{false};
+    std::mutex write_mutex;
+  };
+  std::array<Entry, kMaxUsers> entries_{};
 };
 
 /**

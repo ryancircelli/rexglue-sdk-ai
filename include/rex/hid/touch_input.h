@@ -94,11 +94,20 @@ class REX_HID_API TouchInputBridge final : public IInputDriver {
 
  private:
   explicit TouchInputBridge(bool use_global_store);
+  void PublishTouchStateLocked(const TouchPadState& state) noexcept;
 
   bool use_global_store_ = false;
-  mutable std::mutex mutex_;
-  TouchPadState touch_state_{};
-  PadVibration vibration_{};
+  mutable std::mutex write_mutex_;
+  TouchPadState writer_state_{};
+  std::atomic<u64> seq_{0};
+  std::atomic<u16> state_buttons_{0};
+  std::atomic<f32> state_lt_{0.0f};
+  std::atomic<f32> state_rt_{0.0f};
+  std::atomic<f32> state_lx_{0.0f};
+  std::atomic<f32> state_ly_{0.0f};
+  std::atomic<f32> state_rx_{0.0f};
+  std::atomic<f32> state_ry_{0.0f};
+  std::atomic<u32> vibration_packed_{0};
   std::atomic<bool> connected_{false};
   std::atomic<u64> revision_{1};
 };
