@@ -65,7 +65,8 @@ jobs:
               for lineno, line in enumerate(text.splitlines(), 1):
                   if not is_fixture and personal_path.search(line):
                       findings.append(f"{rel}:{lineno}: personal path")
-                  if gmail_addr.search(line):
+                  # Third-party copyright notices keep their authors' addresses (licence attribution).
+                  if gmail_addr.search(line) and "Copyright" not in line:
                       findings.append(f"{rel}:{lineno}: personal email address")
                   if ticket_id.search(line):
                       findings.append(f"{rel}:{lineno}: internal ticket ID")
