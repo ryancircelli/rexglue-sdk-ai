@@ -178,6 +178,14 @@ uint32_t SigninState(const Config& config, uint32_t user_index, uint32_t local_s
   return local_state;
 }
 
+bool PrivilegeGranted(uint32_t signin_state, uint32_t privilege, bool grant_local) {
+  if (signin_state == kSignedInToLive) {
+    return true;
+  }
+  // 254 multiplayer sessions, 252 communications, 251 communications with friends only.
+  return grant_local && (privilege == 254 || privilege == 252 || privilege == 251);
+}
+
 uint64_t OnlineXuid(uint64_t offline_xuid) {
   return 0x0009000000000000ull | uint32_t(offline_xuid);
 }

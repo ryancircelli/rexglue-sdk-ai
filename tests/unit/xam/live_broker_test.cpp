@@ -391,3 +391,26 @@ REX_TEST_CASE("Without REX_LIVE_API_URL the profile stays signed in locally",
     CHECK(ActiveBroker(kTitle) == nullptr);
   }
 }
+
+REX_TEST_CASE("A Live player holds every privilege; a local profile only local play's",
+              "[xam][live_broker]") {
+  Config online;
+  online.api_url = "http://127.0.0.1:9";
+  const uint32_t live = SigninState(online, 0, kSignedInLocally);
+  const uint32_t local = SigninState(online, 1, kSignedInLocally);
+  REQUIRE(live == kSignedInToLive);
+  // 247/246 user-created content: Minecraft refuses an "Online game" world without one of them.
+  for (uint32_t privilege : {254u, 252u, 251u, 249u, 248u, 247u, 246u, 245u, 244u, 235u, 234u}) {
+    INFO("privilege " << privilege);
+    CHECK(PrivilegeGranted(live, privilege, true));
+    CHECK(PrivilegeGranted(live, privilege, false));
+  }
+  for (uint32_t privilege : {254u, 252u, 251u}) {
+    CHECK(PrivilegeGranted(local, privilege, true));
+    CHECK_FALSE(PrivilegeGranted(local, privilege, false));
+  }
+  for (uint32_t privilege : {249u, 247u, 246u, 245u, 235u}) {
+    CHECK_FALSE(PrivilegeGranted(local, privilege, true));
+  }
+  CHECK_FALSE(PrivilegeGranted(0, 247, true));
+}

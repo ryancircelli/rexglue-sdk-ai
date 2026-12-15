@@ -226,6 +226,9 @@ u32 ShowMessageBox(MappedWString title_ptr, MappedWString text_ptr, u32 button_c
 
   kernel::X_RESULT result;
   if (GetXAMSettings().headless->Get() || !HasWindow()) {
+    // Nobody sees a headless box, so keep what the title said in the log.
+    REXXAM_INFO("XamShowMessageBoxUI (headless, answered {}): '{}': '{}'", active_button, title,
+                text_str);
     auto run = [result_ptr, active_button]() -> kernel::X_RESULT {
       *result_ptr = static_cast<u32>(active_button);
       return kernel::X_ERROR_SUCCESS;

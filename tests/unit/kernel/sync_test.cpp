@@ -25,6 +25,7 @@
 #include <rex/platform/sync.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/object/object_table.h>
+#include <rex/settings_registry.h>
 
 #include "kernel_fixture.h"
 #include "kernel/title_state.h"
@@ -1226,6 +1227,9 @@ REX_TEST_CASE("waits: fast-path Wait and WaitMultiple throughput on signaled and
     c.Store32(handles, unsignaled);
     c.Store32(handles + 4, signaled);
     const u32 zero = c.AllocQuad(0);
+    // Raw fast-path cost: a loop on a set manual-reset event is a spin, which the backoff throttles.
+    const std::string backoff = (*REX_SETTINGS().Find("spin_wait.backoff"))->GetText();
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.backoff", "false"));
 
     constexpr int kIters = 50'000;
     const auto wait_start = std::chrono::steady_clock::now();
@@ -1237,6 +1241,7 @@ REX_TEST_CASE("waits: fast-path Wait and WaitMultiple throughput on signaled and
       REQUIRE(c.Kernel("NtWaitForMultipleObjectsEx", {2, handles, 1, 1, 0, zero}) == 1);
     }
     const auto multi_end = std::chrono::steady_clock::now();
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.backoff", backoff));
     const double single_ms =
         std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(single_end - wait_start)
             .count();

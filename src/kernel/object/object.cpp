@@ -282,11 +282,13 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
   auto* sem = std::get_if<SemaphoreObject>(&object.GetData());
 
   // Fast path 1: already-signaled manual-reset event requires no wait-queue registration or mutex.
+  // The wait consumes nothing, so a guest that loops on it is polling: feed the spin-wait backoff.
   if (ev && ev->manual_reset.load(std::memory_order_relaxed) &&
       (ev->sync_state.load(std::memory_order_acquire) & EventObject::kDefSignaled) != 0) {
     if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
       return X_STATUS_USER_APC;
     }
+    NoteGuestPoll();
     return X_STATUS_SUCCESS;
   }
 
@@ -333,6 +335,11 @@ X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u
   NoteFeederIfAudioObject(object);
   KernelThread::CheckStop();
   const X_STATUS status = MapResult(result, timeout);
+  // Same as fast path 1 when the event was only maybe-signaled; a wait that really blocked starts
+  // a new run in the spin tracker, so it never backs off.
+  if (status == X_STATUS_SUCCESS && ev && ev->manual_reset.load(std::memory_order_relaxed)) {
+    NoteGuestPoll();
+  }
   if ((status == X_STATUS_SUCCESS || status == X_STATUS_ABANDONED_WAIT_0) && target.mutant &&
       target.mutant->OnAcquired(target.handle)) {
     return X_STATUS_ABANDONED_WAIT_0;
@@ -467,6 +474,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
           if (alertable && KernelThread::GetCallingThread()->HasPendingAPCs()) {
             return X_STATUS_USER_APC;
           }
+          NoteGuestPoll();  // consumes nothing, like the single-object fast path
           return static_cast<X_STATUS>(i);
         }
         if ((st & (EventObject::kMaybeSignaled | EventObject::kDefSignaled)) != 0) {
@@ -541,6 +549,10 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
     KernelThread::CheckStop();
     switch (result.first) {
       case rex::platform::WaitResult::kSuccess:
+        if (auto* ev = std::get_if<EventObject>(&objects[result.second].GetData());
+            ev && ev->manual_reset.load(std::memory_order_relaxed)) {
+          NoteGuestPoll();  // as in the single-object wait
+        }
         if (targets[result.second].mutant &&
             targets[result.second].mutant->OnAcquired(targets[result.second].handle)) {
           return static_cast<X_STATUS>(X_STATUS_ABANDONED_WAIT_0 + result.second);

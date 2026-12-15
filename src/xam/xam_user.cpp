@@ -10,6 +10,7 @@
  */
 
 #include "xam/xam_state.h"
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -381,24 +382,31 @@ u32 XamUserWriteProfileSettings_entry([[maybe_unused]] u32 title_id, u32 user_in
 
 u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, MappedU32 out_value) {
   // 0xFF is XUSER_INDEX_ANY.
+  u32 signin_state = 0;
   if (user_index != 0xFF) {
     if (user_index >= 4) {
       return kernel::X_ERROR_INVALID_PARAMETER;
     }
 
-    if (!CurrentXAM().SignedInProfile(user_index)) {
+    auto* profile = CurrentXAM().SignedInProfile(user_index);
+    if (!profile) {
       return kernel::X_ERROR_NO_SUCH_USER;
+    }
+    signin_state = live::SigninState(live::ActiveConfig(), user_index, profile->GetSigninState());
+  } else {
+    for (u32 i = 0; i < 4; ++i) {
+      if (auto* profile = CurrentXAM().SignedInProfile(i)) {
+        signin_state = std::max(
+            signin_state, live::SigninState(live::ActiveConfig(), i, profile->GetSigninState()));
+      }
     }
   }
 
-  // Offline profiles have no Live account, so Live-only privileges stay denied.
-  // The ones local and split screen play need are granted to every local
-  // profile (Black Ops II asks for 254 when a controller joins the lobby).
+  // Offline profiles have no Live account, so Live-only privileges stay denied; the ones local and
+  // split screen play need are granted (Black Ops II asks for 254 when a pad joins the lobby).
   const auto* grant_setting = GetXAMSettings().grant_local_privileges;
-  const bool granted = (!grant_setting || grant_setting->Get()) &&
-                       (mask == 254 /* XPRIVILEGE_MULTIPLAYER_SESSIONS */ ||
-                        mask == 252 /* XPRIVILEGE_COMMUNICATIONS */ ||
-                        mask == 251 /* XPRIVILEGE_COMMUNICATIONS_FRIENDS_ONLY */);
+  const bool granted =
+      live::PrivilegeGranted(signin_state, mask, !grant_setting || grant_setting->Get());
   {
     static std::mutex logged_mutex;
     static std::set<u32> logged;

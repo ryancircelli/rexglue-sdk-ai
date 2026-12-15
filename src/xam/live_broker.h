@@ -39,6 +39,10 @@ constexpr uint32_t kSignedInLocally = 1;
 constexpr uint32_t kSignedInToLive = 2;
 // The sign-in state player `user_index` reports: Live for player 1 while a broker is configured.
 REX_XAM_API uint32_t SigninState(const Config& config, uint32_t user_index, uint32_t local_state);
+// Whether a player in `signin_state` holds XPRIVILEGE_* `privilege`. A Live player is a full
+// adult account and holds every privilege (Minecraft refuses an online world without user-created
+// content, 247). A local profile holds only what local and split-screen play need (grant_local).
+REX_XAM_API bool PrivilegeGranted(uint32_t signin_state, uint32_t privilege, bool grant_local);
 // The online XUID (0x00090000xxxxxxxx) that stands for an offline profile XUID.
 REX_XAM_API uint64_t OnlineXuid(uint64_t offline_xuid);
 

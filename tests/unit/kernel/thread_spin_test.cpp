@@ -482,3 +482,135 @@ REX_TEST_CASE("Backed-off NtYieldExecution worker wakes on short sleep cap witho
     c.Kernel("NtClose", {worker});
   });
 }
+
+namespace {
+// A handle to a new event; type 0 is a notification (manual-reset) event, 1 a synchronization one.
+rex::u32 NewEvent(rex::test::Caller& c, rex::u32 type, rex::u32 initial_state) {
+  const rex::u32 out = c.Alloc(4);
+  REQUIRE(c.Kernel("NtCreateEvent", {out, 0, type, initial_state}) == 0);
+  return c.Load32(out);
+}
+
+// How many waits on `handle` finish in 25 ms, with the spin-wait backoff off and then on.
+std::pair<rex::u64, rex::u64> WaitRate(rex::test::Caller& c, rex::u32 handle) {
+  using namespace std::chrono;
+  rex::u64 rate[2] = {};
+  for (int on = 0; on < 2; ++on) {
+    SpinSettingsGuard guard(on != 0, 8, 200, 20, 500);
+    rex::kernel::ResetThreadSpinState();
+    const auto deadline = steady_clock::now() + milliseconds(25);
+    while (steady_clock::now() < deadline) {
+      REQUIRE(c.Kernel("NtWaitForSingleObjectEx", {handle, 1, 0, 0}) == 0);
+      ++rate[on];
+    }
+  }
+  return {rate[0], rate[1]};
+}
+}  // namespace
+
+REX_TEST_CASE("Spinning wait on an already-set manual-reset event backs off",
+              "[kernel][thread_spin]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    // A worker pool that re-waits on a set "work posted" event while it finds no work.
+    const rex::u32 ev = NewEvent(c, 0, 1);
+    const auto [unthrottled, throttled] = WaitRate(c, ev);
+    INFO("unthrottled=" << unthrottled << " throttled=" << throttled);
+    CHECK(unthrottled > throttled * 10);
+    CHECK(throttled < 500);
+    // The same loop through the WaitAny fast path.
+    const rex::u32 handles = c.Alloc(4);
+    c.Store32(handles, ev);
+    rex::u64 any = 0;
+    {
+      SpinSettingsGuard on(true, 8, 200, 20, 500);
+      rex::kernel::ResetThreadSpinState();
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+      while (std::chrono::steady_clock::now() < deadline) {
+        REQUIRE(c.Kernel("NtWaitForMultipleObjectsEx", {1, handles, 1, 1, 0, 0}) == 0);
+        ++any;
+      }
+    }
+    INFO("wait_any=" << any);
+    CHECK(any < 500);
+    c.Kernel("NtClose", {ev});
+  });
+}
+
+REX_TEST_CASE("Waits that consume a signal never back off", "[kernel][thread_spin]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    // Every wait takes one count, so each one is real work handed over, not a poll.
+    const rex::u32 out = c.Alloc(4);
+    REQUIRE(c.Kernel("NtCreateSemaphore", {out, 0, 0x7FFFFFFF, 0x7FFFFFFF}) == 0);
+    const rex::u32 sem = c.Load32(out);
+    const auto [unthrottled, throttled] = WaitRate(c, sem);
+    INFO("unthrottled=" << unthrottled << " throttled=" << throttled);
+    CHECK(throttled * 2 > unthrottled);
+    c.Kernel("NtClose", {sem});
+  });
+}
+
+REX_TEST_CASE("An occasional wait on a set manual-reset event pays zero backoff delay",
+              "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    // 10-50 ms penalty if a thread doing real work between waits were taken for a spinner.
+    SpinSettingsGuard guard(true, 4, 200, 10000, 50000);
+    rex::kernel::ResetThreadSpinState();
+    const rex::u32 ev = NewEvent(c, 0, 1);
+    for (int i = 0; i < 10; ++i) {
+      std::this_thread::sleep_for(milliseconds(1));
+      const auto t0 = steady_clock::now();
+      REQUIRE(c.Kernel("NtWaitForSingleObjectEx", {ev, 1, 0, 0}) == 0);
+      const auto dt = duration_cast<microseconds>(steady_clock::now() - t0).count();
+      INFO("iter=" << i << " dt_us=" << dt);
+      CHECK(dt < 5000);
+    }
+    c.Kernel("NtClose", {ev});
+  });
+}
+
+REX_TEST_CASE("A worker backed off on a set manual-reset event wakes at once on NtSetEvent",
+              "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    // 500 ms sleep cap: a missed wake fails the 100 ms check.
+    SpinSettingsGuard guard(true, 4, 500, 50000, 500000);
+    const rex::u32 ev = NewEvent(c, 0, 1);
+    auto waits = std::make_shared<std::atomic<int>>(0);
+    auto work_ready = std::make_shared<std::atomic<bool>>(false);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    const rex::u32 worker = c.Spawn([ev, waits, work_ready, done](rex::test::Caller& o) {
+      rex::kernel::ResetThreadSpinState();
+      while (!work_ready->load(std::memory_order_acquire)) {
+        waits->fetch_add(1, std::memory_order_release);
+        o.Kernel("NtWaitForSingleObjectEx", {ev, 1, 0, 0});
+      }
+      done->store(true, std::memory_order_release);
+    });
+    const auto park_deadline = steady_clock::now() + milliseconds(200);
+    while (waits->load(std::memory_order_acquire) < 6 && steady_clock::now() < park_deadline) {
+      std::this_thread::sleep_for(microseconds(200));
+    }
+    REQUIRE(waits->load(std::memory_order_acquire) >= 5);
+    std::this_thread::sleep_for(milliseconds(10));
+
+    const auto t0 = steady_clock::now();
+    work_ready->store(true, std::memory_order_release);
+    c.Kernel("NtSetEvent", {ev, 0});
+    const auto deadline = steady_clock::now() + milliseconds(200);
+    while (!done->load(std::memory_order_acquire) && steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    const auto wake_ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    INFO("wake_ms=" << wake_ms);
+    CHECK(done->load(std::memory_order_acquire));
+    CHECK(wake_ms < 100);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {worker, 1, 0, c.AllocQuad(-50000000)}) == 0);
+    c.Kernel("NtClose", {worker});
+    c.Kernel("NtClose", {ev});
+  });
+}
