@@ -1675,8 +1675,11 @@ bool MetalPipelineCache::InitializeShaderTranslation(
     live_thread_ = std::thread(&MetalPipelineCache::LiveShaderThread, this);
   }
 
+#if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
   // REX_METAL_NATIVE_SHADERS: tool lookup in the background (warm-up's cache
   // lookups need the toolchain hash) and the low-priority optimizer pool.
+  // iOS devices never ship Xcode CLI tools (metal-opt / metallib), so skip
+  // starting the lookup and background optimizer threads there.
   if (NativeShadersMode() && ns_threads_.empty()) {
     StartAirOptimizerLookup();
     const uint32_t ns_count = std::min(4u, std::max(1u, logical_cores / 2));
@@ -1687,6 +1690,7 @@ bool MetalPipelineCache::InitializeShaderTranslation(
         "[native-shaders] on: {} background optimizer threads (utility QoS)",
         ns_count);
   }
+#endif
 
   return true;
 }
@@ -4078,6 +4082,7 @@ static bool NativeXlateEntryIn(MTL::Library* library,
   return false;
 }
 
+#if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 namespace {
 // [msl-cache] mode (REX_METAL_MSL_CACHE): 1 (default) = compiled MSL
 // libraries are kept in the artifact store, compiled with the Metal
@@ -4104,9 +4109,16 @@ MetalDxilBytecodeKey MslLibraryCacheKey(const std::string& source,
   return key;
 }
 }  // namespace
+#endif
 
 MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
     const std::string& source, bool vertex, std::vector<uint8_t>* bytes_out) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  (void)source;
+  (void)vertex;
+  (void)bytes_out;
+  return nullptr;
+#else
   if (!MslCacheMode() || !REXCVAR_GET(metal_shader_disk_cache) ||
       !g_metal_artifact_store || !AirOptimizerCacheReadable()) {
     return nullptr;
@@ -4139,6 +4151,7 @@ MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
     if (bytes_out) *bytes_out = std::move(bytes);
   }
   return library;
+#endif
 }
 
 bool MetalPipelineCache::CompileNativeXlate(
@@ -4381,6 +4394,9 @@ bool MetalPipelineCache::TryNativeXlate(
 }
 
 void MetalPipelineCache::RegisterNativeShaderHandle(PipelineHandle* handle) {
+  if (ns_threads_.empty()) {
+    return;
+  }
   std::lock_guard<std::mutex> lock(ns_mutex_);
   MetalShader::MetalTranslation* translation = handle->ns_pixel_translation;
   if (translation && !translation->optimized_function() &&
@@ -4542,6 +4558,9 @@ MTL::Library* MetalPipelineCache::NsEmuFragmentLibrary(
 
 void MetalPipelineCache::RegisterNsEmuSwap(
     const std::shared_ptr<NsEmuSwap>& swap) {
+  if (ns_threads_.empty()) {
+    return;
+  }
   MetalShader::MetalTranslation* translation = swap->pixel_translation;
   ns_emu_plain_.fetch_add(1, std::memory_order_relaxed);
   {

@@ -3,6 +3,7 @@
 #include "rex/graphics/metal/metal_trace.h"
 #include "rex/cvar.h"
 #include "rex/logging.h"
+#include <TargetConditionals.h>
 #include <mach/mach_time.h>
 #include <unistd.h>
 #include <atomic>
@@ -17,7 +18,13 @@
 #include <thread>
 #include <vector>
 
-DEFINE_bool(metal_frame_logging, true,
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+constexpr bool kDefaultMetalFrameLogging = false;
+#else
+constexpr bool kDefaultMetalFrameLogging = true;
+#endif
+
+DEFINE_bool(metal_frame_logging, kDefaultMetalFrameLogging,
             "Record timestamped frame CSV files beside the main log. "
             "Changes apply on the next launch.", "Metal");
 REXCVAR_DECLARE(std::string, log_file);
@@ -60,7 +67,17 @@ uint64_t NowUs() { return UptimeUs() - Get().origin_us; }
 void Initialize() {
   static std::once_flag once;
   std::call_once(once, [] {
-    if (!REXCVAR_GET(metal_frame_logging)) return;
+    constexpr bool kIsIos =
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        true;
+#else
+        false;
+#endif
+    if (!ShouldEnable(kIsIos, REXCVAR_GET(metal_frame_logging),
+                      rex::cvar::HasNonDefaultValue("metal_frame_logging"),
+                      std::getenv("REX_METAL_FRAME_LOG"))) {  // getenv-ok: once, at frame_log::Initialize
+      return;
+    }
     auto& s = Get();
     // The v0.11 logger owns the log path (log.file_name / app.log_root); the old log_file cvar is a
     // compat shim that stays empty, which put the CSV under cwd/logs ("/logs" for Finder launches).

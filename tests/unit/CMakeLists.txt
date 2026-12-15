@@ -6,6 +6,7 @@ add_executable(
   crash_child_runner.cpp
   hid/xam_input_error_test.cpp
   apu/audio_system_test.cpp
+  apu/audio_telemetry_test.cpp
   apu/sdl3_audio_test.cpp
   apu/coreaudio_audio_test.cpp
   ${PROJECT_SOURCE_DIR}/src/apu/coreaudio/coreaudio_audio_system.cpp
@@ -40,6 +41,7 @@ add_executable(
   gpu/xenos_base_test.cpp
   gpu/headless_test.cpp
   gpu/metal_savepoint_test.cpp
+  gpu/metal_frame_log_gating_test.cpp
   gpu/metal_neon_swap_test.cpp
   gpu/metal_edram_dump_dispatch_test.cpp
   gpu/metal_w4_fastpath_test.cpp

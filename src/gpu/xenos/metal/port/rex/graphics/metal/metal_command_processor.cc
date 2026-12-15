@@ -11132,8 +11132,8 @@ bool MetalCommandProcessor::IssueCopy() {
       static uint32_t logged = 0;
       if (logged < 32) {
         ++logged;
-        REXLOG_INFO("[read-watch] arm 0x{:08X}+{} scaled={} watched={}",
-                    written_address, written_length, scaled != nullptr, watch);
+        REXLOG_DEBUG("[read-watch] arm 0x{:08X}+{} scaled={} watched={}",
+                     written_address, written_length, scaled != nullptr, watch);
       }
     }
     if (watch) ArmReadWatch(written_address, written_length, scaled);

@@ -16,6 +16,7 @@
 #endif
 
 #include <rex/platform/perf.h>
+#include <rex/platform/process.h>
 #include <rex/logging/log_category.h>
 #include <rex/apu/audio_driver.h>
 #include <rex/kernel/title_runtime.h>
@@ -41,6 +42,14 @@ namespace {
 
 constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
 constexpr u32 kDefaultQueuedFrames = 8;
+
+bool AudioVerboseLog() {
+  static const bool enabled = [] {
+    return rex::apu::telemetry::IsVerboseLogEnv(
+        rex::platform::GetEnvironmentValue("REX_AUDIO_VERBOSE_LOG"));
+  }();
+  return enabled;
+}
 
 void DecrementIfAvailable(std::atomic<u32>& count) {
   u32 value = count.load();
@@ -477,18 +486,11 @@ void APU::WorkerMain() {
     }
     if (const auto telemetry_now = Clock::now(); telemetry_now >= next_telemetry) {
       const auto stats = rex::apu::telemetry::GetCounters().Take();
-      std::string wake_times, starve_times;
-      for (size_t i = 0; i < stats.wake_count; ++i) {
-        if (i) wake_times += ',';
-        wake_times += std::to_string(stats.wake_uptime_us[i]);
+      if (AudioVerboseLog()) {
+        REXAPU_INFO("{}", rex::apu::telemetry::FormatVerboseTelemetryLine(stats));
+      } else if (::rex::log::apu.IsEnabled(::rex::log::Level::kDebug)) {
+        REXAPU_DEBUG("{}", rex::apu::telemetry::FormatVerboseTelemetryLine(stats));
       }
-      for (size_t i = 0; i < stats.starved_count; ++i) {
-        if (i) starve_times += ',';
-        starve_times += std::to_string(stats.starved_uptime_us[i]);
-      }
-      REXAPU_INFO("[audio] callbacks={} frames_pulled={} starved_periods={} pump_wake_late_p50_us={} pump_wake_late_p99_us={} wake_uptime_us={} starved_uptime_us={}",
-                  stats.callbacks, stats.frames_pulled, stats.starved_periods,
-                  stats.wake_p50_us, stats.wake_p99_us, wake_times, starve_times);
       next_telemetry = telemetry_now + std::chrono::seconds(10);
     }
   }

@@ -4,9 +4,13 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
 #include "rex/platform.h"
 #if defined(__APPLE__)
 #include <time.h>
@@ -113,6 +117,46 @@ class Counters {
   std::array<std::atomic<uint64_t>, kEventCapacity> wake_times_{}, starve_times_{};
   uint64_t wake_reported_ = 0, starve_reported_ = 0;
 };
+
+inline bool IsVerboseLogEnv(std::optional<std::string_view> value) {
+  if (!value || value->empty()) {
+    return false;
+  }
+  std::string lowered(*value);
+  std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on";
+}
+
+inline std::string FormatTimestampList(const std::array<uint64_t, 64>& values, size_t count) {
+  const size_t n = std::min(count, values.size());
+  std::string out;
+  for (size_t i = 0; i < n; ++i) {
+    if (i) {
+      out += ',';
+    }
+    out += std::to_string(values[i]);
+  }
+  return out;
+}
+
+inline std::string FormatVerboseTelemetryLine(const Snapshot& stats) {
+  std::string out = "[audio] callbacks=";
+  out += std::to_string(stats.callbacks);
+  out += " frames_pulled=";
+  out += std::to_string(stats.frames_pulled);
+  out += " starved_periods=";
+  out += std::to_string(stats.starved_periods);
+  out += " pump_wake_late_p50_us=";
+  out += std::to_string(stats.wake_p50_us);
+  out += " pump_wake_late_p99_us=";
+  out += std::to_string(stats.wake_p99_us);
+  out += " wake_uptime_us=";
+  out += FormatTimestampList(stats.wake_uptime_us, stats.wake_count);
+  out += " starved_uptime_us=";
+  out += FormatTimestampList(stats.starved_uptime_us, stats.starved_count);
+  return out;
+}
 
 REX_API Counters& GetCounters();
 
