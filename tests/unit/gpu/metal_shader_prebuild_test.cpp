@@ -394,31 +394,16 @@ TEST_CASE("External prebuilds are never read when allow_external_prebuild is off
   }
 }
 
-TEST_CASE("Title prebuild manifests without msl_wave are pre-wave-7", "[gpu][m360]") {
+TEST_CASE("Title prebuild manifest msl_wave is read", "[gpu][m360]") {
   CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"title_id\": \"454107D9\"}")) == 0);
   CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\n \"msl_wave\": 7,\n \"x\": 1}")) == 7);
   CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"msl_wave\":12}")) == 12);
   CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"msl_wave\": \"7\"}")) == 0);
   CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"msl_wave\"")) == 0);
-
-  Fixture f;
-  REQUIRE(f.device);
-  std::vector<uint8_t> metallib;
-  if (!f.BuildMetallib(metallib)) SKIP("Metal Toolchain (xcrun metal) unavailable");
-  f.meta[f.Key("454107D9.ios.metallib")] = metallib;
-  f.meta[f.Key("454107D9.ios-prebuild.json")] = Bytes("{\"title_id\": \"454107D9\"}");
-  ShaderPrebuild old_prebuild;
-  old_prebuild.Initialize(f.device, f.dir / "cache", "abi", kTitle, f.Reader());
-  CHECK(old_prebuild.title_library_pre_wave7());
-  f.meta[f.Key("454107D9.ios-prebuild.json")] = Bytes("{\"title_id\": \"454107D9\", \"msl_wave\": 7}");
-  ShaderPrebuild new_prebuild;
-  new_prebuild.Initialize(f.device, f.dir / "cache", "abi", kTitle, f.Reader());
-  CHECK(new_prebuild.title_library_loaded());
-  CHECK_FALSE(new_prebuild.title_library_pre_wave7());
 }
 
 // Live check of a shipped prebuild: REX_TEST_TITLE_PREBUILD=<TID>:<prebuild dir>:<dir of .metal
-// translations named <vs|ps>_*.metal> (msl_xlate_tool output, --msl-v2 1 for a pre-wave-7 prebuild).
+// translations named <vs|ps>_*.metal> (msl_xlate_tool output).
 TEST_CASE("A shipped title prebuild serves every seed translation", "[gpu][m360]") {
   const char* spec = std::getenv("REX_TEST_TITLE_PREBUILD");
   if (!spec) SKIP("REX_TEST_TITLE_PREBUILD not set");
@@ -452,8 +437,7 @@ TEST_CASE("A shipped title prebuild serves every seed translation", "[gpu][m360]
       library->release();
     }
   }
-  std::printf("title prebuild %08X: %d/%d translations served, pre-wave-7 %d\n", title, hits, sources,
-              int(prebuild.title_library_pre_wave7()));
+  std::printf("title prebuild %08X: %d/%d translations served\n", title, hits, sources);
   CHECK(sources > 0);
   CHECK(hits == sources);
 }

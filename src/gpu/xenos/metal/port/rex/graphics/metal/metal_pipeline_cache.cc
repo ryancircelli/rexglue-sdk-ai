@@ -18,7 +18,6 @@
 #include "rex/graphics/metal/metal_air_optimizer.h"
 #include "rex/graphics/metal/metal_ns_specialize.h"
 #include "rex/graphics/metal/metal_msl_translator.h"
-#include "rex/graphics/metal/metal_msl_translator_v2.h"
 #include "rex/graphics/metal/metal_shader_bank.h"
 
 #include <dispatch/dispatch.h>
@@ -4254,15 +4253,6 @@ bool MetalPipelineCache::CompileNativeXlate(
   // [shader-prebuild] Title prebuild (iOS): this exact source, compiled offline.
   bool prebuilt = msl_salt.empty() && prebuild_ &&
                   prebuild_->LookupSource(vertex, result.source, library_out, function_out);
-  // A prebuild made before the kVersion 3 emitter names its (plain) functions by the frozen
-  // emitter's source: look that up too, so shipped .m360s keep hitting while every other shader
-  // keeps the current emitter.
-  if (!prebuilt && msl_salt.empty() && prebuild_ && prebuild_->title_library_pre_wave7() &&
-      baked.empty() && !expand_points && !expand_rects && !points_mesh && !domain_cpu_pattern) {
-    const MslTranslationResult v2 = MslShaderTranslatorV2(config).Translate(
-        static_cast<MetalShader&>(translation->shader()), translation->modification());
-    prebuilt = v2.ok && prebuild_->LookupSource(vertex, v2.source, library_out, function_out);
-  }
   if (prebuilt) {
     *entry_out = (*function_out)->name()->utf8String();
     return true;

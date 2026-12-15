@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "rex/graphics/metal/metal_msl_translator.h"
-#include "rex/graphics/metal/metal_msl_translator_v2.h"
 #include "rex/graphics/pipeline/shader/dxbc.h"
 #include "rex/graphics/pipeline/shader/dxbc_translator.h"
 #include "rex/string/buffer.h"
@@ -33,7 +32,7 @@ using namespace rex::gpu::v10;
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <ucode.bin> <mod hex> <out.metal> [--scale N] [--gamma-unorm8 0|1] [--points 1|2|3|4] [--rects 1|2] (even: with point coordinates; 3|4: mesh) [--ds-cpu 1] [--snap-uv 1] [--dxbc out.dxbc] [--disasm-file out.txt] [--msaa-2x 0|1] [--effects-footprint 0|1|auto] [--prebuild-info out.json] [--msl-v2 1] [--disasm]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <ucode.bin> <mod hex> <out.metal> [--scale N] [--gamma-unorm8 0|1] [--points 1|2|3|4] [--rects 1|2] (even: with point coordinates; 3|4: mesh) [--ds-cpu 1] [--snap-uv 1] [--dxbc out.dxbc] [--disasm-file out.txt] [--msaa-2x 0|1] [--effects-footprint 0|1|auto] [--prebuild-info out.json] [--disasm]\n", argv[0]);
     return 1;
   }
   uint32_t scale = 1;
@@ -44,7 +43,6 @@ int main(int argc, char** argv) {
   bool msaa_2x = true;
   const char* footprint = "0";
   const char* prebuild_info_path = nullptr;
-  bool msl_v2 = false;  // the frozen pre-kVersion-3 emitter (old title prebuilds)
   for (int i = 4; i + 1 < argc; i += 2) {
     if (!std::strcmp(argv[i], "--scale")) scale = uint32_t(std::atoi(argv[i + 1]));
     if (!std::strcmp(argv[i], "--gamma-unorm8")) gamma_unorm8 = std::atoi(argv[i + 1]) != 0;
@@ -57,7 +55,6 @@ int main(int argc, char** argv) {
     if (!std::strcmp(argv[i], "--msaa-2x")) msaa_2x = std::atoi(argv[i + 1]) != 0;
     if (!std::strcmp(argv[i], "--effects-footprint")) footprint = argv[i + 1];
     if (!std::strcmp(argv[i], "--prebuild-info")) prebuild_info_path = argv[i + 1];
-    if (!std::strcmp(argv[i], "--msl-v2")) msl_v2 = std::atoi(argv[i + 1]) != 0;
   }
   std::ifstream f(argv[1], std::ios::binary);
   std::vector<char> bytes((std::istreambuf_iterator<char>(f)), {});
@@ -110,8 +107,7 @@ int main(int argc, char** argv) {
   config.domain_cpu_pattern = ds_cpu != 0;
   config.snap_domain_uv = snap_uv != 0;
   config.point_coordinates = points == 2 || points == 4 || rects == 2;
-  auto result = msl_v2 ? rex::gpu::v10::metal::MslShaderTranslatorV2(config).Translate(shader, modification)
-                       : rex::gpu::v10::metal::MslShaderTranslator(config).Translate(shader, modification);
+  auto result = rex::gpu::v10::metal::MslShaderTranslator(config).Translate(shader, modification);
   if (!result.ok) {
     std::printf("fallback: %s\n", result.reason.c_str());
     return 2;
