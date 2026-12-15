@@ -571,3 +571,94 @@ kernel void verify_wave7(device atomic_uint* mismatches [[buffer(0)]],
     CHECK(mismatches == 0u);
   }
 }
+
+TEST_CASE("A point-sampled 8-bit unsigned channel comes back at 16 fractional bits on the GPU",
+          "[gpu][metal][msl_opt]") {
+  // Xenos returns fixed-format texels rounded to 16 fractional bits, so 128 reads as
+  // round(128 / 255 * 65536) / 65536 = 0x3F008100. Shaders that split 8-bit stencil
+  // classes compare against exactly that value with >=; an exact 128 / 255 (0x3F008081)
+  // falls below it and lands in the wrong class.
+  std::vector<uint32_t> ucode;
+  AppendCfPair(ucode, MakeExec(1, 2, 0b01u, true), MakeAlloc(0));  // instructions follow this one pair
+  AppendTexFetch2D(ucode, 0, 03210u, 0, 0, true);
+  AppendAlu(ucode, 0 /* kAdd */, 0, 0b1111, true, 0, 0, true, 0, 0, true);
+  auto res = TranslateUcode(xenos::ShaderType::kPixel, ucode, 0x1u);
+  INFO("Reason: " << res.reason);
+  REQUIRE(res.ok);
+  // The translator's own helpers, up to the end of xe_tex_post.
+  const size_t post = res.source.find("static inline float4 xe_tex_post(");
+  REQUIRE(post != std::string::npos);
+  const size_t post_end = res.source.find("\n}\n", post);
+  REQUIRE(post_end != std::string::npos);
+  std::string source = res.source.substr(0, post_end + 3);
+  source += R"MSL(
+kernel void sample_q16(texture2d<float> t [[texture(0)]], device uint* out [[buffer(0)]],
+                       uint i [[thread_position_in_grid]]) {
+  constexpr sampler s(filter::nearest, coord::normalized);
+  float4 v = t.sample(s, float2((float(i) + 0.5f) / 256.0f, 0.5f), level(0.0f));
+  // k_8_8_8_8 (format 6), normalized num_format, unsigned.
+  out[i] = as_type<uint>(xe_tex_post(v, uint4(0u), 6u, 0u).x);
+}
+)MSL";
+
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+      SKIP("no Metal device");
+    }
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+      opts.languageVersion = MTLLanguageVersion3_2;
+      opts.mathMode = MTLMathModeSafe;
+    }
+    NSError* err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:@(source.c_str()) options:opts error:&err];
+    INFO("Kernel compile error: " << (err ? err.localizedDescription.UTF8String : "none"));
+    REQUIRE(lib != nil);
+    id<MTLComputePipelineState> pso =
+        [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"sample_q16"]
+                                              error:&err];
+    REQUIRE(pso != nil);
+
+    MTLTextureDescriptor* desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:256
+                                                          height:1
+                                                       mipmapped:NO];
+    id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
+    std::vector<uint32_t> texels(256);
+    for (uint32_t i = 0; i < 256; ++i) texels[i] = i;
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 256, 1)
+           mipmapLevel:0
+             withBytes:texels.data()
+           bytesPerRow:256 * sizeof(uint32_t)];
+    id<MTLBuffer> buf = [device newBufferWithLength:256 * sizeof(uint32_t)
+                                            options:MTLResourceStorageModeShared];
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:tex atIndex:0];
+    [enc setBuffer:buf offset:0 atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
+
+    const auto* out = static_cast<const uint32_t*>(buf.contents);
+    uint32_t mismatches = 0;
+    for (uint32_t i = 0; i < 256; ++i) {
+      const float expected = float(std::lround(i * 65536.0 / 255.0)) / 65536.0f;
+      if (out[i] != std::bit_cast<uint32_t>(expected)) {
+        UNSCOPED_INFO("texel " << i << " read 0x" << std::hex << out[i]);
+        ++mismatches;
+      }
+    }
+    CHECK(mismatches == 0u);
+    const float threshold = std::bit_cast<float>(0x3F008100u);
+    CHECK(std::bit_cast<float>(out[128]) >= threshold);
+    CHECK(std::bit_cast<float>(out[127]) < threshold);
+  }
+}

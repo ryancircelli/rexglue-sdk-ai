@@ -407,3 +407,24 @@ REX_TEST_CASE_METHOD(Fixture, "A write to one of 8 bound textures updates no hos
   CHECK(cache.binding_slots == binding_slots);
   CHECK(cache.loads == 9);
 }
+
+REX_TEST_CASE_METHOD(Fixture, "A texture fetch constant of the invalid type still binds by default",
+                     "[gpu][texture_cache]") {
+  XenosOwner settings;
+  CHECK(settings.allow_invalid_fetch_constants.Get());
+  auto& memory = rex::test::GetTestMemory();
+  FakeTitleContext title(memory);
+  TestSharedMemory shared(title);
+  rex::xenos::RegisterFile registers;
+  rex::xenos::TextureFetch fetch = MakeTextureFetch2D(0x00100000, 64, 64);
+  fetch.type = rex::xenos::FetchConstantType::kInvalidTexture;
+  TestTextureCache cache(registers, settings, shared);
+
+  TestTextureCache::TextureKey key;
+  cache.GetTextureKeyFromFetchConstant(fetch, key, nullptr);
+  CHECK(key.is_valid);
+
+  REQUIRE(settings.allow_invalid_fetch_constants.Set(false));
+  cache.GetTextureKeyFromFetchConstant(fetch, key, nullptr);
+  CHECK_FALSE(key.is_valid);
+}
