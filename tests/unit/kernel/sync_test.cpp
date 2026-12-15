@@ -12,9 +12,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <future>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include <rex/kernel/types/thread.h>
 #include <rex/kernel/xboxkrnl.h>
@@ -22,6 +24,7 @@
 #include <rex/kernel/thread_registry.h>
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/ppc/recompiled_code.h>
 #include <rex/platform/sync.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/object/object_table.h>
@@ -624,6 +627,219 @@ REX_TEST_CASE("A critical section counts recursion and excludes another thread",
     c.Kernel("RtlLeaveCriticalSection", {section});
   });
 }
+
+REX_EXTERN(__imp__RtlEnterCriticalSection);
+REX_EXTERN(__imp__RtlTryEnterCriticalSection);
+REX_EXTERN(__imp__RtlLeaveCriticalSection);
+REX_EXTERN(__imp__KeTlsGetValue);
+REX_EXTERN(__imp__KeTlsSetValue);
+REX_EXTERN(__imp__KeGetCurrentProcessType);
+REX_EXTERN(__imp__KfAcquireSpinLock);
+REX_EXTERN(__imp__KfReleaseSpinLock);
+REX_EXTERN(__imp__KeAcquireSpinLockAtRaisedIrql);
+REX_EXTERN(__imp__KeReleaseSpinLockFromRaisedIrql);
+REX_EXTERN(__imp__KeEnterCriticalRegion);
+REX_EXTERN(__imp__KeLeaveCriticalRegion);
+
+namespace critical_section_tests {
+
+using Export = void (*)(PPCContext&, u8*);
+
+// Calls an export through its symbol, skipping the by-name lookup of Caller::Kernel.
+u32 Call(Caller& c, Export fn, u32 r3 = 0, u32 r4 = 0) {
+  c.GetContext().r3.u64 = r3;
+  c.GetContext().r4.u64 = r4;
+  fn(c.GetContext(), c.GetBase());
+  return c.GetContext().r3.u32;
+}
+
+struct Section {
+  i32 lock_count;
+  i32 recursion_count;
+  u32 owning_thread;
+  bool operator==(const Section&) const = default;
+};
+
+Section Read(Caller& c, u32 cs) {
+  return {static_cast<i32>(c.Load32(cs + 16)), static_cast<i32>(c.Load32(cs + 20)),
+          c.Load32(cs + 24)};
+}
+
+u32 Self() {
+  return rex::kernel::KernelThread::GetCallingThread()->GetGuestObject();
+}
+
+// rex::test::Join waits 5 seconds; contended runs on a loaded machine can take longer.
+void JoinLong(Caller& c, u32 thread) {
+  CHECK(c.Kernel("NtWaitForSingleObjectEx", {thread, 1, 0, c.AllocQuad(-600000000)}) == 0);
+  c.Kernel("NtClose", {thread});
+}
+
+REX_TEST_CASE("A critical section keeps exclusion and its counts under contention",
+              "[kernel][interlocked]") {
+  for (const u32 spin_count : {0u, 4000u}) {
+    KernelFixture fixture;
+    fixture.RunOnGuestThread([spin_count](Caller& c) {
+      constexpr int kThreads = 4;
+      constexpr int kIterations = 20000;
+      const u32 section = c.Alloc(28);
+      const u32 counter = c.Alloc(4);
+      c.Kernel("RtlInitializeCriticalSectionAndSpinCount", {section, spin_count});
+      auto inside = std::make_shared<std::atomic<int>>(0);
+      auto violations = std::make_shared<std::atomic<int>>(0);
+      std::vector<u32> threads;
+      for (int t = 0; t < kThreads; ++t) {
+        threads.push_back(c.Spawn([=](Caller& w) {
+          for (int i = 0; i < kIterations; ++i) {
+            if (i % 8 == 0) {
+              while (!Call(w, __imp__RtlTryEnterCriticalSection, section)) {
+                std::this_thread::yield();
+              }
+            } else {
+              Call(w, __imp__RtlEnterCriticalSection, section);
+            }
+            if (inside->fetch_add(1) != 0) {
+              violations->fetch_add(1);
+            }
+            Call(w, __imp__RtlEnterCriticalSection, section);
+            if (Read(w, section).recursion_count != 2 || Read(w, section).owning_thread != Self()) {
+              violations->fetch_add(1);
+            }
+            w.Store32(counter, w.Load32(counter) + 1);
+            Call(w, __imp__RtlLeaveCriticalSection, section);
+            inside->fetch_sub(1);
+            Call(w, __imp__RtlLeaveCriticalSection, section);
+          }
+        }));
+      }
+      for (const u32 thread : threads) {
+        JoinLong(c, thread);
+      }
+      CHECK(violations->load() == 0);
+      CHECK(c.Load32(counter) == kThreads * kIterations);
+      CHECK(Read(c, section) == Section{-1, 0, 0});
+    });
+  }
+}
+
+REX_TEST_CASE("A critical section tracks recursion, rejects try-enter and wakes a waiter",
+              "[kernel][interlocked]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 section = c.Alloc(28);
+    c.Kernel("RtlInitializeCriticalSection", {section});
+    const u32 self = Self();
+
+    Call(c, __imp__RtlEnterCriticalSection, section);
+    Call(c, __imp__RtlEnterCriticalSection, section);
+    CHECK(Call(c, __imp__RtlTryEnterCriticalSection, section) == 1);
+    CHECK(Read(c, section) == Section{2, 3, self});
+
+    auto tried = std::make_shared<std::atomic<u32>>(99);
+    JoinLong(c, c.Spawn([=](Caller& t) {
+      tried->store(Call(t, __imp__RtlTryEnterCriticalSection, section));
+    }));
+    CHECK(tried->load() == 0);
+    CHECK(Read(c, section) == Section{2, 3, self});
+
+    Call(c, __imp__RtlLeaveCriticalSection, section);
+    CHECK(Read(c, section) == Section{1, 2, self});
+
+    auto entered = std::make_shared<std::atomic<bool>>(false);
+    auto owner_seen = std::make_shared<std::atomic<u32>>(0);
+    auto waiter_thread = std::make_shared<std::atomic<u32>>(0);
+    const u32 waiter = c.Spawn([=](Caller& t) {
+      waiter_thread->store(Self());
+      Call(t, __imp__RtlEnterCriticalSection, section);
+      owner_seen->store(Read(t, section).owning_thread);
+      entered->store(true);
+      Call(t, __imp__RtlLeaveCriticalSection, section);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (Read(c, section).lock_count != 2 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    CHECK(Read(c, section) == Section{2, 2, self});
+
+    Call(c, __imp__RtlLeaveCriticalSection, section);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_FALSE(entered->load());
+    CHECK(Read(c, section) == Section{1, 1, self});
+
+    Call(c, __imp__RtlLeaveCriticalSection, section);
+    JoinLong(c, waiter);
+    CHECK(entered->load());
+    CHECK(owner_seen->load() == waiter_thread->load());
+    CHECK(Read(c, section) == Section{-1, 0, 0});
+  });
+}
+
+// Prints ns per call of the hot exports. Timings are reported, not asserted.
+REX_TEST_CASE("Hot RTL and threading exports benchmark", "[kernel][rtl_bench]") {
+  constexpr int kCalls = 1000000;
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto& state = StateOf(c.GetRuntime());
+    auto* process = state.GetAddressSpace()->TranslateVirtual<rex::kernel::X_KPROCESS*>(
+        state.GetTitleProcess());
+    process->tls_slot_size = 4 * 32;
+    process->tls_slot_bitmap[0] = ~0u;
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 section = c.Alloc(28);
+    const u32 spin_lock = c.Alloc(4);
+    c.Kernel("RtlInitializeCriticalSection", {section});
+    const u32 slot = c.Kernel("KeTlsAlloc");
+    REQUIRE(slot != 0xFFFFFFFF);
+    Call(c, __imp__KeTlsSetValue, slot, 0x1234);
+
+    auto bench = [](const char* name, int calls_per_iteration, auto&& body) {
+      const auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < kCalls; ++i) {
+        body();
+      }
+      const double ns =
+          std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start)
+              .count();
+      std::printf("rtl_bench %-44s %7.2f ns/call\n", name, ns / kCalls / calls_per_iteration);
+    };
+    bench("RtlEnter+RtlLeaveCriticalSection", 2, [&] {
+      Call(c, __imp__RtlEnterCriticalSection, section);
+      Call(c, __imp__RtlLeaveCriticalSection, section);
+    });
+    Call(c, __imp__RtlEnterCriticalSection, section);
+    bench("RtlEnter+RtlLeaveCriticalSection recursive", 2, [&] {
+      Call(c, __imp__RtlEnterCriticalSection, section);
+      Call(c, __imp__RtlLeaveCriticalSection, section);
+    });
+    Call(c, __imp__RtlLeaveCriticalSection, section);
+    bench("RtlTryEnter+RtlLeaveCriticalSection", 2, [&] {
+      Call(c, __imp__RtlTryEnterCriticalSection, section);
+      Call(c, __imp__RtlLeaveCriticalSection, section);
+    });
+    u32 sink = 0;
+    bench("KeTlsGetValue", 1, [&] { sink += Call(c, __imp__KeTlsGetValue, slot); });
+    bench("KeTlsSetValue", 1, [&] { Call(c, __imp__KeTlsSetValue, slot, 0x1234); });
+    bench("KeGetCurrentProcessType", 1, [&] { sink += Call(c, __imp__KeGetCurrentProcessType); });
+    bench("KfAcquire+KfReleaseSpinLock", 2, [&] {
+      const u32 irql = Call(c, __imp__KfAcquireSpinLock, spin_lock);
+      Call(c, __imp__KfReleaseSpinLock, spin_lock, irql);
+    });
+    bench("KeAcquireAtRaisedIrql+KeReleaseFromRaisedIrql", 2, [&] {
+      Call(c, __imp__KeAcquireSpinLockAtRaisedIrql, spin_lock);
+      Call(c, __imp__KeReleaseSpinLockFromRaisedIrql, spin_lock);
+    });
+    bench("KeEnter+KeLeaveCriticalRegion", 2, [&] {
+      Call(c, __imp__KeEnterCriticalRegion);
+      Call(c, __imp__KeLeaveCriticalRegion);
+    });
+    CHECK(sink == kCalls * 0x1234u + Call(c, __imp__KeGetCurrentProcessType) * u32(kCalls));
+    CHECK(Read(c, section) == Section{-1, 0, 0});
+    CHECK(c.Load32(spin_lock) == 0);
+  });
+}
+
+}  // namespace critical_section_tests
 
 namespace wait_tests {
 

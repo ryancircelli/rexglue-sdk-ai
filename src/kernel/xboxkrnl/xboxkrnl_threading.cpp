@@ -311,18 +311,15 @@ u32 KeSetDisableBoostThread_entry(GuestPtrT<X_KTHREAD> thread_ptr, u32 disabled)
 }
 
 u32 KeGetCurrentProcessType_entry() {
-  auto current_thread = KernelThread::GetCallingThread();
-  auto context = current_thread->GetThreadState()->GetContext();
-  auto pcr = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_KPCR*>(
-      static_cast<u32>(context->r13.u64));
+  auto& memory = *kernel::GetCurrentState().GetAddressSpace();
+  auto pcr =
+      memory.TranslateVirtual<X_KPCR*>(static_cast<u32>(ThreadState::Get()->GetContext()->r13.u64));
 
   if (pcr->prcb_data.dpc_active) {
     return pcr->processtype_value_in_dpc;
   }
 
-  auto thread = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_KTHREAD*>(
-      pcr->prcb_data.current_thread);
-  return thread->process_type;
+  return memory.TranslateVirtual<X_KTHREAD*>(pcr->prcb_data.current_thread)->process_type;
 }
 
 void KeSetCurrentProcessType_entry(u32 type) {
@@ -1207,9 +1204,15 @@ u32 KfAcquireSpinLock_entry(MappedU32 lock_ptr) {
 
 void KfReleaseSpinLock_entry(MappedU32 lock_ptr, u32 old_irql) {
   auto lock = reinterpret_cast<X_KSPINLOCK*>(lock_ptr.GetHostPtr());
-  KeKfReleaseSpinLock(*kernel::GetCurrentState().GetAddressSpace(),
-                      ThreadState::Get()->GetContext(), lock, old_irql);
-  DrainDPCsBelowDispatch(kernel::GetCurrent());
+  auto& state = kernel::GetCurrentState();
+  auto& memory = *state.GetAddressSpace();
+  PPCContext* ctx = ThreadState::Get()->GetContext();
+  KeKfReleaseSpinLock(memory, ctx, lock, old_irql);
+  // DrainDPCsBelowDispatch without repeating the runtime and context lookups.
+  if (memory.TranslateVirtual<X_KPCR*>(static_cast<u32>(ctx->r13.u64))->current_irql <
+      kIRQLDispatch) {
+    state.GetDPCQueue().Drain();
+  }
 }
 
 void KeAcquireSpinLockAtRaisedIrql_entry(MappedU32 lock_ptr) {
