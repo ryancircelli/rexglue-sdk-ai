@@ -59,6 +59,10 @@ DECLARE_bool(metal_ns_specialize);
 DECLARE_string(metal_msc_min_target);
 DECLARE_bool(metal_occlusion_real);
 DECLARE_int32(metal_present_drawables);
+DECLARE_bool(metal_frame_gen);
+DECLARE_string(metal_frame_gen_mode);
+DECLARE_string(metal_upscale_mode);
+DECLARE_double(metal_render_scale);
 DECLARE_string(metal_res_scale);
 DECLARE_bool(metal_resolve_to_texture);
 DECLARE_int32(metal_resolve_readback_max_bytes);
@@ -88,6 +92,12 @@ DECLARE_int32(metal_warmup_threads);
 // REX_METAL_<name>; nullptr when unset.
 // Not cached: call it once (static or setup), never per draw.
 const char* MetalDebugEnv(const char* name);
+
+// metal_upscale_mode; anything other than "metalfx" or "auto" is off.
+enum class MetalUpscaleMode { kOff, kMetalFX, kAuto };
+MetalUpscaleMode GetMetalUpscaleMode();
+// metal_render_scale clamped to [0.5, 2.0] (1 for NaN).
+float GetMetalRenderScale();
 
 // Applies REX_* environment variables onto the Metal cvars at plugin creation.
 void ApplyMetalEnv();

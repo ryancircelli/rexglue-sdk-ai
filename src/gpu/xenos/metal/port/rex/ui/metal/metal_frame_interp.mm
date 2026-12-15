@@ -18,19 +18,15 @@
 
 #include <pthread.h>
 
+#include "rex/cvar.h"
 #include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/graphics/metal/metal_vsync_lock.h"
 #include "rex/logging.h"
+#include "rex/ui/metal/metal_frame_generator.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
-#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
-#import <MetalFX/MetalFX.h>
-#define FI_AVAILABLE 1
-#else
-#define FI_AVAILABLE 0
-#endif
 
 namespace rex::gpu::v10::metal::frame_interp {
 
@@ -41,13 +37,14 @@ std::atomic<bool> g_reset_schedule{false};  // set on each enable: the present t
 
 // ---------------------------------------------------------------- interpolation (UI thread)
 
-#if FI_AVAILABLE
-id g_fi = nil;  // id<MTLFXFrameInterpolator> (macOS 26)
-#endif
+using Backend = MetalFrameGenerator::Backend;
+MetalFrameGenerator* g_gen = nullptr;
 id<MTLTexture> g_color[2] = {nil, nil};  // indexed by guest frame id % 2
 uint64_t g_color_frame[2] = {};
-id<MTLTexture> g_out = nil, g_zero_motion = nil, g_flat_depth = nil;
-uint32_t g_fi_w = 0, g_fi_h = 0;
+id<MTLTexture> g_out = nil;
+uint64_t g_last_generated_frame = 0;  // curr of the generator's last pair (its history)
+id<MTLCommandBuffer> g_pending_cb = nil;  // the last generation, for its scene-cut result
+int g_pending_slot = -1;
 double g_last_ready = 0, g_interval_ema = 0;
 
 // Stats ([frame-interp] line every kStatEvery real frames).
@@ -55,6 +52,9 @@ constexpr uint32_t kStatEvery = 300;
 uint32_t g_stat_frames = 0, g_stat_generated = 0;
 std::atomic<uint64_t> g_gpu_us_sum{0}, g_gpu_us_max{0}, g_gpu_n{0};
 std::atomic<uint32_t> g_dropped{0};  // generated frames dropped before presentation (queue full, slip, catch-up)
+// Totals for the shutdown line.
+uint64_t g_total_generated = 0, g_total_scene_cuts = 0, g_total_dropped = 0, g_total_gpu_us = 0, g_total_gpu_n = 0;
+std::atomic<uint64_t> g_drawable_skips{0};  // nextDrawable gave none (or a stale size): that present was skipped
 std::mutex g_present_mutex;          // the stats below (presented handlers, present thread)
 double g_last_presented = 0;
 double g_gap_sum[2] = {}, g_gap_sq[2] = {};  // gap before a generated / real present
@@ -70,6 +70,10 @@ extern std::atomic<uint32_t> g_sched_slips, g_sched_late, g_sched_pullins;
 void MaybeLogStats() {
   if (++g_stat_frames < kStatEvery) return;
   const uint64_t n = g_gpu_n.exchange(0), sum = g_gpu_us_sum.exchange(0), mx = g_gpu_us_max.exchange(0);
+  const uint32_t dropped = g_dropped.exchange(0);
+  g_total_gpu_n += n;
+  g_total_gpu_us += sum;
+  g_total_dropped += dropped;
   std::lock_guard<std::mutex> lock(g_present_mutex);
   auto mean = [](double s, uint32_t k) { return k ? s / k * 1000.0 : 0.0; };
   auto sd = [](double s, double q, uint32_t k) {
@@ -81,7 +85,7 @@ void MaybeLogStats() {
       "[frame-interp] real {} generated {} dropped {} | real interval {:.2f} ms | gpu mean {:.3f} ms max {:.3f} ms | "
       "gap before generated {:.2f}+-{:.2f} ms, before real {:.2f}+-{:.2f} ms | ready->on screen {:.2f} ms mean "
       "{:.2f} max | nextDrawable {:.2f} ms mean {:.2f} max | lead {:.2f} ms slips {} late {} pull-ins {}",
-      g_stat_frames, g_stat_generated, g_dropped.exchange(0), g_interval_ema * 1000.0, n ? sum / 1000.0 / n : 0.0,
+      g_stat_frames, g_stat_generated, dropped, g_interval_ema * 1000.0, n ? sum / 1000.0 / n : 0.0,
       mx / 1000.0, mean(g_gap_sum[0], g_gap_n[0]), sd(g_gap_sum[0], g_gap_sq[0], g_gap_n[0]),
       mean(g_gap_sum[1], g_gap_n[1]), sd(g_gap_sum[1], g_gap_sq[1], g_gap_n[1]), mean(g_lat_sum, g_lat_n),
       g_lat_max * 1000.0, mean(g_wait_sum, g_wait_n), g_wait_max * 1000.0, g_sched_lead.load() * 1000.0,
@@ -374,6 +378,8 @@ void PresentThread() {
       id<MTLTexture> src = g_targets[job.idx].tex;
       if (!drawable || drawable.texture.width != src.width || drawable.texture.height != src.height ||
           drawable.texture.framebufferOnly) {
+        // No drawable (or a stale one): skip this present; the next job (the pair's real frame) goes on.
+        g_drawable_skips.fetch_add(1, std::memory_order_relaxed);
         if (!job.generated) g_pair_open = false;
         FreeTarget(job.idx);
         continue;
@@ -438,71 +444,74 @@ void PresentThread() {
   }
 }
 
-#if FI_AVAILABLE
-// Creates the interpolator and its textures for a w x h guest output; false (and frame generation off) on failure.
-API_AVAILABLE(macos(26.0))
-bool EnsureInterpolator(id<MTLDevice> device, MTLPixelFormat format, uint32_t w, uint32_t h) {
-  if (g_fi && g_fi_w == w && g_fi_h == h) return true;
-  [g_fi release];
-  g_fi = nil;
-  for (auto& t : g_color) {
-    [t release];
-    t = nil;
+// The backend metal_frame_gen_mode asks for, on this device (decided once).
+Backend ChosenBackend() {
+  static const Backend backend = [] {
+    const std::string mode = REXCVAR_GET(metal_frame_gen_mode);
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    const bool fx = MetalFrameGenerator::MetalFXSupported(device);
+    [device release];
+    if (mode == "metalfx") {
+      if (fx) return Backend::kMetalFX;
+      REXLOG_WARN("[frame-gen] metal_frame_gen_mode=metalfx needs macOS / iOS 26 and a supported GPU; using compute");
+    } else if (mode != "auto" && mode != "compute") {
+      REXLOG_WARN("[frame-gen] unknown metal_frame_gen_mode '{}' (auto, compute or metalfx); using auto", mode);
+    }
+    // auto = compute: about 0.9 ms at 720p on an M5 Max against MetalFX's 1.8 to 2.2 ms (which has fewer
+    // artifacts at motion edges), and it runs on every GPU.
+    return Backend::kCompute;
+  }();
+  return backend;
+}
+
+const char* BackendName(Backend backend) { return backend == Backend::kMetalFX ? "metalfx" : "compute"; }
+
+// The generator and the history and output textures for a w x h guest output; false (frame generation off) on
+// failure.
+bool EnsureGenerator(id<MTLDevice> device, MTLPixelFormat format, uint32_t w, uint32_t h) {
+  if (!g_gen) {
+    g_gen = new MetalFrameGenerator(device, ChosenBackend());
+    std::string error;
+    if (!g_gen->Initialize(&error)) {
+      REXLOG_WARN("[frame-gen] kernel compile failed ({}); frame generation off", error);
+      delete g_gen;
+      g_gen = nullptr;
+      return false;
+    }
   }
-  for (id<MTLTexture>* t : {&g_out, &g_zero_motion, &g_flat_depth}) {
+  if (g_out && g_out.width == w && g_out.height == h && g_out.pixelFormat == format) return true;
+  for (id<MTLTexture>* t : {&g_color[0], &g_color[1], &g_out}) {
     [*t release];
     *t = nil;
   }
   g_color_frame[0] = g_color_frame[1] = 0;
-  MTLFXFrameInterpolatorDescriptor* desc = [MTLFXFrameInterpolatorDescriptor new];
-  desc.colorTextureFormat = format;
-  desc.outputTextureFormat = format;
-  desc.depthTextureFormat = MTLPixelFormatR32Float;
-  desc.motionTextureFormat = MTLPixelFormatRG16Float;
-  desc.inputWidth = w;
-  desc.inputHeight = h;
-  desc.outputWidth = w;
-  desc.outputHeight = h;
-  id<MTLFXFrameInterpolator> fi = [desc newFrameInterpolatorWithDevice:device];
-  [desc release];
-  if (!fi) {
-    REXLOG_WARN("[frame-interp] MTLFXFrameInterpolator {}x{} creation failed; frame generation off", w, h);
-    return false;
-  }
-  g_fi = fi;
-  g_fi_w = w;
-  g_fi_h = h;
+  g_last_generated_frame = 0;
   MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                                 width:w
                                                                                height:h
                                                                             mipmapped:NO];
   td.storageMode = MTLStorageModePrivate;
-  td.usage = fi.colorTextureUsage | MTLTextureUsageShaderRead;
+  td.usage = MetalFrameGenerator::kTextureUsage;
   for (auto& t : g_color) t = [device newTextureWithDescriptor:td];
-  td.usage = fi.outputTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
   g_out = [device newTextureWithDescriptor:td];
-  // Colour-only inputs: zero motion and a flat depth (MetalFX estimates the motion from the two colour frames).
-  MTLTextureDescriptor* zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
-                                                                                width:w
-                                                                               height:h
-                                                                            mipmapped:NO];
-  zd.storageMode = MTLStorageModeShared;
-  zd.usage = MTLTextureUsageShaderRead;
-  g_zero_motion = [device newTextureWithDescriptor:zd];
-  std::vector<uint8_t> zeros(size_t(w) * h * 4, 0);
-  [g_zero_motion replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:zeros.data() bytesPerRow:w * 4];
-  zd.pixelFormat = MTLPixelFormatR32Float;
-  g_flat_depth = [device newTextureWithDescriptor:zd];
-  std::vector<float> flat(size_t(w) * h, 0.01f);  // reversed z: a plane about 10 units away
-  [g_flat_depth replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:flat.data() bytesPerRow:w * 4];
-  if (!g_color[0] || !g_color[1] || !g_out || !g_zero_motion || !g_flat_depth) {
-    REXLOG_WARN("[frame-interp] texture allocation failed; frame generation off");
+  if (!g_color[0] || !g_color[1] || !g_out) {
+    REXLOG_WARN("[frame-gen] texture allocation failed; frame generation off");
     return false;
   }
-  REXLOG_INFO("[frame-interp] MTLFXFrameInterpolator {}x{} format {} created (colour inputs)", w, h, uint32_t(format));
   return true;
 }
-#endif
+
+// Counts the scene-cut result of the previous generation once its command buffer is done (UI thread).
+void CollectSceneCut() {
+  if (!g_pending_cb || g_pending_cb.status < MTLCommandBufferStatusCompleted) return;
+  if (g_gen && g_pending_slot >= 0 && g_pending_cb.status == MTLCommandBufferStatusCompleted &&
+      g_gen->SceneCut(g_pending_slot)) {
+    ++g_total_scene_cuts;
+  }
+  [g_pending_cb release];
+  g_pending_cb = nil;
+  g_pending_slot = -1;
+}
 
 }  // namespace
 
@@ -514,8 +523,9 @@ void* Process(void* device_v, void* queue_v, void* color_v, uint64_t frame_id, v
   id<MTLDevice> device = (id<MTLDevice>)device_v;
   id<MTLCommandQueue> queue = (id<MTLCommandQueue>)queue_v;
   id<MTLTexture> color = (id<MTLTexture>)color_v;
+  double interval = 0;
   if (g_last_ready > 0) {
-    const double interval = ready_s - g_last_ready;
+    interval = ready_s - g_last_ready;
     if (interval > 1.0 / 250.0 && interval < 0.2) {
       g_interval_ema = g_interval_ema > 0 ? g_interval_ema * 0.9 + interval * 0.1 : interval;
     }
@@ -523,61 +533,53 @@ void* Process(void* device_v, void* queue_v, void* color_v, uint64_t frame_id, v
   g_last_ready = ready_s;
   if (!color || !Enabled()) return nullptr;
   MaybeLogStats();
-#if FI_AVAILABLE
-  if (@available(macOS 26.0, *)) {
-    const uint32_t w = uint32_t(color.width), h = uint32_t(color.height);
-    if (!EnsureInterpolator(device, color.pixelFormat, w, h)) {
-      g_on.store(false, std::memory_order_relaxed);
-      return nullptr;
-    }
-    id<MTLFXFrameInterpolator> fi = (id<MTLFXFrameInterpolator>)g_fi;
-    const int cur = int(frame_id % 2), prev = int((frame_id + 1) % 2);
-    const bool consecutive = frame_id > 1 && g_color_frame[prev] == frame_id - 1;
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
-    cb.label = @"FrameInterp";
-    if (wait_event_v) [cb encodeWaitForEvent:(id<MTLSharedEvent>)wait_event_v value:wait_value];
-    g_color_frame[cur] = frame_id;
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromTexture:color toTexture:g_color[cur]];
-    [blit endEncoding];
-    const bool generate = consecutive && g_interval_ema > 0;
-    if (generate) {
-      fi.colorTexture = g_color[cur];
-      fi.prevColorTexture = g_color[prev];
-      fi.depthTexture = g_flat_depth;
-      fi.motionTexture = g_zero_motion;
-      fi.outputTexture = g_out;
-      fi.motionVectorScaleX = 1.0f;
-      fi.motionVectorScaleY = 1.0f;
-      fi.deltaTime = float(g_interval_ema);
-      fi.nearPlane = 0.1f;
-      fi.farPlane = 5000.0f;
-      fi.fieldOfView = 60.0f;
-      fi.aspectRatio = float(w) / float(h);
-      fi.jitterOffsetX = 0.0f;
-      fi.jitterOffsetY = 0.0f;
-      fi.depthReversed = YES;
-      fi.shouldResetHistory = NO;
-      fi.uiTexture = nil;
-      [fi encodeToCommandBuffer:cb];
-      ++g_stat_generated;
-    }
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-      const double s = done.GPUStartTime, e = done.GPUEndTime;
-      if (s > 0 && e >= s) {
-        const uint64_t us = uint64_t((e - s) * 1e6);
-        g_gpu_us_sum += us;
-        ++g_gpu_n;
-        uint64_t m = g_gpu_us_max.load();
-        while (us > m && !g_gpu_us_max.compare_exchange_weak(m, us)) {
-        }
-      }
-    }];
-    [cb commit];
-    return generate ? (void*)g_out : nullptr;
+  CollectSceneCut();
+  const uint32_t w = uint32_t(color.width), h = uint32_t(color.height);
+  if (!EnsureGenerator(device, color.pixelFormat, w, h)) {
+    g_on.store(false, std::memory_order_relaxed);
+    return nullptr;
   }
-#endif
-  return nullptr;
+  const int cur = int(frame_id % 2), prev = int((frame_id + 1) % 2);
+  const bool consecutive = frame_id > 1 && g_color_frame[prev] == frame_id - 1;
+  // Steady rate only: 20 to 125 FPS, no gap (pause, hitch, game switch) since the previous frame, and at least two
+  // display refreshes per guest frame (60 FPS needs a 120 Hz display), or there is no slot for the generated frame.
+  const bool steady = g_interval_ema >= 0.008 && g_interval_ema <= 0.050 && interval < 0.1 &&
+                      RefreshesPerFrame(Period()) >= 2;
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  cb.label = @"FrameGen";
+  if (wait_event_v) [cb encodeWaitForEvent:(id<MTLSharedEvent>)wait_event_v value:wait_value];
+  g_color_frame[cur] = frame_id;
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  [blit copyFromTexture:color toTexture:g_color[cur]];
+  [blit endEncoding];
+  int slot = -1;
+  if (consecutive && steady) {
+    // MetalFX keeps history: reset unless the previous pair ended on this pair's prev.
+    slot = g_gen->Encode(cb, g_color[prev], g_color[cur], g_out, g_last_generated_frame != frame_id - 1,
+                         float(g_interval_ema));
+  }
+  const bool generate = slot >= 0;
+  if (generate) {
+    g_last_generated_frame = frame_id;
+    ++g_stat_generated;
+    ++g_total_generated;
+    [g_pending_cb release];  // still running: its scene-cut result goes uncounted
+    g_pending_cb = [cb retain];
+    g_pending_slot = slot;
+  }
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    const double s = done.GPUStartTime, e = done.GPUEndTime;
+    if (generate && s > 0 && e >= s) {
+      const uint64_t us = uint64_t((e - s) * 1e6);
+      g_gpu_us_sum += us;
+      ++g_gpu_n;
+      uint64_t m = g_gpu_us_max.load();
+      while (us > m && !g_gpu_us_max.compare_exchange_weak(m, us)) {
+      }
+    }
+  }];
+  [cb commit];
+  return generate ? (void*)g_out : nullptr;
 }
 
 void* AcquireTarget(void* device_v, uint32_t width, uint32_t height) {
@@ -686,34 +688,55 @@ void StopPresentThread() {
   if (g_thread.joinable()) g_thread.join();
 }
 
-}  // namespace rex::gpu::v10::metal::frame_interp
-
-// The game (src/core/fable2_frame_gen.h, via dlsym) turns frame generation on or off once, after its frame-rate
-// decision, and from F10 / the controller toggle (UI thread). op: 1 = on, 0 = off, 2 = query support only.
-// Returns 1 = on (or supported, for 2), 0 = off, -1 = needs macOS 26, -2 = this GPU does not support MetalFX frame
-// interpolation. The interpolator is created on the first new frame after turning on; turning off goes back to the
-// UI thread's own presents after the queued ones (metal_presenter.mm).
-extern "C" __attribute__((visibility("default"), used)) int rex_metal_frame_interp_enable(int op) {
-  using namespace rex::gpu::v10::metal::frame_interp;
+int Enable(int op) {
   if (op == 0) {
     g_on.store(false, std::memory_order_relaxed);
     return 0;
   }
-#if FI_AVAILABLE
-  if (@available(macOS 26.0, *)) {
-    static const bool supported = [] {
-      id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-      const bool ok = device && [MTLFXFrameInterpolatorDescriptor supportsDevice:device];
-      [device release];
-      return ok;
-    }();
-    if (!supported) return -2;
-    if (op == 1 && !g_on.load(std::memory_order_relaxed)) {
-      g_reset_schedule.store(true);
-      g_on.store(true, std::memory_order_relaxed);
-    }
-    return 1;
+  // Compute runs on any GPU; MetalFX needs OS 26 and a supported GPU (ChosenBackend falls back to compute).
+  const Backend backend = ChosenBackend();
+  if (op == 1 && !g_on.load(std::memory_order_relaxed)) {
+    g_reset_schedule.store(true);
+    g_on.store(true, std::memory_order_relaxed);
+    REXLOG_INFO("[frame-gen] 2x GPU frame generation enabled (backend={})", BackendName(backend));
   }
-#endif
-  return -1;
+  return 1;
+}
+
+void ReleaseResources() {
+  CollectSceneCut();
+  [g_pending_cb release];
+  g_pending_cb = nil;
+  g_pending_slot = -1;
+  for (id<MTLTexture>* t : {&g_color[0], &g_color[1], &g_out}) {
+    [*t release];
+    *t = nil;
+  }
+  g_color_frame[0] = g_color_frame[1] = 0;
+  g_last_generated_frame = 0;
+  g_last_ready = g_interval_ema = 0;
+  delete g_gen;
+  g_gen = nullptr;
+}
+
+void LogTotals() {
+  g_total_gpu_n += g_gpu_n.exchange(0);
+  g_total_gpu_us += g_gpu_us_sum.exchange(0);
+  g_total_dropped += g_dropped.exchange(0);
+  const uint64_t drawable_skips = g_drawable_skips.exchange(0);
+  if (!g_total_generated && !drawable_skips) return;
+  REXLOG_INFO("[frame-gen] stats: generated {}, scene_cut_skips {}, drawable_skips {}, dropped {} | gpu mean {:.3f} ms",
+              g_total_generated, g_total_scene_cuts, drawable_skips, g_total_dropped,
+              g_total_gpu_n ? double(g_total_gpu_us) / 1000.0 / double(g_total_gpu_n) : 0.0);
+  g_total_generated = g_total_scene_cuts = g_total_dropped = g_total_gpu_us = g_total_gpu_n = 0;
+}
+
+}  // namespace rex::gpu::v10::metal::frame_interp
+
+// A game (via dlsym) turns frame generation on or off, e.g. after its frame-rate decision or from a hotkey
+// (UI thread). op: 1 = on, 0 = off, 2 = query support only.
+// Returns 1 = on (or supported, for 2), 0 = off. The generator is created on the first new frame after turning on;
+// turning off goes back to the UI thread's own presents after the queued ones (metal_presenter.mm).
+extern "C" __attribute__((visibility("default"), used)) int rex_metal_frame_interp_enable(int op) {
+  return rex::gpu::v10::metal::frame_interp::Enable(op);
 }

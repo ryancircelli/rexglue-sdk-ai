@@ -389,6 +389,37 @@ target_compile_definitions(
 if (TARGET rexgpu-xenos-metal)
   add_dependencies(unit_tests rexgpu-xenos-metal)
   target_compile_definitions(unit_tests PRIVATE REX_TEST_METAL_PATH="$<TARGET_FILE:rexgpu-xenos-metal>")
+
+  # Frame generation on the real GPU: the generator source alone, no driver.
+  add_executable(
+    metal_frame_gen_tests
+    gpu/metal_frame_gen_test.mm
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/metal/metal_frame_generator.mm
+  )
+  target_include_directories(
+    metal_frame_gen_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port
+  )
+  target_link_libraries(
+    metal_frame_gen_tests PRIVATE rexbase Catch2::Catch2WithMain "-framework Foundation" "-framework Metal"
+                                  "-framework MetalFX"
+  )
+  rexglue_link_host_allocator(metal_frame_gen_tests)
+
+  # MetalFX spatial upscaling on the real GPU (with the frame generator, to check they compose).
+  add_executable(
+    metal_spatial_scaler_tests
+    gpu/metal_spatial_scaler_test.mm
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/metal/metal_spatial_scaler.mm
+    ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port/rex/ui/metal/metal_frame_generator.mm
+  )
+  target_include_directories(
+    metal_spatial_scaler_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/xenos/metal/port
+  )
+  target_link_libraries(
+    metal_spatial_scaler_tests PRIVATE rexbase Catch2::Catch2WithMain "-framework Foundation" "-framework Metal"
+                                       "-framework MetalFX"
+  )
+  rexglue_link_host_allocator(metal_spatial_scaler_tests)
 endif ()
 
 # Links the rexkernel library, as the cross modules do, and none of the kernel objects.

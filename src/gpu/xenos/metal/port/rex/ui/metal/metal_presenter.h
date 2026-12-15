@@ -38,6 +38,7 @@ namespace gpu::v10 {
 namespace metal {
 
 class MetalProvider;
+class MetalSpatialScaler;
 
 class MetalGuestOutputRefreshContext final
     : public Presenter::GuestOutputRefreshContext {
@@ -236,14 +237,8 @@ class MetalPresenter : public Presenter {
   id guest_output_sampler_ = nullptr;  // id<MTLSamplerState>
   uint32_t guest_output_pipeline_format_ = 0;
 
-  id metalfx_scaler_ = nullptr;          // id<MTLFXSpatialScaler>
-  id metalfx_output_texture_ = nullptr;  // id<MTLTexture>
-  uint32_t metalfx_input_width_ = 0;
-  uint32_t metalfx_input_height_ = 0;
-  uint32_t metalfx_output_width_ = 0;
-  uint32_t metalfx_output_height_ = 0;
-  uint32_t metalfx_color_format_ = 0;
-  uint32_t metalfx_color_processing_mode_ = 0;
+  // MetalFX spatial upscaling (metal_upscale_mode); made on first use, never when off.
+  std::unique_ptr<MetalSpatialScaler> spatial_scaler_;
   uint64_t fi_last_frame_id_ = 0;  // [frame-interp] last guest frame handed to frame_interp::Process (UI thread)
   bool fi_layer_on_ = false;       // [frame-interp] the last paint went through the present thread (UI thread)
   float surface_scale_ = 1.0f;

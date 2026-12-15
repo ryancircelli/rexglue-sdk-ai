@@ -80,6 +80,8 @@ config, on the command line (`--metal_retina=false`) or through the environment 
 | `metal_occlusion_real` | true | Real occlusion query results; off reports a fixed sample count. |
 | `metal_vsync_phase_lock` | true | Phase-lock presentation to the display refresh. |
 | `metal_present_drawables` | 2 | CAMetalLayer drawable count: 2 (lower latency) or 3. |
+| `metal_frame_gen` | false | 2x frame generation: an interpolated frame between guest frames (30 -> 60, or 60 -> 120 on a 120 Hz display). |
+| `metal_frame_gen_mode` | auto | Frame generation backend: `auto` (= `compute`, any GPU, fastest) or `metalfx` (macOS / iOS 26: fewer artifacts at motion edges, about twice the GPU time). |
 | `metal_retina` | true | Render at the display backing scale. |
 
 Debug, trace and tuning switches (about 200, for example `TILE_RESOLVE_VERIFY`, `RTT_TRACE`,

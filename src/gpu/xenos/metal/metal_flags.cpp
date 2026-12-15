@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -221,6 +222,23 @@ DEFINE_int32(metal_present_drawables, 2,
              "CAMetalLayer maximumDrawableCount: 2 (lower latency) or 3 "
              "(0 also means 3).",
              "Metal");
+DEFINE_bool(metal_frame_gen, false,
+            "2x frame generation: a GPU-interpolated frame between guest frames (30 -> 60 FPS, or 60 -> 120 on a "
+            "120 Hz display). Off costs nothing (restart required).",
+            "Metal");
+DEFINE_string(metal_frame_gen_mode, "auto",
+              "Frame generation backend: auto (= compute), compute (any GPU, fastest) or metalfx (MetalFX frame "
+              "interpolator, macOS / iOS 26: fewer artifacts at motion edges, about twice the GPU time) "
+              "(restart required).",
+              "Metal");
+DEFINE_string(metal_upscale_mode, "off",
+              "Guest output upscaling: off (bilinear, nothing allocated), metalfx (MetalFX spatial scaler; warns "
+              "when the device has none) or auto (MetalFX when the device supports it, else bilinear).",
+              "Metal");
+DEFINE_double(metal_render_scale, 1.0,
+              "Drawable (swapchain) size as a fraction of the window's pixel size, 0.5 to 2.0: below 1 the present "
+              "pass and upscaler render fewer pixels and Core Animation scales the result up.",
+              "Metal");
 DEFINE_bool(metal_retina, true,
             "Render at the display's backing scale (Retina); off uses scale 1.",
             "Metal");
@@ -247,6 +265,18 @@ const char* MetalDebugEnv(const char* name) {
   std::string key = "REX_METAL_";
   key += name;
   return std::getenv(key.c_str());  // getenv-ok: callers read once
+}
+
+MetalUpscaleMode GetMetalUpscaleMode() {
+  const std::string& mode = REXCVAR_GET(metal_upscale_mode);
+  if (mode == "metalfx") return MetalUpscaleMode::kMetalFX;
+  if (mode == "auto") return MetalUpscaleMode::kAuto;
+  return MetalUpscaleMode::kOff;
+}
+
+float GetMetalRenderScale() {
+  const double scale = REXCVAR_GET(metal_render_scale);
+  return std::isnan(scale) ? 1.0f : float(std::clamp(scale, 0.5, 2.0));
 }
 
 void ApplyMetalEnv() {

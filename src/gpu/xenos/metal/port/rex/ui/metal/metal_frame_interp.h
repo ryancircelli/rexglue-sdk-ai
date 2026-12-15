@@ -1,19 +1,20 @@
-// metal_frame_interp.h - frame generation: MetalFX frame interpolation, 30 rendered -> 60 shown
+// metal_frame_interp.h - 2x frame generation, 30 rendered -> 60 shown (or 60 -> 120 on a 120 Hz display)
 // (docs/macos-metal.md "Frame generation"; launcher Settings > Display "Frame generation").
 //
-// Off unless the game turns it on (fable2_frame_interp_enable from src/core/fable2_frame_gen.h: at startup with
-// REX_METAL_FRAME_INTERP=1, and live with F10, at the 30 FPS cap). Needs macOS 26 and
-// MTLFXFrameInterpolatorDescriptor supportsDevice.
-// Colour only: MetalFX gets the previous and the current guest output, zero motion and a flat depth, and estimates
-// the motion itself. No game data and no guest-side hooks.
+// Off unless turned on: the metal_frame_gen cvar (REX_METAL_FRAME_GEN=true) at startup, or the game
+// (rex_metal_frame_interp_enable, e.g. live with F10). The midpoint comes from MetalFrameGenerator
+// (metal_frame_generator.h): GPU-estimated motion, then the compute or the MetalFX backend (metal_frame_gen_mode).
+// Generated only at a steady 20 to 125 FPS with at least two display refreshes per guest frame; no game data and no
+// guest-side hooks.
 //
 // UI thread (presenter), once per new guest frame:
-//   Process        copies the guest output into a 2-frame ring and interpolates (previous, current) into the
-//                  generated frame, on the presenter queue after the guest output's copy.
+//   Process        copies the guest output into a 2-frame ring and generates the midpoint of (previous, current)
+//                  on the presenter queue after the guest output's copy.
 //   AcquireTarget / SubmitPresent  the presenter paints the generated frame, then the real one, into offscreen
 //                  targets; the present thread copies each into a drawable and presents it at a display time on
 //                  the vsync grid (presentDrawable:atTime:): generated on vsync N, real on N + k/2 (k = refreshes
-//                  per real frame). It reports each real frame to the vsync phase lock (external mode).
+//                  per real frame). It reports each real frame to the vsync phase lock (external mode). A present
+//                  whose drawable does not come is skipped (at most two are queued; generated frames go first).
 //   WaitPresentTick  repaints of an unchanged frame wait for the next present or new guest frame.
 #pragma once
 
@@ -21,8 +22,14 @@
 
 namespace rex::gpu::v10::metal::frame_interp {
 
-// On: the game enabled it and the device supports it. Cheap (one atomic load); false until the game decides.
+// On: the cvar or the game enabled it. Cheap (one atomic load).
 bool Enabled();
+// op: 1 = on, 0 = off, 2 = query support. Returns 1 (on / supported) or 0 (off). Logs the backend when turned on.
+int Enable(int op);
+// Frees the generator and its textures (the present thread must be stopped). Next use allocates again.
+void ReleaseResources();
+// One line of totals (generated, scene cuts, drawable skips, GPU time) if anything was generated, then resets them.
+void LogTotals();
 double Now();
 
 // UI thread, once per new guest frame. device id<MTLDevice>, queue id<MTLCommandQueue>, color the guest output

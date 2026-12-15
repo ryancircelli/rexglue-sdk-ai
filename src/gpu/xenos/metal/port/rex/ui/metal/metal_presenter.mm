@@ -40,6 +40,7 @@
 #include "rex/graphics/shaders/bytecode/metal/apply_gamma_pwl_cs.h"
 #include "rex/graphics/shaders/bytecode/metal/apply_gamma_table_cs.h"
 #include "rex/ui/metal/metal_provider.h"
+#include "rex/ui/metal/metal_spatial_scaler.h"
 #include "rex/ui/shaders/bytecode/metal/guest_output_bilinear_dither_ps.h"
 #include "rex/ui/shaders/bytecode/metal/guest_output_bilinear_ps.h"
 #include "rex/ui/shaders/bytecode/metal/guest_output_triangle_strip_rect_vs.h"
@@ -57,17 +58,11 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
-#if !TARGET_OS_IPHONE && __has_include(<MetalFX/MetalFX.h>)
-#import <MetalFX/MetalFX.h>
-#define XE_METALFX_AVAILABLE 1
-#else
-#define XE_METALFX_AVAILABLE 0
-#endif
 
 DEFINE_bool(metal_presenter_force_10bpc, true,
             "Force RGB10A2 guest output for presenter (reduces gamma conversion cost).", "Metal");
 DEFINE_bool(metal_presenter_use_metalfx, false,
-            "Use MetalFX spatial scaling when upscaling guest output.", "Metal");
+            "Use MetalFX spatial scaling when upscaling guest output (same as metal_upscale_mode=metalfx).", "Metal");
 DEFINE_int32(metal_presenter_metalfx_color_processing, 0,
              "MetalFX color processing mode: 0=perceptual, 1=linear.", "Metal");
 DEFINE_int32(metal_presenter_metalfx_scale_x, 0,
@@ -221,6 +216,8 @@ bool MetalPresenter::Initialize() {
   }
 
   REXLOG_INFO("Metal presenter initialized with shared command queue");
+  // REX_METAL_FRAME_GEN=true: frame generation from the first frame (metal_frame_interp.h).
+  if (REXCVAR_GET(metal_frame_gen)) frame_interp::Enable(1);
   return true;
 }
 
@@ -228,6 +225,8 @@ void MetalPresenter::Shutdown() {
   CloseFrameCaptures();
   CloseScreenCaptures();
   frame_interp::StopPresentThread();
+  frame_interp::ReleaseResources();
+  frame_interp::LogTotals();
   uint64_t last_submission = guest_output_submission_counter_.load(std::memory_order_acquire);
   if (shared_event_ && last_submission) {
     [(id<MTLSharedEvent>)shared_event_ waitUntilSignaledValue:last_submission timeoutMS:UINT64_MAX];
@@ -290,13 +289,9 @@ void MetalPresenter::Shutdown() {
     guest_output_sampler_ = nullptr;
   }
   guest_output_pipeline_format_ = 0;
-  if (metalfx_scaler_) {
-    [metalfx_scaler_ release];
-    metalfx_scaler_ = nullptr;
-  }
-  if (metalfx_output_texture_) {
-    [metalfx_output_texture_ release];
-    metalfx_output_texture_ = nullptr;
+  if (spatial_scaler_) {
+    spatial_scaler_->LogTotals();
+    spatial_scaler_.reset();
   }
   for (id& guest_output_texture : guest_output_textures_) {
     if (guest_output_texture) {
@@ -308,12 +303,6 @@ void MetalPresenter::Shutdown() {
   guest_output_waited_submission_ = 0;
   last_guest_output_mailbox_index_.store(UINT32_MAX, std::memory_order_relaxed);
   guest_output_submission_counter_.store(0, std::memory_order_relaxed);
-  metalfx_input_width_ = 0;
-  metalfx_input_height_ = 0;
-  metalfx_output_width_ = 0;
-  metalfx_output_height_ = 0;
-  metalfx_color_format_ = 0;
-  metalfx_color_processing_mode_ = 0;
   surface_scale_ = 1.0f;
   surface_width_in_points_ = 0;
   surface_height_in_points_ = 0;
@@ -960,121 +949,63 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
 
       paint_texture = guest_output_texture;
       bool metalfx_applied = false;
-#if XE_METALFX_AVAILABLE
-      if (REXCVAR_GET(metal_presenter_use_metalfx)) {
-        if (@available(macOS 13.0, *)) {
+      const MetalUpscaleMode upscale_mode =
+          REXCVAR_GET(metal_presenter_use_metalfx) ? MetalUpscaleMode::kMetalFX : GetMetalUpscaleMode();
+      if (upscale_mode != MetalUpscaleMode::kOff) {
+        const uint32_t input_width = guest_output_properties.frontbuffer_width;
+        const uint32_t input_height = guest_output_properties.frontbuffer_height;
+        // The aspect-fit rect in the drawable, or a manual multiple of the input.
+        uint32_t target_width = output_size.first;
+        uint32_t target_height = output_size.second;
+        if (REXCVAR_GET(metal_presenter_metalfx_scale_x) > 0) {
+          target_width = input_width * REXCVAR_GET(metal_presenter_metalfx_scale_x);
+        }
+        if (REXCVAR_GET(metal_presenter_metalfx_scale_y) > 0) {
+          target_height = input_height * REXCVAR_GET(metal_presenter_metalfx_scale_y);
+        }
+        if (!spatial_scaler_) {
           id<MTLDevice> mtl_device = (__bridge id<MTLDevice>)device_;
-          if (mtl_device && [MTLFXSpatialScalerDescriptor supportsDevice:mtl_device]) {
-            uint32_t input_width = guest_output_properties.frontbuffer_width;
-            uint32_t input_height = guest_output_properties.frontbuffer_height;
-
-            // Allow manual override of MetalFX output size
-            uint32_t target_width = output_size.first;
-            uint32_t target_height = output_size.second;
-
-            if (REXCVAR_GET(metal_presenter_metalfx_scale_x) > 0) {
-              target_width = input_width * REXCVAR_GET(metal_presenter_metalfx_scale_x);
+          spatial_scaler_ = std::make_unique<MetalSpatialScaler>(mtl_device, [](bool warn, const char* message) {
+            if (warn) {
+              REXLOG_WARN("{}", message);
+            } else {
+              REXLOG_INFO("{}", message);
             }
-            if (REXCVAR_GET(metal_presenter_metalfx_scale_y) > 0) {
-              target_height = input_height * REXCVAR_GET(metal_presenter_metalfx_scale_y);
-            }
-
-            // MetalFX spatial only upscales: both axes must be at least the input and one larger
-            // (the aspect-fit rect keeps 16:9, so in practice both grow together).
-            const bool upscale = target_width >= input_width && target_height >= input_height &&
-                                 (target_width > input_width || target_height > input_height);
-            if (!upscale) {
-              // Logged once per size change: MetalFX only upscales.
-              static uint64_t logged_sizes = 0;
-              const uint64_t sizes = (uint64_t(input_width) << 48) |
-                                     (uint64_t(input_height) << 32) |
-                                     (uint64_t(target_width) << 16) | target_height;
-              if (sizes != logged_sizes) {
-                logged_sizes = sizes;
-                REXLOG_INFO("[metalfx] not applied: output {}x{} is not larger than the "
-                            "internal {}x{}; bilinear",
-                            target_width, target_height, input_width, input_height);
-              }
-            }
-            if (upscale) {
-              MTLPixelFormat color_format = guest_output_texture.pixelFormat;
-              int color_processing_mode = REXCVAR_GET(metal_presenter_metalfx_color_processing);
-              if (color_processing_mode < 0) {
-                color_processing_mode = 0;
-              } else if (color_processing_mode > 1) {
-                color_processing_mode = 1;
-              }
-              bool recreate = !metalfx_scaler_ || !metalfx_output_texture_ ||
-                              metalfx_input_width_ != input_width ||
-                              metalfx_input_height_ != input_height ||
-                              metalfx_output_width_ != target_width ||
-                              metalfx_output_height_ != target_height ||
-                              metalfx_color_format_ != uint32_t(color_format) ||
-                              metalfx_color_processing_mode_ != uint32_t(color_processing_mode);
-              if (recreate) {
-                if (metalfx_scaler_) {
-                  [metalfx_scaler_ release];
-                  metalfx_scaler_ = nullptr;
-                }
-                if (metalfx_output_texture_) {
-                  [metalfx_output_texture_ release];
-                  metalfx_output_texture_ = nullptr;
-                }
-                metalfx_input_width_ = input_width;
-                metalfx_input_height_ = input_height;
-                metalfx_output_width_ = target_width;
-                metalfx_output_height_ = target_height;
-                metalfx_color_format_ = uint32_t(color_format);
-                metalfx_color_processing_mode_ = uint32_t(color_processing_mode);
-                MTLFXSpatialScalerDescriptor* desc = [MTLFXSpatialScalerDescriptor new];
-                desc.inputWidth = input_width;
-                desc.inputHeight = input_height;
-                desc.outputWidth = target_width;
-                desc.outputHeight = target_height;
-                desc.colorTextureFormat = color_format;
-                desc.outputTextureFormat = color_format;
-                desc.colorProcessingMode = color_processing_mode == 1
-                                               ? MTLFXSpatialScalerColorProcessingModeLinear
-                                               : MTLFXSpatialScalerColorProcessingModePerceptual;
-                id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:mtl_device];
-                [desc release];
-                REXLOG_INFO("[metalfx] spatial scaler {}x{} -> {}x{} ({})", input_width,
-                            input_height, target_width, target_height,
-                            scaler ? "created" : "creation failed; bilinear");
-                if (scaler) {
-                  metalfx_scaler_ = scaler;
-                  MTLTextureDescriptor* output_desc =
-                      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color_format
-                                                                         width:target_width
-                                                                        height:target_height
-                                                                     mipmapped:NO];
-                  output_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
-                                      MTLTextureUsageShaderWrite;
-                  output_desc.storageMode = MTLStorageModePrivate;
-                  metalfx_output_texture_ = [mtl_device newTextureWithDescriptor:output_desc];
-                }
-              }
-              if (metalfx_scaler_ && metalfx_output_texture_) {
-                if (REXCVAR_GET(metal_presenter_debug_markers)) {
-                  [command_buffer pushDebugGroup:@"MetalFX"];
-                }
-                id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)metalfx_scaler_;
-                scaler.colorTexture = guest_output_texture;
-                scaler.outputTexture = metalfx_output_texture_;
-                scaler.inputContentWidth = input_width;
-                scaler.inputContentHeight = input_height;
-                [scaler encodeToCommandBuffer:command_buffer];
-                paint_texture = metalfx_output_texture_;
-                metalfx_applied = true;
-                if (REXCVAR_GET(metal_presenter_debug_markers)) {
-                  [command_buffer popDebugGroup];
-                }
-              }
+          });
+          if (!MetalSpatialScaler::Supported(mtl_device)) {
+            if (upscale_mode == MetalUpscaleMode::kMetalFX) {
+              REXLOG_WARN("[upscale] metal_upscale_mode=metalfx: no MetalFX spatial scaler on this device; bilinear");
+            } else {
+              REXLOG_INFO("[upscale] metal_upscale_mode=auto: no MetalFX spatial scaler on this device; bilinear");
             }
           }
         }
+        // MetalFX spatial only upscales: both axes must be at least the input and one larger
+        // (the aspect-fit rect keeps 16:9, so in practice both grow together).
+        const bool upscale = target_width >= input_width && target_height >= input_height &&
+                             (target_width > input_width || target_height > input_height);
+        if (!upscale) {
+          // Logged once per size change.
+          static uint64_t logged_sizes = 0;
+          const uint64_t sizes = (uint64_t(input_width) << 48) | (uint64_t(input_height) << 32) |
+                                 (uint64_t(target_width) << 16) | target_height;
+          if (sizes != logged_sizes) {
+            logged_sizes = sizes;
+            REXLOG_INFO("[upscale] not applied: output {}x{} is not larger than the internal {}x{}; bilinear",
+                        target_width, target_height, input_width, input_height);
+          }
+        } else {
+          const bool markers = REXCVAR_GET(metal_presenter_debug_markers);
+          if (markers) [command_buffer pushDebugGroup:@"MetalFX"];
+          if (id<MTLTexture> upscaled = spatial_scaler_->Encode(
+                  command_buffer, guest_output_texture, input_width, input_height, target_width, target_height,
+                  REXCVAR_GET(metal_presenter_metalfx_color_processing) >= 1)) {
+            paint_texture = upscaled;
+            metalfx_applied = true;
+          }
+          if (markers) [command_buffer popDebugGroup];
+        }
       }
-#endif
       if (g_present_filter.load(std::memory_order_relaxed) != (metalfx_applied ? 2 : 1)) {
         g_present_filter.store(metalfx_applied ? 2 : 1, std::memory_order_relaxed);
       }
@@ -1321,6 +1252,10 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
     surface_scale = 1.0;
   }
 #endif
+  // metal_render_scale: a smaller (or larger) drawable, which Core Animation scales to the layer bounds (linear).
+  const float render_scale = GetMetalRenderScale();
+  NSString* const layer_filter = render_scale == 1.0f ? kCAFilterNearest : kCAFilterLinear;
+  surface_scale *= render_scale;
   surface_scale_ = static_cast<float>(surface_scale);
   // contentsScale follows the window's backing scale (Retina 2/3, else 1). On macOS/iOS the SDL
   // surface already reports pixels (SDL_GetWindowSizeInPixels), so the drawable is the full pixel
@@ -1466,8 +1401,8 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
       metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
       metal_layer.contentsScale = apply_contents_scale;
       metal_layer.drawableSize = apply_drawable_size;
-      metal_layer.minificationFilter = kCAFilterNearest;
-      metal_layer.magnificationFilter = kCAFilterNearest;
+      metal_layer.minificationFilter = layer_filter;
+      metal_layer.magnificationFilter = layer_filter;
       metal_layer.maximumDrawableCount = apply_max_drawables;
       [CATransaction commit];
     };
@@ -1485,8 +1420,8 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   if (uint32_t test_width = 0, test_height = 0; TestDrawableOverride(test_width, test_height)) {
     metal_layer.drawableSize = CGSizeMake(test_width, test_height);
   }
-  metal_layer.minificationFilter = kCAFilterNearest;
-  metal_layer.magnificationFilter = kCAFilterNearest;
+  metal_layer.minificationFilter = layer_filter;
+  metal_layer.magnificationFilter = layer_filter;
 
   const bool tearing_allowed = REXCVAR_GET(metal_allow_tearing);
   metal_layer.displaySyncEnabled = tearing_allowed ? NO : YES;
@@ -1496,6 +1431,11 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
 
   metal_layer_ = metal_layer;
 
+  if (render_scale != 1.0f) {
+    REXLOG_INFO("[upscale] render scale {:.2f}: drawable {}x{} for a {}x{} px surface", double(render_scale),
+                uint32_t(new_surface_width * surface_scale), uint32_t(new_surface_height * surface_scale),
+                new_surface_width, new_surface_height);
+  }
   REXLOG_INFO("Metal surface connected successfully: {}x{} px = {}x{} points (backing scale={}, "
               "contentsScale={}, extra drawable scale={}, drawable={}x{}) [retina] {} (metal_retina)",
               new_surface_width, new_surface_height,
@@ -1508,6 +1448,13 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
 }
 
 void MetalPresenter::DriverDisconnectPaintingFromSurface() {
+  if (fi_layer_on_) {
+    // Frame generation: queued presents target this layer; drop them and the history.
+    frame_interp::StopPresentThread();
+    frame_interp::ReleaseResources();
+  }
+  // In-flight command buffers retain the old output; the next surface recreates it at its own size.
+  if (spatial_scaler_) spatial_scaler_->Release();
   if (metal_layer_) {
     metal_layer_ = nullptr;
   }
