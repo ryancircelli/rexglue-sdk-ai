@@ -144,7 +144,7 @@ REX_TEST_CASE("Counters follow the tag of the allocating thread", "[base][memory
   const auto after = GetHostStats();
   CHECK(after.tags[Index(kFirstTag)].live_bytes == before.tags[Index(kFirstTag)].live_bytes);
   CHECK(after.tags[Index(kFirstTag)].live_count == before.tags[Index(kFirstTag)].live_count);
-  CHECK(after.tags[Index(kFirstTag)].peak_bytes >= before.tags[Index(kFirstTag)].peak_bytes + 1000);
+  CHECK(after.tags[Index(kFirstTag)].peak_bytes >= before.tags[Index(kFirstTag)].live_bytes + 1000);
 }
 
 REX_TEST_CASE("TagScope nests and restores the previous tag", "[base][memory]") {

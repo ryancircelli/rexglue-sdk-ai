@@ -21,6 +21,15 @@ using rex::platform::CounterType;
 using rex::platform::FindCounter;
 using rex::platform::RegisterCounter;
 
+namespace {
+// Catch2 runs tests in random order and the overflow test leaves no free slot, so the other tests'
+// counters take their slots before any test runs (registering a name again returns its slot).
+[[maybe_unused]] const bool g_reserved_counters =
+    RegisterCounter("test_counter_same").has_value() &&
+    RegisterCounter("test_counter_accumulator").has_value() &&
+    RegisterCounter("test_counter_gauge", CounterType::kGauge).has_value();
+}  // namespace
+
 REX_TEST_CASE("The frame counters are registered first", "[base][perf]") {
   CHECK(FindCounter("frame_time_us") == CounterID::kFrameTimeUs);
   CHECK(FindCounter("fps") == CounterID::kFps);

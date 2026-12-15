@@ -43,7 +43,9 @@ REX_TEST_CASE("Guest system time tracks the host after the setters run", "[base]
   const rex::u64 frequency = rex::Clock::GetGuestTickFrequency();
   const rex::u64 base = rex::Clock::GetGuestSystemTimeBase();
   rex::Clock::SetGuestTickFrequency(50000000);
-  rex::Clock::SetGuestSystemTimeBase(rex::Clock::QueryHostSystemTime());
+  // Guest time is the base plus guest uptime: choose the base that puts guest time at host time now.
+  const rex::u64 uptime = rex::Clock::QueryGuestSystemTime() - rex::Clock::GetGuestSystemTimeBase();
+  rex::Clock::SetGuestSystemTimeBase(rex::Clock::QueryHostSystemTime() - uptime);
   CHECK(rex::Clock::GetGuestTickFrequency() == 50000000);
   const rex::u64 guest = rex::Clock::QueryGuestSystemTime();
   const rex::u64 host = rex::Clock::QueryHostSystemTime();

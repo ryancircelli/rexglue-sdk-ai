@@ -84,7 +84,8 @@ REX_TEST_CASE("The alloc stack depth watch ends with the app", "[base][memory]")
   rex::memory::SetAllocStackDepth(2);
   REQUIRE(REX_SETTINGS().SetText("perf.alloc_stack_depth", "9"));
   CHECK(rex::memory::GetAllocStackDepth() == 2);
-  REQUIRE(REX_SETTINGS().SetText("perf.alloc_stack_depth", "0"));
+  // Reset, not "0": a runtime-layer value outlives this test and outranks a later Init's command line.
+  REQUIRE(REX_SETTINGS().Reset("perf.alloc_stack_depth"));
   rex::memory::SetAllocStackDepth(0);
 }
 
