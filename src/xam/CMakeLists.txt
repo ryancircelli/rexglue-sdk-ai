@@ -9,6 +9,7 @@ set(REXXAM_SOURCES
     session_info.cpp
     socket_object.cpp
     system_link.cpp
+    system_link_tunnel.cpp
     content_manager.cpp
     content_package.cpp
     user_profile.cpp

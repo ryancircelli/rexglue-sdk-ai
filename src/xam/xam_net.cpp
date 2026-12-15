@@ -43,6 +43,7 @@
 #include "xam/socket_object.h"
 #include "xam/session_info.h"
 #include "xam/system_link.h"
+#include "xam/system_link_tunnel.h"
 #include <rex/kernel/thread_state.h>
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/platform/sync.h>
@@ -686,6 +687,11 @@ static u32 FillTitleXnAddr(XNADDR* addr_ptr) {
     FillInstanceXnAddr(addr_ptr, *instance);
     return XnAddrStatus::kXNetGetXNAddrStatic;
   }
+  if (auto tunnel = system_link::ActiveTunnel()) {
+    // Peers on other devices tell this node apart by the node id in it.
+    tunnel->FillXnAddr(reinterpret_cast<uint8_t*>(addr_ptr));
+    return XnAddrStatus::kXNetGetXNAddrStatic;
+  }
   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
   addr_ptr->inaOnline.s_addr = 0;
   addr_ptr->wPortOnline = 0;
@@ -743,6 +749,14 @@ u32 NetDll_XNetXnAddrToInAddr_entry([[maybe_unused]] u32 caller, GuestPtrT<XNADD
     std::memcpy(static_cast<void*>(in_addr), &stand_in, sizeof(stand_in));
     return 0;
   }
+  // A peer on another device is reached at its 0.0.2.x stand-in.
+  if (auto tunnel = system_link::ActiveTunnel(); tunnel && xn_addr && in_addr) {
+    if (auto stand_in = tunnel->StandInOfXnAddr(reinterpret_cast<const uint8_t*>(&*xn_addr))) {
+      const u32 value = htonl(*stand_in);
+      std::memcpy(static_cast<void*>(in_addr), &value, sizeof(value));
+      return 0;
+    }
+  }
   return 1;
 }
 
@@ -759,6 +773,11 @@ u32 NetDll_XNetInAddrToXnAddr_entry([[maybe_unused]] u32 caller, u32 in_addr,
       FillInstanceXnAddr(xn_addr, *instance);
       return 0;
     }
+  }
+  if (auto tunnel = system_link::ActiveTunnel();
+      tunnel && xn_addr &&
+      tunnel->XnAddrOfStandIn(in_addr, reinterpret_cast<uint8_t*>(&*xn_addr))) {
+    return 0;
   }
   return 1;
 }

@@ -227,6 +227,7 @@ add_executable(
   xam/language_test.cpp
   xam/user_profile_name_test.cpp
   xam/system_link_test.cpp
+  xam/system_link_tunnel_test.cpp
   xam/session_info_test.cpp
   xam/keyboard_answer_test.cpp
   kernel/thread_wait_test.cpp

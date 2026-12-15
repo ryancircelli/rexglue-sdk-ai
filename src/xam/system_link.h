@@ -44,6 +44,19 @@ REX_XAM_API uint32_t StandInAddress(uint32_t address);
 // The title address behind a stand-in (0.0.1.x -> 127.0.1.x); other addresses stay as they are.
 REX_XAM_API uint32_t PeerAddress(uint32_t address);
 
+// A peer on another device (system_link_tunnel.h) stands in as 0.0.2.<slot>, slot 1 to 254.
+constexpr uint32_t kTunnelStandInBase = 0x00000200;
+constexpr uint32_t TunnelStandIn(uint32_t slot) {
+  return kTunnelStandInBase | slot;
+}
+constexpr std::optional<uint32_t> TunnelSlotOf(uint32_t address) {
+  const uint32_t slot = address & 0xFF;
+  if ((address & 0xFFFFFF00u) == kTunnelStandInBase && slot >= 1 && slot <= 254) {
+    return slot;
+  }
+  return std::nullopt;
+}
+
 // Guest ports a copy's datagram socket on "any port" (port 0) takes in its own block, highest first, so the other
 // copies see it come from this copy's address rather than 127.0.0.1 (their own). The low slots stay free for the
 // ports titles bind themselves.
