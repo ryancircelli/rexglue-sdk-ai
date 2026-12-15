@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: BSD-3-Clause
+name: ci
+
+on:
+  push:
+    branches: [metal360]
+  pull_request:
+    branches: [metal360]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/metal360' }}
+
+jobs:
+  provenance-and-hygiene:
+    name: Clean-room provenance & public hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Clean-room provenance gate
+        env:
+          GPLCHECK_HASHES: ${{ vars.GPLCHECK_HASHES || env.GPLCHECK_HASHES }}
+        run: python3 tools/provenance/gplcheck.py HEAD
+
+      - name: Public hygiene gate
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          # Patterns are split across adjacent literals so this workflow never matches itself.
+          personal_path = re.compile(
+              r"/Us" r"ers/(?!(?:x|someone|runner|user|you|alice|bob|<[a-z_-]+>)(?:/|$|\b))[A-Za-z0-9._-]+"
+              r"|(?<![\w.])/(?:private/)?tm" r"p/bo" r"2(?=[/-])"
+          )
+          gmail_addr = re.compile(r"[A-Za-z0-9._%+-]+@gm" r"ail\.com\b", re.I)
+          ticket_id = re.compile(r"\b(?:PAS|BAU|ENG|DEV|M360)-\d+\b")
+          fixture_exempt = re.compile(r"(^|/)(?:tests?/|test_[^/]*$|tools/provenance/)")
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")[:-1]
+          findings: list[str] = []
+          for rel in files:
+              if rel.startswith("tools/provenance/") or rel == ".github/workflows/ci.yml":
+                  continue
+              p = Path(rel)
+              if not p.is_file() or p.is_symlink():
+                  continue
+              raw = p.read_bytes()
+              if b"\0" in raw[:8192]:
+                  continue
+              text = raw.decode("utf-8", "replace")
+              is_fixture = bool(fixture_exempt.search(rel))
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if not is_fixture and personal_path.search(line):
+                      findings.append(f"{rel}:{lineno}: personal path")
+                  if gmail_addr.search(line):
+                      findings.append(f"{rel}:{lineno}: personal email address")
+                  if ticket_id.search(line):
+                      findings.append(f"{rel}:{lineno}: internal ticket ID")
+
+          if findings:
+              print("\n".join(findings), file=sys.stderr)
+              sys.exit(1)
+          print(f"Public hygiene gate passed ({len(files)} tracked files checked).")
+          PY
+
+  macos-release-and-tests:
+    name: macOS arm64 Release build & unit tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: brew install ninja ccache
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: macos-15-arm64-release
+
+      # The project adds -Werror itself; CMAKE_COMPILE_WARNING_AS_ERROR would override the carried Metal sources' -Wno-error.
+      - name: Configure (Release, ccache)
+        run: |
+          cmake --preset mac-arm64 \
+            -DCMAKE_C_COMPILER=/usr/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DREXGLUE_BUILD_TESTS=ON
+
+      - name: Build unit_tests (Release)
+        run: cmake --build --preset mac-arm64-release --target unit_tests --parallel
+
+      - name: Run core Catch2 unit test suites
+        run: |
+          UNIT_TESTS=$(find out/build/mac-arm64 -type f -name unit_tests -path "*/Release/*" | head -n 1)
+          if [ -z "$UNIT_TESTS" ]; then
+            echo "error: unit_tests binary not found under out/build/mac-arm64" >&2
+            exit 1
+          fi
+          echo "Running Catch2 suites from $UNIT_TESTS"
+          for tag in "[codegen]" "[gpu]" "[kernel]" "[xam]" "[apu]" "[filesystem]" "[ppc]"; do
+            echo "=== Running suite $tag ==="
+            "$UNIT_TESTS" "$tag" --reporter compact
+          done
+
+      - name: ccache stats
+        if: always()
+        run: ccache --show-stats || true
