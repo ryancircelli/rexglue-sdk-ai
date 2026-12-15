@@ -1742,3 +1742,657 @@ TEST_CASE("Wave 4 superinstructions match unfused on high (>= 0x80000000) non-pl
   CHECK(ctx[1].r25.u64 == 2u);
   CHECK(ctx[1].r27.u64 > kHiCode);
 }
+
+TEST_CASE("Wave 5 PIC, millicode inlining, counted loops, and hot pairs match unfused",
+          "[ppc_vm]") {
+  GuestMemory mem[2];
+  PPCContext ctx[2];
+  uint64_t fused_count = 0;
+  uint64_t indirect_misses = 0;
+
+  constexpr uint32_t kMilliCode = kCode + 0x2000;   // Separate region for __savegprlr/__restgprlr
+  constexpr uint32_t kCalleeCode = kCode + 0x4000;  // Separate region for PIC & CallDirect targets
+  constexpr uint32_t kW5HostPc = kCode + 0x6000;
+  constexpr uint32_t kStackTop = kData + 0x00080000;
+  constexpr uint32_t kFillBuf = kData + 0x00100000;
+  constexpr uint32_t kCopySrc = kData + 0x00140000;
+  constexpr uint32_t kCopyDst = kData + 0x00180000;
+  constexpr uint32_t kScanBuf = kData + 0x001C0000;
+  constexpr uint32_t kGlobals = 0x00240000;  // Exact 64KB aligned for lis+lo tests!
+
+  auto host_add = [](PPCContext& c, uint8_t*) { c.r3.u64 = c.r3.u64 + c.r4.u64 + 7; };
+
+  for (int f = 0; f < 2; ++f) {
+    // Region 1: MSVC-style __savegprlr_27 (5 regs: odd count) and __restgprlr_27, plus
+    // __savegprlr_26 (6 regs: even count) and __restgprlr_26.
+    ppcasm::Asm m(kMilliCode);
+    m.Label("save27");
+    for (uint32_t r = 27; r <= 31; ++r)
+      m.std_(r, -static_cast<int32_t>((32 - r) * 8 + 8), 1);
+    m.stw(12, -8, 1);
+    m.blr();
+
+    m.Label("rest27");
+    for (uint32_t r = 27; r <= 31; ++r)
+      m.ld(r, -static_cast<int32_t>((32 - r) * 8 + 8), 1);
+    m.lwz(12, -8, 1);
+    m.mtlr(12);
+    m.blr();
+
+    m.Label("save26");
+    for (uint32_t r = 26; r <= 31; ++r)
+      m.std_(r, -static_cast<int32_t>((32 - r) * 8 + 8), 1);
+    m.stw(12, -8, 1);
+    m.blr();
+
+    m.Label("rest26");
+    for (uint32_t r = 26; r <= 31; ++r)
+      m.ld(r, -static_cast<int32_t>((32 - r) * 8 + 8), 1);
+    m.lwz(12, -8, 1);
+    m.mtlr(12);
+    m.blr();
+    m.Place(mem[f].base);
+
+    const uint32_t addr_save27 = m.Address("save27");
+    const uint32_t addr_rest27 = m.Address("rest27");
+    const uint32_t addr_save26 = m.Address("save26");
+    const uint32_t addr_rest26 = m.Address("rest26");
+
+    // Region 2: Callees for PIC (monomorphic, bimorphic, megamorphic) and CallDirectMr1/2.
+    ppcasm::Asm cal(kCalleeCode);
+    cal.Label("pic0");
+    cal.addi(3, 3, 11);
+    cal.blr();
+
+    cal.Label("pic1");
+    cal.addi(3, 3, 29);
+    cal.blr();
+
+    cal.Label("pic2");
+    cal.mr(3, 4);
+    cal.blr();
+
+    cal.Label("pic3");
+    cal.li(3, -17);
+    cal.blr();
+
+    cal.Label("bctr_target");
+    cal.addi(3, 3, 100);
+    cal.blr();
+
+    // Non-leaf callee using mflr r12; bl save27 + b rest27 (exercises MflrCallDirect ->
+    // SaveGprLrInline<true> and ExitStub -> RestGprLrRet patching!).
+    cal.Label("milli_odd");
+    cal.mflr(12);
+    cal.Emit(18u << 26 | ((addr_save27 - cal.pc()) & 0x03FFFFFC) | 1);
+    cal.stwu(1, -96, 1);
+    cal.mr(27, 3);
+    cal.mr(28, 4);
+    cal.add(3, 27, 28);
+    cal.addi(1, 1, 96);
+    cal.Emit(18u << 26 | ((addr_rest27 - cal.pc()) & 0x03FFFFFC));
+
+    // Plain bl save26 (without mflr fusion) + b rest26 (even count -> NEON vrev64q_u8).
+    cal.Label("milli_even");
+    cal.mflr(12);
+    cal.nop();  // breaks mflr+bl so CallDirectStub -> SaveGprLrInline<false> is exercised
+    cal.Emit(18u << 26 | ((addr_save26 - cal.pc()) & 0x03FFFFFC) | 1);
+    cal.stwu(1, -112, 1);
+    cal.add(3, 3, 4);
+    cal.addi(26, 3, 5);
+    cal.mr(3, 26);
+    cal.addi(1, 1, 112);
+    cal.Emit(18u << 26 | ((addr_rest26 - cal.pc()) & 0x03FFFFFC));
+
+    // Inline prologue (MflrStwStwu) + inline epilogue (EpilogueLwzMtlrBlr<true>).
+    cal.Label("inline_frame");
+    cal.mflr(0);
+    cal.stw(0, -8, 1);
+    cal.stwu(1, -64, 1);
+    cal.add(3, 3, 4);
+    cal.addi(1, 1, 64);
+    cal.lwz(0, -8, 1);
+    cal.mtlr(0);
+    cal.blr();
+    cal.Place(mem[f].base);
+
+    const uint32_t addr_pic[4] = {cal.Address("pic0"), cal.Address("pic1"), cal.Address("pic2"),
+                                  cal.Address("pic3")};
+    const uint32_t addr_bctr = cal.Address("bctr_target");
+    const uint32_t addr_milli_odd = cal.Address("milli_odd");
+    const uint32_t addr_milli_even = cal.Address("milli_even");
+    const uint32_t addr_inline_frame = cal.Address("inline_frame");
+
+    // Seed table of 4 PIC target addresses + data for loops & globals.
+    for (int i = 0; i < 4; ++i)
+      mem[f].Put32(kData + 4 * i, addr_pic[i]);
+    mem[f].Put32(kData + 16, addr_bctr);
+    mem[f].Put32(kData + 20, kW5HostPc);
+
+    // Seed float copy source (1030 floats) + int copy sources + UTF-16 scan buffers.
+    for (uint32_t k = 0; k < 1040; ++k) {
+      mem[f].PutF(kCopySrc + 4 * k, static_cast<float>(k) * 0.25f - 10.0f);
+      mem[f].Put32(kCopySrc + 0x4000 + 4 * k, 0x11220000u + k);
+      mem[f].Put16(kCopySrc + 0x8000 + 2 * k, static_cast<uint16_t>(0x3300u + k));
+      mem[f].base[kCopySrc + 0xA000 + k] = static_cast<uint8_t>((k * 7 + 1) & 0xFF);
+    }
+    for (uint32_t k = 0; k < 1060; ++k)
+      mem[f].Put16(kScanBuf + 2 * k, static_cast<uint16_t>(1 + (k % 200)));
+    mem[f].Put16(kScanBuf + 2 * 1060, 0);
+    // Backward UTF-16 scan buffer: 0 at +0, 8 non-zero halfwords at +2..+16
+    mem[f].Put16(kScanBuf + 0x2000, 0);
+    for (uint32_t k = 1; k <= 8; ++k)
+      mem[f].Put16(kScanBuf + 0x2000 + 2 * k, static_cast<uint16_t>(k * 5));
+
+    // Seed globals at kGlobals for LisMem tests.
+    mem[f].Put32(kGlobals + 0x10, 0xCAFEBABEu);
+    mem[f].Put16(kGlobals + 0x14, 0xBEEFu);
+    mem[f].base[kGlobals + 0x16] = 0x5Au;
+    mem[f].Put32(kGlobals + 0x20, 0x12345678u);
+    mem[f].Put32(kGlobals + 0x24, 0x9ABCDEF0u);
+    mem[f].PutF(kGlobals + 0x30, 3.25f);
+    mem[f].Put32(kGlobals + 0x38, 0x40190000u);  // 6.25 double high
+    mem[f].Put32(kGlobals + 0x3C, 0x00000000u);
+
+    // Main test program at kCode.
+    ppcasm::Asm a(kCode);
+    a.mflr(25);
+
+    // 1. Millicode & inline frame calls (each called twice: 1st links/patches, 2nd runs fast path).
+    a.li(3, 10);
+    a.li(4, 20);
+    a.Emit(18u << 26 | ((addr_milli_odd - a.pc()) & 0x03FFFFFC) | 1);
+    a.mr(3, 3);
+    a.mr(4, 3);  // s1 == d0 aliasing into CallDirectMr2!
+    a.Emit(18u << 26 | ((addr_milli_odd - a.pc()) & 0x03FFFFFC) | 1);
+
+    a.mr(4, 3);  // CallDirectMr1
+    a.Emit(18u << 26 | ((addr_milli_even - a.pc()) & 0x03FFFFFC) | 1);
+    a.Emit(18u << 26 | ((addr_milli_even - a.pc()) & 0x03FFFFFC) | 1);
+
+    a.mr(4, 3);
+    a.Emit(18u << 26 | ((addr_inline_frame - a.pc()) & 0x03FFFFFC) | 1);
+    // HostCallMr1
+    a.mr(4, 3);
+    a.Emit(18u << 26 | ((kW5HostPc - a.pc()) & 0x03FFFFFC) | 1);
+
+    // 2. PIC tests: monomorphic, bimorphic, megamorphic MtctrPic & IndirectPic (bctrl + bctr + blrl).
+    a.li(14, 0);
+    a.li(15, 16);
+    a.Label("pic_loop");
+    // Monomorphic MtctrPic<true>
+    a.lwz(12, 0, 29);
+    a.mtctr(12);
+    a.bctrl();
+    // Bimorphic MtctrPic<true> (alternates pic0 and pic1)
+    a.rlwinm(11, 15, 2, 29, 29);
+    a.lwzx(12, 29, 11);
+    a.mtctr(12);
+    a.bctrl();
+    // Megamorphic IndirectPic<kCtr, true> (cycles all 4 targets; nop breaks mtctr+bctrl)
+    a.rlwinm(11, 15, 2, 28, 29);
+    a.lwzx(12, 29, 11);
+    a.mtctr(12);
+    a.nop();
+    a.bctrl();
+    // Host function via MtctrPic<true>
+    a.lwz(12, 20, 29);
+    a.mtctr(12);
+    a.bctrl();
+    a.add(14, 14, 3);
+    a.addic_(15, 15, -1);  // AddicRcBranch!
+    a.bne(0, "pic_loop");
+
+    // bctr via helper + blrl
+    a.bl("test_bctr_helper");
+    a.lwz(12, 0, 29);
+    a.mtlr(12);
+    a.Emit(0x4E800021u);  // blrl (IndirectPic<kLr, true>)
+    a.add(14, 14, 3);
+
+    // 3. DwordBlock (5 regs = odd, 6 regs = even) & DwordPair (store + load).
+    a.addi(6, 1, -256);
+    for (uint32_t r = 16; r <= 20; ++r)
+      a.std_(r, static_cast<int32_t>((r - 16) * 8), 6);
+    for (uint32_t r = 16; r <= 20; ++r)
+      a.li(r, 0);
+    for (uint32_t r = 16; r <= 20; ++r)
+      a.ld(r, static_cast<int32_t>((r - 16) * 8), 6);
+    a.std_(16, 64, 6);
+    a.std_(17, 72, 6);
+    a.ld(18, 64, 6);
+    a.ld(19, 72, 6);
+
+    // 4. CountedWordFillLoop<4>, <2>, <1> (including > 4096 chunk boundary!).
+    a.lis(6, static_cast<int32_t>(kFillBuf >> 16));
+    a.lis(7, 0x5A5A);
+    a.ori(7, 7, 0xC3C3);
+    a.li(5, 4100);
+    a.mtctr(5);
+    a.Label("fill4");
+    a.stw(7, 0, 6);
+    a.stw(7, 4, 6);
+    a.stw(7, 8, 6);
+    a.stw(7, 12, 6);
+    a.addi(6, 6, 16);
+    a.bdnz("fill4");
+
+    a.li(5, 7);
+    a.mtctr(5);
+    a.Label("fill2");
+    a.stw(7, 0, 6);
+    a.stw(7, 4, 6);
+    a.addi(6, 6, 8);
+    a.bdnz("fill2");
+
+    a.li(5, 5);
+    a.mtctr(5);
+    a.Label("fill1");
+    a.stw(7, 0, 6);
+    a.addi(6, 6, 4);
+    a.bdnz("fill1");
+
+    // 5. CountedUpdateCopyLoop: lfsu+stfsu+bdnz (1030 iters strided + overlap!), lwzu/stwu, lhzu/sthu, lbzu/stbu.
+    a.lis(6, static_cast<int32_t>(kCopySrc >> 16));
+    a.addi(6, 6, -4);
+    a.lis(7, static_cast<int32_t>(kCopyDst >> 16));
+    a.addi(7, 7, -16);
+    a.li(5, 1030);
+    a.mtctr(5);
+    a.Label("fpcopy");
+    a.Emit(ppcasm::Asm::D(49, 1, 6, 4));   // lfsu f1, 4(r6)
+    a.Emit(ppcasm::Asm::D(53, 1, 7, 16));  // stfsu f1, 16(r7)
+    a.bdnz("fpcopy");
+
+    // Overlapping forward float copy (dst = src + 4)
+    a.lis(6, static_cast<int32_t>(kCopyDst >> 16));
+    a.addi(6, 6, -4);
+    a.lis(7, static_cast<int32_t>(kCopyDst >> 16));
+    a.li(5, 12);
+    a.mtctr(5);
+    a.Label("fpcopy_ovl");
+    a.Emit(ppcasm::Asm::D(49, 2, 6, 4));
+    a.Emit(ppcasm::Asm::D(53, 2, 7, 4));
+    a.bdnz("fpcopy_ovl");
+
+    // Integer update copy loops: lwzu/stwu, lhzu/sthu, lbzu/stbu
+    auto load_addr = [&](uint32_t reg, uint32_t addr) {
+      a.lis(reg, static_cast<int32_t>(addr >> 16));
+      a.ori(reg, reg, addr & 0xFFFFu);
+    };
+    load_addr(6, kCopySrc + 0x4000 - 4);
+    load_addr(7, kCopyDst + 0x8000 - 4);
+    a.li(5, 25);
+    a.mtctr(5);
+    a.Label("u32copy");
+    a.lwzu(8, 4, 6);
+    a.stwu(8, 4, 7);
+    a.bdnz("u32copy");
+
+    load_addr(6, kCopySrc + 0x8000 - 2);
+    load_addr(7, kCopyDst + 0xA000 - 2);
+    a.li(5, 19);
+    a.mtctr(5);
+    a.Label("u16copy");
+    a.lhzu(8, 2, 6);
+    a.Emit(ppcasm::Asm::D(45, 8, 7, 2));  // sthu r8, 2(r7)
+    a.bdnz("u16copy");
+
+    load_addr(6, kCopySrc + 0xA000 - 1);
+    load_addr(7, kCopyDst + 0xC000 - 1);
+    a.li(5, 33);
+    a.mtctr(5);
+    a.Label("u8copy");
+    a.lbzu(8, 1, 6);
+    a.Emit(ppcasm::Asm::D(39, 8, 7, 1));  // stbu r8, 1(r7)
+    a.bdnz("u8copy");
+
+    // 6. ScanStepLoop: UTF-16 wcslen (> 1024 elems) + backward negative-step fallback.
+    a.lis(11, static_cast<int32_t>(kScanBuf >> 16));
+    a.Label("wcslen_f");
+    a.lhz(10, 0, 11);
+    a.addi(11, 11, 2);
+    a.cmplwi(0, 10, 0);
+    a.bne(0, "wcslen_f");
+    a.mr(21, 11);
+
+    a.lis(11, static_cast<int32_t>(kScanBuf >> 16));
+    a.addi(11, 11, 0x2010);
+    a.Label("wcslen_b");
+    a.lhz(10, 0, 11);
+    a.addi(11, 11, -2);
+    a.cmplwi(1, 10, 0);
+    a.bne(1, "wcslen_b");
+    a.mr(22, 11);
+
+    // 7. Hot pairs & triples: LisMem (including rD==rA aliasing!), RlwDotBranch, RotateCmpBranch,
+    //    AndiRcBranch, AluDotBranch, AddiPair, LoadCmpRegBranch, AddiCmpRegBranch, LfsFcmpBranch,
+    //    LwzRlw, LwzMr, LwzLi, LwzAddi, AddiMem, LiStw, LiJump/MrJump/AddiJump.
+    const int32_t g_hi = static_cast<int32_t>(kGlobals >> 16);
+    a.lis(9, g_hi);
+    a.lwz(8, 0x10, 9);
+    a.lis(9, g_hi);
+    a.lwz(9, 0x10, 9);  // rD == rA load aliasing!
+    a.lis(10, g_hi);
+    a.lhz(11, 0x14, 10);
+    a.lis(10, g_hi);
+    a.lbz(12, 0x16, 10);
+    a.lis(10, g_hi);
+    a.ld(23, 0x20, 10);
+    a.lis(10, g_hi);
+    a.lfs(5, 0x30, 10);
+    a.lis(10, g_hi);
+    a.lfd(6, 0x38, 10);
+    a.lis(10, g_hi);
+    a.stw(10, 0x40, 10);  // rD == rA store aliasing!
+    a.lis(10, g_hi);
+    a.std_(23, 0x48, 10);
+    a.lis(10, g_hi);
+    a.stfs(5, 0x50, 10);
+    a.lis(10, g_hi);
+    a.stfd(6, 0x58, 10);
+
+    // RlwDotBranch (non-wrap + wrap), RotateCmpBranch, AndiRcBranch, AluDotBranch
+    a.rlwinm(7, 8, 4, 24, 31, 1);  // rlwinm.
+    a.beq(0, "skip_a");
+    a.addi(14, 14, 3);
+    a.Label("skip_a");
+    a.rlwinm(7, 8, 8, 28, 3, 1);  // wrap rlwinm.
+    a.bne(0, "skip_b");
+    a.addi(14, 14, 5);
+    a.Label("skip_b");
+    a.rlwinm(7, 8, 0, 24, 31);
+    a.cmplwi(2, 7, 0xBE);
+    a.beq(2, "skip_c");
+    a.addi(14, 14, 7);
+    a.Label("skip_c");
+    a.andi_(7, 8, 0x00FF);
+    a.bne(0, "skip_d");
+    a.addi(14, 14, 9);
+    a.Label("skip_d");
+    a.or_(7, 8, 8, 1);  // mr.
+    a.bge(0, "skip_e");
+    a.subf(7, 11, 8, 1);  // subf.
+    a.beq(0, "skip_e");
+    a.add(14, 14, 7);
+    a.Label("skip_e");
+
+    // AddiPair (with aliasing a1 == d0)
+    a.li(6, 10);
+    a.addi(6, 6, 25);
+    a.addi(7, 6, -5);
+    a.addi(8, 7, 13);
+
+    // LoadCmpRegBranch (Swap=false & Swap=true) + AddiCmpRegBranch + LfsFcmpBranch
+    a.lis(10, g_hi);
+    a.lwz(7, 0x10, 10);
+    a.cmplw(3, 7, 9);
+    a.beq(3, "lcr_ok1");
+    a.addi(14, 14, 101);
+    a.Label("lcr_ok1");
+    a.lwz(7, 0x10, 10);
+    a.cmpw(4, 6, 7);  // Swap=true!
+    a.bgt(4, "lcr_ok2");
+    a.addi(14, 14, 202);
+    a.Label("lcr_ok2");
+    a.addi(6, 6, 1);
+    a.cmplw(5, 6, 8);
+    a.blt(5, "acr_ok");
+    a.addi(14, 14, 303);
+    a.Label("acr_ok");
+    a.lfs(7, 0x30, 10);
+    a.fcmpu(6, 7, 6);
+    a.blt(6, "lfs_ok");
+    a.addi(14, 14, 404);
+    a.Label("lfs_ok");
+
+    // LwzRlw, LwzMr (rS==rD & rS!=rD), LwzLi, LwzAddi, AddiMem (load & store), LiStw, Jumps
+    a.lwz(6, 0x10, 10);
+    a.rlwinm(6, 6, 8, 16, 31);
+    a.lwz(7, 0x10, 10);
+    a.mr(8, 7);
+    a.lwz(7, 0x10, 10);
+    a.li(9, 42);
+    a.lwz(7, 0x10, 10);
+    a.addi(7, 7, 5);
+    a.addi(11, 10, 0x60);
+    a.stw(7, 0, 11);
+    a.addi(11, 10, 0x60);
+    a.lwz(12, 0, 11);
+    a.li(9, 0x1234);
+    a.stw(9, 0x64, 10);
+    a.add(14, 14, 12);
+    a.li(3, 77);
+    a.b("tail_jump_done");
+    a.addi(14, 14, 999);
+    a.Label("tail_jump_done");
+
+    a.mtlr(25);
+    a.blr();
+
+    a.Label("test_bctr_helper");
+    a.lwz(12, 16, 29);
+    a.mtctr(12);
+    a.bctr();
+    a.Place(mem[f].base);
+
+    ResetContext(ctx[f]);
+    for (uint32_t r = 16; r <= 31; ++r)
+      Gpr(ctx[f], r).u64 = (uint64_t{0xAA000000u + r} << 32) | (0x55000000u + r);
+    ctx[f].r1.u64 = kStackTop;
+    ctx[f].r29.u64 = kData;
+
+    Vm vm(VmOptions{.fuse = f == 1});
+    vm.RegisterHostFunction(kW5HostPc, host_add);
+    REQUIRE(vm.Call(ctx[f], mem[f].base, kCode));
+    if (f == 1) {
+      fused_count = vm.stats().fused;
+      indirect_misses = vm.stats().indirect_lookups;
+    }
+  }
+
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(std::memcmp(mem[0].base, mem[1].base, GuestMemory::kSize) == 0);
+  CHECK(fused_count >= 55);
+  // Only 6 unique indirect targets (4 pic + bctr + host); PIC + return_cache avoid repeat misses.
+  CHECK(indirect_misses <= 8);
+}
+
+TEST_CASE("Wave 5 fast-path and slow-path memory boundaries match unfused", "[ppc_vm]") {
+  // Exercise Wave 5 memory super-ops (millicode, DwordBlock, CountedWordFillLoop,
+  // CountedUpdateCopyLoop, ScanStepLoop, VecMem) on 0x82000000 RAM AND across the 0x7FC7FFE0 ->
+  // 0x7FC80000 MMIO boundary slow path.
+  constexpr uint32_t kHiBase = 0x82000000u;
+  constexpr size_t kBufSize = 0x20000u;
+  std::vector<uint8_t> buf[2];
+  PPCContext ctx[2];
+
+  for (int f = 0; f < 2; ++f) {
+    buf[f].assign(kBufSize, 0);
+    uint8_t* fake_base = buf[f].data() - kHiBase;
+    auto put32 = [&](uint32_t ea, uint32_t v) {
+      const uint32_t be = std::byteswap(v);
+      std::memcpy(fake_base + ea, &be, 4);
+    };
+    auto put16 = [&](uint32_t ea, uint16_t v) {
+      const uint16_t be = std::byteswap(v);
+      std::memcpy(fake_base + ea, &be, 2);
+    };
+
+    const uint32_t kHiCode = kHiBase;
+    const uint32_t kHiMilli = kHiBase + 0x2000u;
+    const uint32_t kHiStack = kHiBase + 0x6000u;
+    const uint32_t kHiFill = kHiBase + 0x8000u;
+    const uint32_t kHiSrc = kHiBase + 0xA000u;
+    const uint32_t kHiDst = kHiBase + 0xC000u;
+    const uint32_t kHiScan = kHiBase + 0xE000u;
+
+    for (uint32_t k = 0; k < 16; ++k) {
+      put32(kHiSrc + 4 * k, std::bit_cast<uint32_t>(static_cast<float>(k) + 1.5f));
+      put16(kHiScan + 2 * k, static_cast<uint16_t>(k + 1));
+    }
+    put16(kHiScan + 32, 0);
+
+    ppcasm::Asm m(kHiMilli);
+    m.Label("save28");
+    for (uint32_t r = 28; r <= 31; ++r)
+      m.std_(r, -static_cast<int32_t>((32 - r) * 8 + 8), 1);
+    m.stw(12, -8, 1);
+    m.blr();
+    m.Label("rest28");
+    for (uint32_t r = 28; r <= 31; ++r)
+      m.ld(r, -static_cast<int32_t>((32 - r) * 8 + 8), 1);
+    m.lwz(12, -8, 1);
+    m.mtlr(12);
+    m.blr();
+    m.Place(fake_base);
+
+    ppcasm::Asm a(kHiCode);
+    a.mflr(12);
+    a.Emit(18u << 26 | ((m.Address("save28") - a.pc()) & 0x03FFFFFC) | 1);
+    a.stwu(1, -96, 1);
+
+    // CountedWordFillLoop<4> at 0x82008000 (hits IsContiguousRam fast path!)
+    a.mr(6, 26);
+    a.lis(7, 0x1357);
+    a.ori(7, 7, 0x9BDF);
+    a.li(5, 16);
+    a.mtctr(5);
+    a.Label("hi_fill4");
+    a.stw(7, 0, 6);
+    a.stw(7, 4, 6);
+    a.stw(7, 8, 6);
+    a.stw(7, 12, 6);
+    a.addi(6, 6, 16);
+    a.bdnz("hi_fill4");
+
+    // CountedUpdateCopyLoop (lfsu/stfsu) at 0x8200A000 -> 0x8200C000
+    a.addi(6, 27, -4);
+    a.addi(7, 28, -8);
+    a.li(5, 16);
+    a.mtctr(5);
+    a.Label("hi_fpcopy");
+    a.Emit(ppcasm::Asm::D(49, 1, 6, 4));
+    a.Emit(ppcasm::Asm::D(53, 1, 7, 8));
+    a.bdnz("hi_fpcopy");
+
+    // ScanStepLoop at 0x8200E000
+    a.mr(11, 29);
+    a.Label("hi_scan");
+    a.lhz(10, 0, 11);
+    a.addi(11, 11, 2);
+    a.cmplwi(0, 10, 0);
+    a.bne(0, "hi_scan");
+    a.mr(3, 11);
+
+    // VecMem NEON lvx + stvx at 0x8200A000 -> 0x8200C200
+    a.li(8, 0);
+    a.lvx(4, 27, 8);
+    a.li(8, 0x200);
+    a.stvx(4, 28, 8);
+
+    a.addi(1, 1, 96);
+    a.Emit(18u << 26 | ((m.Address("rest28") - a.pc()) & 0x03FFFFFC));
+    a.Place(fake_base);
+
+    ResetContext(ctx[f]);
+    ctx[f].r1.u64 = kHiStack;
+    ctx[f].r26.u64 = kHiFill;
+    ctx[f].r27.u64 = kHiSrc;
+    ctx[f].r28.u64 = kHiDst;
+    ctx[f].r29.u64 = kHiScan;
+    ctx[f].r30.u64 = 0xDEADBEEF12345678ull;
+    ctx[f].r31.u64 = 0xCAFEBABE87654321ull;
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(ctx[f], fake_base, kHiCode));
+  }
+
+  const std::string diff = DiffContexts(ctx[1], ctx[0]);
+  INFO(diff);
+  CHECK(diff.empty());
+  CHECK(buf[0] == buf[1]);
+
+  // Also exercise the slow path for addresses in [0x7FC00000, 0x7FC80000), where
+  // (ea >> 22) == 0x1FF forces SlowLoad/SlowStore/slow super-ops while staying below MMIO.
+  constexpr uint32_t kSlowBase = 0x7FC00000u;
+  constexpr size_t kSlowSize = 0x10000u;
+  std::vector<uint8_t> sbuf[2];
+  PPCContext sctx[2];
+  for (int f = 0; f < 2; ++f) {
+    sbuf[f].assign(kSlowSize, 0);
+    uint8_t* sbase = sbuf[f].data() - kSlowBase;
+    for (uint32_t k = 0; k < 12; ++k) {
+      const uint32_t be = std::byteswap(0x40000000u + k);
+      std::memcpy(sbase + kSlowBase + 0x4000u + 4 * k, &be, 4);
+      const uint16_t hbe = std::byteswap(static_cast<uint16_t>(k + 1));
+      std::memcpy(sbase + kSlowBase + 0x6000u + 2 * k, &hbe, 2);
+    }
+    ppcasm::Asm a(kSlowBase);
+    a.mflr(0);
+    a.stw(0, -8, 1);
+    a.stwu(1, -64, 1);
+    // DwordBlock (4 std + 4 ld) on slow-path stack
+    for (uint32_t r = 20; r <= 23; ++r)
+      a.std_(r, static_cast<int32_t>(16 + (r - 20) * 8), 1);
+    for (uint32_t r = 20; r <= 23; ++r)
+      a.ld(r, static_cast<int32_t>(16 + (r - 20) * 8), 1);
+    // CountedWordFillLoop<4>, CountedUpdateCopyLoop (lwzu/stwu), ScanStepLoop, VecMem on 0x7FC0xxxx
+    a.mr(6, 26);
+    a.li(7, 0x3344);
+    a.li(5, 4);
+    a.mtctr(5);
+    a.Label("sfill");
+    a.stw(7, 0, 6);
+    a.stw(7, 4, 6);
+    a.stw(7, 8, 6);
+    a.stw(7, 12, 6);
+    a.addi(6, 6, 16);
+    a.bdnz("sfill");
+
+    a.addi(6, 27, -4);
+    a.addi(7, 28, -4);
+    a.li(5, 8);
+    a.mtctr(5);
+    a.Label("scopy");
+    a.lwzu(8, 4, 6);
+    a.stwu(8, 4, 7);
+    a.bdnz("scopy");
+
+    a.mr(11, 29);
+    a.Label("sscan");
+    a.lhz(10, 0, 11);
+    a.addi(11, 11, 2);
+    a.cmplwi(0, 10, 0);
+    a.bne(0, "sscan");
+
+    a.li(8, 0);
+    a.lvx(3, 27, 8);
+    a.li(8, 0x100);
+    a.stvx(3, 28, 8);
+
+    a.addi(1, 1, 64);
+    a.lwz(0, -8, 1);
+    a.mtlr(0);
+    a.blr();
+    a.Place(sbase);
+
+    ResetContext(sctx[f]);
+    sctx[f].r1.u64 = kSlowBase + 0x2000u;
+    sctx[f].r20.u64 = 0x1122334455667788ull;
+    sctx[f].r21.u64 = 0x99AABBCCDDEEFF00ull;
+    sctx[f].r22.u64 = 0x0102030405060708ull;
+    sctx[f].r23.u64 = 0xF1F2F3F4F5F6F7F8ull;
+    sctx[f].r26.u64 = kSlowBase + 0x3000u;
+    sctx[f].r27.u64 = kSlowBase + 0x4000u;
+    sctx[f].r28.u64 = kSlowBase + 0x5000u;
+    sctx[f].r29.u64 = kSlowBase + 0x6000u;
+    Vm vm(VmOptions{.fuse = f == 1});
+    REQUIRE(vm.Call(sctx[f], sbase, kSlowBase));
+  }
+  const std::string sdiff = DiffContexts(sctx[1], sctx[0]);
+  INFO(sdiff);
+  CHECK(sdiff.empty());
+  CHECK(sbuf[0] == sbuf[1]);
+}

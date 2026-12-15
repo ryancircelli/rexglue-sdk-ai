@@ -49,7 +49,7 @@ namespace rex::ppc::vm {
  * whose target pc matches the top entry jumps straight there; any other return looks the pc up.
  */
 struct VmThread {
-  static constexpr uint32_t kRet = 32;
+  static constexpr uint32_t kRet = 64;
   struct Ret {
     uint32_t pc;
     const VmInsn* ip;
@@ -228,41 +228,80 @@ VM_INLINE uint8_t* Host(uint8_t* base, uint32_t ea) {
   return base + ea + rex::memory::detail::PhysicalHostOffset(ea);
 }
 
-/** Addresses below the register blocks and the 0xE0000000 view map straight to base + ea. */
-VM_INLINE bool IsPlain(uint32_t ea) {
-  return ea < MMIOBlockBase(MMIOBlock::kGPU);
+/**
+ * True outside the 4 MiB [0x7FC00000, 0x7FFFFFFF] window containing both GPU and APU MMIO blocks.
+ * Compiles to lsr + cmp #0x1FF on arm64 and covers 100% of guest RAM (low heap, stack, 0x82xxxxxx
+ * globals, and 0xA0/0xC0/0xE0 physical views).
+ */
+VM_INLINE bool IsNoMmio(uint32_t ea) {
+  return (ea >> 22) != 0x1FFu;
 }
-static_assert(MMIOBlockBase(MMIOBlock::kGPU) < MMIOBlockBase(MMIOBlock::kAPU));
-static_assert(rex::memory::detail::PhysicalHostOffset(MMIOBlockBase(MMIOBlock::kGPU) - 1) == 0);
+
+/**
+ * True when [ea, ea + bytes) has no MMIO and does not cross the 0xE0000000 physical offset
+ * boundary or wrap 32-bit address space, so Host(base, ea) + k is valid for the entire span.
+ */
+VM_INLINE bool IsContiguousRam(uint32_t ea, uint64_t bytes) {
+  const uint64_t end = uint64_t{ea} + bytes;
+  if (end <= MMIOBlockBase(MMIOBlock::kGPU))
+    return true;
+  if (ea >= 0x80000000u && end <= 0xE0000000ull)
+    return true;
+  if (ea >= 0xE0000000u && end <= 0x100000000ull)
+    return true;
+  return false;
+}
+static_assert(MMIOBlockBase(MMIOBlock::kGPU) == 0x7FC80000u);
+static_assert(MMIOBlockBase(MMIOBlock::kAPU) == 0x7FEA0000u);
+static_assert((MMIOBlockBase(MMIOBlock::kGPU) >> 22) == 0x1FFu);
+static_assert(((MMIOBlockBase(MMIOBlock::kAPU) + 0xFFFFu) >> 22) == 0x1FFu);
+static_assert(rex::memory::detail::PhysicalHostOffset(0xDFFFFFFFu) == 0);
+
+template <typename T>
+[[gnu::noinline, clang::preserve_most]] T SlowLoad(uint8_t* base, uint32_t ea) {
+  if (IsMmio(ea))
+    return MmioLoad<T>(ea);
+  T v;
+  std::memcpy(&v, Host(base, ea), sizeof(T));
+  if constexpr (sizeof(T) > 1)
+    v = std::byteswap(v);
+  return v;
+}
+
+template <typename T>
+[[gnu::noinline, clang::preserve_most]] void SlowStore(uint8_t* base, uint32_t ea, T v) {
+  if (IsMmio(ea)) {
+    MmioStore<T>(ea, v);
+    return;
+  }
+  if constexpr (sizeof(T) > 1)
+    v = std::byteswap(v);
+  std::memcpy(Host(base, ea), &v, sizeof(T));
+}
 
 template <typename T>
 VM_INLINE T Load(uint8_t* base, uint32_t ea) {
+  if (!IsNoMmio(ea)) [[unlikely]]
+    return SlowLoad<T>(base, ea);
   T v;
-  if (IsPlain(ea)) [[likely]] {
-    std::memcpy(&v, base + ea, sizeof(T));
-  } else {
-    if (IsMmio(ea)) [[unlikely]]
-      return MmioLoad<T>(ea);
-    std::memcpy(&v, Host(base, ea), sizeof(T));
-  }
+  std::memcpy(&v, Host(base, ea), sizeof(T));
   if constexpr (sizeof(T) > 1)
     v = std::byteswap(v);
   return v;
 }
 template <typename T>
 VM_INLINE void Store(uint8_t* base, uint32_t ea, T v) {
-  if constexpr (sizeof(T) > 1)
-    v = std::byteswap(v);
-  if (IsPlain(ea)) [[likely]] {
-    std::memcpy(base + ea, &v, sizeof(T));
+  if (!IsNoMmio(ea)) [[unlikely]] {
+    SlowStore<T>(base, ea, v);
     return;
   }
-  if (IsMmio(ea)) [[unlikely]] {
-    if constexpr (sizeof(T) > 1)
-      v = std::byteswap(v);
-    return MmioStore<T>(ea, v);
-  }
+  if constexpr (sizeof(T) > 1)
+    v = std::byteswap(v);
   std::memcpy(Host(base, ea), &v, sizeof(T));
+}
+
+VM_INLINE size_t ReturnCacheIndex(uint32_t pc) {
+  return ((pc >> 2) ^ (pc >> 14)) & (Vm::kReturnCacheSize - 1);
 }
 
 VM_INLINE const VmInsn* ArenaBase(const VmInsn* ip) {
@@ -279,7 +318,7 @@ VM_INLINE Vm* Owner(const VmInsn* ip) {
  */
 VM_INLINE const VmInsn* ResolveIndirect(const VmInsn* ip, uint32_t pc) {
   Vm* vm = Owner(ip);
-  std::atomic_ref<uint64_t> slot(vm->return_cache_[(pc >> 2) & (Vm::kReturnCacheSize - 1)]);
+  std::atomic_ref<uint64_t> slot(vm->return_cache_[ReturnCacheIndex(pc)]);
   const uint64_t e = slot.load(std::memory_order_relaxed);
   if (static_cast<uint32_t>(e >> 32) == pc && static_cast<uint32_t>(e)) [[likely]] {
     return ArenaBase(ip) + static_cast<uint32_t>(e);
@@ -288,6 +327,149 @@ VM_INLINE const VmInsn* ResolveIndirect(const VmInsn* ip, uint32_t pc) {
   slot.store(uint64_t{pc} << 32 | static_cast<uint32_t>(t - ArenaBase(ip)),
              std::memory_order_relaxed);
   return t;
+}
+
+/**
+ * Packed descriptor for MSVC __savegprlr_N / __restgprlr_N millicode (all fields in 32 bits,
+ * guaranteed non-zero because count >= 2):
+ *   bits  0..4:  first GPR (14..30; GprSlot(k) == k for k >= 4)
+ *   bits  5..9:  count (2..18, first + count <= 32)
+ *   bits 10..20: signed disp0 / 8 (-1024..1023 -> -8192..+8184 bytes)
+ *   bits 21..31: signed disp_lr / 4 (-1024..1023 -> -4096..+4092 bytes)
+ */
+constexpr uint32_t PackMillicodeDesc(uint32_t first, uint32_t count, int32_t disp0,
+                                     int32_t disp_lr) {
+  const uint32_t d0 = static_cast<uint32_t>(disp0 >> 3) & 0x7FFu;
+  const uint32_t dl = static_cast<uint32_t>(disp_lr >> 2) & 0x7FFu;
+  return (first & 0x1Fu) | ((count & 0x1Fu) << 5) | (d0 << 10) | (dl << 21);
+}
+VM_INLINE void UnpackMillicodeDesc(uint32_t desc, uint32_t& first, uint32_t& count, int32_t& disp0,
+                                   int32_t& disp_lr) {
+  first = desc & 0x1Fu;
+  count = (desc >> 5) & 0x1Fu;
+  disp0 = (static_cast<int32_t>((desc >> 10) << 21) >> 21) << 3;
+  disp_lr = (static_cast<int32_t>(desc) >> 21) << 2;
+}
+
+/** Cold return-cache lookup + IndirectSlow fallback for frameless blr-ending superinstructions. */
+[[gnu::noinline]] VM_HANDLER(ReturnCacheOrSlow);
+
+#define VM_RETURN()                                                              \
+  do {                                                                           \
+    const uint32_t _target = static_cast<uint32_t>(ctx->lr) & ~3u;               \
+    if (_target == kVmExitAddress) [[unlikely]]                                  \
+      return;                                                                    \
+    const VmInsn* _t = th->Pop(_target);                                         \
+    if (!_t) [[unlikely]]                                                        \
+      [[clang::musttail]] return ReturnCacheOrSlow(ctx, base, ip, fwd, th, ffwd);\
+    VM_BRANCH(_t);                                                               \
+  } while (0)
+
+/** Cold slow-path helper for SaveGprLr / RestGprLr when the stack range is non-contiguous. */
+template <bool IsStore>
+[[gnu::noinline]] void MillicodeSlowBody(PPCContext* ctx, uint8_t* base, uint32_t desc) {
+  uint32_t first, count;
+  int32_t disp0, disp_lr;
+  UnpackMillicodeDesc(desc, first, count, disp0, disp_lr);
+  const uint32_t r1 = R(ctx, GprSlot(1)).u32;
+  for (uint32_t k = 0; k < count; ++k) {
+    const uint32_t ea = r1 + static_cast<uint32_t>(disp0 + static_cast<int32_t>(k * 8));
+    if constexpr (IsStore)
+      Store<uint64_t>(base, ea, R(ctx, first + k).u64);
+    else
+      R(ctx, first + k).u64 = Load<uint64_t>(base, ea);
+  }
+  const uint32_t lr_ea = r1 + static_cast<uint32_t>(disp_lr);
+  if constexpr (IsStore) {
+    Store<uint32_t>(base, lr_ea, R(ctx, GprSlot(12)).u32);
+  } else {
+    const uint64_t v = Load<uint32_t>(base, lr_ea);
+    R(ctx, GprSlot(12)).u64 = v;
+    ctx->lr = v;
+  }
+}
+
+template <bool IsStore>
+VM_INLINE bool TryRunMillicodeFast(PPCContext* ctx, uint8_t* base, uint32_t desc) {
+  uint32_t first, count;
+  int32_t disp0, disp_lr;
+  UnpackMillicodeDesc(desc, first, count, disp0, disp_lr);
+  const uint32_t r1 = R(ctx, GprSlot(1)).u32;
+  const int32_t min_d = disp0 < disp_lr ? disp0 : disp_lr;
+  const int32_t end_g = disp0 + static_cast<int32_t>(count * 8);
+  const int32_t end_l = disp_lr + 4;
+  const int32_t max_e = end_g > end_l ? end_g : end_l;
+  const uint32_t lo_ea = r1 + static_cast<uint32_t>(min_d);
+  const uint32_t span = static_cast<uint32_t>(max_e - min_d);
+  if (!IsContiguousRam(lo_ea, span)) [[unlikely]]
+    return false;
+  uint8_t* p_lo = Host(base, lo_ea);
+  uint8_t* p_g = p_lo + (disp0 - min_d);
+  uint8_t* p_l = p_lo + (disp_lr - min_d);
+  PPCRegister* regs = &R(ctx, first);
+  if constexpr (IsStore) {
+    uint32_t k = 0;
+#if defined(__aarch64__)
+    for (; k + 2 <= count; k += 2) {
+      const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(&regs[k]));
+      vst1q_u8(p_g + k * 8, vrev64q_u8(v));
+    }
+#endif
+    for (; k < count; ++k) {
+      const uint64_t be = std::byteswap(regs[k].u64);
+      std::memcpy(p_g + k * 8, &be, 8);
+    }
+    const uint32_t be_lr = std::byteswap(R(ctx, GprSlot(12)).u32);
+    std::memcpy(p_l, &be_lr, 4);
+  } else {
+    uint32_t k = 0;
+#if defined(__aarch64__)
+    for (; k + 2 <= count; k += 2) {
+      const uint8x16_t v = vld1q_u8(p_g + k * 8);
+      vst1q_u8(reinterpret_cast<uint8_t*>(&regs[k]), vrev64q_u8(v));
+    }
+#endif
+    for (; k < count; ++k) {
+      uint64_t raw;
+      std::memcpy(&raw, p_g + k * 8, 8);
+      regs[k].u64 = std::byteswap(raw);
+    }
+    uint32_t raw_lr;
+    std::memcpy(&raw_lr, p_l, 4);
+    const uint64_t v = std::byteswap(raw_lr);
+    R(ctx, GprSlot(12)).u64 = v;
+    ctx->lr = v;
+  }
+  return true;
+}
+
+VM_HANDLER(ExitStub);
+
+[[gnu::noinline]] VM_HANDLER(SaveGprLrRetSlow) {
+  MillicodeSlowBody<true>(ctx, base, ip->imm);
+  VM_RETURN();
+}
+
+/** __savegprlr_N: std rFirst..r31, d0..(r1) ; stw r12, d_lr(r1) ; blr. */
+VM_HANDLER(SaveGprLrRet) {
+  if (!TryRunMillicodeFast<true>(ctx, base, ip->imm)) [[unlikely]]
+    [[clang::musttail]] return SaveGprLrRetSlow(ctx, base, ip, fwd, th, ffwd);
+  VM_RETURN();
+}
+
+[[gnu::noinline]] VM_HANDLER(RestGprLrRetSlow) {
+  MillicodeSlowBody<false>(ctx, base, ip->imm);
+  VM_RETURN();
+}
+
+/** __restgprlr_N: ld rFirst..r31, d0..(r1) ; lwz r12, d_lr(r1) ; mtlr r12 ; blr. */
+VM_HANDLER(RestGprLrRet) {
+  const uint32_t desc = ip->imm;
+  if (desc == 0) [[unlikely]]
+    [[clang::musttail]] return ExitStub(ctx, base, ip, fwd, th, ffwd);
+  if (!TryRunMillicodeFast<false>(ctx, base, desc)) [[unlikely]]
+    [[clang::musttail]] return RestGprLrRetSlow(ctx, base, ip, fwd, th, ffwd);
+  VM_RETURN();
 }
 
 /** Guest pc an exit stub leaves for, packed into its four register bytes. */
@@ -322,6 +504,12 @@ VM_HANDLER(ExitStub) {
   Vm* vm = Owner(ip);
   const VmInsn* t = vm->LookupLink(StubTarget(ip));
   auto* self = const_cast<VmInsn*>(ip);
+  if (t->fn == &RestGprLrRet && !vm->options().count_insns) {
+    // Patch tail-call `b __restgprlr_N` directly into RestGprLrRet (lock-free via imm != 0).
+    std::atomic_ref<uint32_t>(self->imm).store(t->imm, std::memory_order_relaxed);
+    std::atomic_ref<HandlerFn>(self->fn).store(&RestGprLrRet, std::memory_order_release);
+    [[clang::musttail]] return RestGprLrRet(ctx, base, ip, fwd, th, ffwd);
+  }
   std::atomic_ref<uint32_t>(self->imm).store(static_cast<uint32_t>(static_cast<int32_t>(t - ip)),
                                              std::memory_order_relaxed);
   std::atomic_ref<HandlerFn>(self->fn).store(&Jump, std::memory_order_release);
@@ -369,6 +557,31 @@ VM_HANDLER(TrapAlways) {
 
 /** bl to guest code (wide record): ip holds return pc, ip+1 holds relative target once linked. */
 VM_HANDLER(CallDirectStub);
+VM_HANDLER(MflrCallDirectStub);
+
+template <bool WithMflr>
+[[gnu::noinline]] VM_HANDLER(SaveGprLrInlineSlow) {
+  MillicodeSlowBody<true>(ctx, base, (ip + 1)->imm);
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/** Inlined `bl __savegprlr_N` (or `mflr r12 ; bl __savegprlr_N`): saves GPRs+r12 without call/ret. */
+template <bool WithMflr>
+VM_HANDLER(SaveGprLrInline) {
+  const uint32_t desc = (ip + 1)->imm;
+  if (desc == 0) [[unlikely]] {
+    if constexpr (WithMflr)
+      [[clang::musttail]] return MflrCallDirectStub(ctx, base, ip, fwd, th, ffwd);
+    else
+      [[clang::musttail]] return CallDirectStub(ctx, base, ip, fwd, th, ffwd);
+  }
+  if constexpr (WithMflr)
+    R(ctx, GprSlot(12)).u64 = ctx->lr;
+  ctx->lr = ip->imm;
+  if (!TryRunMillicodeFast<true>(ctx, base, desc)) [[unlikely]]
+    [[clang::musttail]] return SaveGprLrInlineSlow<WithMflr>(ctx, base, ip, fwd, th, ffwd);
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
 
 VM_HANDLER(CallDirect) {
   const int32_t rel = Simm(ip + 1);
@@ -385,6 +598,16 @@ VM_HANDLER(CallDirect) {
   Vm* vm = Owner(ip);
   const VmInsn* t = vm->LookupLink(StubTarget(ip + 1));
   auto* next = const_cast<VmInsn*>(ip + 1);
+  if (t->fn == &SaveGprLrRet && !vm->options().count_insns) {
+    // Inline __savegprlr_N directly into the call site (lock-free via (ip+1)->imm != 0).
+    std::atomic_ref<uint32_t>(next->imm).store(t->imm, std::memory_order_relaxed);
+    std::atomic_ref<HandlerFn>(const_cast<VmInsn*>(ip)->fn)
+        .store(&SaveGprLrInline<false>, std::memory_order_release);
+    ctx->lr = ip->imm;
+    if (!TryRunMillicodeFast<true>(ctx, base, t->imm))
+      MillicodeSlowBody<true>(ctx, base, t->imm);
+    [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+  }
   std::atomic_ref<uint32_t>(next->imm).store(
       static_cast<uint32_t>(static_cast<int32_t>(t - (ip + 1))), std::memory_order_relaxed);
   std::atomic_ref<HandlerFn>(const_cast<VmInsn*>(ip)->fn)
@@ -394,8 +617,123 @@ VM_HANDLER(CallDirect) {
   VM_BRANCH(t);
 }
 
+/** mflr rD ; bl target (wide record): rd=rD, imm=return_pc. Auto-inlines __savegprlr_N on link! */
+VM_HANDLER(MflrCallDirectStub);
+
+VM_HANDLER(MflrCallDirect) {
+  const int32_t rel = Simm(ip + 1);
+  if (rel == 0) [[unlikely]]
+    [[clang::musttail]] return MflrCallDirectStub(ctx, base, ip, fwd, th, ffwd);
+  R(ctx, ip->rd).u64 = ctx->lr;
+  ctx->lr = ip->imm;
+  th->Push(ip->imm, ip + 2);
+  const VmInsn* t = (ip + 1) + rel;
+  VM_BRANCH(t);
+}
+
+[[gnu::noinline]] VM_HANDLER(MflrCallDirectStub) {
+  Vm* vm = Owner(ip);
+  const VmInsn* t = vm->LookupLink(StubTarget(ip + 1));
+  auto* next = const_cast<VmInsn*>(ip + 1);
+  if (t->fn == &SaveGprLrRet && ip->rd == GprSlot(12) && !vm->options().count_insns) {
+    std::atomic_ref<uint32_t>(next->imm).store(t->imm, std::memory_order_relaxed);
+    std::atomic_ref<HandlerFn>(const_cast<VmInsn*>(ip)->fn)
+        .store(&SaveGprLrInline<true>, std::memory_order_release);
+    R(ctx, GprSlot(12)).u64 = ctx->lr;
+    ctx->lr = ip->imm;
+    if (!TryRunMillicodeFast<true>(ctx, base, t->imm))
+      MillicodeSlowBody<true>(ctx, base, t->imm);
+    [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+  }
+  std::atomic_ref<uint32_t>(next->imm).store(
+      static_cast<uint32_t>(static_cast<int32_t>(t - (ip + 1))), std::memory_order_relaxed);
+  std::atomic_ref<HandlerFn>(const_cast<VmInsn*>(ip)->fn)
+      .store(&MflrCallDirect, std::memory_order_release);
+  R(ctx, ip->rd).u64 = ctx->lr;
+  ctx->lr = ip->imm;
+  th->Push(ip->imm, ip + 2);
+  VM_BRANCH(t);
+}
+
+/** mr rD0, rS0 ; bl target (wide record): uses unused rd/ra of CallDirect. */
+template <unsigned W>
+VM_HANDLER(CallDirectMr1Stub);
+
+template <unsigned W>
+VM_HANDLER(CallDirectMr1) {
+  const int32_t rel = Simm(ip + 1);
+  if (rel == 0) [[unlikely]]
+    [[clang::musttail]] return CallDirectMr1Stub<W>(ctx, base, ip, fwd, th, ffwd);
+  R(ctx, ip->rd).u64 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  ctx->lr = ip->imm;
+  th->Push(ip->imm, ip + 2);
+  const VmInsn* t = (ip + 1) + rel;
+  VM_BRANCH(t);
+}
+
+template <unsigned W>
+[[gnu::noinline]] VM_HANDLER(CallDirectMr1Stub) {
+  Vm* vm = Owner(ip);
+  const VmInsn* t = vm->LookupLink(StubTarget(ip + 1));
+  auto* next = const_cast<VmInsn*>(ip + 1);
+  std::atomic_ref<uint32_t>(next->imm).store(
+      static_cast<uint32_t>(static_cast<int32_t>(t - (ip + 1))), std::memory_order_relaxed);
+  std::atomic_ref<HandlerFn>(const_cast<VmInsn*>(ip)->fn)
+      .store(&CallDirectMr1<W>, std::memory_order_release);
+  R(ctx, ip->rd).u64 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  ctx->lr = ip->imm;
+  th->Push(ip->imm, ip + 2);
+  VM_BRANCH(t);
+}
+
+/** mr rD0, rS0 ; mr rD1, rS1 ; bl target (wide record): uses all 4 unused bytes of CallDirect. */
+template <unsigned W>
+VM_HANDLER(CallDirectMr2Stub);
+
+template <unsigned W>
+VM_HANDLER(CallDirectMr2) {
+  const int32_t rel = Simm(ip + 1);
+  if (rel == 0) [[unlikely]]
+    [[clang::musttail]] return CallDirectMr2Stub<W>(ctx, base, ip, fwd, th, ffwd);
+  const uint64_t v0 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  R(ctx, ip->rd).u64 = v0;
+  const uint64_t v1 = ip->rc == ip->rd ? v0 : Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  R(ctx, ip->rb).u64 = v1;
+  ctx->lr = ip->imm;
+  th->Push(ip->imm, ip + 2);
+  const VmInsn* t = (ip + 1) + rel;
+  VM_BRANCH(t);
+}
+
+template <unsigned W>
+[[gnu::noinline]] VM_HANDLER(CallDirectMr2Stub) {
+  Vm* vm = Owner(ip);
+  const VmInsn* t = vm->LookupLink(StubTarget(ip + 1));
+  auto* next = const_cast<VmInsn*>(ip + 1);
+  std::atomic_ref<uint32_t>(next->imm).store(
+      static_cast<uint32_t>(static_cast<int32_t>(t - (ip + 1))), std::memory_order_relaxed);
+  std::atomic_ref<HandlerFn>(const_cast<VmInsn*>(ip)->fn)
+      .store(&CallDirectMr2<W>, std::memory_order_release);
+  const uint64_t v0 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  R(ctx, ip->rd).u64 = v0;
+  const uint64_t v1 = ip->rc == ip->rd ? v0 : Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  R(ctx, ip->rb).u64 = v1;
+  ctx->lr = ip->imm;
+  th->Push(ip->imm, ip + 2);
+  VM_BRANCH(t);
+}
+
 /** bl to host code: rb|rc host index, imm return address. */
 VM_HANDLER(HostCall) {
+  ctx->lr = ip->imm;
+  Owner(ip)->host_fns_[PackedU16(ip)](*ctx, base);
+  VM_NEXT();
+}
+
+/** mr rD, rS ; bl host_fn: rd=rD, ra=rS, rb|rc host index, imm return address. */
+template <unsigned W>
+VM_HANDLER(HostCallMr1) {
+  R(ctx, ip->rd).u64 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
   ctx->lr = ip->imm;
   Owner(ip)->host_fns_[PackedU16(ip)](*ctx, base);
   VM_NEXT();
@@ -438,10 +776,22 @@ template <Src S, bool Link>
   }
   Vm* vm = Owner(ip);
   const VmInsn* t = vm->LookupIndirect(target);
-  std::atomic_ref<uint64_t> slot(vm->return_cache_[(target >> 2) & (Vm::kReturnCacheSize - 1)]);
+  std::atomic_ref<uint64_t> slot(vm->return_cache_[ReturnCacheIndex(target)]);
   slot.store(uint64_t{target} << 32 | static_cast<uint32_t>(t - ArenaBase(ip)),
              std::memory_order_relaxed);
   VM_BRANCH(t);
+}
+
+[[gnu::noinline]] VM_HANDLER(ReturnCacheOrSlow) {
+  const uint32_t target = static_cast<uint32_t>(ctx->lr) & ~3u;
+  Vm* vm = Owner(ip);
+  const uint64_t e = std::atomic_ref<uint64_t>(vm->return_cache_[ReturnCacheIndex(target)])
+                         .load(std::memory_order_relaxed);
+  if (static_cast<uint32_t>(e >> 32) == target && static_cast<uint32_t>(e)) [[likely]] {
+    const VmInsn* t = ArenaBase(ip) + static_cast<uint32_t>(e);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return IndirectSlow<Src::kLr, false>(ctx, base, ip, fwd, th, ffwd);
 }
 
 /** bclr and bcctr. ra BI, rb BO, imm return address for the link forms. */
@@ -464,7 +814,7 @@ VM_HANDLER(Indirect) {
   if (!t) {
     Vm* vm = Owner(ip);
     const uint64_t e =
-        std::atomic_ref<uint64_t>(vm->return_cache_[(target >> 2) & (Vm::kReturnCacheSize - 1)])
+        std::atomic_ref<uint64_t>(vm->return_cache_[ReturnCacheIndex(target)])
             .load(std::memory_order_relaxed);
     if (static_cast<uint32_t>(e >> 32) == target && static_cast<uint32_t>(e)) [[likely]] {
       t = ArenaBase(ip) + static_cast<uint32_t>(e);
@@ -476,6 +826,99 @@ VM_HANDLER(Indirect) {
     ctx->lr = ip->imm;
     th->Push(ip->imm, ip + 1);
   }
+  VM_BRANCH(t);
+}
+
+/**
+ * 2-slot polymorphic inline cache (PIC) for unconditional bctr, bctrl, blrl (wide 2-record):
+ * ip+1 holds two 64-bit slots {target_pc << 32 | arena_idx}, initialized to kPicEmpty so an
+ * aligned target (target & ~3u) never matches an empty slot.
+ */
+constexpr uint64_t kPicEmpty = 0xFFFFFFFF00000000ull;
+
+template <Src S, bool Link>
+[[gnu::noinline]] VM_HANDLER(IndirectPicSlow) {
+  const uint32_t target = (S == Src::kLr ? static_cast<uint32_t>(ctx->lr) : ctx->ctr.u32) & ~3u;
+  if (target == kVmExitAddress) [[unlikely]] {
+    if constexpr (Link)
+      ctx->lr = ip->imm;
+    return;
+  }
+  if constexpr (Link) {
+    ctx->lr = ip->imm;
+    th->Push(ip->imm, ip + 2);
+  }
+  Vm* vm = Owner(ip);
+  std::atomic_ref<uint64_t> rc_slot(vm->return_cache_[ReturnCacheIndex(target)]);
+  const uint64_t e = rc_slot.load(std::memory_order_relaxed);
+  const VmInsn* t;
+  uint64_t entry;
+  if (static_cast<uint32_t>(e >> 32) == target && static_cast<uint32_t>(e)) [[likely]] {
+    t = ArenaBase(ip) + static_cast<uint32_t>(e);
+    entry = e;
+  } else {
+    t = vm->LookupIndirect(target);
+    entry = (uint64_t{target} << 32) | static_cast<uint32_t>(t - ArenaBase(ip));
+    rc_slot.store(entry, std::memory_order_relaxed);
+  }
+  auto* pic = reinterpret_cast<uint64_t*>(const_cast<VmInsn*>(ip + 1));
+  std::atomic_ref<uint64_t> s0(pic[0]);
+  std::atomic_ref<uint64_t> s1(pic[1]);
+  if (s0.load(std::memory_order_relaxed) == kPicEmpty)
+    s0.store(entry, std::memory_order_relaxed);
+  else
+    s1.store(entry, std::memory_order_relaxed);
+  VM_BRANCH(t);
+}
+
+template <Src S, bool Link>
+VM_HANDLER(IndirectPic) {
+  const uint32_t target = (S == Src::kLr ? static_cast<uint32_t>(ctx->lr) : ctx->ctr.u32) & ~3u;
+  auto* pic = reinterpret_cast<uint64_t*>(const_cast<VmInsn*>(ip + 1));
+  const uint64_t e0 = std::atomic_ref<uint64_t>(pic[0]).load(std::memory_order_relaxed);
+  uint32_t idx;
+  if (static_cast<uint32_t>(e0 >> 32) == target) [[likely]] {
+    idx = static_cast<uint32_t>(e0);
+  } else {
+    const uint64_t e1 = std::atomic_ref<uint64_t>(pic[1]).load(std::memory_order_relaxed);
+    if (static_cast<uint32_t>(e1 >> 32) == target) [[likely]] {
+      idx = static_cast<uint32_t>(e1);
+    } else {
+      [[clang::musttail]] return IndirectPicSlow<S, Link>(ctx, base, ip, fwd, th, ffwd);
+    }
+  }
+  if constexpr (Link) {
+    ctx->lr = ip->imm;
+    th->Push(ip->imm, ip + 2);
+  }
+  const VmInsn* t = ArenaBase(ip) + idx;
+  VM_BRANCH(t);
+}
+
+/** Fused mtctr rS ; bctr / bctrl with 2-slot inline PIC (wide 2-record): ra=rS, imm=return_pc. */
+template <bool Link, unsigned W>
+VM_HANDLER(MtctrPic) {
+  const uint64_t v = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  ctx->ctr.u64 = v;
+  const uint32_t target = static_cast<uint32_t>(v) & ~3u;
+  auto* pic = reinterpret_cast<uint64_t*>(const_cast<VmInsn*>(ip + 1));
+  const uint64_t e0 = std::atomic_ref<uint64_t>(pic[0]).load(std::memory_order_relaxed);
+  uint32_t idx;
+  if (static_cast<uint32_t>(e0 >> 32) == target) [[likely]] {
+    idx = static_cast<uint32_t>(e0);
+  } else {
+    const uint64_t e1 = std::atomic_ref<uint64_t>(pic[1]).load(std::memory_order_relaxed);
+    if (static_cast<uint32_t>(e1 >> 32) == target) [[likely]] {
+      idx = static_cast<uint32_t>(e1);
+    } else {
+      [[clang::musttail]] return IndirectPicSlow<Src::kCtr, Link>(ctx, base, ip, fwd, th, ffwd);
+    }
+  }
+  if constexpr (Link) {
+    ctx->lr = ip->imm;
+    th->Push(ip->imm, ip + 2);
+  }
+  const VmInsn* t = ArenaBase(ip) + idx;
   VM_BRANCH(t);
 }
 
@@ -1091,6 +1534,17 @@ VM_HANDLER(FpMem) {
 template <bool IsStore, bool Ra0>
 VM_HANDLER(VecMem) {
   const uint32_t ea = EffectiveAddress<Ea::kX, Ra0, kFwNone>(ctx, ip, fwd) & ~0xFu;
+#if defined(__aarch64__)
+  uint8_t* v = V(ctx, ip->rd).u8;
+  uint8_t* m = Host(base, ea);
+  if constexpr (IsStore) {
+    const uint8x16_t r = vrev64q_u8(vld1q_u8(v));
+    vst1q_u8(m, vextq_u8(r, r, 8));
+  } else {
+    const uint8x16_t r = vrev64q_u8(vld1q_u8(m));
+    vst1q_u8(v, vextq_u8(r, r, 8));
+  }
+#else
   const auto mask = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(::kVectorMaskL));
   auto* v = reinterpret_cast<simde__m128i*>(V(ctx, ip->rd).u8);
   auto* m = reinterpret_cast<simde__m128i*>(Host(base, ea));
@@ -1098,6 +1552,7 @@ VM_HANDLER(VecMem) {
     simde_mm_store_si128(m, simde_mm_shuffle_epi8(simde_mm_load_si128(v), mask));
   else
     simde_mm_store_si128(v, simde_mm_shuffle_epi8(simde_mm_load_si128(m), mask));
+#endif
   VM_NEXT();
 }
 
@@ -1435,13 +1890,13 @@ VM_HANDLER(Vspltw) {
 template <bool Madd, unsigned K>
 VM_HANDLER(SplatMul) {
   ctx->fpscr.SetFlushMode(ctx->vscr.nj);
-  SetVi(ctx, ip->rc, Splat<K>(Vi(ctx, ip->rb)));
+  const simde__m128 splat = simde_mm_castsi128_ps(Splat<K>(Vi(ctx, ip->rb)));
+  SetVf(ctx, ip->rc, splat);
   if constexpr (Madd)
     SetVf(ctx, ip->rd,
-          rex::ppc::simd::MultiplyAdd(Vf(ctx, ip->ra), Vf(ctx, ip->rc), Vf(ctx, ip->rd),
-                                      ctx->vscr.nj));
+          rex::ppc::simd::MultiplyAdd(Vf(ctx, ip->ra), splat, Vf(ctx, ip->rd), ctx->vscr.nj));
   else
-    SetVf(ctx, ip->rd, simde_mm_mul_ps(Vf(ctx, ip->ra), Vf(ctx, ip->rc)));
+    SetVf(ctx, ip->rd, simde_mm_mul_ps(Vf(ctx, ip->ra), splat));
   VM_NEXT();
 }
 
@@ -2138,15 +2593,15 @@ VM_HANDLER(WordPair) {
   const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
   if constexpr (Plain) {
     // The MMIO path needs a stack frame; a separate handler keeps it off this one.
-    if (!IsPlain(ea0 | ea1)) [[unlikely]]
+    if (!IsNoMmio(ea0) || !IsNoMmio(ea1)) [[unlikely]]
       [[clang::musttail]] return WordPair<IsStore, W, false>(ctx, base, ip, fwd, th, ffwd);
   }
   if constexpr (IsStore) {
     if constexpr (Plain) {
       const uint32_t v0 = std::byteswap(R(ctx, ip->rd).u32);
       const uint32_t v1 = std::byteswap(R(ctx, ip->rc).u32);
-      std::memcpy(base + ea0, &v0, 4);
-      std::memcpy(base + ea1, &v1, 4);
+      std::memcpy(Host(base, ea0), &v0, 4);
+      std::memcpy(Host(base, ea1), &v1, 4);
     } else {
       Store<uint32_t>(base, ea0, R(ctx, ip->rd).u32);
       Store<uint32_t>(base, ea1, R(ctx, ip->rc).u32);
@@ -2155,8 +2610,8 @@ VM_HANDLER(WordPair) {
   } else {
     uint32_t v0, v1;
     if constexpr (Plain) {
-      std::memcpy(&v0, base + ea0, 4);
-      std::memcpy(&v1, base + ea1, 4);
+      std::memcpy(&v0, Host(base, ea0), 4);
+      std::memcpy(&v1, Host(base, ea1), 4);
       v0 = std::byteswap(v0);
       v1 = std::byteswap(v1);
     } else {
@@ -2176,12 +2631,12 @@ VM_HANDLER(MixedLoadPair) {
   const uint32_t ea0 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
   const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
   if constexpr (Plain) {
-    if (!IsPlain(ea0 | ea1)) [[unlikely]]
+    if (!IsNoMmio(ea0) || !IsNoMmio(ea1)) [[unlikely]]
       [[clang::musttail]] return MixedLoadPair<T0, T1, W, false>(ctx, base, ip, fwd, th, ffwd);
     T0 raw0;
     T1 raw1;
-    std::memcpy(&raw0, base + ea0, sizeof(T0));
-    std::memcpy(&raw1, base + ea1, sizeof(T1));
+    std::memcpy(&raw0, Host(base, ea0), sizeof(T0));
+    std::memcpy(&raw1, Host(base, ea1), sizeof(T1));
     if constexpr (sizeof(T0) > 1)
       raw0 = std::byteswap(raw0);
     if constexpr (sizeof(T1) > 1)
@@ -2232,12 +2687,12 @@ VM_HANDLER(StructLoad4) {
   const uint32_t ea2 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm)});
   const uint32_t ea3 =
       a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm >> 16)});
-  if (!IsPlain(ea0 | ea1 | ea2 | ea3)) [[unlikely]]
+  if (!IsNoMmio(ea0) || !IsNoMmio(ea1) || !IsNoMmio(ea2) || !IsNoMmio(ea3)) [[unlikely]]
     [[clang::musttail]] return StructLoad4Slow(ctx, base, ip, fwd, th, ffwd);
   auto rd_plain = [&](auto tag, uint32_t ea) -> uint64_t {
     using T = decltype(tag);
     T v;
-    std::memcpy(&v, base + ea, sizeof(T));
+    std::memcpy(&v, Host(base, ea), sizeof(T));
     if constexpr (sizeof(T) > 1)
       v = std::byteswap(v);
     return v;
@@ -2287,9 +2742,9 @@ VM_HANDLER(StructLoad4Mix) {
   const uint32_t a = Gpr<W, kFwRa>(ctx, ip, fwd).u32;
   uint8_t meta[8];
   std::memcpy(meta, ip + 1, sizeof(meta));
-  if (a > MMIOBlockBase(MMIOBlock::kGPU) - meta[2]) [[unlikely]]
+  if (!IsContiguousRam(a, meta[2])) [[unlikely]]
     [[clang::musttail]] return StructLoad4MixSlow<Op1, Op2>(ctx, base, ip, fwd, th, ffwd);
-  const uint8_t* p = base + a;
+  const uint8_t* p = Host(base, a);
   auto rd_plain = [&](auto tag, uint32_t off) -> uint64_t {
     using T = decltype(tag);
     T v;
@@ -2355,18 +2810,18 @@ VM_HANDLER(GatherAluStore) {
       static_cast<uint32_t>(R(ctx, ip->ra).u64) + static_cast<uint32_t>(t);
   const uint32_t ea_out =
       static_cast<uint32_t>(R(ctx, ip->rc).u64) + static_cast<uint32_t>(int32_t{disp16});
-  if (!IsPlain(ea_tbl | ea_out)) [[unlikely]]
+  if (!IsNoMmio(ea_tbl) || !IsNoMmio(ea_out)) [[unlikely]]
     [[clang::musttail]] return GatherAluStoreSlow<Op1, Op2, Update>(ctx, base, ip, fwd, th, ffwd);
   if (meta[1] != meta[0])
     R(ctx, meta[1]).u64 = t;
   uint32_t raw;
-  std::memcpy(&raw, base + ea_tbl, 4);
+  std::memcpy(&raw, Host(base, ea_tbl), 4);
   const uint64_t g = std::byteswap(raw);
   R(ctx, meta[0]).u64 = g;
   const uint64_t v = PairOp<Op2>(PairOp<Op1>(s, g), R(ctx, ip->rb).u64);
   R(ctx, ip->rd).u64 = v;
   const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
-  std::memcpy(base + ea_out, &be, 4);
+  std::memcpy(Host(base, ea_out), &be, 4);
   if constexpr (Update)
     R(ctx, ip->rc).u32 = ea_out;
   [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v, th, ffwd);
@@ -2492,13 +2947,12 @@ VM_HANDLER(CountedStructLoop) {
   const uint32_t p32 = static_cast<uint32_t>(p64);
   const uint32_t out32 = static_cast<uint32_t>(R(ctx, m1[2]).u64);
   const uint32_t tbl32 = static_cast<uint32_t>(R(ctx, m1[1]).u64);
-  const uint64_t p_hi =
-      uint64_t{p32} + uint64_t{chunk - 1} * static_cast<uint64_t>(stride) + m2[0];
-  const uint64_t tbl_hi = uint64_t{tbl32} + uint64_t{mask2} + 4u;
-  const uint64_t out_hi =
-      uint64_t{out32} + (StreamUpd ? uint64_t{chunk} : 1ull) * static_cast<uint64_t>(disp_out) + 4u;
-  const uint64_t max_hi = std::max(p_hi, std::max(tbl_hi, out_hi));
-  if (stride < 0 || disp_out < 0 || max_hi > MMIOBlockBase(MMIOBlock::kGPU)) [[unlikely]] {
+  const uint64_t p_span = uint64_t{chunk - 1} * static_cast<uint64_t>(stride) + m2[0];
+  const uint64_t tbl_span = uint64_t{mask2} + 4u;
+  const uint64_t out_span =
+      (StreamUpd ? uint64_t{chunk} : 1ull) * static_cast<uint64_t>(disp_out) + 4u;
+  if (stride < 0 || disp_out < 0 || !IsContiguousRam(p32, p_span) ||
+      !IsContiguousRam(tbl32, tbl_span) || !IsContiguousRam(out32, out_span)) [[unlikely]] {
     [[clang::musttail]] return CountedStructLoopSlow(ctx, base, ip, fwd, th, ffwd);
   }
   const uint64_t new_p64 =
@@ -2508,9 +2962,9 @@ VM_HANDLER(CountedStructLoop) {
     R(ctx, m1[2]).u32 = out32 + static_cast<uint32_t>(disp_out) * chunk;
   ctx->ctr.u64 = ctr - chunk;
 
-  uint8_t* pp = base + p32;
-  const uint8_t* tbl_ptr = base + tbl32;
-  uint8_t* out_ptr = base + out32;
+  uint8_t* pp = Host(base, p32);
+  const uint8_t* tbl_ptr = Host(base, tbl32);
+  uint8_t* out_ptr = Host(base, out32);
   uint64_t acc = R(ctx, m1[3]).u64;
   uint32_t rem = chunk;
   do {
@@ -2568,17 +3022,17 @@ VM_HANDLER(WordStoreMulti) {
   if constexpr (Quad)
     ea3 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm >> 16)});
   if constexpr (Plain) {
-    if (!IsPlain(ea0 | ea1 | ea2 | ea3)) [[unlikely]]
+    if (!IsNoMmio(ea0) || !IsNoMmio(ea1) || !IsNoMmio(ea2) || (Quad && !IsNoMmio(ea3))) [[unlikely]]
       [[clang::musttail]] return WordStoreMulti<Quad, false>(ctx, base, ip, fwd, th, ffwd);
     const uint32_t v0 = std::byteswap(R(ctx, ip->rd).u32);
     const uint32_t v1 = std::byteswap(R(ctx, ip->rb).u32);
     const uint32_t v2 = std::byteswap(R(ctx, ip->rc).u32);
-    std::memcpy(base + ea0, &v0, 4);
-    std::memcpy(base + ea1, &v1, 4);
-    std::memcpy(base + ea2, &v2, 4);
+    std::memcpy(Host(base, ea0), &v0, 4);
+    std::memcpy(Host(base, ea1), &v1, 4);
+    std::memcpy(Host(base, ea2), &v2, 4);
     if constexpr (Quad) {
       const uint32_t v3 = std::byteswap(R(ctx, (ip + 1)->rd).u32);
-      std::memcpy(base + ea3, &v3, 4);
+      std::memcpy(Host(base, ea3), &v3, 4);
     }
   } else {
     Store<uint32_t>(base, ea0, R(ctx, ip->rd).u32);
@@ -2598,12 +3052,12 @@ VM_HANDLER(WordLoadTriple) {
   const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
   const uint32_t ea2 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>((ip + 1)->imm)});
   if constexpr (Plain) {
-    if (!IsPlain(ea0 | ea1 | ea2)) [[unlikely]]
+    if (!IsNoMmio(ea0) || !IsNoMmio(ea1) || !IsNoMmio(ea2)) [[unlikely]]
       [[clang::musttail]] return WordLoadTriple<W, false>(ctx, base, ip, fwd, th, ffwd);
     uint32_t v0, v1, v2;
-    std::memcpy(&v0, base + ea0, 4);
-    std::memcpy(&v1, base + ea1, 4);
-    std::memcpy(&v2, base + ea2, 4);
+    std::memcpy(&v0, Host(base, ea0), 4);
+    std::memcpy(&v1, Host(base, ea1), 4);
+    std::memcpy(&v2, Host(base, ea2), 4);
     R(ctx, ip->rd).u64 = std::byteswap(v0);
     R(ctx, ip->rb).u64 = std::byteswap(v1);
     const uint64_t r2 = std::byteswap(v2);
@@ -2683,14 +3137,14 @@ template <Alu Op, bool Update, unsigned W, bool Plain = true>
 VM_HANDLER(AluStore) {
   const uint32_t ea = R(ctx, ip->rc).u32 + ip->imm;
   if constexpr (Plain) {
-    if (!IsPlain(ea)) [[unlikely]]
+    if (!IsNoMmio(ea)) [[unlikely]]
       [[clang::musttail]] return AluStore<Op, Update, W, false>(ctx, base, ip, fwd, th, ffwd);
   }
   const uint64_t v = PairOp<Op>(Gpr<W, kFwRa>(ctx, ip, fwd).u64, Gpr<W, kFwRb>(ctx, ip, fwd).u64);
   R(ctx, ip->rd).u64 = v;
   if constexpr (Plain) {
     const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
-    std::memcpy(base + ea, &be, 4);
+    std::memcpy(Host(base, ea), &be, 4);
   } else {
     Store<uint32_t>(base, ea, static_cast<uint32_t>(v));
   }
@@ -2709,7 +3163,7 @@ VM_HANDLER(AluPairStore) {
   const uint8_t rp = (ip + 1)->rd;
   const uint32_t ea = R(ctx, rp).u32 + ip->imm;
   if constexpr (Plain) {
-    if (!IsPlain(ea)) [[unlikely]]
+    if (!IsNoMmio(ea)) [[unlikely]]
       [[clang::musttail]] return AluPairStore<Op1, Op2, Update, W, false>(ctx, base, ip, fwd, th,
                                                                           ffwd);
   }
@@ -2718,7 +3172,7 @@ VM_HANDLER(AluPairStore) {
   R(ctx, ip->rd).u64 = v;
   if constexpr (Plain) {
     const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
-    std::memcpy(base + ea, &be, 4);
+    std::memcpy(Host(base, ea), &be, 4);
   } else {
     Store<uint32_t>(base, ea, static_cast<uint32_t>(v));
   }
@@ -2733,10 +3187,10 @@ VM_HANDLER(StwuBdnz) {
   const uint32_t ea =
       Gpr<W, kFwRa>(ctx, ip, fwd).u32 + static_cast<uint32_t>(int32_t{Packed16(ip)});
   if constexpr (Plain) {
-    if (!IsPlain(ea)) [[unlikely]]
+    if (!IsNoMmio(ea)) [[unlikely]]
       [[clang::musttail]] return StwuBdnz<W, false>(ctx, base, ip, fwd, th, ffwd);
     const uint32_t be = std::byteswap(Gpr<W, kFwRd>(ctx, ip, fwd).u32);
-    std::memcpy(base + ea, &be, 4);
+    std::memcpy(Host(base, ea), &be, 4);
   } else {
     Store<uint32_t>(base, ea, Gpr<W, kFwRd>(ctx, ip, fwd).u32);
   }
@@ -2757,12 +3211,12 @@ VM_HANDLER(RotateLwzxFast) {
   const uint32_t x = ip->rc == ip->ra ? static_cast<uint32_t>(t) : Gpr<W, kFwRc>(ctx, ip, fwd).u32;
   const uint32_t ea = x + static_cast<uint32_t>(t);
   if constexpr (Plain) {
-    // Check IsPlain before writing rT so the slow path sees the unmutated source if rT == rS.
-    if (!IsPlain(ea)) [[unlikely]]
+    // Check IsNoMmio before writing rT so the slow path sees the unmutated source if rT == rS.
+    if (!IsNoMmio(ea)) [[unlikely]]
       [[clang::musttail]] return RotateLwzxFast<W, false>(ctx, base, ip, fwd, th, ffwd);
     R(ctx, ip->ra).u64 = t;
     uint32_t raw;
-    std::memcpy(&raw, base + ea, 4);
+    std::memcpy(&raw, Host(base, ea), 4);
     const uint64_t v = std::byteswap(raw);
     R(ctx, ip->rd).u64 = v;
     [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, v, th, ffwd);
@@ -2816,8 +3270,9 @@ VM_HANDLER(FpBlock) {
   ctx->fpscr.DisableFlushMode();
   const uint32_t ea = Gpr<W, kFwRa>(ctx, ip, fwd).u32 + ip->imm;
   constexpr uint32_t kStride = Single ? 4u : 8u;
-  if (ea > MMIOBlockBase(MMIOBlock::kGPU) - N * kStride) [[unlikely]]
+  if (!IsContiguousRam(ea, N * kStride)) [[unlikely]]
     [[clang::musttail]] return FpBlockSlow<Single, IsStore>(ctx, base, ip, fwd, th, ffwd);
+  uint8_t* mem = Host(base, ea);
   PPCRegister* fbase = &F(ctx, ip->rd);
   if constexpr (IsStore) {
 #if defined(__aarch64__)
@@ -2825,11 +3280,11 @@ VM_HANDLER(FpBlock) {
       const float64x2_t d01 = vld1q_f64(&fbase[0].f64);
       const float64x2_t d23 = vld1q_f64(&fbase[2].f64);
       const float32x4_t f03 = vcvt_high_f32_f64(vcvt_f32_f64(d01), d23);
-      vst1q_u8(base + ea, vrev32q_u8(vreinterpretq_u8_f32(f03)));
+      vst1q_u8(mem, vrev32q_u8(vreinterpretq_u8_f32(f03)));
       if constexpr (N == 6) {
         const float64x2_t d45 = vld1q_f64(&fbase[4].f64);
         const float32x2_t f45 = vcvt_f32_f64(d45);
-        vst1_u8(base + ea + 16, vrev32_u8(vreinterpret_u8_f32(f45)));
+        vst1_u8(mem + 16, vrev32_u8(vreinterpret_u8_f32(f45)));
       }
       VM_NEXT();
     }
@@ -2838,23 +3293,23 @@ VM_HANDLER(FpBlock) {
       if constexpr (Single) {
         const uint32_t be =
             std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(fbase[k].f64)));
-        std::memcpy(base + ea + k * 4, &be, 4);
+        std::memcpy(mem + k * 4, &be, 4);
       } else {
         const uint64_t be = std::byteswap(fbase[k].u64);
-        std::memcpy(base + ea + k * 8, &be, 8);
+        std::memcpy(mem + k * 8, &be, 8);
       }
     }
     VM_NEXT();
   } else {
 #if defined(__aarch64__)
     if constexpr (Single && (N == 4 || N == 6)) {
-      const float32x4_t f03 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(base + ea)));
+      const float32x4_t f03 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(mem)));
       const float64x2_t d01 = vcvt_f64_f32(vget_low_f32(f03));
       const float64x2_t d23 = vcvt_high_f64_f32(f03);
       vst1q_f64(&fbase[0].f64, d01);
       vst1q_f64(&fbase[2].f64, d23);
       if constexpr (N == 6) {
-        const float32x2_t f45 = vreinterpret_f32_u8(vrev32_u8(vld1_u8(base + ea + 16)));
+        const float32x2_t f45 = vreinterpret_f32_u8(vrev32_u8(vld1_u8(mem + 16)));
         const float64x2_t d45 = vcvt_f64_f32(f45);
         vst1q_f64(&fbase[4].f64, d45);
         VM_NEXT_FFWD(vgetq_lane_f64(d45, 1));
@@ -2867,12 +3322,12 @@ VM_HANDLER(FpBlock) {
     for (unsigned k = 0; k < N; ++k) {
       if constexpr (Single) {
         uint32_t raw;
-        std::memcpy(&raw, base + ea + k * 4, 4);
+        std::memcpy(&raw, mem + k * 4, 4);
         last = static_cast<double>(std::bit_cast<float>(std::byteswap(raw)));
         fbase[k].f64 = last;
       } else {
         uint64_t raw;
-        std::memcpy(&raw, base + ea + k * 8, 8);
+        std::memcpy(&raw, mem + k * 8, 8);
         fbase[k].u64 = std::byteswap(raw);
         last = fbase[k].f64;
       }
@@ -2914,26 +3369,27 @@ VM_HANDLER(FpBlockStoreBdnz) {
   const uint64_t a = R(ctx, ip->ra).u64;
   const uint32_t ea =
       static_cast<uint32_t>(a) + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
-  if (ea > MMIOBlockBase(MMIOBlock::kGPU) - N * 4u) [[unlikely]]
+  if (!IsContiguousRam(ea, N * 4u)) [[unlikely]]
     [[clang::musttail]] return FpBlockStoreBdnzSlow(ctx, base, ip, fwd, th, ffwd);
+  uint8_t* mem = Host(base, ea);
   const PPCRegister* fbase = &F(ctx, ip->rd);
 #if defined(__aarch64__)
   if constexpr (N == 4 || N == 6) {
     const float64x2_t d01 = vld1q_f64(&fbase[0].f64);
     const float64x2_t d23 = vld1q_f64(&fbase[2].f64);
     const float32x4_t f03 = vcvt_high_f32_f64(vcvt_f32_f64(d01), d23);
-    vst1q_u8(base + ea, vrev32q_u8(vreinterpretq_u8_f32(f03)));
+    vst1q_u8(mem, vrev32q_u8(vreinterpretq_u8_f32(f03)));
     if constexpr (N == 6) {
       const float64x2_t d45 = vld1q_f64(&fbase[4].f64);
       const float32x2_t f45 = vcvt_f32_f64(d45);
-      vst1_u8(base + ea + 16, vrev32_u8(vreinterpret_u8_f32(f45)));
+      vst1_u8(mem + 16, vrev32_u8(vreinterpret_u8_f32(f45)));
     }
   } else
 #endif
   {
     for (unsigned k = 0; k < N; ++k) {
       const uint32_t be = std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(fbase[k].f64)));
-      std::memcpy(base + ea + k * 4, &be, 4);
+      std::memcpy(mem + k * 4, &be, 4);
     }
   }
   const uint64_t step = static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm >> 16)});
@@ -3161,15 +3617,14 @@ VM_HANDLER(CountedFpArrayLoop) {
   const uint32_t chunk = (low == 0 || low > 1024u) ? 1024u : low;
   const uint64_t p64 = R(ctx, ip->ra).u64;
   const uint32_t p32 = static_cast<uint32_t>(p64);
-  const uint64_t p_hi =
-      uint64_t{p32} + uint64_t{chunk - 1} * static_cast<uint64_t>(stride) + max_end;
-  if (d_ld < 0 || d_st < 0 || stride < 0 || p_hi > MMIOBlockBase(MMIOBlock::kGPU)) [[unlikely]] {
+  const uint64_t p_span = uint64_t{chunk - 1} * static_cast<uint64_t>(stride) + max_end;
+  if (d_ld < 0 || d_st < 0 || stride < 0 || !IsContiguousRam(p32, p_span)) [[unlikely]] {
     [[clang::musttail]] return CountedFpArrayLoopSlow(ctx, base, ip, fwd, th, ffwd);
   }
   R(ctx, ip->ra).u64 = p64 + static_cast<uint64_t>(int64_t{stride} * static_cast<int64_t>(chunk));
   ctx->ctr.u64 = ctr - chunk;
 
-  uint8_t* pp = base + p32;
+  uint8_t* pp = Host(base, p32);
   uint32_t rem = chunk;
   auto run_fp = [&](auto tag_op, uint32_t m) {
     constexpr Fp Op = tag_op.value;
@@ -3274,11 +3729,25 @@ VM_HANDLER(FpPair) {
   const uint32_t ea0 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
   const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
   if constexpr (Plain) {
-    if (!IsPlain(ea0) || !IsPlain(ea1)) [[unlikely]]
+    if (!IsNoMmio(ea0) || !IsNoMmio(ea1)) [[unlikely]]
       [[clang::musttail]] return FpPair<Single, IsStore, W, false>(ctx, base, ip, fwd, th, ffwd);
   }
   if constexpr (IsStore) {
-    if constexpr (Single) {
+    if constexpr (Plain) {
+      if constexpr (Single) {
+        const uint32_t b0 =
+            std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(F(ctx, ip->rd).f64)));
+        const uint32_t b1 =
+            std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(F(ctx, ip->rc).f64)));
+        std::memcpy(Host(base, ea0), &b0, 4);
+        std::memcpy(Host(base, ea1), &b1, 4);
+      } else {
+        const uint64_t b0 = std::byteswap(F(ctx, ip->rd).u64);
+        const uint64_t b1 = std::byteswap(F(ctx, ip->rc).u64);
+        std::memcpy(Host(base, ea0), &b0, 8);
+        std::memcpy(Host(base, ea1), &b1, 8);
+      }
+    } else if constexpr (Single) {
       Store<uint32_t>(base, ea0, std::bit_cast<uint32_t>(static_cast<float>(F(ctx, ip->rd).f64)));
       Store<uint32_t>(base, ea1, std::bit_cast<uint32_t>(static_cast<float>(F(ctx, ip->rc).f64)));
     } else {
@@ -3288,7 +3757,21 @@ VM_HANDLER(FpPair) {
     VM_NEXT();
   } else {
     PPCRegister f0, f1;
-    if constexpr (Single) {
+    if constexpr (Plain) {
+      if constexpr (Single) {
+        uint32_t r0, r1;
+        std::memcpy(&r0, Host(base, ea0), 4);
+        std::memcpy(&r1, Host(base, ea1), 4);
+        f0.f64 = static_cast<double>(std::bit_cast<float>(std::byteswap(r0)));
+        f1.f64 = static_cast<double>(std::bit_cast<float>(std::byteswap(r1)));
+      } else {
+        uint64_t r0, r1;
+        std::memcpy(&r0, Host(base, ea0), 8);
+        std::memcpy(&r1, Host(base, ea1), 8);
+        f0.u64 = std::byteswap(r0);
+        f1.u64 = std::byteswap(r1);
+      }
+    } else if constexpr (Single) {
       f0.f64 = static_cast<double>(std::bit_cast<float>(Load<uint32_t>(base, ea0)));
       f1.f64 = static_cast<double>(std::bit_cast<float>(Load<uint32_t>(base, ea1)));
     } else {
@@ -3315,11 +3798,11 @@ VM_HANDLER(LoadCmpBranch) {
   uint64_t v;
   if constexpr (Plain) {
     // The MMIO path needs a stack frame; a separate handler keeps it off this one.
-    if (!IsPlain(ea)) [[unlikely]]
+    if (!IsNoMmio(ea)) [[unlikely]]
       [[clang::musttail]] return LoadCmpBranch<T, Update, SignedCmp, Bit, Sense, W, false>(
           ctx, base, ip, fwd, th, ffwd);
     T raw;
-    std::memcpy(&raw, base + ea, sizeof(T));
+    std::memcpy(&raw, Host(base, ea), sizeof(T));
     if constexpr (sizeof(T) > 1)
       raw = std::byteswap(raw);
     v = raw;
@@ -3434,8 +3917,7 @@ VM_HANDLER(ScanAluLoop) {
   const uint32_t ea0 = static_cast<uint32_t>(R(ctx, ip->ra).u64);
   const uint32_t next_ea = ea0 + static_cast<uint32_t>(disp_s);
   if (disp_s <= 0 || disp_s > 16 ||
-      next_ea > MMIOBlockBase(MMIOBlock::kGPU) - 1024u * static_cast<uint32_t>(disp_s))
-      [[unlikely]] {
+      !IsContiguousRam(next_ea, 1024u * static_cast<uint32_t>(disp_s))) [[unlikely]] {
     [[clang::musttail]] return ScanAluLoopSlow<T>(ctx, base, ip, fwd, th, ffwd);
   }
   const bool is_signed = (ip->rb & 0x10) != 0;
@@ -3444,7 +3926,8 @@ VM_HANDLER(ScanAluLoop) {
                 : (ip->imm >> 16);
   uint64_t acc = Ops >= 1 ? R(ctx, ip->rc).u64 : 0;
   const uint64_t k = Ops == 2 ? R(ctx, (ip + 1)->rd).u64 : 0;
-  const uint8_t* p = base + next_ea;
+  const uint8_t* const p_start = Host(base, next_ea);
+  const uint8_t* p = p_start;
   uint32_t rem = 1024u;
   uint64_t v = 0;
   do {
@@ -3455,7 +3938,7 @@ VM_HANDLER(ScanAluLoop) {
     v = raw;
     if ((static_cast<uint32_t>(v) == r_val) == SenseExit) {
       R(ctx, ip->rd).u64 = v;
-      R(ctx, ip->ra).u32 = static_cast<uint32_t>(p - base);
+      R(ctx, ip->ra).u32 = next_ea + static_cast<uint32_t>(p - p_start);
       if constexpr (Ops >= 1)
         R(ctx, ip->rc).u64 = acc;
       bool lt, gt, eq;
@@ -3483,7 +3966,8 @@ VM_HANDLER(ScanAluLoop) {
       acc = PairOp<Op2>(acc, k);
     p += disp_s;
   } while (--rem);
-  R(ctx, ip->ra).u32 = static_cast<uint32_t>(p - base) - static_cast<uint32_t>(disp_s);
+  R(ctx, ip->ra).u32 =
+      next_ea + static_cast<uint32_t>(p - p_start) - static_cast<uint32_t>(disp_s);
   if constexpr (Ops >= 1)
     R(ctx, ip->rc).u64 = acc;
   if (StopRequested(th)) [[unlikely]]
@@ -3515,7 +3999,7 @@ VM_HANDLER(PtrChaseLoop) {
   for (;;) {
     const uint32_t ea = p + disp;
     if constexpr (Plain) {
-      if (!IsPlain(ea)) [[unlikely]] {
+      if (!IsNoMmio(ea)) [[unlikely]] {
         R(ctx, ip->rd).u64 = p;
         if constexpr (Count)
           R(ctx, ip->ra).u64 = cnt;
@@ -3523,7 +4007,7 @@ VM_HANDLER(PtrChaseLoop) {
                                                                          ffwd);
       }
       uint32_t raw;
-      std::memcpy(&raw, base + ea, 4);
+      std::memcpy(&raw, Host(base, ea), 4);
       p = std::byteswap(raw);
     } else {
       p = Load<uint32_t>(base, ea);
@@ -3574,14 +4058,14 @@ VM_HANDLER(AluStoreStepBdnz) {
   const uint32_t ea =
       static_cast<uint32_t>(p) + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
   if constexpr (Plain) {
-    if (!IsPlain(ea)) [[unlikely]]
+    if (!IsNoMmio(ea)) [[unlikely]]
       [[clang::musttail]] return AluStoreStepBdnz<Op, W, false>(ctx, base, ip, fwd, th, ffwd);
   }
   const uint64_t v = PairOp<Op>(Gpr<W, kFwRa>(ctx, ip, fwd).u64, Gpr<W, kFwRb>(ctx, ip, fwd).u64);
   R(ctx, ip->rd).u64 = v;
   if constexpr (Plain) {
     const uint32_t be = std::byteswap(static_cast<uint32_t>(v));
-    std::memcpy(base + ea, &be, 4);
+    std::memcpy(Host(base, ea), &be, 4);
   } else {
     Store<uint32_t>(base, ea, static_cast<uint32_t>(v));
   }
@@ -3792,6 +4276,896 @@ VM_HANDLER(FcmpBranch) {
     VM_BRANCH(t);
   }
   VM_NEXT();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave 5 superinstructions: 64-bit prologue/epilogue, real-game counted loops, hot pairs/triples
+
+/** Two ld or two std off one base: rd, rc regs, ra base, imm d0|(d1<<16). */
+template <bool IsStore, unsigned W, bool Plain = true>
+VM_HANDLER(DwordPair) {
+  const uint32_t a = Gpr<W, kFwRa>(ctx, ip, fwd).u32;
+  const uint32_t ea0 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t ea1 = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
+  if constexpr (Plain) {
+    if (!IsNoMmio(ea0) || !IsNoMmio(ea1)) [[unlikely]]
+      [[clang::musttail]] return DwordPair<IsStore, W, false>(ctx, base, ip, fwd, th, ffwd);
+  }
+  if constexpr (IsStore) {
+    if constexpr (Plain) {
+      const uint64_t v0 = std::byteswap(R(ctx, ip->rd).u64);
+      const uint64_t v1 = std::byteswap(R(ctx, ip->rc).u64);
+      std::memcpy(Host(base, ea0), &v0, 8);
+      std::memcpy(Host(base, ea1), &v1, 8);
+    } else {
+      Store<uint64_t>(base, ea0, R(ctx, ip->rd).u64);
+      Store<uint64_t>(base, ea1, R(ctx, ip->rc).u64);
+    }
+    VM_NEXT();
+  } else {
+    uint64_t v0, v1;
+    if constexpr (Plain) {
+      std::memcpy(&v0, Host(base, ea0), 8);
+      std::memcpy(&v1, Host(base, ea1), 8);
+      v0 = std::byteswap(v0);
+      v1 = std::byteswap(v1);
+    } else {
+      v0 = Load<uint64_t>(base, ea0);
+      v1 = Load<uint64_t>(base, ea1);
+    }
+    R(ctx, ip->rd).u64 = v0;
+    R(ctx, ip->rc).u64 = v1;
+    VM_NEXT_FWD(v1);
+  }
+}
+
+/**
+ * Contiguous block of N (3..18) ld or std off one base for consecutive GPRs first..first+N-1
+ * (first >= 4 so GprSlot(k) == k) at displacements d0, d0+8, ..., d0+(N-1)*8:
+ * rd=first, ra=base_slot, rb=N, imm=d0.
+ */
+template <bool IsStore>
+[[gnu::noinline]] VM_HANDLER(DwordBlockSlow) {
+  const uint32_t a = R(ctx, ip->ra).u32;
+  const uint32_t base_ea = a + ip->imm;
+  const uint32_t first = ip->rd, n = ip->rb;
+  uint64_t last = fwd;
+  for (uint32_t k = 0; k < n; ++k) {
+    const uint32_t ea = base_ea + k * 8u;
+    if constexpr (IsStore) {
+      Store<uint64_t>(base, ea, R(ctx, first + k).u64);
+    } else {
+      last = Load<uint64_t>(base, ea);
+      R(ctx, first + k).u64 = last;
+    }
+  }
+  if constexpr (IsStore)
+    VM_NEXT();
+  else
+    VM_NEXT_FWD(last);
+}
+
+template <bool IsStore, unsigned W>
+VM_HANDLER(DwordBlock) {
+  const uint32_t ea = Gpr<W, kFwRa>(ctx, ip, fwd).u32 + ip->imm;
+  const uint32_t n = ip->rb;
+  if (!IsContiguousRam(ea, uint64_t{n} * 8u)) [[unlikely]]
+    [[clang::musttail]] return DwordBlockSlow<IsStore>(ctx, base, ip, fwd, th, ffwd);
+  uint8_t* mem = Host(base, ea);
+  PPCRegister* regs = &R(ctx, ip->rd);
+  if constexpr (IsStore) {
+    uint32_t k = 0;
+#if defined(__aarch64__)
+    for (; k + 2 <= n; k += 2) {
+      const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(&regs[k]));
+      vst1q_u8(mem + k * 8u, vrev64q_u8(v));
+    }
+#endif
+    for (; k < n; ++k) {
+      const uint64_t be = std::byteswap(regs[k].u64);
+      std::memcpy(mem + k * 8u, &be, 8);
+    }
+    VM_NEXT();
+  } else {
+    uint32_t k = 0;
+#if defined(__aarch64__)
+    for (; k + 2 <= n; k += 2) {
+      const uint8x16_t v = vld1q_u8(mem + k * 8u);
+      vst1q_u8(reinterpret_cast<uint8_t*>(&regs[k]), vrev64q_u8(v));
+    }
+#endif
+    for (; k < n; ++k) {
+      uint64_t raw;
+      std::memcpy(&raw, mem + k * 8u, 8);
+      regs[k].u64 = std::byteswap(raw);
+    }
+    VM_NEXT_FWD(regs[n - 1].u64);
+  }
+}
+
+/** Inline prologue: mflr rX ; stw rX, d1(r1) ; stwu r1, d2(r1). rd=rX, imm=d1(i16)|(d2<<16). */
+template <bool Plain = true>
+VM_HANDLER(MflrStwStwu) {
+  const uint32_t r1 = R(ctx, GprSlot(1)).u32;
+  const uint32_t ea1 = r1 + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t ea2 = r1 + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
+  if constexpr (Plain) {
+    if (!IsNoMmio(ea1) || !IsNoMmio(ea2)) [[unlikely]]
+      [[clang::musttail]] return MflrStwStwu<false>(ctx, base, ip, fwd, th, ffwd);
+    const uint64_t lr = ctx->lr;
+    R(ctx, ip->rd).u64 = lr;
+    const uint32_t be_lr = std::byteswap(static_cast<uint32_t>(lr));
+    const uint32_t be_r1 = std::byteswap(r1);
+    std::memcpy(Host(base, ea1), &be_lr, 4);
+    std::memcpy(Host(base, ea2), &be_r1, 4);
+  } else {
+    const uint64_t lr = ctx->lr;
+    R(ctx, ip->rd).u64 = lr;
+    Store<uint32_t>(base, ea1, static_cast<uint32_t>(lr));
+    Store<uint32_t>(base, ea2, r1);
+  }
+  R(ctx, GprSlot(1)).u32 = ea2;
+  VM_NEXT();
+}
+
+/** Inline epilogue: [addi r1,r1,frame ;] lwz rX,d(r1) ; mtlr rX ; blr. rd=rX, imm=d|(frame<<16). */
+template <bool HasAddi, bool Plain = true>
+VM_HANDLER(EpilogueLwzMtlrBlr) {
+  uint64_t sp = R(ctx, GprSlot(1)).u64;
+  const uint64_t new_sp =
+      HasAddi ? (sp + static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm >> 16)})) : sp;
+  const uint32_t ea =
+      static_cast<uint32_t>(new_sp) + static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  uint64_t v;
+  if constexpr (Plain) {
+    if (!IsNoMmio(ea)) [[unlikely]]
+      [[clang::musttail]] return EpilogueLwzMtlrBlr<HasAddi, false>(ctx, base, ip, fwd, th, ffwd);
+    uint32_t raw;
+    std::memcpy(&raw, Host(base, ea), 4);
+    v = std::byteswap(raw);
+  } else {
+    v = Load<uint32_t>(base, ea);
+  }
+  if constexpr (HasAddi)
+    R(ctx, GprSlot(1)).u64 = new_sp;
+  R(ctx, ip->rd).u64 = v;
+  ctx->lr = v;
+  VM_RETURN();
+}
+
+/** mtlr rX ; blr: ra=rX. */
+template <unsigned W>
+VM_HANDLER(MtlrBlr) {
+  const uint64_t v = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  ctx->lr = v;
+  VM_RETURN();
+}
+
+/**
+ * Counted word-fill loop (XDK memset inner loop):
+ *   K consecutive `stw rS, (d0 + 4*k)(rA)` (K=1,2,4) ; addi rA, rA, 4*K ; bdnz loop
+ * rd=rS, ra=rA, imm=d0 (signed 32). Runs 4096-iter chunks at native memory speed.
+ */
+template <unsigned K>
+[[gnu::noinline]] VM_HANDLER(CountedWordFillLoopSlow) {
+  const uint32_t val = R(ctx, ip->rd).u32;
+  uint64_t p64 = R(ctx, ip->ra).u64;
+  const uint32_t d0 = ip->imm;
+  uint64_t ctr = ctx->ctr.u64;
+  uint32_t iters = 0;
+  for (;;) {
+    const uint32_t ea = static_cast<uint32_t>(p64) + d0;
+    for (unsigned k = 0; k < K; ++k)
+      Store<uint32_t>(base, ea + k * 4u, val);
+    p64 += K * 4u;
+    --ctr;
+    if (static_cast<uint32_t>(ctr) == 0)
+      break;
+    if ((++iters & 1023u) == 0 && StopRequested(th)) [[unlikely]] {
+      R(ctx, ip->ra).u64 = p64;
+      ctx->ctr.u64 = ctr;
+      return;
+    }
+  }
+  R(ctx, ip->ra).u64 = p64;
+  ctx->ctr.u64 = ctr;
+  VM_NEXT_FWD(p64);
+}
+
+template <unsigned K>
+VM_HANDLER(CountedWordFillLoop) {
+  const uint64_t ctr = ctx->ctr.u64;
+  const uint32_t low = static_cast<uint32_t>(ctr);
+  const uint32_t chunk = (low == 0 || low > 4096u) ? 4096u : low;
+  const uint64_t p64 = R(ctx, ip->ra).u64;
+  const uint32_t ea = static_cast<uint32_t>(p64) + ip->imm;
+  const uint64_t bytes = uint64_t{chunk} * (K * 4u);
+  if (!IsContiguousRam(ea, bytes)) [[unlikely]]
+    [[clang::musttail]] return CountedWordFillLoopSlow<K>(ctx, base, ip, fwd, th, ffwd);
+  const uint32_t be = std::byteswap(R(ctx, ip->rd).u32);
+  uint8_t* p = Host(base, ea);
+  const uint64_t be64 = uint64_t{be} | (uint64_t{be} << 32);
+  if constexpr (K == 4) {
+#if defined(__aarch64__)
+    const uint32x4_t v = vdupq_n_u32(be);
+    for (uint32_t i = 0; i < chunk; ++i, p += 16)
+      vst1q_u8(p, vreinterpretq_u8_u32(v));
+#else
+    for (uint32_t i = 0; i < chunk; ++i, p += 16) {
+      std::memcpy(p, &be64, 8);
+      std::memcpy(p + 8, &be64, 8);
+    }
+#endif
+  } else if constexpr (K == 2) {
+    for (uint32_t i = 0; i < chunk; ++i, p += 8)
+      std::memcpy(p, &be64, 8);
+  } else {
+    for (uint32_t i = 0; i < chunk; ++i, p += 4)
+      std::memcpy(p, &be, 4);
+  }
+  const uint64_t new_p64 = p64 + bytes;
+  R(ctx, ip->ra).u64 = new_p64;
+  ctx->ctr.u64 = ctr - chunk;
+  if (ctx->ctr.u32 == 0)
+    VM_NEXT_FWD(new_p64);
+  if (StopRequested(th)) [[unlikely]]
+    return;
+  VM_GOTO(ip);
+}
+
+/**
+ * Counted update-load + update-store copy loop:
+ *   lfsu fD, d0(rA) ; stfsu fD, d1(rB) ; bdnz loop   (IsFp=true, T=uint32_t)
+ *   lbzu/lhzu/lwzu rD, d0(rA) ; stbu/sthu/stwu rD, d1(rB) ; bdnz loop (IsFp=false)
+ * rd=fD/rD, ra=rA, rb=rB, imm=d0(i16)|(d1<<16).
+ */
+template <bool IsFp, typename T>
+[[gnu::noinline]] VM_HANDLER(CountedUpdateCopyLoopSlow) {
+  if constexpr (IsFp)
+    ctx->fpscr.DisableFlushMode();
+  const uint32_t d0 = static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm)});
+  const uint32_t d1 = static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)});
+  uint32_t a = R(ctx, ip->ra).u32;
+  uint32_t b = R(ctx, ip->rb).u32;
+  uint64_t ctr = ctx->ctr.u64;
+  uint32_t iters = 0;
+  double last_f = 0.0;
+  uint64_t last_i = 0;
+  for (;;) {
+    a += d0;
+    b += d1;
+    if constexpr (IsFp) {
+      last_f = static_cast<double>(std::bit_cast<float>(Load<uint32_t>(base, a)));
+      Store<uint32_t>(base, b, std::bit_cast<uint32_t>(static_cast<float>(last_f)));
+    } else {
+      const T v = Load<T>(base, a);
+      last_i = v;
+      Store<T>(base, b, v);
+    }
+    --ctr;
+    if (static_cast<uint32_t>(ctr) == 0)
+      break;
+    if ((++iters & 1023u) == 0 && StopRequested(th)) [[unlikely]] {
+      if constexpr (IsFp)
+        F(ctx, ip->rd).f64 = last_f;
+      else
+        R(ctx, ip->rd).u64 = last_i;
+      R(ctx, ip->ra).u32 = a;
+      R(ctx, ip->rb).u32 = b;
+      ctx->ctr.u64 = ctr;
+      return;
+    }
+  }
+  R(ctx, ip->ra).u32 = a;
+  R(ctx, ip->rb).u32 = b;
+  ctx->ctr.u64 = ctr;
+  if constexpr (IsFp) {
+    F(ctx, ip->rd).f64 = last_f;
+    VM_NEXT_FFWD(last_f);
+  } else {
+    R(ctx, ip->rd).u64 = last_i;
+    VM_NEXT_FWD(last_i);
+  }
+}
+
+template <bool IsFp, typename T>
+VM_HANDLER(CountedUpdateCopyLoop) {
+  if constexpr (IsFp)
+    ctx->fpscr.DisableFlushMode();
+  const int32_t d0 = static_cast<int16_t>(ip->imm);
+  const int32_t d1 = static_cast<int16_t>(ip->imm >> 16);
+  const uint64_t ctr = ctx->ctr.u64;
+  const uint32_t low = static_cast<uint32_t>(ctr);
+  const uint32_t chunk = (low == 0 || low > 1024u) ? 1024u : low;
+  const uint32_t a0 = R(ctx, ip->ra).u32;
+  const uint32_t b0 = R(ctx, ip->rb).u32;
+  const uint32_t src_ea = a0 + static_cast<uint32_t>(d0);
+  const uint32_t dst_ea = b0 + static_cast<uint32_t>(d1);
+  if (d0 <= 0 || d1 <= 0 ||
+      !IsContiguousRam(src_ea, uint64_t{chunk - 1} * static_cast<uint64_t>(d0) + sizeof(T)) ||
+      !IsContiguousRam(dst_ea, uint64_t{chunk - 1} * static_cast<uint64_t>(d1) + sizeof(T)))
+      [[unlikely]] {
+    [[clang::musttail]] return CountedUpdateCopyLoopSlow<IsFp, T>(ctx, base, ip, fwd, th, ffwd);
+  }
+  const uint8_t* sp = Host(base, src_ea);
+  uint8_t* dp = Host(base, dst_ea);
+  double last_f = 0.0;
+  uint64_t last_i = 0;
+  uint32_t rem = chunk;
+  do {
+    if constexpr (IsFp) {
+      uint32_t raw;
+      std::memcpy(&raw, sp, 4);
+      last_f = static_cast<double>(std::bit_cast<float>(std::byteswap(raw)));
+      const uint32_t out = std::byteswap(std::bit_cast<uint32_t>(static_cast<float>(last_f)));
+      std::memcpy(dp, &out, 4);
+    } else {
+      T raw;
+      std::memcpy(&raw, sp, sizeof(T));
+      std::memcpy(dp, &raw, sizeof(T));
+      if constexpr (sizeof(T) > 1)
+        last_i = std::byteswap(raw);
+      else
+        last_i = raw;
+    }
+    sp += d0;
+    dp += d1;
+  } while (--rem);
+  R(ctx, ip->ra).u32 = a0 + static_cast<uint32_t>(d0) * chunk;
+  R(ctx, ip->rb).u32 = b0 + static_cast<uint32_t>(d1) * chunk;
+  ctx->ctr.u64 = ctr - chunk;
+  if constexpr (IsFp)
+    F(ctx, ip->rd).f64 = last_f;
+  else
+    R(ctx, ip->rd).u64 = last_i;
+  if (ctx->ctr.u32 == 0) {
+    if constexpr (IsFp)
+      VM_NEXT_FFWD(last_f);
+    else
+      VM_NEXT_FWD(last_i);
+  }
+  if (StopRequested(th)) [[unlikely]]
+    return;
+  VM_GOTO(ip);
+}
+
+/**
+ * Post-increment sentinel scan loop (e.g. UTF-16 wcslen / strlen without update-load):
+ *   lbz/lhz/lwz rV, d(rP) ; addi rP, rP, step ; cmp(l)wi crF, rV, imm ; bne/beq loop (wide 2-rec)
+ * ip:   rd=rV, ra=rP, rb=crF|(signed<<4), rc=sense_exit, imm=step(i16)|(cmp_imm<<16)
+ * ip+1: rd=disp_lo, ra=disp_hi (signed 16-bit load displacement)
+ */
+template <typename T>
+[[gnu::noinline]] VM_HANDLER(ScanStepLoopSlow) {
+  const int16_t step_s = static_cast<int16_t>(ip->imm);
+  uint16_t d_u16;
+  std::memcpy(&d_u16, &(ip + 1)->rd, 2);
+  const uint32_t disp = static_cast<uint32_t>(int32_t{static_cast<int16_t>(d_u16)});
+  const bool is_signed = (ip->rb & 0x10) != 0;
+  const uint32_t crf = ip->rb & 7;
+  const bool sense_exit = ip->rc != 0;
+  const uint32_t r_val =
+      is_signed ? static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)})
+                : (ip->imm >> 16);
+  uint64_t p64 = R(ctx, ip->ra).u64;
+  uint64_t v = 0;
+  uint32_t iters = 0;
+  for (;;) {
+    v = Load<T>(base, static_cast<uint32_t>(p64) + disp);
+    p64 += static_cast<uint64_t>(int64_t{step_s});
+    if ((static_cast<uint32_t>(v) == r_val) == sense_exit)
+      break;
+    if ((++iters & 1023u) == 0 && StopRequested(th)) [[unlikely]] {
+      R(ctx, ip->rd).u64 = v;
+      R(ctx, ip->ra).u64 = p64;
+      return;
+    }
+  }
+  R(ctx, ip->rd).u64 = v;
+  R(ctx, ip->ra).u64 = p64;
+  bool lt, gt, eq;
+  if (is_signed) {
+    const int32_t l = static_cast<int32_t>(v), r = static_cast<int32_t>(r_val);
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  } else {
+    const uint32_t l = static_cast<uint32_t>(v), r = r_val;
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  std::memcpy(&CR(ctx, crf), &field, sizeof(field));
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, p64, th, ffwd);
+}
+
+template <typename T, bool SenseExit>
+VM_HANDLER(ScanStepLoop) {
+  const int32_t step_s = static_cast<int16_t>(ip->imm);
+  uint16_t d_u16;
+  std::memcpy(&d_u16, &(ip + 1)->rd, 2);
+  const int32_t disp_s = static_cast<int16_t>(d_u16);
+  const uint64_t p64 = R(ctx, ip->ra).u64;
+  const uint32_t ea0 = static_cast<uint32_t>(p64) + static_cast<uint32_t>(disp_s);
+  if (step_s <= 0 || step_s > 16 ||
+      !IsContiguousRam(ea0, 1024u * static_cast<uint32_t>(step_s))) [[unlikely]] {
+    [[clang::musttail]] return ScanStepLoopSlow<T>(ctx, base, ip, fwd, th, ffwd);
+  }
+  const bool is_signed = (ip->rb & 0x10) != 0;
+  const uint32_t r_val =
+      is_signed ? static_cast<uint32_t>(int32_t{static_cast<int16_t>(ip->imm >> 16)})
+                : (ip->imm >> 16);
+  const uint8_t* const p_start = Host(base, ea0);
+  const uint8_t* p = p_start;
+  uint32_t rem = 1024u;
+  uint64_t v = 0;
+  do {
+    T raw;
+    std::memcpy(&raw, p, sizeof(T));
+    if constexpr (sizeof(T) > 1)
+      raw = std::byteswap(raw);
+    v = raw;
+    p += step_s;
+    if ((static_cast<uint32_t>(v) == r_val) == SenseExit) {
+      const uint64_t new_p64 = p64 + static_cast<uint64_t>(p - p_start);
+      R(ctx, ip->rd).u64 = v;
+      R(ctx, ip->ra).u64 = new_p64;
+      bool lt, gt, eq;
+      if (is_signed) {
+        const int32_t l = static_cast<int32_t>(v), r = static_cast<int32_t>(r_val);
+        lt = l < r;
+        gt = l > r;
+        eq = l == r;
+      } else {
+        const uint32_t l = static_cast<uint32_t>(v), r = r_val;
+        lt = l < r;
+        gt = l > r;
+        eq = l == r;
+      }
+      const uint32_t field =
+          uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+      std::memcpy(&CR(ctx, ip->rb & 7), &field, sizeof(field));
+      [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, new_p64, th, ffwd);
+    }
+  } while (--rem);
+  R(ctx, ip->ra).u64 = p64 + static_cast<uint64_t>(p - p_start);
+  if (StopRequested(th)) [[unlikely]] {
+    R(ctx, ip->rd).u64 = v;
+    return;
+  }
+  VM_GOTO(ip);
+}
+
+/** addic. rD,rA,simm16 ; bc cr0, target: rd=rD, ra=rA, rb|rc=simm16, imm=rel_target. */
+template <unsigned Bit, bool Sense, unsigned W>
+VM_HANDLER(AddicRcBranch) {
+  const PPCRegister a = Gpr<W, kFwRa>(ctx, ip, fwd);
+  const int32_t simm = Packed16(ip);
+  const uint32_t uimm = static_cast<uint32_t>(simm);
+  ctx->xer.ca = a.u32 > ~uimm;
+  const uint64_t v = a.u64 + static_cast<uint64_t>(int64_t{simm});
+  R(ctx, ip->rd).u64 = v;
+  const int32_t sv = static_cast<int32_t>(v);
+  const bool lt = sv < 0, gt = sv > 0, eq = sv == 0;
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  std::memcpy(&ctx->cr0, &field, sizeof(field));
+  fwd = v;
+  if ((Bit == 0 ? lt : Bit == 1 ? gt : eq) == Sense) {
+    const VmInsn* t = Rel(ip);
+    VM_BRANCH(t);
+  }
+  VM_NEXT();
+}
+
+/** andi. rA,rS,uimm16 ; bc cr0, target: rd=rA, ra=rS, rb|rc=uimm16, imm=rel_target. */
+template <unsigned Bit, bool Sense, unsigned W>
+VM_HANDLER(AndiRcBranch) {
+  const uint64_t v = Gpr<W, kFwRa>(ctx, ip, fwd).u64 & uint64_t{PackedU16(ip)};
+  R(ctx, ip->rd).u64 = v;
+  const int32_t sv = static_cast<int32_t>(v);
+  const bool lt = sv < 0, gt = sv > 0, eq = sv == 0;
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  std::memcpy(&ctx->cr0, &field, sizeof(field));
+  fwd = v;
+  if ((Bit == 0 ? lt : Bit == 1 ? gt : eq) == Sense) {
+    const VmInsn* t = Rel(ip);
+    VM_BRANCH(t);
+  }
+  VM_NEXT();
+}
+
+/** add./subf./and./or.(mr.) ; bc cr0, target: rd=rD, ra=rA, rb=rB, rc=(bit*8)|(sense<<5), imm=rel. */
+template <Alu Op, unsigned W>
+VM_HANDLER(AluDotBranch) {
+  const uint64_t a = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  const uint64_t b = Gpr<W, kFwRb>(ctx, ip, fwd).u64;
+  uint64_t v = 0;
+  if constexpr (Op == Alu::kAdd)
+    v = a + b;
+  if constexpr (Op == Alu::kSubf)
+    v = b - a;
+  if constexpr (Op == Alu::kAnd)
+    v = a & b;
+  if constexpr (Op == Alu::kOr)
+    v = a | b;
+  R(ctx, ip->rd).u64 = v;
+  const int32_t sv = static_cast<int32_t>(v);
+  const uint32_t field = uint32_t{sv < 0} | (uint32_t{sv > 0} << 8) | (uint32_t{sv == 0} << 16) |
+                         (uint32_t{ctx->xer.so} << 24);
+  std::memcpy(&ctx->cr0, &field, sizeof(field));
+  fwd = v;
+  const uint8_t flags = ip->rc;
+  if ((((field >> (flags & 0x1Fu)) & 1u) != 0) == (((flags >> 5) & 1u) != 0)) {
+    const VmInsn* t = Rel(ip);
+    VM_BRANCH(t);
+  }
+  VM_NEXT();
+}
+
+/** rlwinm. rA,rS,sh,mb,me ; bc cr0, target (wide 2-rec): ip rd=rA,ra=rS,rb=sh,rc=flags,imm=mask; ip+1 imm=rel. */
+template <bool Wrap, unsigned W>
+VM_HANDLER(RlwDotBranch) {
+  const PPCRegister a = Gpr<W, kFwRa>(ctx, ip, fwd);
+  const uint64_t mask = uint64_t{ip->imm} | (Wrap ? 0xFFFFFFFF00000000ull : 0);
+  const uint64_t v = __builtin_rotateleft64(a.u32 | (a.u64 << 32), ip->rb) & mask;
+  R(ctx, ip->rd).u64 = v;
+  const int32_t sv = static_cast<int32_t>(v);
+  const uint32_t field = uint32_t{sv < 0} | (uint32_t{sv > 0} << 8) | (uint32_t{sv == 0} << 16) |
+                         (uint32_t{ctx->xer.so} << 24);
+  std::memcpy(&ctx->cr0, &field, sizeof(field));
+  fwd = v;
+  const uint8_t flags = ip->rc;
+  if ((((field >> (flags & 0x1Fu)) & 1u) != 0) == (((flags >> 5) & 1u) != 0)) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/**
+ * rlwinm rT,rS,sh,mb,me (no wrap) ; cmp(l)wi crF,rT,imm ; bc crF, target (wide 2-rec):
+ * ip:   rd=rT, ra=rS, rb=sh, rc=crF|(bit<<3)|(sense<<5), imm=mask32
+ * ip+1: rb|rc=cmp_imm16, imm=rel_target
+ */
+template <bool SignedCmp, unsigned W>
+VM_HANDLER(RotateCmpBranch) {
+  const PPCRegister a = Gpr<W, kFwRa>(ctx, ip, fwd);
+  const uint64_t v = __builtin_rotateleft64(a.u32 | (a.u64 << 32), ip->rb) & ip->imm;
+  R(ctx, ip->rd).u64 = v;
+  const VmInsn* n = ip + 1;
+  bool lt, gt, eq;
+  if constexpr (SignedCmp) {
+    const int32_t l = static_cast<int32_t>(v), r = Packed16(n);
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  } else {
+    const uint32_t l = static_cast<uint32_t>(v), r = PackedU16(n);
+    lt = l < r;
+    gt = l > r;
+    eq = l == r;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  const uint8_t meta = ip->rc;
+  std::memcpy(&CR(ctx, meta & 7u), &field, sizeof(field));
+  fwd = v;
+  const unsigned shift = ((meta >> 3) & 3u) * 8u;
+  if ((((field >> shift) & 1u) != 0) == (((meta >> 5) & 1u) != 0)) {
+    const VmInsn* t = Rel(n);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/** Two consecutive addi/li in one 16-byte record: rd=d0, ra=a0, rb=d1, rc=a1, imm=simm0|(simm1<<16). */
+template <bool Li0, bool Li1, unsigned W>
+VM_HANDLER(AddiPair) {
+  const uint64_t s0 = Li0 ? 0ull : Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  const uint64_t v0 = s0 + static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm)});
+  R(ctx, ip->rd).u64 = v0;
+  const uint64_t s1 =
+      Li1 ? 0ull : (ip->rc == ip->rd ? v0 : Gpr<W, kFwRc>(ctx, ip, fwd).u64);
+  const uint64_t v1 = s1 + static_cast<uint64_t>(int64_t{static_cast<int16_t>(ip->imm >> 16)});
+  R(ctx, ip->rb).u64 = v1;
+  VM_NEXT_FWD(v1);
+}
+
+enum class LisMemKind { kLwz, kLhz, kLbz, kLd, kStw, kStd, kLfs, kLfd, kStfs, kStfd };
+
+/**
+ * lis rA, hi ; mem rD, lo(rA) in one 16-byte record:
+ * rd=rD/fD, ra=rA, rb|rc=hi16, imm=precomputed 32-bit EA ((hi<<16) + simm16(lo)).
+ */
+template <LisMemKind K>
+VM_HANDLER(LisMem) {
+  const uint64_t hi = static_cast<uint64_t>(int64_t{static_cast<int32_t>(uint32_t{PackedU16(ip)} << 16)});
+  R(ctx, ip->ra).u64 = hi;
+  const uint32_t ea = ip->imm;
+  if constexpr (K == LisMemKind::kLwz) {
+    const uint64_t v = Load<uint32_t>(base, ea);
+    R(ctx, ip->rd).u64 = v;
+    VM_NEXT_FWD(v);
+  } else if constexpr (K == LisMemKind::kLhz) {
+    const uint64_t v = Load<uint16_t>(base, ea);
+    R(ctx, ip->rd).u64 = v;
+    VM_NEXT_FWD(v);
+  } else if constexpr (K == LisMemKind::kLbz) {
+    const uint64_t v = Load<uint8_t>(base, ea);
+    R(ctx, ip->rd).u64 = v;
+    VM_NEXT_FWD(v);
+  } else if constexpr (K == LisMemKind::kLd) {
+    const uint64_t v = Load<uint64_t>(base, ea);
+    R(ctx, ip->rd).u64 = v;
+    VM_NEXT_FWD(v);
+  } else if constexpr (K == LisMemKind::kStw) {
+    Store<uint32_t>(base, ea, R(ctx, ip->rd).u32);
+    VM_NEXT_FWD(hi);
+  } else if constexpr (K == LisMemKind::kStd) {
+    Store<uint64_t>(base, ea, R(ctx, ip->rd).u64);
+    VM_NEXT_FWD(hi);
+  } else if constexpr (K == LisMemKind::kLfs) {
+    ctx->fpscr.DisableFlushMode();
+    const double d = static_cast<double>(std::bit_cast<float>(Load<uint32_t>(base, ea)));
+    F(ctx, ip->rd).f64 = d;
+    VM_NEXT_FFWD(d);
+  } else if constexpr (K == LisMemKind::kLfd) {
+    ctx->fpscr.DisableFlushMode();
+    PPCRegister f;
+    f.u64 = Load<uint64_t>(base, ea);
+    F(ctx, ip->rd) = f;
+    VM_NEXT_FFWD(f.f64);
+  } else if constexpr (K == LisMemKind::kStfs) {
+    ctx->fpscr.DisableFlushMode();
+    Store<uint32_t>(base, ea, std::bit_cast<uint32_t>(static_cast<float>(F(ctx, ip->rd).f64)));
+    VM_NEXT_FWD(hi);
+  } else if constexpr (K == LisMemKind::kStfd) {
+    ctx->fpscr.DisableFlushMode();
+    Store<uint64_t>(base, ea, F(ctx, ip->rd).u64);
+    VM_NEXT_FWD(hi);
+  }
+}
+
+/**
+ * lbz/lhz/lwz rD, disp(rA) ; cmp(l)w crF, rD, rB (or rB, rD when Swap) ; bc crF, target (wide 2-rec):
+ * ip:   rd=rD, ra=rA, rb=rB, rc=crF|(bit<<3)|(sense<<5), imm=disp
+ * ip+1: imm=rel_target
+ */
+template <typename T, bool SignedCmp, bool Swap, unsigned W, bool Plain = true>
+VM_HANDLER(LoadCmpRegBranch) {
+  const uint32_t ea = Gpr<W, kFwRa>(ctx, ip, fwd).u32 + ip->imm;
+  uint64_t v;
+  if constexpr (Plain) {
+    if (!IsNoMmio(ea)) [[unlikely]]
+      [[clang::musttail]] return LoadCmpRegBranch<T, SignedCmp, Swap, W, false>(ctx, base, ip, fwd,
+                                                                                th, ffwd);
+    T raw;
+    std::memcpy(&raw, Host(base, ea), sizeof(T));
+    if constexpr (sizeof(T) > 1)
+      raw = std::byteswap(raw);
+    v = raw;
+  } else {
+    v = Load<T>(base, ea);
+  }
+  R(ctx, ip->rd).u64 = v;
+  const PPCRegister other = (ip->rb == ip->rd) ? PPCRegister{.u64 = v} : R(ctx, ip->rb);
+  bool lt, gt, eq;
+  if constexpr (SignedCmp) {
+    const int32_t a = Swap ? other.s32 : static_cast<int32_t>(v);
+    const int32_t b = Swap ? static_cast<int32_t>(v) : other.s32;
+    lt = a < b;
+    gt = a > b;
+    eq = a == b;
+  } else {
+    const uint32_t a = Swap ? other.u32 : static_cast<uint32_t>(v);
+    const uint32_t b = Swap ? static_cast<uint32_t>(v) : other.u32;
+    lt = a < b;
+    gt = a > b;
+    eq = a == b;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  const uint8_t meta = ip->rc;
+  std::memcpy(&CR(ctx, meta & 7u), &field, sizeof(field));
+  fwd = v;
+  const unsigned shift = ((meta >> 3) & 3u) * 8u;
+  if ((((field >> shift) & 1u) != 0) == (((meta >> 5) & 1u) != 0)) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/**
+ * addi rD, rA, simm ; cmp(l)w crF, rD, rB (or rB, rD when Swap) ; bc crF, target (wide 2-rec):
+ * ip:   rd=rD, ra=rA, rb=rB, rc=crF|(bit<<3)|(sense<<5), imm=simm32
+ * ip+1: imm=rel_target
+ */
+template <bool SignedCmp, bool Swap, unsigned W>
+VM_HANDLER(AddiCmpRegBranch) {
+  const uint64_t v = Gpr<W, kFwRa>(ctx, ip, fwd).u64 + Simm64(ip);
+  R(ctx, ip->rd).u64 = v;
+  const PPCRegister other = (ip->rb == ip->rd) ? PPCRegister{.u64 = v} : Gpr<W, kFwRb>(ctx, ip, fwd);
+  bool lt, gt, eq;
+  if constexpr (SignedCmp) {
+    const int32_t a = Swap ? other.s32 : static_cast<int32_t>(v);
+    const int32_t b = Swap ? static_cast<int32_t>(v) : other.s32;
+    lt = a < b;
+    gt = a > b;
+    eq = a == b;
+  } else {
+    const uint32_t a = Swap ? other.u32 : static_cast<uint32_t>(v);
+    const uint32_t b = Swap ? static_cast<uint32_t>(v) : other.u32;
+    lt = a < b;
+    gt = a > b;
+    eq = a == b;
+  }
+  const uint32_t field =
+      uint32_t{lt} | uint32_t{gt} << 8 | uint32_t{eq} << 16 | uint32_t{ctx->xer.so} << 24;
+  const uint8_t meta = ip->rc;
+  std::memcpy(&CR(ctx, meta & 7u), &field, sizeof(field));
+  fwd = v;
+  const unsigned shift = ((meta >> 3) & 3u) * 8u;
+  if ((((field >> shift) & 1u) != 0) == (((meta >> 5) & 1u) != 0)) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/**
+ * lfs fD, disp(rA) ; fcmpu/fcmpo crF, fD, fB (or fB, fD when Swap) ; bc crF, target (wide 2-rec):
+ * ip:   rd=fD, ra=rA, rb=fB, rc=crF|(bit<<3)|(sense<<5), imm=disp
+ * ip+1: imm=rel_target
+ */
+template <bool Swap, unsigned W>
+VM_HANDLER(LfsFcmpBranch) {
+  ctx->fpscr.DisableFlushMode();
+  const uint32_t ea = Gpr<W, kFwRa>(ctx, ip, fwd).u32 + ip->imm;
+  const double loaded = static_cast<double>(std::bit_cast<float>(Load<uint32_t>(base, ea)));
+  F(ctx, ip->rd).f64 = loaded;
+  const double other = (ip->rb == ip->rd) ? loaded : F(ctx, ip->rb).f64;
+  const uint8_t meta = ip->rc;
+  const FpCmpBits c =
+      DoFpCompare(ctx, meta & 7u, Swap ? other : loaded, Swap ? loaded : other);
+  ffwd = loaded;
+  const unsigned shift = ((meta >> 3) & 3u) * 8u;
+  if ((((c.field >> shift) & 1u) != 0) == (((meta >> 5) & 1u) != 0)) {
+    const VmInsn* t = Rel(ip + 1);
+    VM_BRANCH(t);
+  }
+  [[clang::musttail]] return (ip + 2)->fn(ctx, base, ip + 2, fwd, th, ffwd);
+}
+
+/** lwz rD, d(rA) ; rlwinm rT, rD, sh, mb, me (no wrap): rd=rD, ra=rA, rb=rT, rc=sh, imm=d|mb<<16|me<<21. */
+template <unsigned W>
+VM_HANDLER(LwzRlw) {
+  const uint32_t imm = ip->imm;
+  const uint32_t ea =
+      Gpr<W, kFwRa>(ctx, ip, fwd).u32 + static_cast<uint32_t>(int32_t{static_cast<int16_t>(imm)});
+  const uint64_t v = Load<uint32_t>(base, ea);
+  R(ctx, ip->rd).u64 = v;
+  const uint32_t mb = (imm >> 16) & 31, me = (imm >> 21) & 31;
+  const uint64_t mask = (0xFFFFFFFFu >> mb) & (0xFFFFFFFFu << (31 - me));
+  const uint64_t r =
+      __builtin_rotateleft64(static_cast<uint32_t>(v) | (v << 32), ip->rc) & mask;
+  R(ctx, ip->rb).u64 = r;
+  VM_NEXT_FWD(r);
+}
+
+/** lwz rD, d(rA) ; mr rM, rS: rd=rD, ra=rA, rb=rM, rc=rS, imm=d. */
+template <unsigned W>
+VM_HANDLER(LwzMr) {
+  const uint32_t ea = Gpr<W, kFwRa>(ctx, ip, fwd).u32 + ip->imm;
+  const uint64_t v = Load<uint32_t>(base, ea);
+  R(ctx, ip->rd).u64 = v;
+  const uint64_t mv = (ip->rc == ip->rd) ? v : Gpr<W, kFwRc>(ctx, ip, fwd).u64;
+  R(ctx, ip->rb).u64 = mv;
+  VM_NEXT_FWD(mv);
+}
+
+/** lwz rD, d(rA) ; li rD2, simm16: rd=rD, ra=rA, rb=rD2, imm=d|(simm16<<16). */
+template <unsigned W>
+VM_HANDLER(LwzLi) {
+  const uint32_t imm = ip->imm;
+  const uint32_t ea =
+      Gpr<W, kFwRa>(ctx, ip, fwd).u32 + static_cast<uint32_t>(int32_t{static_cast<int16_t>(imm)});
+  const uint64_t v = Load<uint32_t>(base, ea);
+  R(ctx, ip->rd).u64 = v;
+  const uint64_t v2 = static_cast<uint64_t>(int64_t{static_cast<int16_t>(imm >> 16)});
+  R(ctx, ip->rb).u64 = v2;
+  VM_NEXT_FWD(v2);
+}
+
+/** lwz rD, d(rA) ; addi rD2, rD, simm16: rd=rD, ra=rA, rb=rD2, imm=d|(simm16<<16). */
+template <unsigned W>
+VM_HANDLER(LwzAddi) {
+  const uint32_t imm = ip->imm;
+  const uint32_t ea =
+      Gpr<W, kFwRa>(ctx, ip, fwd).u32 + static_cast<uint32_t>(int32_t{static_cast<int16_t>(imm)});
+  const uint64_t v = Load<uint32_t>(base, ea);
+  R(ctx, ip->rd).u64 = v;
+  const uint64_t v2 = v + static_cast<uint64_t>(int64_t{static_cast<int16_t>(imm >> 16)});
+  R(ctx, ip->rb).u64 = v2;
+  VM_NEXT_FWD(v2);
+}
+
+/** addi rT, rA, simm16 ; lwz/stw rD, d(rT): rd=rD, ra=rA, rb=rT, imm=simm16|(d<<16). */
+template <bool IsStore, unsigned W>
+VM_HANDLER(AddiMem) {
+  const uint32_t imm = ip->imm;
+  const uint64_t t =
+      Gpr<W, kFwRa>(ctx, ip, fwd).u64 + static_cast<uint64_t>(int64_t{static_cast<int16_t>(imm)});
+  R(ctx, ip->rb).u64 = t;
+  const uint32_t ea =
+      static_cast<uint32_t>(t) + static_cast<uint32_t>(int32_t{static_cast<int16_t>(imm >> 16)});
+  if constexpr (IsStore) {
+    const uint32_t sv =
+        (ip->rd == ip->rb) ? static_cast<uint32_t>(t) : Gpr<W, kFwRd>(ctx, ip, fwd).u32;
+    Store<uint32_t>(base, ea, sv);
+    VM_NEXT_FWD(t);
+  } else {
+    const uint64_t v = Load<uint32_t>(base, ea);
+    R(ctx, ip->rd).u64 = v;
+    VM_NEXT_FWD(v);
+  }
+}
+
+/** li rD, simm16 ; stw rD, d(rA): rd=rD, ra=rA, imm=simm16|(d<<16). */
+template <unsigned W>
+VM_HANDLER(LiStw) {
+  const uint32_t imm = ip->imm;
+  const uint64_t v = static_cast<uint64_t>(int64_t{static_cast<int16_t>(imm)});
+  R(ctx, ip->rd).u64 = v;
+  const uint32_t a =
+      (ip->ra == ip->rd) ? static_cast<uint32_t>(v) : Gpr<W, kFwRa>(ctx, ip, fwd).u32;
+  const uint32_t ea = a + static_cast<uint32_t>(int32_t{static_cast<int16_t>(imm >> 16)});
+  Store<uint32_t>(base, ea, static_cast<uint32_t>(v));
+  VM_NEXT_FWD(v);
+}
+
+/** li/mr/addi followed by unconditional blr: saves one return dispatch & one record. */
+VM_HANDLER(LiBlr) {
+  R(ctx, ip->rd).u64 = Simm64(ip);
+  VM_RETURN();
+}
+
+template <unsigned W>
+VM_HANDLER(MrBlr) {
+  R(ctx, ip->rd).u64 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  VM_RETURN();
+}
+
+template <unsigned W>
+VM_HANDLER(AddiBlr) {
+  R(ctx, ip->rd).u64 = Gpr<W, kFwRa>(ctx, ip, fwd).u64 + Simm64(ip);
+  VM_RETURN();
+}
+
+/** li/mr/addi followed by unconditional relative b target: imm=rel_target. */
+VM_HANDLER(LiJump) {
+  R(ctx, ip->rd).u64 = static_cast<uint64_t>(int64_t{Packed16(ip)});
+  const VmInsn* t = Rel(ip);
+  VM_BRANCH(t);
+}
+
+template <unsigned W>
+VM_HANDLER(MrJump) {
+  R(ctx, ip->rd).u64 = Gpr<W, kFwRa>(ctx, ip, fwd).u64;
+  const VmInsn* t = Rel(ip);
+  VM_BRANCH(t);
+}
+
+template <unsigned W>
+VM_HANDLER(AddiJump) {
+  R(ctx, ip->rd).u64 =
+      Gpr<W, kFwRa>(ctx, ip, fwd).u64 + static_cast<uint64_t>(int64_t{Packed16(ip)});
+  const VmInsn* t = Rel(ip);
+  VM_BRANCH(t);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4809,14 +6183,29 @@ bool LowerOne(uint32_t w, uint32_t pc, Lowered& out, std::vector<Lowered>& extra
         if (xo == 528 && !(bo & 0x04))
           return false;  // bcctr with ctr decrement is invalid
         HandlerFn fn;
-        if (xo == 16)
-          fn = always
-                   ? (link ? &Indirect<Src::kLr, true, false> : &Indirect<Src::kLr, false, false>)
-                   : (link ? &Indirect<Src::kLr, true, true> : &Indirect<Src::kLr, false, true>);
-        else
-          fn = always
-                   ? (link ? &Indirect<Src::kCtr, true, false> : &Indirect<Src::kCtr, false, false>)
-                   : (link ? &Indirect<Src::kCtr, true, true> : &Indirect<Src::kCtr, false, true>);
+        if (xo == 16) {
+          if (always && link) {
+            out.insn = Make(&IndirectPic<Src::kLr, true>, 0, 0, 0, 0, pc + 4);
+            Lowered pic;
+            const uint64_t init[2] = {kPicEmpty, kPicEmpty};
+            std::memcpy(&pic.insn, init, sizeof(init));
+            extra.push_back(pic);
+            return true;
+          }
+          fn = always ? &Indirect<Src::kLr, false, false>
+                      : (link ? &Indirect<Src::kLr, true, true> : &Indirect<Src::kLr, false, true>);
+        } else {
+          if (always) {
+            out.insn = Make(link ? &IndirectPic<Src::kCtr, true> : &IndirectPic<Src::kCtr, false>,
+                            0, 0, 0, 0, pc + 4);
+            Lowered pic;
+            const uint64_t init[2] = {kPicEmpty, kPicEmpty};
+            std::memcpy(&pic.insn, init, sizeof(init));
+            extra.push_back(pic);
+            return true;
+          }
+          fn = link ? &Indirect<Src::kCtr, true, true> : &Indirect<Src::kCtr, false, true>;
+        }
         out.insn = Make(fn, 0, bi, bo, 0, pc + 4);
         return true;
       }
@@ -5495,6 +6884,37 @@ bool TryFuseScanLoop(const std::vector<uint32_t>& words, const std::vector<bool>
         const uint32_t w3 = words[i + 3];
         if (Op(w3) == 14 && RA(w3) != 0 && RD(w3) == RA(w3) && RD(w3) != rP)
           return emit_ptr(true, w2_sense, RD(w3), Uimm16(w3), w2_target, 5);
+      }
+    }
+    // Also match post-increment scan: lbz/lhz/lwz rV, d(rP) ; addi rP, rP, step ; cmp(l)wi crF, rV, imm ; bne/beq loop
+    if ((op0 == 34 || op0 == 40 || op0 == 32) && i + 3 < n && !leader[i + 3]) {
+      const uint32_t w3 = words[i + 3];
+      const uint32_t rV = RD(w0), rP = RA(w0);
+      if (rP != 0 && rV != rP && Op(w1) == 14 && RD(w1) == rP && RA(w1) == rP &&
+          (Op(w2) == 10 || Op(w2) == 11) && !((w2 >> 21) & 1) && RA(w2) == rV && Op(w3) == 16 &&
+          !(w3 & 3) && (RD(w3) & 0x14) == 0x04) {
+        const uint32_t scrf = RD(w2) >> 2, sbi = RA(w3);
+        if (sbi >> 2 == scrf && (sbi & 3) == 2 && pc0 + 12 + Simm16(w3 & ~3u) == pc0) {
+          const bool is_signed = Op(w2) == 11;
+          const bool sense_exit = (RD(w3) & 0x08) == 0;  // bne loop -> exit on eq
+          HandlerFn fn = nullptr;
+          if (op0 == 34)
+            fn = sense_exit ? &ScanStepLoop<uint8_t, true> : &ScanStepLoop<uint8_t, false>;
+          else if (op0 == 40)
+            fn = sense_exit ? &ScanStepLoop<uint16_t, true> : &ScanStepLoop<uint16_t, false>;
+          else
+            fn = sense_exit ? &ScanStepLoop<uint32_t, true> : &ScanStepLoop<uint32_t, false>;
+          out = Lowered{};
+          out.insn = Make(fn, GprSlot(rV), GprSlot(rP), scrf | (is_signed ? 0x10u : 0u),
+                          sense_exit ? 1u : 0u, Uimm16(w1) | (Uimm16(w2) << 16));
+          out.fwd_out = static_cast<int>(GprSlot(rP));
+          out.ffwd_out = kFwdKeep;
+          op = Lowered{};
+          const uint32_t d16 = Uimm16(w0);
+          op.insn = Make(&Fault, d16 & 0xFF, (d16 >> 8) & 0xFF, 0, 0, 0);
+          consumed = 4;
+          return true;
+        }
       }
     }
     return false;
@@ -6652,6 +8072,44 @@ bool TryFuseWide(const std::vector<uint32_t>& words, const std::vector<bool>& le
   // 6. RotateLwzxFast: rlwinm rT,rS,sh,mb,me (no wrap) ; lwzx rD,rX,rT (precomputed 32-bit mask)
   if (i + 1 < n && !leader[i + 1]) {
     const uint32_t w0 = words[i], w1 = words[i + 1];
+    // 6a. MtctrPic: mtctr rS ; bctr / bctrl (unconditional) with 2-slot inline PIC
+    if (Op(w0) == 31 && Xo10(w0) == 467 && (RA(w0) | (RB(w0) << 5)) == 9 && Op(w1) == 19 &&
+        Xo10(w1) == 528 && (RD(w1) & 0x14) == 0x14) {
+      const bool link = (w1 & 1) != 0;
+      out = Lowered{};
+      out.insn = Make(nullptr, 0, GprSlot(RD(w0)), 0, 0, pc0 + 8);
+      out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [link](auto W) -> HandlerFn {
+        return link ? &MtctrPic<true, W.value> : &MtctrPic<false, W.value>;
+      });
+      out.fwd_out = kFwdUnknown;
+      out.ffwd_out = kFwdUnknown;
+      op = Lowered{};
+      const uint64_t init[2] = {kPicEmpty, kPicEmpty};
+      std::memcpy(&op.insn, init, sizeof(init));
+      consumed = 2;
+      return true;
+    }
+    // 6b. RlwDotBranch: rlwinm. rA,rS,sh,mb,me ; bc cr0, target
+    if (Op(w0) == 21 && RcBit(w0) && Op(w1) == 16 && !(w1 & 3) && (RD(w1) & 0x14) == 0x04 &&
+        (RA(w1) >> 2) == 0 && (RA(w1) & 3) < 3) {
+      const uint32_t mb = RC(w0), me = (w0 >> 1) & 0x1F;
+      const bool wrap = mb > me;
+      const uint32_t mask = static_cast<uint32_t>(MaskBits32(mb, me));
+      const uint32_t flags = ((RA(w1) & 3) * 8u) | ((RD(w1) & 0x08) ? 0x20u : 0u);
+      out = Lowered{};
+      out.insn = Make(nullptr, GprSlot(RA(w0)), GprSlot(RD(w0)), RB(w0), flags, mask);
+      out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [wrap](auto W) -> HandlerFn {
+        return wrap ? &RlwDotBranch<true, W.value> : &RlwDotBranch<false, W.value>;
+      });
+      out.fwd_out = static_cast<int>(GprSlot(RA(w0)));
+      out.ffwd_out = kFwdKeep;
+      op = Lowered{};
+      op.insn = Make(&Fault);
+      op.has_target = true;
+      op.target = pc0 + 4 + Simm16(w1 & ~3u);
+      consumed = 2;
+      return true;
+    }
     if (Op(w0) == 21 && !RcBit(w0) && RC(w0) <= ((w0 >> 1) & 0x1F) && Op(w1) == 31 && !RcBit(w1) &&
         !(w1 & 0x400) && Xo10(w1) == 23 && RA(w1) != 0) {
       const uint32_t t = RA(w0), s1 = RA(w1), s2 = RB(w1);
@@ -6668,6 +8126,135 @@ bool TryFuseWide(const std::vector<uint32_t>& words, const std::vector<bool>& le
         op.insn = Make(&Fault, 0, 0, RB(w0));
         consumed = 2;
         return true;
+      }
+    }
+  }
+  // 7. Wave 5 3-insn wide branch fusions: RotateCmpBranch, LoadCmpRegBranch, AddiCmpRegBranch, LfsFcmpBranch
+  if (i + 2 < n && !leader[i + 1] && !leader[i + 2]) {
+    const uint32_t w0 = words[i], w1 = words[i + 1], w2 = words[i + 2];
+    if (Op(w2) == 16 && !(w2 & 3) && (RD(w2) & 0x14) == 0x04) {
+      const uint32_t bi = RA(w2);
+      const unsigned bit = bi & 3;
+      const bool sense = (RD(w2) & 0x08) != 0;
+      // 7a. rlwinm rT,rS,sh,mb,me (no wrap) ; cmp(l)wi crF,rT,imm ; bc crF, target
+      if (Op(w0) == 21 && !RcBit(w0) && RC(w0) <= ((w0 >> 1) & 0x1F) &&
+          (Op(w1) == 10 || Op(w1) == 11) && !((w1 >> 21) & 1) && RA(w1) == RA(w0)) {
+        const uint32_t crf = RD(w1) >> 2;
+        if (bi >> 2 == crf && bit < 3) {
+          const bool is_signed = Op(w1) == 11;
+          const uint32_t mask = static_cast<uint32_t>(MaskBits32(RC(w0), (w0 >> 1) & 0x1F));
+          const uint32_t meta = crf | (bit << 3) | (sense ? 0x20u : 0u);
+          out = Lowered{};
+          out.insn = Make(nullptr, GprSlot(RA(w0)), GprSlot(RD(w0)), RB(w0), meta, mask);
+          out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [is_signed](auto W) -> HandlerFn {
+            return is_signed ? &RotateCmpBranch<true, W.value> : &RotateCmpBranch<false, W.value>;
+          });
+          out.fwd_out = static_cast<int>(GprSlot(RA(w0)));
+          out.ffwd_out = kFwdKeep;
+          op = Lowered{};
+          op.insn = MakePacked(&Fault, 0, 0, Uimm16(w1), 0);
+          op.has_target = true;
+          op.target = pc0 + 8 + Simm16(w2 & ~3u);
+          consumed = 3;
+          return true;
+        }
+      }
+      // 7b. lbz/lhz/lwz rD,disp(rA) ; cmp(l)w crF,rD,rB (or rB,rD) ; bc crF, target
+      const uint32_t o0 = Op(w0);
+      if ((o0 == 32 || o0 == 34 || o0 == 40) && RA(w0) != 0 && Op(w1) == 31 &&
+          (Xo10(w1) == 0 || Xo10(w1) == 32) && !(w1 & 1) && !((w1 >> 21) & 1) &&
+          (RA(w1) == RD(w0) || RB(w1) == RD(w0))) {
+        const uint32_t crf = RD(w1) >> 2;
+        if (bi >> 2 == crf && bit < 3) {
+          const bool is_signed = Xo10(w1) == 0;
+          const bool swap = RA(w1) != RD(w0);
+          const uint32_t other = swap ? RA(w1) : RB(w1);
+          const uint32_t meta = crf | (bit << 3) | (sense ? 0x20u : 0u);
+          out = Lowered{};
+          out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), GprSlot(other), meta,
+                          static_cast<uint32_t>(Simm16(w0)));
+          out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [&](auto W) -> HandlerFn {
+            constexpr unsigned V = W.value;
+            static constexpr HandlerFn kT[3][2][2] = {
+                {{&LoadCmpRegBranch<uint8_t, false, false, V>,
+                  &LoadCmpRegBranch<uint8_t, false, true, V>},
+                 {&LoadCmpRegBranch<uint8_t, true, false, V>,
+                  &LoadCmpRegBranch<uint8_t, true, true, V>}},
+                {{&LoadCmpRegBranch<uint16_t, false, false, V>,
+                  &LoadCmpRegBranch<uint16_t, false, true, V>},
+                 {&LoadCmpRegBranch<uint16_t, true, false, V>,
+                  &LoadCmpRegBranch<uint16_t, true, true, V>}},
+                {{&LoadCmpRegBranch<uint32_t, false, false, V>,
+                  &LoadCmpRegBranch<uint32_t, false, true, V>},
+                 {&LoadCmpRegBranch<uint32_t, true, false, V>,
+                  &LoadCmpRegBranch<uint32_t, true, true, V>}}};
+            const unsigned sz = o0 == 34 ? 0 : o0 == 40 ? 1 : 2;
+            return kT[sz][is_signed][swap];
+          });
+          out.fwd_out = static_cast<int>(GprSlot(RD(w0)));
+          out.ffwd_out = kFwdKeep;
+          op = Lowered{};
+          op.insn = Make(&Fault);
+          op.has_target = true;
+          op.target = pc0 + 8 + Simm16(w2 & ~3u);
+          consumed = 3;
+          return true;
+        }
+      }
+      // 7c. addi rD,rA,simm ; cmp(l)w crF,rD,rB (or rB,rD) ; bc crF, target
+      if (o0 == 14 && RA(w0) != 0 && Op(w1) == 31 && (Xo10(w1) == 0 || Xo10(w1) == 32) &&
+          !(w1 & 1) && !((w1 >> 21) & 1) && (RA(w1) == RD(w0) || RB(w1) == RD(w0))) {
+        const uint32_t crf = RD(w1) >> 2;
+        if (bi >> 2 == crf && bit < 3) {
+          const bool is_signed = Xo10(w1) == 0;
+          const bool swap = RA(w1) != RD(w0);
+          const uint32_t other = swap ? RA(w1) : RB(w1);
+          const uint32_t meta = crf | (bit << 3) | (sense ? 0x20u : 0u);
+          out = Lowered{};
+          out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), GprSlot(other), meta,
+                          static_cast<uint32_t>(Simm16(w0)));
+          const auto pick = [&](auto W) -> HandlerFn {
+            constexpr unsigned V = W.value;
+            static constexpr HandlerFn kT[2][2] = {
+                {&AddiCmpRegBranch<false, false, V>, &AddiCmpRegBranch<false, true, V>},
+                {&AddiCmpRegBranch<true, false, V>, &AddiCmpRegBranch<true, true, V>}};
+            return kT[is_signed][swap];
+          };
+          out.insn.fn = (other != RD(w0)) ? PickFwd<kFwRa, kFwRb>(fwd, out.insn, pick)
+                                          : PickFwd<kFwRa>(fwd, out.insn, pick);
+          out.fwd_out = static_cast<int>(GprSlot(RD(w0)));
+          out.ffwd_out = kFwdKeep;
+          op = Lowered{};
+          op.insn = Make(&Fault);
+          op.has_target = true;
+          op.target = pc0 + 8 + Simm16(w2 & ~3u);
+          consumed = 3;
+          return true;
+        }
+      }
+      // 7d. lfs fD,disp(rA) ; fcmpu/fcmpo crF,fD,fB (or fB,fD) ; bc crF, target
+      if (o0 == 48 && RA(w0) != 0 && Op(w1) == 63 && (Xo10(w1) == 0 || Xo10(w1) == 32) &&
+          !(w1 & 1) && (RA(w1) == RD(w0) || RB(w1) == RD(w0))) {
+        const uint32_t crf = RD(w1) >> 2;
+        if (bi >> 2 == crf) {
+          const bool swap = RA(w1) != RD(w0);
+          const uint32_t other = swap ? RA(w1) : RB(w1);
+          const uint32_t meta = crf | (bit << 3) | (sense ? 0x20u : 0u);
+          out = Lowered{};
+          out.insn =
+              Make(nullptr, RD(w0), GprSlot(RA(w0)), other, meta, static_cast<uint32_t>(Simm16(w0)));
+          out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [swap](auto W) -> HandlerFn {
+            return swap ? &LfsFcmpBranch<true, W.value> : &LfsFcmpBranch<false, W.value>;
+          });
+          out.fwd_out = kFwdKeep;
+          out.ffwd_out = static_cast<int>(RD(w0));
+          op = Lowered{};
+          op.insn = Make(&Fault);
+          op.has_target = true;
+          op.target = pc0 + 8 + Simm16(w2 & ~3u);
+          consumed = 3;
+          return true;
+        }
       }
     }
   }
@@ -6820,6 +8407,58 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
                             static_cast<uint32_t>(static_cast<int32_t>(v)));
       out.fwd_out = GprSlot(RA(w1));
       return true;
+    }
+    // 1b. lis rA,hi ; lwz/lhz/lbz/ld/stw/std/lfs/lfd/stfs/stfd rD,lo(rA)
+    if (ra != 0 && RA(w1) == ra) {
+      const uint32_t o1 = Op(w1);
+      std::optional<LisMemKind> mk;
+      int32_t lo = Simm16(w1);
+      if (o1 == 32)
+        mk = LisMemKind::kLwz;
+      else if (o1 == 40)
+        mk = LisMemKind::kLhz;
+      else if (o1 == 34)
+        mk = LisMemKind::kLbz;
+      else if (o1 == 36)
+        mk = LisMemKind::kStw;
+      else if (o1 == 48)
+        mk = LisMemKind::kLfs;
+      else if (o1 == 50)
+        mk = LisMemKind::kLfd;
+      else if (o1 == 52)
+        mk = LisMemKind::kStfs;
+      else if (o1 == 54)
+        mk = LisMemKind::kStfd;
+      else if (o1 == 58 && (w1 & 3) == 0) {
+        mk = LisMemKind::kLd;
+        lo = Simm16(w1 & ~3u);
+      } else if (o1 == 62 && (w1 & 3) == 0) {
+        mk = LisMemKind::kStd;
+        lo = Simm16(w1 & ~3u);
+      }
+      if (mk) {
+        const uint32_t ea = static_cast<uint32_t>(hi) + static_cast<uint32_t>(lo);
+        const bool is_fp = *mk >= LisMemKind::kLfs;
+        const bool is_store =
+            *mk == LisMemKind::kStw || *mk == LisMemKind::kStd || *mk == LisMemKind::kStfs ||
+            *mk == LisMemKind::kStfd;
+        static constexpr HandlerFn kFn[] = {
+            &LisMem<LisMemKind::kLwz>,  &LisMem<LisMemKind::kLhz>,  &LisMem<LisMemKind::kLbz>,
+            &LisMem<LisMemKind::kLd>,   &LisMem<LisMemKind::kStw>,  &LisMem<LisMemKind::kStd>,
+            &LisMem<LisMemKind::kLfs>,  &LisMem<LisMemKind::kLfd>,  &LisMem<LisMemKind::kStfs>,
+            &LisMem<LisMemKind::kStfd>,
+        };
+        out.insn = MakePacked(kFn[static_cast<unsigned>(*mk)], is_fp ? RD(w1) : GprSlot(RD(w1)),
+                              GprSlot(ra), Uimm16(w0), ea);
+        if (is_fp && !is_store) {
+          out.fwd_out = kFwdUnknown;
+          out.ffwd_out = static_cast<int>(RD(w1));
+        } else {
+          out.fwd_out = is_store ? static_cast<int>(GprSlot(ra)) : static_cast<int>(GprSlot(RD(w1)));
+          out.ffwd_out = kFwdKeep;
+        }
+        return true;
+      }
     }
   }
   // 2. cmp(l)w(i) crF ; bc BO=12/4 on a bit of crF
@@ -7121,6 +8760,232 @@ bool TryFuse(uint32_t w0, uint32_t w1, uint32_t pc0, Lowered& out, int fwd, int 
     });
     out.fwd_out = GprSlot(d0);
     return true;
+  }
+  // 8. Two ld or two std off one base (64-bit register saves/restores & copies)
+  if ((Op(w0) == 58 || Op(w0) == 62) && Op(w1) == Op(w0) && (w0 & 3) == 0 && (w1 & 3) == 0 &&
+      RA(w0) != 0 && RA(w1) == RA(w0) && !(Op(w0) == 58 && RD(w0) == RA(w0))) {
+    const bool store = Op(w0) == 62;
+    const uint32_t imm = (Uimm16(w0) & ~3u) | ((Uimm16(w1) & ~3u) << 16);
+    out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), 0, GprSlot(RD(w1)), imm);
+    out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [store](auto W) -> HandlerFn {
+      return store ? &DwordPair<true, W.value> : &DwordPair<false, W.value>;
+    });
+    out.fwd_out = store ? kFwdKeep : static_cast<int>(GprSlot(RD(w1)));
+    return true;
+  }
+  // 9. mtlr rX ; blr (unconditional)
+  if (Op(w0) == 31 && Xo10(w0) == 467 && (RA(w0) | (RB(w0) << 5)) == 8 && w1 == 0x4E800020u) {
+    out.insn = Make(nullptr, 0, GprSlot(RD(w0)));
+    out.insn.fn =
+        PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &MtlrBlr<W.value>; });
+    out.fwd_out = kFwdUnknown;
+    return true;
+  }
+  // 10. CR0-setting dot ops + bc cr0: addic. / andi. / add. / subf. / and. / or.(mr.) ; bc
+  if (Op(w1) == 16 && !(w1 & 3) && (RD(w1) & 0x14) == 0x04 && (RA(w1) >> 2) == 0 &&
+      (RA(w1) & 3) < 3) {
+    const unsigned bit = RA(w1) & 3;
+    const bool sense = (RD(w1) & 0x08) != 0;
+    const uint32_t target = pc0 + 4 + Simm16(w1 & ~3u);
+    if (Op(w0) == 13) {  // addic. rD, rA, simm16 ; bc cr0
+      out.insn = MakePacked(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), Uimm16(w0), 0);
+      out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [bit, sense](auto W) -> HandlerFn {
+        constexpr unsigned V = W.value;
+        static constexpr HandlerFn kT[3][2] = {
+            {&AddicRcBranch<0, false, V>, &AddicRcBranch<0, true, V>},
+            {&AddicRcBranch<1, false, V>, &AddicRcBranch<1, true, V>},
+            {&AddicRcBranch<2, false, V>, &AddicRcBranch<2, true, V>}};
+        return kT[bit][sense];
+      });
+      out.fwd_out = static_cast<int>(GprSlot(RD(w0)));
+      out.has_target = true;
+      out.target = target;
+      return true;
+    }
+    if (Op(w0) == 28) {  // andi. rA, rS, uimm16 ; bc cr0
+      out.insn = MakePacked(nullptr, GprSlot(RA(w0)), GprSlot(RD(w0)), Uimm16(w0), 0);
+      out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, [bit, sense](auto W) -> HandlerFn {
+        constexpr unsigned V = W.value;
+        static constexpr HandlerFn kT[3][2] = {
+            {&AndiRcBranch<0, false, V>, &AndiRcBranch<0, true, V>},
+            {&AndiRcBranch<1, false, V>, &AndiRcBranch<1, true, V>},
+            {&AndiRcBranch<2, false, V>, &AndiRcBranch<2, true, V>}};
+        return kT[bit][sense];
+      });
+      out.fwd_out = static_cast<int>(GprSlot(RA(w0)));
+      out.has_target = true;
+      out.target = target;
+      return true;
+    }
+    if (Op(w0) == 31 && RcBit(w0) && !(w0 & 0x400)) {
+      const uint32_t xo = Xo10(w0);
+      if (xo == 266 || xo == 40 || xo == 28 || xo == 444) {
+        const bool logical = xo == 28 || xo == 444;
+        const uint32_t dst = logical ? RA(w0) : RD(w0);
+        const uint32_t s1 = logical ? RD(w0) : RA(w0);
+        const uint32_t s2 = RB(w0);
+        const uint32_t flags = (bit * 8u) | (sense ? 0x20u : 0u);
+        out.insn = Make(nullptr, GprSlot(dst), GprSlot(s1), GprSlot(s2), flags, 0);
+        out.insn.fn = PickFwd<kFwRa, kFwRb>(fwd, out.insn, [xo](auto W) -> HandlerFn {
+          constexpr unsigned V = W.value;
+          if (xo == 266)
+            return &AluDotBranch<Alu::kAdd, V>;
+          if (xo == 40)
+            return &AluDotBranch<Alu::kSubf, V>;
+          if (xo == 28)
+            return &AluDotBranch<Alu::kAnd, V>;
+          return &AluDotBranch<Alu::kOr, V>;
+        });
+        out.fwd_out = static_cast<int>(GprSlot(dst));
+        out.has_target = true;
+        out.target = target;
+        return true;
+      }
+    }
+  }
+  // 11. Two consecutive addi/li (2 guest insns -> 1 16-byte record)
+  if (Op(w0) == 14 && Op(w1) == 14) {
+    const bool li0 = RA(w0) == 0, li1 = RA(w1) == 0;
+    const uint32_t d0_slot = GprSlot(RD(w0));
+    const uint32_t a0_slot = li0 ? 0u : GprSlot(RA(w0));
+    const uint32_t d1_slot = GprSlot(RD(w1));
+    const uint32_t a1_slot = li1 ? 0u : GprSlot(RA(w1));
+    out.insn = Make(nullptr, d0_slot, a0_slot, d1_slot, a1_slot, Uimm16(w0) | (Uimm16(w1) << 16));
+    const auto make = [li0, li1](auto W) -> HandlerFn {
+      constexpr unsigned V = W.value;
+      if (li0)
+        return li1 ? &AddiPair<true, true, kFwNone> : &AddiPair<true, false, V>;
+      return li1 ? &AddiPair<false, true, V> : &AddiPair<false, false, V>;
+    };
+    if (li0 && li1)
+      out.insn.fn = &AddiPair<true, true, kFwNone>;
+    else if (li0)
+      out.insn.fn = (a1_slot != d0_slot) ? PickFwd<kFwRc>(fwd, out.insn, make)
+                                         : &AddiPair<true, false, kFwNone>;
+    else if (li1)
+      out.insn.fn = PickFwd<kFwRa>(fwd, out.insn, make);
+    else
+      out.insn.fn = (a1_slot != d0_slot) ? PickFwd<kFwRa, kFwRc>(fwd, out.insn, make)
+                                         : PickFwd<kFwRa>(fwd, out.insn, make);
+    out.fwd_out = static_cast<int>(d1_slot);
+    return true;
+  }
+  // 12. lwz rD, d(rA) followed by rlwinm (no wrap) / mr / li / addi rD2, rD, simm
+  if (Op(w0) == 32 && RA(w0) != 0) {
+    if (Op(w1) == 21 && !RcBit(w1) && RC(w1) <= ((w1 >> 1) & 0x1F) && RD(w1) == RD(w0)) {
+      const uint32_t imm = Uimm16(w0) | (RC(w1) << 16) | (((w1 >> 1) & 0x1F) << 21);
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), GprSlot(RA(w1)), RB(w1), imm);
+      out.insn.fn =
+          PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &LwzRlw<W.value>; });
+      out.fwd_out = static_cast<int>(GprSlot(RA(w1)));
+      return true;
+    }
+    uint32_t md = 0, ms = 0;
+    if (is_mr(w1, md, ms)) {
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), GprSlot(md), GprSlot(ms),
+                      static_cast<uint32_t>(Simm16(w0)));
+      out.insn.fn =
+          (ms != RD(w0))
+              ? PickFwd<kFwRa, kFwRc>(fwd, out.insn,
+                                      [](auto W) -> HandlerFn { return &LwzMr<W.value>; })
+              : PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &LwzMr<W.value>; });
+      out.fwd_out = static_cast<int>(GprSlot(md));
+      return true;
+    }
+    if (Op(w1) == 14 && RA(w1) == 0) {
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), GprSlot(RD(w1)), 0,
+                      Uimm16(w0) | (Uimm16(w1) << 16));
+      out.insn.fn =
+          PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &LwzLi<W.value>; });
+      out.fwd_out = static_cast<int>(GprSlot(RD(w1)));
+      return true;
+    }
+    if (Op(w1) == 14 && RA(w1) == RD(w0) && RD(w0) != 0) {
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), GprSlot(RD(w1)), 0,
+                      Uimm16(w0) | (Uimm16(w1) << 16));
+      out.insn.fn =
+          PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &LwzAddi<W.value>; });
+      out.fwd_out = static_cast<int>(GprSlot(RD(w1)));
+      return true;
+    }
+  }
+  // 13. addi rT, rA, simm ; lwz/stw rD, d(rT)  |  li rD, simm ; stw rD, d(rA)
+  if (Op(w0) == 14) {
+    if (RA(w0) != 0 && RD(w0) != 0 && (Op(w1) == 32 || Op(w1) == 36) && RA(w1) == RD(w0)) {
+      const bool store = Op(w1) == 36;
+      out.insn = Make(nullptr, GprSlot(RD(w1)), GprSlot(RA(w0)), GprSlot(RD(w0)), 0,
+                      Uimm16(w0) | (Uimm16(w1) << 16));
+      out.insn.fn =
+          (store && RD(w1) != RD(w0))
+              ? PickFwd<kFwRa, kFwRd>(fwd, out.insn,
+                                      [](auto W) -> HandlerFn { return &AddiMem<true, W.value>; })
+              : PickFwd<kFwRa>(fwd, out.insn, [store](auto W) -> HandlerFn {
+                  return store ? &AddiMem<true, W.value> : &AddiMem<false, W.value>;
+                });
+      out.fwd_out = store ? static_cast<int>(GprSlot(RD(w0))) : static_cast<int>(GprSlot(RD(w1)));
+      return true;
+    }
+    if (RA(w0) == 0 && Op(w1) == 36 && RD(w1) == RD(w0) && RA(w1) != 0) {
+      out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w1)), 0, 0,
+                      Uimm16(w0) | (Uimm16(w1) << 16));
+      out.insn.fn = (RA(w1) != RD(w0))
+                        ? PickFwd<kFwRa>(fwd, out.insn,
+                                         [](auto W) -> HandlerFn { return &LiStw<W.value>; })
+                        : &LiStw<kFwNone>;
+      out.fwd_out = static_cast<int>(GprSlot(RD(w0)));
+      return true;
+    }
+  }
+  // 14. li/mr/addi followed by blr or unconditional relative b target
+  if (w1 == 0x4E800020u) {
+    if (Op(w0) == 14) {
+      if (RA(w0) == 0) {
+        out.insn = Make(&LiBlr, GprSlot(RD(w0)), 0, 0, 0, static_cast<uint32_t>(Simm16(w0)));
+      } else {
+        out.insn = Make(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), 0, 0,
+                        static_cast<uint32_t>(Simm16(w0)));
+        out.insn.fn =
+            PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &AddiBlr<W.value>; });
+      }
+      out.fwd_out = kFwdUnknown;
+      return true;
+    }
+    uint32_t md = 0, ms = 0;
+    if (is_mr(w0, md, ms)) {
+      out.insn = Make(nullptr, GprSlot(md), GprSlot(ms));
+      out.insn.fn =
+          PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &MrBlr<W.value>; });
+      out.fwd_out = kFwdUnknown;
+      return true;
+    }
+  }
+  if (Op(w1) == 18 && !(w1 & 3)) {
+    int32_t li = static_cast<int32_t>(w1 & 0x03FFFFFC);
+    li = (li << 6) >> 6;
+    const uint32_t target = pc0 + 4 + li;
+    if (Op(w0) == 14) {
+      if (RA(w0) == 0) {
+        out.insn = MakePacked(&LiJump, GprSlot(RD(w0)), 0, Uimm16(w0), 0);
+      } else {
+        out.insn = MakePacked(nullptr, GprSlot(RD(w0)), GprSlot(RA(w0)), Uimm16(w0), 0);
+        out.insn.fn =
+            PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &AddiJump<W.value>; });
+      }
+      out.fwd_out = kFwdUnknown;
+      out.has_target = true;
+      out.target = target;
+      return true;
+    }
+    uint32_t md = 0, ms = 0;
+    if (is_mr(w0, md, ms)) {
+      out.insn = Make(nullptr, GprSlot(md), GprSlot(ms));
+      out.insn.fn =
+          PickFwd<kFwRa>(fwd, out.insn, [](auto W) -> HandlerFn { return &MrJump<W.value>; });
+      out.fwd_out = kFwdUnknown;
+      out.has_target = true;
+      out.target = target;
+      return true;
+    }
   }
   return false;
 }
@@ -7481,9 +9346,10 @@ const VmInsn* Vm::Translate(uint32_t start) {
       const uint32_t target = pc + li;
       const bool in_region = target >= start && target < end;
       const uint32_t hi_base = start & ~0xFFFFu;
+      const bool start_low = start < MMIOBlockBase(MMIOBlock::kGPU);
       const bool safe_nearby =
-          !IsMmio(target) && IsPlain(target) == IsPlain(start) &&
-          (IsPlain(start)
+          !IsMmio(target) && (target < MMIOBlockBase(MMIOBlock::kGPU)) == start_low &&
+          (start_low
                ? (target >= 0x1000u && target <= MMIOBlockBase(MMIOBlock::kGPU) - 64u &&
                   std::abs(static_cast<int64_t>(target) - static_cast<int64_t>(start)) <= 0x8000)
                : (target >= hi_base && target <= hi_base + 0x10000u - 64u));
@@ -7493,7 +9359,7 @@ const VmInsn* Vm::Translate(uint32_t start) {
         bool valid_leaf = false;
         for (size_t k = 0; k <= kMaxLeaf; ++k) {
           const uint32_t lpc = target + static_cast<uint32_t>(4 * k);
-          if (!in_region && IsPlain(start) && !IsPlain(lpc))
+          if (!in_region && start_low && lpc >= MMIOBlockBase(MMIOBlock::kGPU))
             break;
           const uint32_t wk =
               (lpc >= start && lpc < end) ? words[(lpc - start) / 4] : Load<uint32_t>(base_, lpc);
@@ -7669,6 +9535,317 @@ const VmInsn* Vm::Translate(uint32_t start) {
       i += consumed - 1;
       continue;
     }
+    // Wave 5 counted word-fill & update-copy loops (16-byte single-record native loops).
+    if (options_.fuse && !options_.count_insns) {
+      const uint32_t w0 = words[i], o0 = Op(w0);
+      // A. K consecutive `stw rS, (d0+4k)(rA)` (K=4,2,1) ; addi rA, rA, 4K ; bdnz pc
+      if (o0 == 36 && RA(w0) != 0 && RD(w0) != RA(w0)) {
+        const uint32_t rs = RD(w0), ra = RA(w0);
+        const int32_t d0 = Simm16(w0);
+        size_t run = 1;
+        while (run < 4 && i + run < n && !leader[i + run]) {
+          const uint32_t wk = words[i + run];
+          if (Op(wk) != 36 || RD(wk) != rs || RA(wk) != ra ||
+              Simm16(wk) != d0 + static_cast<int32_t>(run) * 4)
+            break;
+          ++run;
+        }
+        const size_t k = (run == 4) ? 4 : (run == 2) ? 2 : (run == 1) ? 1 : 0;
+        if (k && i + k + 1 < n && !leader[i + k] && !leader[i + k + 1]) {
+          const uint32_t wa = words[i + k], wb = words[i + k + 1];
+          if (Op(wa) == 14 && RD(wa) == ra && RA(wa) == ra &&
+              Simm16(wa) == static_cast<int32_t>(k * 4) && Op(wb) == 16 && !(wb & 3) &&
+              (RD(wb) & 0x16) == 0x10 &&
+              pc + static_cast<uint32_t>(4 * (k + 1)) + Simm16(wb & ~3u) == pc) {
+            l = Lowered{};
+            const HandlerFn fn = k == 4   ? &CountedWordFillLoop<4>
+                                 : k == 2 ? &CountedWordFillLoop<2>
+                                          : &CountedWordFillLoop<1>;
+            l.insn = Make(fn, GprSlot(rs), GprSlot(ra), 0, 0, static_cast<uint32_t>(d0));
+            l.fwd_out = static_cast<int>(GprSlot(ra));
+            l.ffwd_out = kFwdKeep;
+            fwd = FwdAfter(fwd, l.fwd_out);
+            ffwd = FwdAfter(ffwd, l.ffwd_out);
+            out.push_back(l);
+            stats_.fused += k + 1;
+            i += k + 1;
+            continue;
+          }
+        }
+      }
+      // B. Update-copy loops: lfsu+stfsu+bdnz, lwzu+stwu+bdnz, lhzu+sthu+bdnz, lbzu+stbu+bdnz
+      if (i + 2 < n && !leader[i + 1] && !leader[i + 2]) {
+        const uint32_t w1 = words[i + 1], w2 = words[i + 2];
+        const uint32_t o1 = Op(w1);
+        const bool match_fp = (o0 == 49 && o1 == 53);
+        const bool match_u32 = (o0 == 33 && o1 == 37);
+        const bool match_u16 = (o0 == 41 && o1 == 45);
+        const bool match_u8 = (o0 == 35 && o1 == 39);
+        if ((match_fp || match_u32 || match_u16 || match_u8) && RD(w0) == RD(w1) && RA(w0) != 0 &&
+            RA(w1) != 0 && RA(w0) != RA(w1) &&
+            (match_fp || (RD(w0) != RA(w0) && RD(w0) != RA(w1))) && Op(w2) == 16 && !(w2 & 3) &&
+            (RD(w2) & 0x16) == 0x10 && pc + 8 + Simm16(w2 & ~3u) == pc) {
+          l = Lowered{};
+          const HandlerFn fn = match_fp    ? &CountedUpdateCopyLoop<true, uint32_t>
+                               : match_u32 ? &CountedUpdateCopyLoop<false, uint32_t>
+                               : match_u16 ? &CountedUpdateCopyLoop<false, uint16_t>
+                                           : &CountedUpdateCopyLoop<false, uint8_t>;
+          l.insn = Make(fn, match_fp ? RD(w0) : GprSlot(RD(w0)), GprSlot(RA(w0)), GprSlot(RA(w1)),
+                        0, Uimm16(w0) | (Uimm16(w1) << 16));
+          l.fwd_out = match_fp ? kFwdKeep : static_cast<int>(GprSlot(RD(w0)));
+          l.ffwd_out = match_fp ? static_cast<int>(RD(w0)) : kFwdKeep;
+          fwd = FwdAfter(fwd, l.fwd_out);
+          ffwd = FwdAfter(ffwd, l.ffwd_out);
+          out.push_back(l);
+          stats_.fused += 2;
+          i += 2;
+          continue;
+        }
+      }
+    }
+    // Wave 5 prologue/epilogue, 64-bit register block, and call-prep fusions.
+    if (options_.fuse) {
+      const uint32_t w0 = words[i], o0 = Op(w0);
+      // 1. MSVC __savegprlr_N / __restgprlr_N and contiguous 3..18 std/ld blocks
+      if ((o0 == 58 || o0 == 62) && (w0 & 3) == 0 && RA(w0) != 0 && RD(w0) >= 4) {
+        const bool store = o0 == 62;
+        const uint32_t base_r = RA(w0), first = RD(w0);
+        const int32_t d0 = Simm16(w0 & ~3u);
+        size_t run = 1;
+        while (run < 18 && i + run < n && !leader[i + run] && first + run < 32) {
+          const uint32_t wk = words[i + run];
+          if (Op(wk) != o0 || (wk & 3) != 0 || RA(wk) != base_r || RD(wk) != first + run ||
+              Simm16(wk & ~3u) != d0 + static_cast<int32_t>(run) * 8)
+            break;
+          ++run;
+        }
+        // Check __savegprlr_N: 2..18 std rFirst..r31, d0..(r1) ; stw r12, d_lr(r1) ; blr
+        if (store && base_r == 1 && first >= 14 && run >= 2 && (d0 & 7) == 0 &&
+            (d0 >> 3) >= -1024 && (d0 >> 3) <= 1023 && i + run + 1 < n && !leader[i + run] &&
+            !leader[i + run + 1]) {
+          const uint32_t w_lr = words[i + run], w_ret = words[i + run + 1];
+          const int32_t d_lr = Simm16(w_lr);
+          if (Op(w_lr) == 36 && RD(w_lr) == 12 && RA(w_lr) == 1 && (d_lr & 3) == 0 &&
+              (d_lr >> 2) >= -1024 && (d_lr >> 2) <= 1023 && w_ret == 0x4E800020u) {
+            l = Lowered{};
+            l.insn = Make(&SaveGprLrRet, 0, 0, 0, 0,
+                          PackMillicodeDesc(first, static_cast<uint32_t>(run), d0, d_lr));
+            l.fwd_out = kFwdUnknown;
+            l.ffwd_out = kFwdUnknown;
+            fwd = ffwd = kFwdUnknown;
+            out.push_back(l);
+            stats_.fused += run + 1;
+            i += run + 1;
+            continue;
+          }
+        }
+        // Check __restgprlr_N: 2..18 ld rFirst..r31, d0..(r1) ; lwz r12, d_lr(r1) ; mtlr r12 ; blr
+        if (!store && base_r == 1 && first >= 14 && run >= 2 && (d0 & 7) == 0 &&
+            (d0 >> 3) >= -1024 && (d0 >> 3) <= 1023 && i + run + 2 < n && !leader[i + run] &&
+            !leader[i + run + 1] && !leader[i + run + 2]) {
+          const uint32_t w_lr = words[i + run], w_mt = words[i + run + 1],
+                         w_ret = words[i + run + 2];
+          const int32_t d_lr = Simm16(w_lr);
+          if (Op(w_lr) == 32 && RD(w_lr) == 12 && RA(w_lr) == 1 && (d_lr & 3) == 0 &&
+              (d_lr >> 2) >= -1024 && (d_lr >> 2) <= 1023 && Op(w_mt) == 31 &&
+              Xo10(w_mt) == 467 && RD(w_mt) == 12 && (RA(w_mt) | (RB(w_mt) << 5)) == 8 &&
+              w_ret == 0x4E800020u) {
+            l = Lowered{};
+            l.insn = Make(&RestGprLrRet, 0, 0, 0, 0,
+                          PackMillicodeDesc(first, static_cast<uint32_t>(run), d0, d_lr));
+            l.fwd_out = kFwdUnknown;
+            l.ffwd_out = kFwdUnknown;
+            fwd = ffwd = kFwdUnknown;
+            out.push_back(l);
+            stats_.fused += run + 2;
+            i += run + 2;
+            continue;
+          }
+        }
+        // General contiguous 3..18 std/ld block off one base (ensure base not overwritten mid-load)
+        if (!store && base_r >= first && base_r < first + run - 1)
+          run = base_r - first;
+        if (run >= 3) {
+          l = Lowered{};
+          l.insn = Make(nullptr, first, GprSlot(base_r), static_cast<uint32_t>(run), 0,
+                        static_cast<uint32_t>(d0));
+          l.insn.fn = PickFwd<kFwRa>(fwd, l.insn, [store](auto W) -> HandlerFn {
+            return store ? &DwordBlock<true, W.value> : &DwordBlock<false, W.value>;
+          });
+          l.fwd_out = store ? kFwdKeep : static_cast<int>(first + run - 1);
+          l.ffwd_out = kFwdKeep;
+          fwd = FwdAfter(fwd, l.fwd_out);
+          ffwd = FwdAfter(ffwd, l.ffwd_out);
+          out.push_back(l);
+          stats_.fused += run - 1;
+          i += run - 1;
+          continue;
+        }
+      }
+      // 2. Inline prologue: mflr rX ; stw rX, d1(r1) ; stwu r1, d2(r1)
+      if (i + 2 < n && !leader[i + 1] && !leader[i + 2] && o0 == 31 && Xo10(w0) == 339 &&
+          (RA(w0) | (RB(w0) << 5)) == 8 && RD(w0) != 1) {
+        const uint32_t rx = RD(w0), w1 = words[i + 1], w2 = words[i + 2];
+        if (Op(w1) == 36 && RD(w1) == rx && RA(w1) == 1 && Op(w2) == 37 && RD(w2) == 1 &&
+            RA(w2) == 1) {
+          l = Lowered{};
+          l.insn = Make(&MflrStwStwu<>, GprSlot(rx), 0, 0, 0, Uimm16(w1) | (Uimm16(w2) << 16));
+          l.fwd_out = kFwdUnknown;
+          l.ffwd_out = kFwdKeep;
+          fwd = FwdAfter(fwd, l.fwd_out);
+          out.push_back(l);
+          stats_.fused += 2;
+          i += 2;
+          continue;
+        }
+      }
+      // 3. Inline epilogue: [addi r1,r1,frame ;] lwz rX,d(r1) ; mtlr rX ; blr
+      if (i + 3 < n && !leader[i + 1] && !leader[i + 2] && !leader[i + 3] && o0 == 14 &&
+          RD(w0) == 1 && RA(w0) == 1) {
+        const uint32_t w1 = words[i + 1], w2 = words[i + 2], w3 = words[i + 3];
+        if (Op(w1) == 32 && RA(w1) == 1 && RD(w1) != 1 && Op(w2) == 31 && Xo10(w2) == 467 &&
+            RD(w2) == RD(w1) && (RA(w2) | (RB(w2) << 5)) == 8 && w3 == 0x4E800020u) {
+          l = Lowered{};
+          l.insn = Make(&EpilogueLwzMtlrBlr<true>, GprSlot(RD(w1)), 0, 0, 0,
+                        Uimm16(w1) | (Uimm16(w0) << 16));
+          l.fwd_out = kFwdUnknown;
+          l.ffwd_out = kFwdUnknown;
+          fwd = ffwd = kFwdUnknown;
+          out.push_back(l);
+          stats_.fused += 3;
+          i += 3;
+          continue;
+        }
+      }
+      if (i + 2 < n && !leader[i + 1] && !leader[i + 2] && o0 == 32 && RA(w0) == 1 && RD(w0) != 1) {
+        const uint32_t w1 = words[i + 1], w2 = words[i + 2];
+        if (Op(w1) == 31 && Xo10(w1) == 467 && RD(w1) == RD(w0) &&
+            (RA(w1) | (RB(w1) << 5)) == 8 && w2 == 0x4E800020u) {
+          l = Lowered{};
+          l.insn = Make(&EpilogueLwzMtlrBlr<false>, GprSlot(RD(w0)), 0, 0, 0, Uimm16(w0));
+          l.fwd_out = kFwdUnknown;
+          l.ffwd_out = kFwdUnknown;
+          fwd = ffwd = kFwdUnknown;
+          out.push_back(l);
+          stats_.fused += 2;
+          i += 2;
+          continue;
+        }
+      }
+      // 4. Call-prep fusion into CallDirect's 4 unused register bytes:
+      //    mflr rD ; bl target   |   mr ; mr ; bl target   |   mr ; bl target
+      const auto is_mr_w = [](uint32_t w, uint32_t& dst, uint32_t& src) {
+        if (Op(w) != 31 || Xo10(w) != 444 || RcBit(w) || RD(w) != RB(w))
+          return false;
+        dst = RA(w);
+        src = RD(w);
+        return true;
+      };
+      const auto bl_target = [&](uint32_t w, uint32_t bpc, uint32_t& target) {
+        if (Op(w) != 18 || !(w & 1))
+          return false;
+        int32_t li = static_cast<int32_t>(w & 0x03FFFFFC);
+        li = (li << 6) >> 6;
+        target = (w & 2) ? static_cast<uint32_t>(li) : bpc + li;
+        return true;
+      };
+      const auto may_leaf_inline = [&](size_t bi, uint32_t target) {
+        if (options_.count_insns || !in_loop[bi] || (words[bi] & 2))
+          return false;
+        const bool in_reg = target >= start && target < end;
+        const uint32_t hi_base = start & ~0xFFFFu;
+        const bool start_low = start < MMIOBlockBase(MMIOBlock::kGPU);
+        const bool nearby =
+            !IsMmio(target) && (target < MMIOBlockBase(MMIOBlock::kGPU)) == start_low &&
+            (start_low
+                 ? (target >= 0x1000u && target <= MMIOBlockBase(MMIOBlock::kGPU) - 64u &&
+                    std::abs(static_cast<int64_t>(target) - static_cast<int64_t>(start)) <= 0x8000)
+                 : (target >= hi_base && target <= hi_base + 0x10000u - 64u));
+        return (in_reg || nearby) && host_index(target) < 0;
+      };
+      // 4a. mflr rD ; bl target (guest call -> auto-inlines __savegprlr_N on first link!)
+      if (i + 1 < n && !leader[i + 1] && o0 == 31 && Xo10(w0) == 339 &&
+          (RA(w0) | (RB(w0) << 5)) == 8) {
+        uint32_t target = 0;
+        if (bl_target(words[i + 1], pc + 4, target) && host_index(target) < 0 &&
+            !may_leaf_inline(i + 1, target)) {
+          l = Lowered{};
+          l.insn = Make(&MflrCallDirect, GprSlot(RD(w0)), 0, 0, 0, pc + 8);
+          l.fwd_out = kFwdUnknown;
+          l.ffwd_out = kFwdUnknown;
+          l2 = Lowered{};
+          l2.jump = l2.has_target = true;
+          l2.target = target;
+          l2.insn = Make(&Jump);
+          fwd = ffwd = kFwdUnknown;
+          out.push_back(l);
+          out.push_back(l2);
+          ++stats_.fused;
+          ++i;
+          continue;
+        }
+      }
+      // 4b. mr ; mr ; bl target
+      uint32_t d0 = 0, s0 = 0, d1 = 0, s1 = 0, target = 0;
+      if (i + 2 < n && !leader[i + 1] && !leader[i + 2] && is_mr_w(w0, d0, s0) &&
+          is_mr_w(words[i + 1], d1, s1) && bl_target(words[i + 2], pc + 8, target) &&
+          host_index(target) < 0 && !may_leaf_inline(i + 2, target)) {
+        l = Lowered{};
+        l.insn = Make(nullptr, GprSlot(d0), GprSlot(s0), GprSlot(d1), GprSlot(s1), pc + 12);
+        l.insn.fn = (s1 != d0)
+                        ? PickFwd<kFwRa, kFwRc>(
+                              fwd, l.insn, [](auto W) -> HandlerFn { return &CallDirectMr2<W.value>; })
+                        : PickFwd<kFwRa>(fwd, l.insn,
+                                         [](auto W) -> HandlerFn { return &CallDirectMr2<W.value>; });
+        l.fwd_out = kFwdUnknown;
+        l.ffwd_out = kFwdUnknown;
+        l2 = Lowered{};
+        l2.jump = l2.has_target = true;
+        l2.target = target;
+        l2.insn = Make(&Jump);
+        fwd = ffwd = kFwdUnknown;
+        out.push_back(l);
+        out.push_back(l2);
+        stats_.fused += 2;
+        i += 2;
+        continue;
+      }
+      // 4c. mr ; bl target (guest or host!)
+      if (i + 1 < n && !leader[i + 1] && is_mr_w(w0, d0, s0) &&
+          bl_target(words[i + 1], pc + 4, target) && !may_leaf_inline(i + 1, target)) {
+        const int hidx = host_index(target);
+        if (hidx >= 0) {
+          l = Lowered{};
+          l.insn = MakePacked(nullptr, GprSlot(d0), GprSlot(s0), static_cast<uint32_t>(hidx),
+                              pc + 8);
+          l.insn.fn = PickFwd<kFwRa>(fwd, l.insn,
+                                     [](auto W) -> HandlerFn { return &HostCallMr1<W.value>; });
+          l.fwd_out = kFwdUnknown;
+          l.ffwd_out = kFwdUnknown;
+          fwd = ffwd = kFwdUnknown;
+          out.push_back(l);
+          ++stats_.fused;
+          ++i;
+          continue;
+        }
+        l = Lowered{};
+        l.insn = Make(nullptr, GprSlot(d0), GprSlot(s0), 0, 0, pc + 8);
+        l.insn.fn = PickFwd<kFwRa>(fwd, l.insn,
+                                   [](auto W) -> HandlerFn { return &CallDirectMr1<W.value>; });
+        l.fwd_out = kFwdUnknown;
+        l.ffwd_out = kFwdUnknown;
+        l2 = Lowered{};
+        l2.jump = l2.has_target = true;
+        l2.target = target;
+        l2.insn = Make(&Jump);
+        fwd = ffwd = kFwdUnknown;
+        out.push_back(l);
+        out.push_back(l2);
+        ++stats_.fused;
+        ++i;
+        continue;
+      }
+    }
     l = Lowered{};
     if (options_.fuse && TryFuseWide(words, leader, i, pc, l, l2, consumed, fwd)) {
       fwd = FwdAfter(fwd, l.fwd_out);
@@ -7836,8 +10013,23 @@ const VmInsn* Vm::Translate(uint32_t start) {
     if (l.target >= start && l.target < end && guest_to_vm[(l.target - start) / 4] >= 0)
       dest = guest_to_vm[(l.target - start) / 4];
     if (dest < 0 && l.jump) {
-      if (i > 0 && out[i - 1].insn.fn == &CallDirect)
-        out[i - 1].insn.fn = &CallDirectStub;
+      if (i > 0) {
+        auto& fn = out[i - 1].insn.fn;
+        if (fn == &CallDirect)
+          fn = &CallDirectStub;
+        else if (fn == &MflrCallDirect)
+          fn = &MflrCallDirectStub;
+        else if (fn == &CallDirectMr1<kFwNone>)
+          fn = &CallDirectMr1Stub<kFwNone>;
+        else if (fn == &CallDirectMr1<kFwRa>)
+          fn = &CallDirectMr1Stub<kFwRa>;
+        else if (fn == &CallDirectMr2<kFwNone>)
+          fn = &CallDirectMr2Stub<kFwNone>;
+        else if (fn == &CallDirectMr2<kFwRa>)
+          fn = &CallDirectMr2Stub<kFwRa>;
+        else if (fn == &CallDirectMr2<kFwRc>)
+          fn = &CallDirectMr2Stub<kFwRc>;
+      }
       l.insn = MakeStub(l.target);
       continue;
     }
