@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -51,8 +52,22 @@ class AchievementManager final : public rex::xam::IAchievementManager {
   void LoadUnlockStateFrom(const std::filesystem::path& user_root, u32 title_id) override;
   void SaveUnlockState() const override;
 
+  void SetTitleId(u32 title_id);
+  [[nodiscard]] u32 GetTitleId() const;
+
  private:
+  struct UnlockedRecord {
+    u64 filetime = 0;
+    u32 title_id = 0;
+    std::string label;
+    std::string description;
+    u32 gamerscore = 0;
+    bool is_secret = false;
+    std::string unlocked_at_utc;
+  };
+
   static u64 GetCurrentFileTime();
+  u32 ResolveTitleIdLocked() const;
 
   void DispatchCallbacks(const std::unordered_map<u64, rex::xam::AchievementCallback>& callbacks,
                          const rex::xam::AchievementEvent& event) const;
@@ -60,8 +75,9 @@ class AchievementManager final : public rex::xam::IAchievementManager {
   mutable std::mutex mutex_;
   mutable std::mutex save_mutex_;
   std::vector<Achievement> achievements_;
-  std::unordered_map<u32, u64> unlocked_achievements_;
+  std::unordered_map<u32, UnlockedRecord> unlocked_achievements_;
   std::filesystem::path unlock_save_path_;
+  u32 title_id_ = 0;
   std::unordered_map<u64, rex::xam::AchievementCallback> notification_callbacks_;
   u64 next_listener_handle_ = 1;
 };
