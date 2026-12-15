@@ -225,6 +225,21 @@ struct RecompilerConfig {
    */
   bool fpcr_sticky_ftz = true;
   /**
+   * TOML key `non_volatile_memory`, default true. When true, plain guest memory loads and stores
+   * omit `volatile` (using memcpy-based endian-swapped helpers with no strict-aliasing or
+   * alignment UB) so LLVM can perform CSE, store-to-load forwarding, load/store pairing, and loop
+   * vectorization, while call-free/barrier-free loops with potentially loop-invariant loads emit a
+   * zero-instruction compiler barrier (`REX_SPIN_BARRIER`) to prevent spin-wait load hoisting.
+   */
+  bool non_volatile_memory = true;
+  /**
+   * TOML key `inline_millicode`, default true. When true and `non_volatile_as_local` is false,
+   * calls to validated PPC save/restore millicode helpers (`__savegprlr_*`, `__restgprlr_*`,
+   * `__savefpr_*`, `__restfpr_*`, `__savevmx_*`, `__restvmx_*`) are emitted as header-inlined
+   * contiguous helpers instead of out-of-line function calls.
+   */
+  bool inline_millicode = true;
+  /**
    * TOML key `store_order_fences`, default true. The Xbox 360 CPU makes one thread's stores visible
    * in program order; Apple cores do not. Next to an lwsync, sync or eieio in a straight run of code
    * (no label, branch or call between), every store that does not go through r1 after the first one

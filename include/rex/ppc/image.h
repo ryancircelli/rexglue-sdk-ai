@@ -64,6 +64,10 @@ struct PPCCodegenFlags {
   bool no_phys_alias = false;
   /** Keeps host flush-to-zero sticky with VSCR NJ across scalar FPU ops. Config key `fpcr_sticky_ftz`. */
   bool fpcr_sticky_ftz = false;
+  /** Emits non-volatile guest loads/stores with spin-loop compiler barriers. Config key `non_volatile_memory`. */
+  bool non_volatile_memory = false;
+  /** Inlines PPC save/restore millicode helpers at call sites. Config key `inline_millicode`. */
+  bool inline_millicode = false;
 };
 
 /** The argument registers a recompiled function reads at its entry. */

@@ -102,6 +102,7 @@ REX_TEST_CASE("A table that uses only known keys has no warnings", "[codegen][co
       "xer_as_local = true\nreserved_as_local = true\ncr_as_local = true\n"
       "non_argument_as_local = true\nnon_volatile_as_local = true\nforward_stack_stores = true\n"
       "fpcr_sticky_ftz = false\nno_phys_alias = false\n"
+      "non_volatile_memory = false\ninline_millicode = false\n"
       "generate_exception_handlers = true\nauto_detect_fiber_shims = false\nis_dll = false\n"
       "[analysis]\n"
       "exception_handler_funcs = [0x82000020]\n"
@@ -171,6 +172,8 @@ REX_TEST_CASE("Wave 1 codegen optimizations default on and can be opted out in T
   CHECK(defaults.config.skip_msr);
   CHECK(defaults.config.forward_stack_stores);
   CHECK(defaults.config.fpcr_sticky_ftz);
+  CHECK(defaults.config.non_volatile_memory);
+  CHECK(defaults.config.inline_millicode);
   CHECK_FALSE(defaults.config.skip_lr);
   CHECK_FALSE(defaults.config.non_volatile_registers_as_local_variables);
 #if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
@@ -182,7 +185,8 @@ REX_TEST_CASE("Wave 1 codegen optimizations default on and can be opted out in T
   const auto opt_out = LoadBody(
       "cr_as_local = false\nctr_as_local = false\nxer_as_local = false\n"
       "reserved_as_local = false\nnon_argument_as_local = false\nskip_msr = false\n"
-      "forward_stack_stores = false\nfpcr_sticky_ftz = false\nno_phys_alias = false\n");
+      "forward_stack_stores = false\nfpcr_sticky_ftz = false\nno_phys_alias = false\n"
+      "non_volatile_memory = false\ninline_millicode = false\n");
   CHECK(opt_out.ok);
   CHECK(opt_out.config.load_warnings.empty());
   CHECK_FALSE(opt_out.config.cr_registers_as_local_variables);
@@ -194,4 +198,6 @@ REX_TEST_CASE("Wave 1 codegen optimizations default on and can be opted out in T
   CHECK_FALSE(opt_out.config.forward_stack_stores);
   CHECK_FALSE(opt_out.config.fpcr_sticky_ftz);
   CHECK_FALSE(opt_out.config.no_phys_alias);
+  CHECK_FALSE(opt_out.config.non_volatile_memory);
+  CHECK_FALSE(opt_out.config.inline_millicode);
 }

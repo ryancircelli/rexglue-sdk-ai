@@ -154,6 +154,11 @@ bool ApplyTOML(const toml::table& root, RecompilerConfig& cfg, const std::string
             has_bool("forward_stack_stores"), "forward_stack_stores");
   MergeBool(cfg.fpcr_sticky_ftz, root["fpcr_sticky_ftz"].value_or(cfg.fpcr_sticky_ftz),
             has_bool("fpcr_sticky_ftz"), "fpcr_sticky_ftz");
+  MergeBool(cfg.non_volatile_memory,
+            root["non_volatile_memory"].value_or(cfg.non_volatile_memory),
+            has_bool("non_volatile_memory"), "non_volatile_memory");
+  MergeBool(cfg.inline_millicode, root["inline_millicode"].value_or(cfg.inline_millicode),
+            has_bool("inline_millicode"), "inline_millicode");
   MergeBool(cfg.store_order_fences, root["store_order_fences"].value_or(true),
             has_bool("store_order_fences"), "store_order_fences");
   MergeBool(cfg.store_order_counter_fences, root["store_order_counter_fences"].value_or(true),

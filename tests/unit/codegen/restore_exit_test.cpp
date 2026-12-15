@@ -92,13 +92,21 @@ bool Has(const std::string& text, std::string_view needle) {
 
 REX_TEST_CASE("A branch to a restore helper ends the function without a warning",
               "[codegen][millicode]") {
-  const auto output = Generate({});
-  INFO(output.body);
-  CHECK(output.run_offs == 0);
-  const auto call = output.body.find("__restgprlr_14(ctx, base);");
+  const auto inlined = Generate({});
+  INFO(inlined.body);
+  CHECK(inlined.run_offs == 0);
+  const auto inline_call = inlined.body.find("rex::ppc::millicode::RestGprLr<14>(ctx, base, r12);");
+  REQUIRE(inline_call != std::string::npos);
+  CHECK(inlined.body.find("return;", inline_call) != std::string::npos);
+  CHECK_FALSE(Has(inlined.body, "musttail"));
+
+  const auto out_of_line = Generate("inline_millicode = false\n");
+  INFO(out_of_line.body);
+  CHECK(out_of_line.run_offs == 0);
+  const auto call = out_of_line.body.find("__restgprlr_14(ctx, base);");
   REQUIRE(call != std::string::npos);
-  CHECK(output.body.find("return;", call) != std::string::npos);
-  CHECK_FALSE(Has(output.body, "musttail"));
+  CHECK(out_of_line.body.find("return;", call) != std::string::npos);
+  CHECK_FALSE(Has(out_of_line.body, "musttail"));
 }
 
 REX_TEST_CASE(
@@ -108,6 +116,7 @@ REX_TEST_CASE(
   INFO(output.body);
   CHECK(output.run_offs == 0);
   CHECK_FALSE(Has(output.body, "__restgprlr_14(ctx, base)"));
+  CHECK_FALSE(Has(output.body, "RestGprLr<14>"));
   CHECK(Has(output.body, "return;"));
   CHECK_FALSE(Has(output.body, "musttail"));
 }

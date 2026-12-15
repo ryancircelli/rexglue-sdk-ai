@@ -3,6 +3,17 @@
 
 #define REX_STACK_ADDR(x) (assert(static_cast<u32>(x) < 0xE0000000u), base + static_cast<u32>(x))
 
+#if defined(REX_CONFIG_NON_VOLATILE_MEMORY)
+#define REX_STACK_LOAD_U8(x) (::rex::ppc::detail::LoadU8(REX_STACK_ADDR(x)))
+#define REX_STACK_LOAD_U16(x) (::rex::ppc::detail::LoadU16(REX_STACK_ADDR(x)))
+#define REX_STACK_LOAD_U32(x) (::rex::ppc::detail::LoadU32(REX_STACK_ADDR(x)))
+#define REX_STACK_LOAD_U64(x) (::rex::ppc::detail::LoadU64(REX_STACK_ADDR(x)))
+
+#define REX_STACK_STORE_U8(x, y) (::rex::ppc::detail::StoreU8(REX_STACK_ADDR(x), (y)))
+#define REX_STACK_STORE_U16(x, y) (::rex::ppc::detail::StoreU16(REX_STACK_ADDR(x), (y)))
+#define REX_STACK_STORE_U32(x, y) (::rex::ppc::detail::StoreU32(REX_STACK_ADDR(x), (y)))
+#define REX_STACK_STORE_U64(x, y) (::rex::ppc::detail::StoreU64(REX_STACK_ADDR(x), (y)))
+#else
 #define REX_STACK_LOAD_U8(x) (*reinterpret_cast<volatile u8*>(REX_STACK_ADDR(x)))
 #define REX_STACK_LOAD_U16(x) __builtin_bswap16(*reinterpret_cast<volatile u16*>(REX_STACK_ADDR(x)))
 #define REX_STACK_LOAD_U32(x) __builtin_bswap32(*reinterpret_cast<volatile u32*>(REX_STACK_ADDR(x)))
@@ -12,3 +23,4 @@
 #define REX_STACK_STORE_U16(x, y) (*reinterpret_cast<volatile u16*>(REX_STACK_ADDR(x)) = __builtin_bswap16(y))
 #define REX_STACK_STORE_U32(x, y) (*reinterpret_cast<volatile u32*>(REX_STACK_ADDR(x)) = __builtin_bswap32(y))
 #define REX_STACK_STORE_U64(x, y) (*reinterpret_cast<volatile u64*>(REX_STACK_ADDR(x)) = __builtin_bswap64(y))
+#endif

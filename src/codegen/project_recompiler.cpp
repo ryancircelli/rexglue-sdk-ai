@@ -47,7 +47,7 @@ namespace {
 [[maybe_unused]] const bool kTagNamed = (memory::SetTagName(kCodegen, "Codegen"), true);
 
 /** Revision of the emitted code, part of the module fingerprint. */
-constexpr u32 kEmitterRevision = 12;
+constexpr u32 kEmitterRevision = 13;
 
 std::string DeriveTargetNameFromFilePath(const std::string& file_path) {
   std::filesystem::path p(file_path);
@@ -100,6 +100,8 @@ std::string FingerprintModule(const RecompilerConfig& cfg,
       std::format("generate_exception_handlers={}", cfg.generate_exception_handlers),
       std::format("auto_detect_fiber_shims={}", cfg.auto_detect_fiber_shims),
       std::format("fpcr_sticky_ftz={}", cfg.fpcr_sticky_ftz),
+      std::format("non_volatile_memory={}", cfg.non_volatile_memory),
+      std::format("inline_millicode={}", cfg.inline_millicode),
       std::format("no_phys_alias={}", cfg.no_phys_alias),
       std::format("cr_as_local={}", cfg.cr_registers_as_local_variables),
       std::format("ctr_as_local={}", cfg.ctr_as_local_variable),

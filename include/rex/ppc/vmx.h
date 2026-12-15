@@ -26,6 +26,10 @@
 #include <simde/x86/sse.h>
 #include <simde/x86/sse4.1.h>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 #include <rex/ppc/context.h>
 #include <rex/types.h>
 
@@ -396,8 +400,18 @@ inline simde__m128i ShiftLeftLanes<u8>(simde__m128i a, simde__m128i count) {
 
 /** Reverses the 16 bytes of a vector register into guest byte order. */
 inline simde__m128i ToGuestByteOrder(simde__m128i v) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  uint8x16_t raw;
+  std::memcpy(&raw, &v, sizeof(raw));
+  raw = vrev64q_u8(raw);
+  raw = vextq_u8(raw, raw, 8);
+  simde__m128i out;
+  std::memcpy(&out, &raw, sizeof(out));
+  return out;
+#else
   return simde_mm_shuffle_epi8(
       v, simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kVectorMaskL)));
+#endif
 }
 
 /**

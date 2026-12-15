@@ -224,23 +224,63 @@ REX_TEST_CASE("A save helper call is dropped in a function that localizes",
   auto code = WithRun({Run::kGPRSave}, {BranchLink(0, kHelperIndex), kBlr});
   const auto tree = Generate(code, "non_volatile_as_local = true\n");
   CHECK_FALSE(Has(tree, "__savegprlr_14(ctx, base)"));
+  CHECK_FALSE(Has(tree, "SaveGprLr<14>"));
 }
 
-REX_TEST_CASE("A save helper call is kept in a function that does not localize",
+REX_TEST_CASE("A save helper call is inlined by default when not localizing",
               "[codegen][millicode]") {
   auto code = WithRun({Run::kGPRSave}, {BranchLink(0, kHelperIndex), kBlr});
   const auto tree = Generate(code);
+  CHECK(Has(tree, "rex::ppc::millicode::SaveGprLr<14>(ctx, base, r12.u32);"));
+  CHECK_FALSE(Has(tree, "__savegprlr_14(ctx, base)"));
+}
+
+REX_TEST_CASE("A save helper call is kept out-of-line when inline_millicode is false",
+              "[codegen][millicode]") {
+  auto code = WithRun({Run::kGPRSave}, {BranchLink(0, kHelperIndex), kBlr});
+  const auto tree = Generate(code, "inline_millicode = false\n");
   CHECK(Has(tree, "__savegprlr_14(ctx, base)"));
 }
 
 REX_TEST_CASE("A save helper call is kept in a function that keeps registers in ctx",
               "[codegen][millicode]") {
   auto code = WithRun({Run::kGPRSave}, {BranchLink(0, kHelperIndex), kBlr});
-  const auto tree =
+  const auto inlined =
       Generate(code, std::format("non_volatile_as_local = true\n[entrypoint.functions]\n"
                                  "0x{:08X} = {{ share_registers = true }}\n",
                                  Address(0)));
-  CHECK(Has(tree, "__savegprlr_14(ctx, base)"));
+  CHECK(Has(inlined, "rex::ppc::millicode::SaveGprLr<14>(ctx, base, ctx.r12.u32);"));
+  const auto out_of_line =
+      Generate(code, std::format("non_volatile_as_local = true\ninline_millicode = false\n"
+                                 "[entrypoint.functions]\n0x{:08X} = {{ share_registers = true }}\n",
+                                 Address(0)));
+  CHECK(Has(out_of_line, "__savegprlr_14(ctx, base)"));
+}
+
+REX_TEST_CASE("All millicode families inline cleanly by default", "[codegen][millicode]") {
+  struct Case {
+    Run run;
+    u32 first;
+    u32 count;
+    std::string_view expected;
+  };
+  const Case cases[] = {
+      {Run::kGPRSave, 14, kGPRCount, "rex::ppc::millicode::SaveGprLr<14>(ctx, base, r12.u32);"},
+      {Run::kGPRRestore, 14, kGPRCount, "rex::ppc::millicode::RestGprLr<14>(ctx, base, r12);"},
+      {Run::kFPRSave, 14, kGPRCount, "rex::ppc::millicode::SaveFpr<14>(ctx, base, r12.u32);"},
+      {Run::kFPRRestore, 14, kGPRCount, "rex::ppc::millicode::RestFpr<14>(ctx, base, r12.u32);"},
+      {Run::kVMXSave, 14, kGPRCount, "rex::ppc::millicode::SaveVmx<14, 32>(ctx, base, r12.u32);"},
+      {Run::kVMXRestore, 14, kGPRCount,
+       "rex::ppc::millicode::RestVmx<14, 32>(ctx, base, r12.u32);"},
+      {Run::kVMXXSave, 64, kVMXExtendedCount,
+       "rex::ppc::millicode::SaveVmx<64, 128>(ctx, base, r12.u32);"},
+  };
+  for (const auto& c : cases) {
+    auto code = WithRun({c.run, c.first, c.count}, {BranchLink(0, kHelperIndex), kBlr});
+    const auto tree = Generate(code);
+    INFO(c.expected);
+    CHECK(Has(tree, std::string(c.expected)));
+  }
 }
 
 REX_TEST_CASE("A helper body keeps its registers in ctx under non_volatile_as_local",
@@ -279,7 +319,8 @@ REX_TEST_CASE("A function that keeps registers in ctx returns with the saved reg
   const auto restore = BuildRun({Run::kGPRRestore});
   code.insert(code.end(), restore.begin(), restore.end());
   const auto tree = Generate(code,
-                             std::format("non_volatile_as_local = true\n[entrypoint.functions]\n"
+                             std::format("non_volatile_as_local = true\ninline_millicode = false\n"
+                                         "[entrypoint.functions]\n"
                                          "0x{:08X} = {{ share_registers = true }}\n",
                                          Address(0)),
                              4);
@@ -306,12 +347,16 @@ REX_TEST_CASE("A config function named like a helper keeps its calls", "[codegen
 
 REX_TEST_CASE("A helper call passes the caller's local r12", "[codegen][millicode]") {
   auto code = WithRun({Run::kGPRSave}, {kMrR12R3, BranchLink(1, kHelperIndex), kBlr});
-  const auto tree = Generate(code, "non_argument_as_local = true\n", 3);
-  const auto sync = tree.find("ctx.r12 = r12;");
-  const auto call = tree.find("__savegprlr_14(ctx, base)");
+  const auto out_of_line = Generate(code, "non_argument_as_local = true\ninline_millicode = false\n", 3);
+  const auto sync = out_of_line.find("ctx.r12 = r12;");
+  const auto call = out_of_line.find("__savegprlr_14(ctx, base)");
   CHECK(sync != std::string::npos);
   CHECK(call != std::string::npos);
   CHECK(sync < call);
+
+  const auto inlined = Generate(code, "non_argument_as_local = true\n", 3);
+  CHECK(Has(inlined, "rex::ppc::millicode::SaveGprLr<14>(ctx, base, r12.u32);"));
+  CHECK_FALSE(Has(inlined, "ctx.r12 = r12;"));
 }
 
 REX_TEST_CASE("A branch into the middle of a run is a codegen error", "[codegen][millicode]") {

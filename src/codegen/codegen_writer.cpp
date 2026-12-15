@@ -110,6 +110,8 @@ nlohmann::json BuildTemplateData(const rex::codegen::CodegenContext& ctx,
       {"non_volatile_as_local", cfg.non_volatile_registers_as_local_variables},
       {"no_phys_alias", cfg.no_phys_alias},
       {"fpcr_sticky_ftz", cfg.fpcr_sticky_ftz},
+      {"non_volatile_memory", cfg.non_volatile_memory},
+      {"inline_millicode", cfg.inline_millicode},
   };
 
   return {

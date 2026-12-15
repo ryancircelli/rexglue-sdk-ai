@@ -308,31 +308,52 @@ bool Build<PPC_INST_ROTLDI>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_RLWIMI>(BuilderContext& ctx) {
   const u64 mask = ComputeMask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32);
-  ctx.Println(
-      "\t{}.u64 = (__builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X}) | ({}.u64 & "
-      "0x{:X});",
-      ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.R(ctx.insn.operands[1]),
-      ctx.insn.operands[2], mask, ctx.R(ctx.insn.operands[0]), ~mask);
+  if (ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    ctx.Println(
+        "\t{}.u64 = (static_cast<u64>(__builtin_rotateleft32({}.u32, {})) & 0x{:X}) | ({}.u64 & "
+        "0x{:X});",
+        ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.insn.operands[2], mask,
+        ctx.R(ctx.insn.operands[0]), ~mask);
+  } else {
+    ctx.Println(
+        "\t{}.u64 = (__builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X}) | ({}.u64 & "
+        "0x{:X});",
+        ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.R(ctx.insn.operands[1]),
+        ctx.insn.operands[2], mask, ctx.R(ctx.insn.operands[0]), ~mask);
+  }
   EmitRecordFormCompare(ctx);
   return true;
 }
 
 template <>
 bool Build<PPC_INST_RLWINM>(BuilderContext& ctx) {
-  ctx.Println("\t{}.u64 = __builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X};",
-              ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.R(ctx.insn.operands[1]),
-              ctx.insn.operands[2],
-              ComputeMask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32));
+  const u64 mask = ComputeMask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32);
+  if (ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    ctx.Println("\t{}.u64 = __builtin_rotateleft32({}.u32, {}) & 0x{:X}u;",
+                ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.insn.operands[2],
+                static_cast<u32>(mask));
+  } else {
+    ctx.Println("\t{}.u64 = __builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}) & 0x{:X};",
+                ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]),
+                ctx.R(ctx.insn.operands[1]), ctx.insn.operands[2], mask);
+  }
   EmitRecordFormCompare(ctx);
   return true;
 }
 
 template <>
 bool Build<PPC_INST_RLWNM>(BuilderContext& ctx) {
-  ctx.Println("\t{}.u64 = __builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}.u8 & 0x1F) & 0x{:X};",
-              ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.R(ctx.insn.operands[1]),
-              ctx.R(ctx.insn.operands[2]),
-              ComputeMask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32));
+  const u64 mask = ComputeMask(ctx.insn.operands[3] + 32, ctx.insn.operands[4] + 32);
+  if (ctx.insn.operands[3] <= ctx.insn.operands[4]) {
+    ctx.Println("\t{}.u64 = __builtin_rotateleft32({}.u32, {}.u8 & 0x1F) & 0x{:X}u;",
+                ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]),
+                ctx.R(ctx.insn.operands[2]), static_cast<u32>(mask));
+  } else {
+    ctx.Println(
+        "\t{}.u64 = __builtin_rotateleft64({}.u32 | ({}.u64 << 32), {}.u8 & 0x1F) & 0x{:X};",
+        ctx.R(ctx.insn.operands[0]), ctx.R(ctx.insn.operands[1]), ctx.R(ctx.insn.operands[1]),
+        ctx.R(ctx.insn.operands[2]), mask);
+  }
   EmitRecordFormCompare(ctx);
   return true;
 }

@@ -275,6 +275,35 @@ const CallTarget* BuilderContext::FindCallTarget(u32 site) const {
   return nullptr;
 }
 
+void BuilderContext::EmitInlineMillicode(const MillicodeEntry& entry) {
+  switch (entry.type) {
+    case MillicodeType::kGPRSave:
+      Println("\trex::ppc::millicode::SaveGprLr<{}>(ctx, base, {}.u32);", entry.reg, R(12));
+      break;
+    case MillicodeType::kGPRRestore:
+      Println("\trex::ppc::millicode::RestGprLr<{}>(ctx, base, {});", entry.reg, R(12));
+      break;
+    case MillicodeType::kFPRSave:
+      Println("\trex::ppc::millicode::SaveFpr<{}>(ctx, base, {}.u32);", entry.reg, R(12));
+      break;
+    case MillicodeType::kFPRRestore:
+      Println("\trex::ppc::millicode::RestFpr<{}>(ctx, base, {}.u32);", entry.reg, R(12));
+      break;
+    case MillicodeType::kVMXSave: {
+      const u32 end = entry.reg >= 64 ? 128 : 32;
+      Println("\trex::ppc::millicode::SaveVmx<{}, {}>(ctx, base, {}.u32);", entry.reg, end, R(12));
+      Println("\t{}.s64 = -16;", R(11));
+      break;
+    }
+    case MillicodeType::kVMXRestore: {
+      const u32 end = entry.reg >= 64 ? 128 : 32;
+      Println("\trex::ppc::millicode::RestVmx<{}, {}>(ctx, base, {}.u32);", entry.reg, end, R(12));
+      Println("\t{}.s64 = -16;", R(11));
+      break;
+    }
+  }
+}
+
 void BuilderContext::EmitCallToFunction(const FunctionNode& target_fn) {
   const auto name = target_fn.GetBase() == emit_ctx.entry_point
                         ? std::string("xstart") : target_fn.GetName();
@@ -282,6 +311,10 @@ void BuilderContext::EmitCallToFunction(const FunctionNode& target_fn) {
   if (target_fn.GetMillicode()) {
     if (CanLocalizeNonVolatiles())
       return;
+    if (GetConfig().inline_millicode) {
+      EmitInlineMillicode(*target_fn.GetMillicode());
+      return;
+    }
     for (size_t i : {11, 12}) {
       if (locals.r[i])
         Println("\tctx.r{} = r{};", i, i);
@@ -437,11 +470,15 @@ void BuilderContext::EmitConditionalBranch(bool negate, std::string_view cond) {
       if (const auto* call_target = FindCallTarget(base)) {
         if (call_target->IsFunction()) {
           auto* target_fn = call_target->AsFunction();
-          const auto name = target_fn->GetBase() == emit_ctx.entry_point
-                                ? std::string("xstart") : target_fn->GetName();
-          emit_ctx.Reference(name);
           Println("\tif ({}{}.{}) {{", negate ? "!" : "", CR(insn.operands[0]), cond);
-          Println("\t\t{}(ctx, base);", name);
+          if (target_fn->GetMillicode() && (CanLocalizeNonVolatiles() || GetConfig().inline_millicode)) {
+            EmitCallToFunction(*target_fn);
+          } else {
+            const auto name = target_fn->GetBase() == emit_ctx.entry_point
+                                  ? std::string("xstart") : target_fn->GetName();
+            emit_ctx.Reference(name);
+            Println("\t\t{}(ctx, base);", name);
+          }
           Println("\t\treturn;");
           Println("\t}}");
         } else if (call_target->IsImport()) {

@@ -30,6 +30,7 @@
 #include <rex/memory/endian.h>
 
 #include <dis-asm.h>
+#include <ppc-inst.h>
 #include <ppc.h>
 
 using rex::codegen::detail::Disassemble;
@@ -413,6 +414,413 @@ bool FallsThrough(const FunctionGraph& graph, const rex::codegen::detail::Instru
   }
 }
 
+struct SpinInsn {
+  u32 addr = 0;
+  u32 word = 0;
+  bool is_barrier = false;
+  bool is_load = false;
+  bool is_xform_load = false;
+  bool is_reserve_load = false;
+  bool is_pure_ctr_branch = false;
+  bool writes_ctr = false;
+  bool falls_through = true;
+  u8 load_ra = 0;
+  u8 load_rb = 0;
+  u8 self_update_reg = 0;
+  std::optional<u32> branch_target;
+};
+
+/**
+ * Finds loop header labels that need a zero-instruction compiler barrier (`REX_SPIN_BARRIER`)
+ * under non-volatile guest memory so LLVM can never hoist a shared-memory spin-wait load out of
+ * a call-free, barrier-free loop or sink a preceding store past it.
+ *
+ * A back-edge `B -> H` is skipped only when one of the following holds soundly:
+ *  1. Every path from `H` to `B` crosses a host/guest call, midasm hook, barrier, or atomic CAS.
+ *  2. The barrier-free cycle `S` contains zero guest memory loads (e.g. `memset` / `dcbz`).
+ *  3. `B` is a pure single-exit `bdnz`/`bdz` loop (ignores CR, no `mtctr` in `S`, no other exit).
+ *  4. Every guest load in `S` (excluding `lwarx`/`ldarx`) addresses a strictly self-updating
+ *     induction GPR (`addi r,r,nonzero` or D/DS update load with nonzero displacement) with no
+ *     other writes to that GPR in `S` (e.g. `memcpy`, `strlen`, streaming loops).
+ */
+void ComputeSpinBarrierLabels(const FunctionNode& node, const EmitContext& ctx,
+                              std::unordered_set<u32>& out_barriers) {
+  out_barriers.clear();
+
+  std::vector<SpinInsn> insns;
+  size_t total_words = 0;
+  for (const auto& block : node.GetBlocks()) {
+    total_words += block.size / 4;
+  }
+  insns.reserve(total_words);
+
+  const bool elides_or_inlines_millicode =
+      ctx.config.inline_millicode || ctx.config.non_volatile_registers_as_local_variables;
+
+  for (const auto& block : node.GetBlocks()) {
+    const u8* block_bytes = ctx.binary.Translate(block.base);
+    if (!block_bytes)
+      continue;
+    for (u32 addr = block.base; addr < block.GetEnd(); addr += 4) {
+      const u32 word = memory::load<be_u32>(block_bytes + (addr - block.base));
+      SpinInsn si;
+      si.addr = addr;
+      si.word = word;
+
+      const u32 op = word >> 26;
+      const u32 xo = (word >> 1) & 0x3FFu;
+
+      if (ctx.config.mid_asm_hooks.contains(addr)) {
+        si.is_barrier = true;
+      }
+
+      if (op == 17) {  // sc
+        si.is_barrier = true;
+      } else if (op == 18) {  // b / ba / bl / bla
+        const i32 offset = rex::codegen::detail::Instruction::GetIOffset(word);
+        const u32 target = (word & 2) ? static_cast<u32>(offset) : addr + static_cast<u32>(offset);
+        if (word & 1) {  // bl / bla
+          if (target != addr + 4) {
+            const auto* callee = ctx.graph.GetFunction(target);
+            const bool local_millicode =
+                callee && callee->GetMillicode() && elides_or_inlines_millicode;
+            if (!local_millicode) {
+              si.is_barrier = true;
+            }
+          }
+        } else {  // b / ba
+          si.branch_target = target;
+          si.falls_through = false;
+        }
+      } else if (op == 16) {  // bc / bca / bcl / bcla
+        const u32 bo = (word >> 21) & 31u;
+        const i32 offset = rex::codegen::detail::Instruction::GetBOffset(word);
+        const u32 target = (word & 2) ? static_cast<u32>(offset) : addr + static_cast<u32>(offset);
+        if (word & 1) {
+          si.is_barrier = true;
+        } else {
+          si.branch_target = target;
+          const bool always = (bo & 0x14u) == 0x14u;
+          si.falls_through = !always;
+          si.is_pure_ctr_branch = ((bo & 0x14u) == 0x10u);
+        }
+      } else if (op == 19) {  // bclr / bcctr
+        const u32 bo = (word >> 21) & 31u;
+        if (xo == 16 || xo == 528) {
+          if (word & 1) {
+            si.is_barrier = true;
+          } else if ((bo & 0x14u) == 0x14u) {
+            si.falls_through = false;
+          }
+        }
+      } else if (op == 31) {
+        if (xo == 598 || xo == 854 || xo == 150 || xo == 214) {
+          // sync / lwsync / eieio / stwcx. / stdcx.
+          si.is_barrier = true;
+        } else if (xo == 467) {  // mtspr
+          const u32 spr_raw = (word >> 11) & 0x3FFu;
+          const u32 spr = ((spr_raw & 31u) << 5) | (spr_raw >> 5);
+          if (spr == 9) {
+            si.writes_ctr = true;
+          }
+        } else {
+          switch (xo) {
+            case 20:  // lwarx
+            case 84:  // ldarx
+              si.is_load = true;
+              si.is_xform_load = true;
+              si.is_reserve_load = true;
+              si.load_ra = static_cast<u8>((word >> 16) & 31u);
+              si.load_rb = static_cast<u8>((word >> 11) & 31u);
+              break;
+            case 7:
+            case 21:
+            case 23:
+            case 39:
+            case 53:
+            case 55:
+            case 71:
+            case 87:
+            case 103:
+            case 119:
+            case 279:
+            case 311:
+            case 341:
+            case 343:
+            case 359:
+            case 373:
+            case 375:
+            case 519:
+            case 533:
+            case 534:
+            case 535:
+            case 551:
+            case 567:
+            case 597:
+            case 599:
+            case 631:
+            case 775:
+            case 790:
+            case 807:
+              si.is_load = true;
+              si.is_xform_load = true;
+              si.load_ra = static_cast<u8>((word >> 16) & 31u);
+              si.load_rb = static_cast<u8>((word >> 11) & 31u);
+              break;
+            default:
+              break;
+          }
+        }
+      } else if (op == 14) {  // addi
+        const u32 rt = (word >> 21) & 31u;
+        const u32 ra = (word >> 16) & 31u;
+        const i16 simm = static_cast<i16>(word & 0xFFFFu);
+        if (rt != 0 && rt == ra && simm != 0) {
+          si.self_update_reg = static_cast<u8>(rt);
+        }
+      } else if (op == 32 || op == 33 || op == 34 || op == 35 || op == 40 || op == 41 ||
+                 op == 42 || op == 43 || op == 46 || op == 48 || op == 49 || op == 50 ||
+                 op == 51) {
+        si.is_load = true;
+        si.load_ra = static_cast<u8>((word >> 16) & 31u);
+        const bool is_update =
+            (op == 33 || op == 35 || op == 41 || op == 43 || op == 49 || op == 51);
+        const i16 simm = static_cast<i16>(word & 0xFFFFu);
+        if (is_update && si.load_ra != 0 && simm != 0) {
+          si.self_update_reg = si.load_ra;
+        }
+      } else if (op == 58) {  // ld / ldu / lwa
+        si.is_load = true;
+        si.load_ra = static_cast<u8>((word >> 16) & 31u);
+        const bool is_update = (word & 3u) == 1u;
+        const i16 ds = static_cast<i16>(word & 0xFFFCu);
+        if (is_update && si.load_ra != 0 && ds != 0) {
+          si.self_update_reg = si.load_ra;
+        }
+      } else if (op == 4) {  // VMX128
+        const int id = rex::codegen::detail::LookupID(word);
+        switch (id) {
+          case PPC_INST_LVX128:
+          case PPC_INST_LVXL128:
+          case PPC_INST_LVLX128:
+          case PPC_INST_LVRX128:
+          case PPC_INST_LVEWX128:
+            si.is_load = true;
+            si.is_xform_load = true;
+            si.load_ra = static_cast<u8>((word >> 16) & 31u);
+            si.load_rb = static_cast<u8>((word >> 11) & 31u);
+            break;
+          default:
+            break;
+        }
+      }
+
+      insns.push_back(si);
+    }
+  }
+
+  if (insns.empty())
+    return;
+
+  std::ranges::sort(insns, {}, &SpinInsn::addr);
+  const size_t n = insns.size();
+  auto find_idx = [&](u32 addr) -> std::optional<size_t> {
+    const auto it = std::ranges::lower_bound(insns, addr, {}, &SpinInsn::addr);
+    if (it != insns.end() && it->addr == addr) {
+      return static_cast<size_t>(it - insns.begin());
+    }
+    return std::nullopt;
+  };
+
+  std::vector<std::vector<size_t>> succ(n);
+  std::vector<std::vector<size_t>> pred(n);
+  std::vector<u8> has_external_edge(n, 0);
+  std::vector<std::pair<size_t, size_t>> back_edges;
+
+  auto add_edge = [&](size_t from, size_t to) {
+    succ[from].push_back(to);
+    pred[to].push_back(from);
+  };
+
+  for (size_t i = 0; i < n; ++i) {
+    const SpinInsn& si = insns[i];
+    if (si.falls_through) {
+      if (i + 1 < n && insns[i + 1].addr == si.addr + 4) {
+        if (!si.is_barrier) {
+          add_edge(i, i + 1);
+        }
+      } else {
+        has_external_edge[i] = 1;
+      }
+    }
+    if (si.branch_target) {
+      if (const auto to = find_idx(*si.branch_target)) {
+        if (*to <= i) {
+          back_edges.emplace_back(i, *to);
+        }
+        if (!si.is_barrier) {
+          add_edge(i, *to);
+        }
+      } else {
+        has_external_edge[i] = 1;
+      }
+    }
+    const JumpTable* jt = nullptr;
+    if (const auto it = ctx.config.switch_tables.find(si.addr);
+        it != ctx.config.switch_tables.end()) {
+      jt = &it->second;
+    } else {
+      for (const auto& auto_jt : node.GetJumpTables()) {
+        if (auto_jt.bctr_address == si.addr) {
+          jt = &auto_jt;
+          break;
+        }
+      }
+    }
+    if (jt) {
+      for (u32 target : jt->targets) {
+        if (const auto to = find_idx(target)) {
+          if (*to <= i) {
+            back_edges.emplace_back(i, *to);
+          }
+          if (!si.is_barrier) {
+            add_edge(i, *to);
+          }
+        } else {
+          has_external_edge[i] = 1;
+        }
+      }
+    } else if (!si.falls_through && !si.branch_target) {
+      has_external_edge[i] = 1;
+    }
+  }
+
+  if (back_edges.empty())
+    return;
+
+  std::vector<u8> fwd_seen(n, 0);
+  std::vector<u8> bwd_seen(n, 0);
+  std::vector<size_t> queue;
+  queue.reserve(64);
+  std::vector<size_t> cycle_nodes;
+  cycle_nodes.reserve(64);
+
+  for (const auto& [b_idx, h_idx] : back_edges) {
+    const u32 h_addr = insns[h_idx].addr;
+    if (out_barriers.contains(h_addr))
+      continue;
+    if (insns[h_idx].is_barrier || insns[b_idx].is_barrier)
+      continue;
+
+    std::fill(fwd_seen.begin(), fwd_seen.end(), 0);
+    queue.clear();
+    fwd_seen[h_idx] = 1;
+    queue.push_back(h_idx);
+    for (size_t head = 0; head < queue.size(); ++head) {
+      const size_t u = queue[head];
+      if (u == b_idx)
+        continue;
+      for (size_t v : succ[u]) {
+        if (!fwd_seen[v] && !insns[v].is_barrier) {
+          fwd_seen[v] = 1;
+          queue.push_back(v);
+        }
+      }
+    }
+    if (!fwd_seen[b_idx])
+      continue;
+
+    std::fill(bwd_seen.begin(), bwd_seen.end(), 0);
+    queue.clear();
+    bwd_seen[b_idx] = 1;
+    queue.push_back(b_idx);
+    for (size_t head = 0; head < queue.size(); ++head) {
+      const size_t u = queue[head];
+      if (u == h_idx)
+        continue;
+      for (size_t v : pred[u]) {
+        if (fwd_seen[v] && !bwd_seen[v]) {
+          bwd_seen[v] = 1;
+          queue.push_back(v);
+        }
+      }
+    }
+
+    cycle_nodes.clear();
+    bool has_load = false;
+    bool writes_ctr = false;
+    bool has_other_exit = false;
+    for (size_t u : queue) {
+      cycle_nodes.push_back(u);
+      const SpinInsn& si = insns[u];
+      if (si.is_load)
+        has_load = true;
+      if (si.writes_ctr)
+        writes_ctr = true;
+      if (u != b_idx) {
+        if (has_external_edge[u]) {
+          has_other_exit = true;
+        } else {
+          for (size_t v : succ[u]) {
+            if (!bwd_seen[v]) {
+              has_other_exit = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (!has_load)
+      continue;
+
+    if (insns[b_idx].is_pure_ctr_branch && !writes_ctr && !has_other_exit)
+      continue;
+
+    std::array<u32, 32> self_updates{};
+    u32 other_writes = 0;
+    for (size_t u : cycle_nodes) {
+      const SpinInsn& si = insns[u];
+      u32 defs = rex::codegen::detail::GetRegisterEffects(
+                     rex::codegen::detail::DecodeInstruction(si.addr, si.word))
+                     .gpr_def;
+      if (si.self_update_reg != 0) {
+        ++self_updates[si.self_update_reg];
+        defs &= ~(1u << si.self_update_reg);
+      }
+      other_writes |= defs;
+    }
+
+    u32 strictly_varying = 0;
+    for (u32 r = 1; r < 32; ++r) {
+      if (self_updates[r] > 0 && ((other_writes >> r) & 1u) == 0) {
+        strictly_varying |= (1u << r);
+      }
+    }
+
+    bool all_loads_varying = true;
+    for (size_t u : cycle_nodes) {
+      const SpinInsn& si = insns[u];
+      if (!si.is_load)
+        continue;
+      if (si.is_reserve_load) {
+        all_loads_varying = false;
+        break;
+      }
+      const bool ra_varies = si.load_ra != 0 && ((strictly_varying >> si.load_ra) & 1u) != 0;
+      const bool rb_varies = si.is_xform_load && ((strictly_varying >> si.load_rb) & 1u) != 0;
+      if (!ra_varies && !rb_varies) {
+        all_loads_varying = false;
+        break;
+      }
+    }
+
+    if (!all_loads_varying) {
+      out_barriers.insert(h_addr);
+    }
+  }
+}
+
 }  // namespace
 
 std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
@@ -450,6 +858,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
   struct EmitScratch {
     std::unordered_set<size_t> labels;
     std::unordered_set<u32> unknown_labels;
+    std::unordered_set<u32> spin_barrier_labels;
     std::string body;
     std::unordered_set<size_t> emitted_labels;
     std::unordered_map<u32, CSRState> pending_entries;
@@ -463,8 +872,11 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
   thread_local EmitScratch scratch;
   auto& labels = scratch.labels;
   auto& unknown_labels = scratch.unknown_labels;
+  auto& spin_barrier_labels = scratch.spin_barrier_labels;
   labels.clear();
   unknown_labels.clear();
+  spin_barrier_labels.clear();
+  bool has_backward_branch = false;
 
   for (const auto& block : GetBlocks()) {
     auto* block_data = reinterpret_cast<const u32*>(ctx.binary.Translate(block.base));
@@ -479,8 +891,11 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         if (op == PPC_OP_B || op == PPC_OP_BC) {
           const size_t target = addr + (op == PPC_OP_B ? PPC_BI(instruction) : PPC_BD(instruction));
           labels.emplace(target);
-          if (target <= addr && !ctx.config.fpcr_sticky_ftz) {
-            unknown_labels.insert(static_cast<u32>(target));
+          if (target <= addr) {
+            has_backward_branch = true;
+            if (!ctx.config.fpcr_sticky_ftz) {
+              unknown_labels.insert(static_cast<u32>(target));
+            }
           }
         }
       }
@@ -490,6 +905,9 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         for (auto label : st_it->second.targets) {
           labels.emplace(label);
           unknown_labels.insert(label);
+          if (label <= addr) {
+            has_backward_branch = true;
+          }
         }
       }
 
@@ -593,7 +1011,14 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
     for (auto label : jt.targets) {
       labels.emplace(label);
       unknown_labels.insert(label);
+      if (label <= jt.bctr_address) {
+        has_backward_branch = true;
+      }
     }
+  }
+
+  if (ctx.config.non_volatile_memory && has_backward_branch) {
+    ComputeSpinBarrierLabels(*this, ctx, spin_barrier_labels);
   }
 
   const MMIOClassification mmio = ClassifyFunctionMMIO(*this, ctx);
@@ -759,6 +1184,9 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
       while (block_base < block_end && !restart) {
         if (labels.find(block_base) != labels.end() && emitted_labels.insert(block_base).second) {
           EmitPrintln(body, "loc_{:X}:", block_base);
+          if (spin_barrier_labels.contains(block_base)) {
+            EmitPrintln(body, "\tREX_SPIN_BARRIER();");
+          }
           CSRState entry = CSRState::kUnknown;
           if (!unknown_labels.contains(block_base)) {
             std::optional<CSRState> joined;

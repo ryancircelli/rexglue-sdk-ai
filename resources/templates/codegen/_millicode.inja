@@ -1,0 +1,193 @@
+// Inline PowerPC save/restore millicode helpers (__savegprlr_*, __restgprlr_*,
+// __savefpr_*, __restfpr_*, __savevmx_*, __restvmx_*).
+// Uses contiguous base pointers so the compiler pairs stores/loads and vectorizes
+// byte-swaps (e.g. ARM64 ldp q / rev64.16b / stp q) without out-of-line call overhead.
+
+namespace rex::ppc::millicode {
+
+static_assert(offsetof(PPCContext, r31) - offsetof(PPCContext, r13) == 18 * sizeof(PPCRegister),
+              "r13..r31 must be contiguous in PPCContext");
+static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f14) == 17 * sizeof(PPCRegister),
+              "f14..f31 must be contiguous in PPCContext");
+static_assert(offsetof(PPCContext, v31) - offsetof(PPCContext, v14) == 17 * sizeof(PPCVRegister),
+              "v14..v31 must be contiguous in PPCContext");
+static_assert(offsetof(PPCContext, v127) - offsetof(PPCContext, v64) == 63 * sizeof(PPCVRegister),
+              "v64..v127 must be contiguous in PPCContext");
+
+REX_ALWAYS_INLINE u32 LoadRawU32(const u8* p) noexcept {
+#if defined(REX_CONFIG_NON_VOLATILE_MEMORY)
+  return ::rex::ppc::detail::LoadU32(p);
+#else
+  return __builtin_bswap32(*reinterpret_cast<const volatile u32*>(p));
+#endif
+}
+
+REX_ALWAYS_INLINE u64 LoadRawU64(const u8* p) noexcept {
+#if defined(REX_CONFIG_NON_VOLATILE_MEMORY)
+  return ::rex::ppc::detail::LoadU64(p);
+#else
+  return __builtin_bswap64(*reinterpret_cast<const volatile u64*>(p));
+#endif
+}
+
+REX_ALWAYS_INLINE void StoreRawU32(u8* p, u32 v) noexcept {
+#if defined(REX_CONFIG_NON_VOLATILE_MEMORY)
+  ::rex::ppc::detail::StoreU32(p, v);
+#else
+  *reinterpret_cast<volatile u32*>(p) = __builtin_bswap32(v);
+#endif
+}
+
+REX_ALWAYS_INLINE void StoreRawU64(u8* p, u64 v) noexcept {
+#if defined(REX_CONFIG_NON_VOLATILE_MEMORY)
+  ::rex::ppc::detail::StoreU64(p, v);
+#else
+  *reinterpret_cast<volatile u64*>(p) = __builtin_bswap64(v);
+#endif
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void SaveGprLr(PPCContext& REX_RESTRICT ctx, u8* base, u32 lr_val) noexcept {
+  static_assert(First >= 13 && First <= 31);
+  constexpr u32 kCount = 32u - First;
+  u8* const p = REX_STACK_ADDR(ctx.r1.u32 - 8u * (33u - First));
+  if constexpr (First <= 13) StoreRawU64(p + 8u * (13u - First), ctx.r13.u64);
+  if constexpr (First <= 14) StoreRawU64(p + 8u * (14u - First), ctx.r14.u64);
+  if constexpr (First <= 15) StoreRawU64(p + 8u * (15u - First), ctx.r15.u64);
+  if constexpr (First <= 16) StoreRawU64(p + 8u * (16u - First), ctx.r16.u64);
+  if constexpr (First <= 17) StoreRawU64(p + 8u * (17u - First), ctx.r17.u64);
+  if constexpr (First <= 18) StoreRawU64(p + 8u * (18u - First), ctx.r18.u64);
+  if constexpr (First <= 19) StoreRawU64(p + 8u * (19u - First), ctx.r19.u64);
+  if constexpr (First <= 20) StoreRawU64(p + 8u * (20u - First), ctx.r20.u64);
+  if constexpr (First <= 21) StoreRawU64(p + 8u * (21u - First), ctx.r21.u64);
+  if constexpr (First <= 22) StoreRawU64(p + 8u * (22u - First), ctx.r22.u64);
+  if constexpr (First <= 23) StoreRawU64(p + 8u * (23u - First), ctx.r23.u64);
+  if constexpr (First <= 24) StoreRawU64(p + 8u * (24u - First), ctx.r24.u64);
+  if constexpr (First <= 25) StoreRawU64(p + 8u * (25u - First), ctx.r25.u64);
+  if constexpr (First <= 26) StoreRawU64(p + 8u * (26u - First), ctx.r26.u64);
+  if constexpr (First <= 27) StoreRawU64(p + 8u * (27u - First), ctx.r27.u64);
+  if constexpr (First <= 28) StoreRawU64(p + 8u * (28u - First), ctx.r28.u64);
+  if constexpr (First <= 29) StoreRawU64(p + 8u * (29u - First), ctx.r29.u64);
+  if constexpr (First <= 30) StoreRawU64(p + 8u * (30u - First), ctx.r30.u64);
+  StoreRawU64(p + 8u * (31u - First), ctx.r31.u64);
+  StoreRawU32(p + 8u * kCount, lr_val);
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void RestGprLr(PPCContext& REX_RESTRICT ctx, u8* base,
+                                 PPCRegister& r12) noexcept {
+  static_assert(First >= 13 && First <= 31);
+  constexpr u32 kCount = 32u - First;
+  const u8* const p = REX_STACK_ADDR(ctx.r1.u32 - 8u * (33u - First));
+  if constexpr (First <= 13) ctx.r13.u64 = LoadRawU64(p + 8u * (13u - First));
+  if constexpr (First <= 14) ctx.r14.u64 = LoadRawU64(p + 8u * (14u - First));
+  if constexpr (First <= 15) ctx.r15.u64 = LoadRawU64(p + 8u * (15u - First));
+  if constexpr (First <= 16) ctx.r16.u64 = LoadRawU64(p + 8u * (16u - First));
+  if constexpr (First <= 17) ctx.r17.u64 = LoadRawU64(p + 8u * (17u - First));
+  if constexpr (First <= 18) ctx.r18.u64 = LoadRawU64(p + 8u * (18u - First));
+  if constexpr (First <= 19) ctx.r19.u64 = LoadRawU64(p + 8u * (19u - First));
+  if constexpr (First <= 20) ctx.r20.u64 = LoadRawU64(p + 8u * (20u - First));
+  if constexpr (First <= 21) ctx.r21.u64 = LoadRawU64(p + 8u * (21u - First));
+  if constexpr (First <= 22) ctx.r22.u64 = LoadRawU64(p + 8u * (22u - First));
+  if constexpr (First <= 23) ctx.r23.u64 = LoadRawU64(p + 8u * (23u - First));
+  if constexpr (First <= 24) ctx.r24.u64 = LoadRawU64(p + 8u * (24u - First));
+  if constexpr (First <= 25) ctx.r25.u64 = LoadRawU64(p + 8u * (25u - First));
+  if constexpr (First <= 26) ctx.r26.u64 = LoadRawU64(p + 8u * (26u - First));
+  if constexpr (First <= 27) ctx.r27.u64 = LoadRawU64(p + 8u * (27u - First));
+  if constexpr (First <= 28) ctx.r28.u64 = LoadRawU64(p + 8u * (28u - First));
+  if constexpr (First <= 29) ctx.r29.u64 = LoadRawU64(p + 8u * (29u - First));
+  if constexpr (First <= 30) ctx.r30.u64 = LoadRawU64(p + 8u * (30u - First));
+  ctx.r31.u64 = LoadRawU64(p + 8u * (31u - First));
+  r12.u64 = LoadRawU32(p + 8u * kCount);
+#if !defined(REX_CONFIG_SKIP_LR)
+  ctx.lr = r12.u64;
+#endif
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void SaveFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  static_assert(First >= 14 && First <= 31);
+  u8* const p = REX_RAW_ADDR(r12_val - 8u * (32u - First));
+  if constexpr (First <= 14) StoreRawU64(p + 8u * (14u - First), ctx.f14.u64);
+  if constexpr (First <= 15) StoreRawU64(p + 8u * (15u - First), ctx.f15.u64);
+  if constexpr (First <= 16) StoreRawU64(p + 8u * (16u - First), ctx.f16.u64);
+  if constexpr (First <= 17) StoreRawU64(p + 8u * (17u - First), ctx.f17.u64);
+  if constexpr (First <= 18) StoreRawU64(p + 8u * (18u - First), ctx.f18.u64);
+  if constexpr (First <= 19) StoreRawU64(p + 8u * (19u - First), ctx.f19.u64);
+  if constexpr (First <= 20) StoreRawU64(p + 8u * (20u - First), ctx.f20.u64);
+  if constexpr (First <= 21) StoreRawU64(p + 8u * (21u - First), ctx.f21.u64);
+  if constexpr (First <= 22) StoreRawU64(p + 8u * (22u - First), ctx.f22.u64);
+  if constexpr (First <= 23) StoreRawU64(p + 8u * (23u - First), ctx.f23.u64);
+  if constexpr (First <= 24) StoreRawU64(p + 8u * (24u - First), ctx.f24.u64);
+  if constexpr (First <= 25) StoreRawU64(p + 8u * (25u - First), ctx.f25.u64);
+  if constexpr (First <= 26) StoreRawU64(p + 8u * (26u - First), ctx.f26.u64);
+  if constexpr (First <= 27) StoreRawU64(p + 8u * (27u - First), ctx.f27.u64);
+  if constexpr (First <= 28) StoreRawU64(p + 8u * (28u - First), ctx.f28.u64);
+  if constexpr (First <= 29) StoreRawU64(p + 8u * (29u - First), ctx.f29.u64);
+  if constexpr (First <= 30) StoreRawU64(p + 8u * (30u - First), ctx.f30.u64);
+  StoreRawU64(p + 8u * (31u - First), ctx.f31.u64);
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void RestFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  static_assert(First >= 14 && First <= 31);
+  const u8* const p = REX_RAW_ADDR(r12_val - 8u * (32u - First));
+  if constexpr (First <= 14) ctx.f14.u64 = LoadRawU64(p + 8u * (14u - First));
+  if constexpr (First <= 15) ctx.f15.u64 = LoadRawU64(p + 8u * (15u - First));
+  if constexpr (First <= 16) ctx.f16.u64 = LoadRawU64(p + 8u * (16u - First));
+  if constexpr (First <= 17) ctx.f17.u64 = LoadRawU64(p + 8u * (17u - First));
+  if constexpr (First <= 18) ctx.f18.u64 = LoadRawU64(p + 8u * (18u - First));
+  if constexpr (First <= 19) ctx.f19.u64 = LoadRawU64(p + 8u * (19u - First));
+  if constexpr (First <= 20) ctx.f20.u64 = LoadRawU64(p + 8u * (20u - First));
+  if constexpr (First <= 21) ctx.f21.u64 = LoadRawU64(p + 8u * (21u - First));
+  if constexpr (First <= 22) ctx.f22.u64 = LoadRawU64(p + 8u * (22u - First));
+  if constexpr (First <= 23) ctx.f23.u64 = LoadRawU64(p + 8u * (23u - First));
+  if constexpr (First <= 24) ctx.f24.u64 = LoadRawU64(p + 8u * (24u - First));
+  if constexpr (First <= 25) ctx.f25.u64 = LoadRawU64(p + 8u * (25u - First));
+  if constexpr (First <= 26) ctx.f26.u64 = LoadRawU64(p + 8u * (26u - First));
+  if constexpr (First <= 27) ctx.f27.u64 = LoadRawU64(p + 8u * (27u - First));
+  if constexpr (First <= 28) ctx.f28.u64 = LoadRawU64(p + 8u * (28u - First));
+  if constexpr (First <= 29) ctx.f29.u64 = LoadRawU64(p + 8u * (29u - First));
+  if constexpr (First <= 30) ctx.f30.u64 = LoadRawU64(p + 8u * (30u - First));
+  ctx.f31.u64 = LoadRawU64(p + 8u * (31u - First));
+}
+
+template <u32 First, u32 End>
+REX_ALWAYS_INLINE void SaveVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  static_assert((First >= 14 && End == 32) || (First >= 64 && End == 128));
+  constexpr u32 kCount = End - First;
+  u8* const p = REX_RAW_ADDR((r12_val & ~0xFu) - 16u * kCount);
+  const PPCVRegister* regs = nullptr;
+  if constexpr (End == 32) {
+    regs = &ctx.v14 + (First - 14u);
+  } else {
+    regs = &ctx.v64 + (First - 64u);
+  }
+  for (u32 i = 0; i < kCount; ++i) {
+    simde_mm_store_si128(
+        reinterpret_cast<simde__m128i*>(p + 16u * i),
+        ::rex::ppc::simd::ToGuestByteOrder(
+            simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(regs[i].u8))));
+  }
+}
+
+template <u32 First, u32 End>
+REX_ALWAYS_INLINE void RestVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  static_assert((First >= 14 && End == 32) || (First >= 64 && End == 128));
+  constexpr u32 kCount = End - First;
+  const u8* const p = REX_RAW_ADDR((r12_val & ~0xFu) - 16u * kCount);
+  PPCVRegister* regs = nullptr;
+  if constexpr (End == 32) {
+    regs = &ctx.v14 + (First - 14u);
+  } else {
+    regs = &ctx.v64 + (First - 64u);
+  }
+  for (u32 i = 0; i < kCount; ++i) {
+    simde_mm_store_si128(
+        reinterpret_cast<simde__m128i*>(regs[i].u8),
+        ::rex::ppc::simd::ToGuestByteOrder(
+            simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(p + 16u * i))));
+  }
+}
+
+}  // namespace rex::ppc::millicode

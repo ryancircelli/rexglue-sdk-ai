@@ -33,6 +33,8 @@ const rex::ppc::PPCImage kPPCImageConfig = {
         .non_volatile_as_local = {{ config_flags.non_volatile_as_local }},
         .no_phys_alias = {{ config_flags.no_phys_alias }},
         .fpcr_sticky_ftz = {{ config_flags.fpcr_sticky_ftz }},
+        .non_volatile_memory = {{ config_flags.non_volatile_memory }},
+        .inline_millicode = {{ config_flags.inline_millicode }},
     },
     .recompiled_code = [] { return REX_RECOMPILED_CODE(); },
     .call_usage = kPPCCallUsage,

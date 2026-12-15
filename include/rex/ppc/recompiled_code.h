@@ -58,18 +58,24 @@ REX_PPC_API std::jmp_buf& GetJumpBuffer(u32 address);
 
 /**
  * Restrict qualifier that survives Darwin's <sys/cdefs.h>, which defines `__restrict` to empty
- * in C++ mode. Gives LLVM `noalias` on `ctx` and `base` across Clang, GCC, and MSVC.
+ * in C++ mode. Gives LLVM `noalias` on `ctx` across Clang, GCC, and MSVC.
  */
 #if defined(__clang__) || defined(__GNUC__)
 #define REX_RESTRICT __restrict__
+#define REX_ALWAYS_INLINE __attribute__((always_inline)) inline
 #elif defined(_MSC_VER)
 #define REX_RESTRICT __restrict
+#define REX_ALWAYS_INLINE __forceinline
 #else
 #define REX_RESTRICT
+#define REX_ALWAYS_INLINE inline
 #endif
 
 /**
- * Declares a recompiled function with no linkage specifier.
+ * Declares a recompiled function with no linkage specifier. `ctx` is `REX_RESTRICT` because each
+ * guest thread owns its own PPCContext and it never aliases guest RAM (`base`). `base` is
+ * intentionally NOT `REX_RESTRICT` so non-volatile guest memory accesses still reload across
+ * barrier-free/argument-free host hooks (such as spin-wait poll hooks) and compiler fences.
  *
  * @param x The C++ symbol the generated code defines and calls.
  *
@@ -77,8 +83,7 @@ REX_PPC_API std::jmp_buf& GetJumpBuffer(u32 address);
  * REX_FUNC(sub_82010000);
  * @endcode
  */
-#define REX_FUNC(x) \
-  void x([[maybe_unused]] PPCContext& REX_RESTRICT ctx, [[maybe_unused]] u8* REX_RESTRICT base)
+#define REX_FUNC(x) void x([[maybe_unused]] PPCContext& REX_RESTRICT ctx, [[maybe_unused]] u8* base)
 
 /**
  * Declares a recompiled function with C linkage.

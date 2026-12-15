@@ -62,8 +62,10 @@ void EmitAtomicLoadReserve(BuilderContext& ctx, const char* ptr_type, const char
   if (ctx.insn.operands[1] != 0)
     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[1]));
   ctx.Println("{}.u32;", ctx.R(ctx.insn.operands[2]));
-  ctx.Println("\t{}.{} = *({}*)REX_RAW_ADDR({});", ctx.Reserved(), reserved_field, ptr_type,
-              ctx.EA());
+  ctx.Println(
+      "\t{}.{} = reinterpret_cast<const std::atomic<{}>*>(REX_RAW_ADDR({}))"
+      "->load(std::memory_order_relaxed);",
+      ctx.Reserved(), reserved_field, ptr_type, ctx.EA());
   ctx.Println("\t{}.u64 = {}({}.{});", ctx.R(ctx.insn.operands[0]), bswap_func, ctx.Reserved(),
               reserved_field);
 }
@@ -672,8 +674,7 @@ bool Build<PPC_INST_LVX>(BuilderContext& ctx) {
   EmitVectorEA(ctx, "0xF");
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR({})), "
-      "simde_mm_load_si128((simde__m128i*)kVectorMaskL)));",
+      "rex::ppc::simd::ToGuestByteOrder(simde_mm_load_si128((simde__m128i*)REX_RAW_ADDR({}))));",
       ctx.V(ctx.insn.operands[0]), ctx.EA());
   return true;
 }
@@ -790,8 +791,7 @@ bool Build<PPC_INST_STVX>(BuilderContext& ctx) {
   EmitVectorEA(ctx, "0xF");
   ctx.Println(
       "\tsimde_mm_store_si128((simde__m128i*)REX_RAW_ADDR({}), "
-      "simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_load_si128((simde__m128i*)kVectorMaskL)));",
+      "rex::ppc::simd::ToGuestByteOrder(simde_mm_load_si128((simde__m128i*){}.u8)));",
       ctx.EA(), ctx.V(ctx.insn.operands[0]));
   return true;
 }

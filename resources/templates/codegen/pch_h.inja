@@ -14,6 +14,7 @@
 {% endif %}{% if config_flags.non_argument_as_local %}#define REX_CONFIG_NON_ARGUMENT_AS_LOCAL
 {% endif %}{% if config_flags.non_volatile_as_local %}#define REX_CONFIG_NON_VOLATILE_AS_LOCAL
 {% endif %}{% if config_flags.no_phys_alias %}#define REX_CONFIG_NO_PHYS_ALIAS
+{% endif %}{% if config_flags.non_volatile_memory %}#define REX_CONFIG_NON_VOLATILE_MEMORY
 {% endif %}
 #define REX_IMAGE_BASE {{ image_base }}ull
 #define REX_IMAGE_SIZE {{ image_size }}ull
@@ -42,6 +43,7 @@
 #include <cassert>
 #include <csetjmp>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -73,15 +75,15 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
 // so stops and savepoints recognize recompiled frames.
 #define DEFINE_REX_FUNC(name)                                                       \
   extern "C" __attribute__((visibility("hidden"))) void __imp__##name(              \
-      PPCContext& REX_RESTRICT, u8* REX_RESTRICT);                                  \
+      PPCContext& REX_RESTRICT, u8*);                                               \
   REX_RECOMPILED_CODE_SECTION                                                       \
   __attribute__((weak, visibility("hidden"))) extern "C" void name(                 \
-      PPCContext& REX_RESTRICT ctx, u8* REX_RESTRICT base) {                        \
+      PPCContext& REX_RESTRICT ctx, u8* base) {                                     \
     REX_MUSTTAIL return __imp__##name(ctx, base);                                   \
   }                                                                                 \
   REX_RECOMPILED_CODE_SECTION __attribute__((visibility("hidden")))                 \
   extern "C" void __imp__##name([[maybe_unused]] PPCContext& REX_RESTRICT ctx,      \
-                                [[maybe_unused]] u8* REX_RESTRICT base)
+                                [[maybe_unused]] u8* base)
 #else
 #define DEFINE_REX_FUNC(name)                                       \
   __attribute__((alias("__imp__" #name)))                           \
@@ -119,6 +121,49 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
 
 #define REX_RAW_ADDR(x) (base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x))
 
+namespace rex::ppc::detail {
+REX_ALWAYS_INLINE u8 LoadU8(const u8* p) noexcept { return *p; }
+REX_ALWAYS_INLINE u16 LoadU16(const u8* p) noexcept {
+  u16 v;
+  std::memcpy(&v, p, sizeof(v));
+  return __builtin_bswap16(v);
+}
+REX_ALWAYS_INLINE u32 LoadU32(const u8* p) noexcept {
+  u32 v;
+  std::memcpy(&v, p, sizeof(v));
+  return __builtin_bswap32(v);
+}
+REX_ALWAYS_INLINE u64 LoadU64(const u8* p) noexcept {
+  u64 v;
+  std::memcpy(&v, p, sizeof(v));
+  return __builtin_bswap64(v);
+}
+REX_ALWAYS_INLINE void StoreU8(u8* p, u8 v) noexcept { *p = v; }
+REX_ALWAYS_INLINE void StoreU16(u8* p, u16 v) noexcept {
+  v = __builtin_bswap16(v);
+  std::memcpy(p, &v, sizeof(v));
+}
+REX_ALWAYS_INLINE void StoreU32(u8* p, u32 v) noexcept {
+  v = __builtin_bswap32(v);
+  std::memcpy(p, &v, sizeof(v));
+}
+REX_ALWAYS_INLINE void StoreU64(u8* p, u64 v) noexcept {
+  v = __builtin_bswap64(v);
+  std::memcpy(p, &v, sizeof(v));
+}
+}  // namespace rex::ppc::detail
+
+#if defined(REX_CONFIG_NON_VOLATILE_MEMORY)
+#define REX_LOAD_U8(x) (::rex::ppc::detail::LoadU8(REX_RAW_ADDR(x)))
+#define REX_LOAD_U16(x) (::rex::ppc::detail::LoadU16(REX_RAW_ADDR(x)))
+#define REX_LOAD_U32(x) (::rex::ppc::detail::LoadU32(REX_RAW_ADDR(x)))
+#define REX_LOAD_U64(x) (::rex::ppc::detail::LoadU64(REX_RAW_ADDR(x)))
+#define REX_STORE_U8(x, y) (::rex::ppc::detail::StoreU8(REX_RAW_ADDR(x), (y)))
+#define REX_STORE_U16(x, y) (::rex::ppc::detail::StoreU16(REX_RAW_ADDR(x), (y)))
+#define REX_STORE_U32(x, y) (::rex::ppc::detail::StoreU32(REX_RAW_ADDR(x), (y)))
+#define REX_STORE_U64(x, y) (::rex::ppc::detail::StoreU64(REX_RAW_ADDR(x), (y)))
+#define REX_SPIN_BARRIER() std::atomic_signal_fence(std::memory_order_acq_rel)
+#else
 #define REX_LOAD_U8(x) \
   (*reinterpret_cast<volatile u8*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U16(x) \
@@ -127,9 +172,6 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
   __builtin_bswap32(*reinterpret_cast<volatile u32*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))
 #define REX_LOAD_U64(x) \
   __builtin_bswap64(*reinterpret_cast<volatile u64*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)))
-#define REX_LOAD_STRING(x, len) \
-  std::string_view(reinterpret_cast<const char*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)), (len))
-
 #define REX_STORE_U8(x, y) \
   (*reinterpret_cast<volatile u8*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = (y))
 #define REX_STORE_U16(x, y) \
@@ -138,8 +180,14 @@ extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
   (*reinterpret_cast<volatile u32*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))
 #define REX_STORE_U64(x, y) \
   (*reinterpret_cast<volatile u64*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))
+#define REX_SPIN_BARRIER() ((void)0)
+#endif
+#define REX_LOAD_STRING(x, len) \
+  std::string_view(reinterpret_cast<const char*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)), (len))
 
 {% include "codegen/_stack_access.inja" %}
+
+{% include "codegen/_millicode.inja" %}
 
 
 #define REX_GPU_LOAD32(addr) rex::ppc::detail::mmio_slots[0].read(rex::ppc::detail::mmio_slots[0].context, (addr))

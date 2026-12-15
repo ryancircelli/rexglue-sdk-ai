@@ -23,6 +23,7 @@
 #include <cassert>
 #include <csetjmp>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -63,15 +64,15 @@
 // musttail thunk so `name` stays overridable by hooks and lowers to a `jmp`.
 #define DEFINE_REX_FUNC(name)                                                       \
   extern "C" __attribute__((visibility("hidden"))) void __imp__##name(              \
-      PPCContext& REX_RESTRICT, u8* REX_RESTRICT);                                  \
+      PPCContext& REX_RESTRICT, u8*);                                               \
   REX_RECOMPILED_CODE_SECTION                                                       \
   __attribute__((weak, visibility("hidden"))) extern "C" void name(                 \
-      PPCContext& REX_RESTRICT ctx, u8* REX_RESTRICT base) {                        \
+      PPCContext& REX_RESTRICT ctx, u8* base) {                                     \
     REX_MUSTTAIL return __imp__##name(ctx, base);                                   \
   }                                                                                 \
   REX_RECOMPILED_CODE_SECTION __attribute__((visibility("hidden")))                 \
   extern "C" void __imp__##name([[maybe_unused]] PPCContext& REX_RESTRICT ctx,      \
-                                [[maybe_unused]] u8* REX_RESTRICT base)
+                                [[maybe_unused]] u8* base)
 #else
 #define DEFINE_REX_FUNC(name)                                       \
   __attribute__((alias("__imp__" #name)))                           \
@@ -110,8 +111,11 @@
   (*reinterpret_cast<volatile u32*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))
 #define REX_STORE_U64(x, y) \
   (*reinterpret_cast<volatile u64*>(base + static_cast<u32>(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))
+#define REX_SPIN_BARRIER() ((void)0)
 
 {% include "codegen/_stack_access.inja" %}
+
+{% include "codegen/_millicode.inja" %}
 
 
 #define REX_GPU_LOAD32(addr) rex::ppc::detail::mmio_slots[0].read(rex::ppc::detail::mmio_slots[0].context, (addr))

@@ -212,6 +212,9 @@ struct BuilderContext {
 
   void EmitCallToFunction(const FunctionNode& target_fn);
 
+  /** Emits an inline millicode helper call for a validated save or restore entry. */
+  void EmitInlineMillicode(const MillicodeEntry& entry);
+
   /**
    * Reports whether a jump out of the function can be a tail call. SEH scopes, a hook after the
    * instruction, register sharing and millicode targets keep the call and return form.
