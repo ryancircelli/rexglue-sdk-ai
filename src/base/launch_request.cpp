@@ -127,8 +127,10 @@ void ClearIncomingLaunch() {
 }
 
 void HandOver(const std::filesystem::path& binary, const LaunchRequest& request, char** argv) {
-#if defined(_WIN32)
-  REXLOG_ERROR("Handover to {} is not supported on Windows; ending the run", binary.string());
+#if defined(_WIN32) || REX_PLATFORM_IOS
+  // iOS: TitleApp::OnTitleExit stages the request for the Swift host before this point.
+  REXLOG_ERROR("Handover to {} is not supported on this platform; ending the run", binary.string());
+  (void)request, (void)argv;
 #else
   std::error_code ec;
   if (!std::filesystem::exists(binary, ec)) {

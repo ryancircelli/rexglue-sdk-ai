@@ -26,6 +26,10 @@ namespace {
 
 Result<void> Spawn(const std::string& exe, std::span<const std::string> args,
                    const std::string& working_directory) {
+#if REX_PLATFORM_IOS
+  (void)exe, (void)args, (void)working_directory;
+  return Err<void>(ErrorCategory::kPlatform, "starting another process is not possible on iOS");
+#else
   std::vector<std::string> storage;
   storage.push_back(exe);
   storage.insert(storage.end(), args.begin(), args.end());
@@ -49,6 +53,7 @@ Result<void> Spawn(const std::string& exe, std::span<const std::string> args,
     _exit(127);
   }
   return Ok();
+#endif
 }
 
 }  // namespace

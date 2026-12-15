@@ -352,6 +352,11 @@ uint64_t WallNs() {
 // loaded Mac moves thread CPU time by a few percent between runs; they stay
 // within a fraction of a percent. Zero when the counters are unavailable.
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+// Private libsystem_kernel SPI: macOS only, so it never appears in an App Store (iOS) binary.
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+#define REX_FRAME_REPLAY_THREAD_COUNTS 1
 extern "C" int thread_selfcounts(int type, void* buf, size_t nbytes) __attribute__((weak_import));
 #endif
 struct ThreadCounts {
@@ -360,7 +365,7 @@ struct ThreadCounts {
 };
 ThreadCounts ReadThreadCounts() {
   ThreadCounts c;
-#if defined(__APPLE__)
+#if defined(REX_FRAME_REPLAY_THREAD_COUNTS)
   uint64_t v[2] = {};
   if (thread_selfcounts && thread_selfcounts(1, v, sizeof(v)) == 0) {
     c.cycles = v[0];

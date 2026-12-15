@@ -230,6 +230,9 @@ if (APPLE)
   if (IOS)
     set(SDL_VULKAN OFF)
     set(SDL_HIDAPI_LIBUSB OFF)
+    # The engine never uses SDL_CreateProcess and the iOS sandbox forbids spawning: SDL falls back to its
+    # dummy process backend, so fork/posix_spawnp stay out of the App Store binary.
+    set(HAVE_POSIX_SPAWN OFF CACHE INTERNAL "")
   else ()
     set(SDL_VULKAN ON)
   endif ()

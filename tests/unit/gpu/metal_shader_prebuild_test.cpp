@@ -19,6 +19,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "rex/graphics/metal/metal_shader_prebuild.h"
+#include "rex/cvar.h"
 
 using rex::gpu::v10::metal::ShaderPrebuild;
 namespace fs = std::filesystem;
@@ -347,6 +348,50 @@ TEST_CASE("Title prebuild from a real .m360 layout serves the .ns1 pipeline set"
   desc->release();
   segment->release();
   lib->release();
+}
+
+// App Store builds (Guideline 2.5.2): with gpu.metal.allow_external_prebuild off, no GPU binary that came with
+// user content is read, neither the .m360's meta/shader_prebuild nor a metal_shader_prebuild folder path.
+TEST_CASE("External prebuilds are never read when allow_external_prebuild is off", "[gpu][m360]") {
+  Fixture f;
+  REQUIRE(f.device);
+  // A folder path holding a valid index (archive lines load lazily, so no toolchain is needed).
+  const fs::path folder = f.dir / "external";
+  fs::create_directories(folder);
+  std::ofstream(folder / "index.tsv") << "archive\trtv-bindless\tx.binarchive\n";
+  int reads = 0;
+  ShaderPrebuild::MetaReader counting = [&](const std::string& rel) -> std::optional<std::vector<uint8_t>> {
+    ++reads;
+    return f.Reader()(rel);
+  };
+  f.meta[f.Key("454107D9.ios.metallib")] = Bytes("would be a metallib");
+  struct Restore {
+    ~Restore() {
+      rex::cvar::SetFlagByName("metal_allow_external_prebuild", "true");
+      rex::cvar::SetFlagByName("metal_shader_prebuild", "");
+    }
+  } restore;
+  REQUIRE(rex::cvar::SetFlagByName("metal_shader_prebuild", folder.string()));
+
+#if !(defined(REX_APPSTORE_MODE) && REX_APPSTORE_MODE)
+  CHECK(ShaderPrebuild::AllowExternal());  // default: sideload and macOS builds read both
+  ShaderPrebuild allowed;
+  allowed.Initialize(f.device, f.dir / "cache", "abi", kTitle, counting);
+  CHECK(reads > 0);
+  REQUIRE(allowed.enabled());
+  CHECK(allowed.ArchivesForSet("rtv-bindless") == std::vector<fs::path>{folder / "x.binarchive"});
+  reads = 0;
+#endif
+
+  REQUIRE(rex::cvar::SetFlagByName("metal_allow_external_prebuild", "false"));
+  CHECK_FALSE(ShaderPrebuild::AllowExternal());
+  ShaderPrebuild blocked;
+  blocked.Initialize(f.device, f.dir / "cache", "abi", kTitle, counting);
+  CHECK(reads == 0);
+  CHECK_FALSE(blocked.title_library_loaded());
+  for (const fs::path& p : blocked.ArchivesForSet("rtv-bindless")) {
+    CHECK(p.string().find(folder.string()) != 0);
+  }
 }
 
 TEST_CASE("Title prebuild manifests without msl_wave are pre-wave-7", "[gpu][m360]") {

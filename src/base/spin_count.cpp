@@ -7,7 +7,7 @@
 #include <atomic>
 #include <cstdint>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !REX_PLATFORM_IOS  // private SPI: kept out of App Store (iOS) binaries
 #include <pthread.h>
 extern "C" int thread_selfcounts(int type, void* buf, size_t nbytes);  // libsystem_kernel; type 1 = {instr, cycles}
 #endif
@@ -27,7 +27,7 @@ thread_local Slot* t_slot = nullptr;
 thread_local int t_depth = 0;  // only the outermost scope counts
 
 u64 SelfInstr() {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !REX_PLATFORM_IOS
   u64 c[2] = {};
   thread_selfcounts(1, c, sizeof(c));
   return c[0];

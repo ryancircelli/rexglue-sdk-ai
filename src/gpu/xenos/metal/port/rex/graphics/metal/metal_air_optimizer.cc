@@ -109,6 +109,10 @@ std::atomic<bool> g_lookup_done{false};
 // Runs a tool and returns its stdout (empty on failure). posix_spawn, not
 // popen: forking the game process (large address space) is slow.
 std::string Capture(const std::vector<std::string>& args) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  (void)args;
+  return {};  // no tools to run on iOS, and the sandbox forbids spawning
+#else
   int fds[2];
   if (pipe(fds) != 0) {
     return {};
@@ -143,6 +147,7 @@ std::string Capture(const std::vector<std::string>& args) {
   }
   close(fds[0]);
   return out;
+#endif
 }
 
 // True when a developer directory exists, so /usr/bin/xcrun can answer
@@ -276,6 +281,11 @@ bool WriteFile(const std::filesystem::path& path, const uint8_t* data,
 // posix_spawn + wait with a timeout; stdout/stderr go to /dev/null.
 bool Run(const std::vector<std::string>& args, std::string* error,
          qos_class_t qos = QOS_CLASS_UTILITY) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  (void)args, (void)qos;
+  if (error) *error = "external tools are unavailable on iOS";
+  return false;
+#else
   std::vector<char*> argv;
   for (const std::string& a : args) {
     argv.push_back(const_cast<char*>(a.c_str()));
@@ -325,6 +335,7 @@ bool Run(const std::vector<std::string>& args, std::string* error,
     return false;
   }
   return true;
+#endif
 }
 
 }  // namespace

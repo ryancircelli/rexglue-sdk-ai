@@ -43,6 +43,10 @@
 //   <TID>.ios-prebuild.json     manifest; its bytes key the staged archive.
 // Keying on the source makes a translator or translator-config change a miss, never a
 // stale shader; a rejected or mismatched archive is a lookup miss (a normal compile).
+//
+// gpu.metal.allow_external_prebuild=false (forced by REX_APPSTORE_MODE) skips the .m360's
+// meta/shader_prebuild and a folder path in metal_shader_prebuild: only the signed app bundle's
+// shader_prebuild loads, and everything else compiles on the device from the shader seed.
 
 #pragma once
 
@@ -94,6 +98,8 @@ class ShaderPrebuild {
                     MTL::Library** library_out, MTL::Function** function_out);
   // <vs|ps>_<XXH3-64 of source>, as prebuild_ios.py names it.
   static std::string SourceFunctionName(bool vertex, const std::string& source);
+  // GPU binaries from user content may load (gpu.metal.allow_external_prebuild; false under REX_APPSTORE_MODE).
+  static bool AllowExternal();
   static std::string TitleArchiveName(uint32_t title_id, const std::string& gpu_arch);
   // Live GPU's metal-tt arch name (MTLDevice.architecture), empty when unknown.
   static std::string GpuArchName(MTL::Device* device);

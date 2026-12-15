@@ -9,6 +9,8 @@
 
 #include <ui/overlay/guide_overlay.h>
 
+#include <rex/platform.h>
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -49,7 +51,8 @@ namespace {
 constexpr bool kShowThumbs = false;
 
 std::string Relaunch(const std::string& state) {
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) || REX_PLATFORM_IOS
+  (void)state;
   return "save states load only on macOS";
 #else
   char path[4096];

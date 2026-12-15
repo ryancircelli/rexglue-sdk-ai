@@ -28,6 +28,13 @@
 #include "rex/logging.h"
 #include "xxhash.h"
 
+// gpu.metal.allow_external_prebuild. App Store builds pass -DREX_APPSTORE_MODE=1 (Guideline 2.5.2): an imported .m360 may
+// carry a manifest that sets this cvar, so only the compile-time switch is binding there.
+REXCVAR_DEFINE_BOOL(metal_allow_external_prebuild, true, "Metal",
+                    "Load GPU binaries that arrive with user content: the .m360's meta/shader_prebuild metallib "
+                    "and binary archives, and a metal_shader_prebuild folder path. false = only the app bundle's "
+                    "own shader_prebuild; the .m360's shader_seed still loads and compiles on the device. Always "
+                    "false in REX_APPSTORE_MODE builds.");
 
 namespace rex {
 namespace gpu::v10 {
@@ -145,10 +152,15 @@ void ShaderPrebuild::Initialize(MTL::Device* device,
     REXLOG_INFO("[shader-prebuild] off (metal_shader_prebuild={})", setting);
     return;
   }
+  const bool external = AllowExternal();
+  if (!external && (read_meta || !setting.empty())) {
+    REXLOG_INFO("[shader-prebuild] external prebuilds disabled: using only the app bundle's shader_prebuild");
+  }
   const std::string title_content_id =
-      title_id ? LoadTitlePrebuild(title_id, read_meta, cache_root, abi_tag) : std::string();
+      title_id ? LoadTitlePrebuild(title_id, external ? read_meta : MetaReader{}, cache_root, abi_tag)
+               : std::string();
   // Nothing shipped: the runtime path, unchanged.
-  bool folder = DiscoverSourceDir(setting) && StageIntoCache(cache_root, abi_tag);
+  bool folder = DiscoverSourceDir(external ? setting : std::string()) && StageIntoCache(cache_root, abi_tag);
   if (folder && !LoadIndex()) {
     REXLOG_WARN("[shader-prebuild] {}: no usable index.tsv",
                 rex::path_to_utf8(staged_dir_));
@@ -312,6 +324,14 @@ bool ShaderPrebuild::LookupLibrary(bool vertex, uint64_t ucode_hash,
   *entry_out = e.entry;
   lookup_hits_.fetch_add(1, std::memory_order_relaxed);
   return true;
+}
+
+bool ShaderPrebuild::AllowExternal() {
+#if defined(REX_APPSTORE_MODE) && REX_APPSTORE_MODE
+  return false;
+#else
+  return REXCVAR_GET(metal_allow_external_prebuild);
+#endif
 }
 
 std::string ShaderPrebuild::SourceFunctionName(bool vertex, const std::string& source) {
