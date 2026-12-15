@@ -12924,7 +12924,6 @@ void MetalCommandProcessor::EndRenderEncoder(RenderEncoderEndReason reason) {
   current_depth_stencil_state_ = nullptr;
   stencil_reference_valid_ = false;
   heap_binds_set_on_encoder_ = false;
-  ResetRenderEncoderBufferBindings();
 }
 
 void MetalCommandProcessor::NoteDrawPassTransferInheritedRasterizerState() {
@@ -12976,7 +12975,6 @@ void MetalCommandProcessor::InvalidateRenderEncoderStateAfterDrawPassTransfers(
   }
   if (mutations & RTC::kDrawPassTransferEncoderMutationStencilReference) {
     stencil_reference_valid_ = false;
-    current_depth_stencil_key_valid_ = false;
   }
   if (mutations & RTC::kDrawPassTransferEncoderMutationViewport) {
     viewport_dirty_ = true;
@@ -14867,13 +14865,13 @@ bool MetalCommandProcessor::BeginRenderEncoderForDraw(
         0.0, 0.0, static_cast<double>(rt_width), static_cast<double>(rt_height),
         0.0, 1.0};
     current_render_encoder_->setViewport(viewport);
+    cached_viewport_ = viewport;
+    viewport_dirty_ = false;
 
     MTL::ScissorRect scissor = {0, 0, rt_width, rt_height};
     current_render_encoder_->setScissorRect(scissor);
-
-    // IssueDraw applies the guest viewport/scissor before dispatch.
-    viewport_dirty_ = true;
-    scissor_dirty_ = true;
+    cached_scissor_ = scissor;
+    scissor_dirty_ = false;
   }
   return true;
 }
@@ -14942,13 +14940,40 @@ void MetalCommandProcessor::ApplyDepthStencilState(
     stencil_ref_mask_back.value = 0;
   }
 
+  // Stencil reference values are dynamic encoder state and do not affect the
+  // compiled MTL::DepthStencilState descriptor. Update them before checking
+  // the depth-stencil object key so ref-only changes avoid hash lookups,
+  // duplicate state creation, and redundant setDepthStencilState calls.
+  if (depth_control.stencil_enable) {
+    // Metal takes separate refs (like Xenia Vulkan); the back descriptor is
+    // the front one unless backface_enable, so the back ref must follow it.
+    uint32_t ref_front = stencil_ref_mask_front.stencilref;
+    uint32_t ref_back =
+        primitive_polygonal && depth_control.backface_enable
+            ? uint32_t(stencil_ref_mask_back.stencilref)
+            : ref_front;
+    uint32_t ref = ref_front | (ref_back << 16);
+    if (!stencil_reference_valid_ || current_stencil_reference_ != ref) {
+      current_render_encoder_->setStencilReferenceValues(ref_front, ref_back);
+      current_stencil_reference_ = ref;
+      stencil_reference_valid_ = true;
+    }
+  }
+
+  // Mask RB_STENCILREFMASK to stencilmask (bits 8..15) and stencilwritemask
+  // (bits 16..23), excluding stencilref (bits 0..7) and padding (bits 24..31).
+  constexpr uint32_t kStencilDescriptorMasksOnly = 0x00FFFF00u;
   DepthStencilStateKey key;
   key.depth_control = depth_control.value;
   if (depth_control.stencil_enable) {
-    key.stencil_ref_mask_front = stencil_ref_mask_front.value;
-    key.stencil_ref_mask_back = stencil_ref_mask_back.value;
-    key.polygonal_and_backface = (primitive_polygonal ? 1u : 0u) |
-                                 (depth_control.backface_enable ? 2u : 0u);
+    const bool use_backface =
+        primitive_polygonal && depth_control.backface_enable;
+    key.stencil_ref_mask_front =
+        stencil_ref_mask_front.value & kStencilDescriptorMasksOnly;
+    key.stencil_ref_mask_back =
+        use_backface ? (stencil_ref_mask_back.value & kStencilDescriptorMasksOnly)
+                     : 0u;
+    key.polygonal_and_backface = use_backface ? 3u : 0u;
   } else {
     key.stencil_ref_mask_front = 0;
     key.stencil_ref_mask_back = 0;
@@ -15026,21 +15051,6 @@ void MetalCommandProcessor::ApplyDepthStencilState(
     current_depth_stencil_state_ = state;
   }
 
-  if (depth_control.stencil_enable) {
-    // Metal takes separate refs (like Xenia Vulkan); the back descriptor is
-    // the front one unless backface_enable, so the back ref must follow it.
-    uint32_t ref_front = stencil_ref_mask_front.stencilref;
-    uint32_t ref_back =
-        primitive_polygonal && depth_control.backface_enable
-            ? uint32_t(stencil_ref_mask_back.stencilref)
-            : ref_front;
-    uint32_t ref = ref_front | (ref_back << 16);
-    if (!stencil_reference_valid_ || current_stencil_reference_ != ref) {
-      current_render_encoder_->setStencilReferenceValues(ref_front, ref_back);
-      current_stencil_reference_ = ref;
-      stencil_reference_valid_ = true;
-    }
-  }
   current_depth_stencil_key_ = key;
   current_depth_stencil_key_valid_ = true;
 }

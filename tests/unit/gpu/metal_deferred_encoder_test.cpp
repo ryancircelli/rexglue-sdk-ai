@@ -277,3 +277,694 @@ TEST_CASE(
   device->release();
   pool->release();
 }
+
+namespace {
+
+struct StateTestResources {
+  MTL::Library* lib = nullptr;
+  MTL::RenderPipelineState* pso_buf = nullptr;
+  MTL::RenderPipelineState* pso_tex = nullptr;
+  MTL::DepthStencilState* dss = nullptr;
+  MTL::SamplerState* sampler = nullptr;
+  MTL::Texture* sample_tex = nullptr;
+  MTL::Texture* depth_stencil_tex = nullptr;
+
+  void Release() {
+    if (depth_stencil_tex) depth_stencil_tex->release();
+    if (sample_tex) sample_tex->release();
+    if (sampler) sampler->release();
+    if (dss) dss->release();
+    if (pso_tex) pso_tex->release();
+    if (pso_buf) pso_buf->release();
+    if (lib) lib->release();
+  }
+};
+
+StateTestResources CreateStateTestResources(MTL::Device* device) {
+  StateTestResources res;
+  const char* kShaderSrc = R"(
+    #include <metal_stdlib>
+    using namespace metal;
+    struct VOut {
+      float4 pos [[position]];
+      float2 uv;
+    };
+    struct QuadVert {
+      float2 pos;
+      float2 uv;
+    };
+    struct PushTint {
+      float4 tint;
+    };
+    vertex VOut vs_main(device const QuadVert* verts [[buffer(0)]],
+                        constant PushTint& vpush [[buffer(1)]],
+                        texture2d<float> vtex [[texture(0)]],
+                        sampler vsmp [[sampler(0)]],
+                        uint vid [[vertex_id]]) {
+      VOut o;
+      // Touch vtex/vsmp/vpush so the slots stay live.
+      float4 s = vtex.sample(vsmp, float2(0.5, 0.5), level(0.0));
+      float scale = (vpush.tint.w > 0.0 && s.w >= 0.0) ? 1.0 : 1.0;
+      o.pos = float4(verts[vid].pos * scale, 0.0, 1.0);
+      o.uv = verts[vid].uv;
+      return o;
+    }
+    fragment float4 fs_buf(VOut in [[stage_in]],
+                           constant float4& color [[buffer(0)]],
+                           constant PushTint& fpush [[buffer(1)]]) {
+      return color * fpush.tint;
+    }
+    fragment float4 fs_tex(VOut in [[stage_in]],
+                           constant float4& color [[buffer(0)]],
+                           constant PushTint& fpush [[buffer(1)]],
+                           texture2d<float> ftex [[texture(0)]],
+                           sampler fsmp [[sampler(0)]]) {
+      return ftex.sample(fsmp, in.uv) * color * fpush.tint;
+    }
+  )";
+  NS::Error* error = nullptr;
+  res.lib = device->newLibrary(
+      NS::String::string(kShaderSrc, NS::UTF8StringEncoding), nullptr, &error);
+  REQUIRE(res.lib != nullptr);
+
+  MTL::Function* vs = res.lib->newFunction(
+      NS::String::string("vs_main", NS::UTF8StringEncoding));
+  MTL::Function* fs_buf = res.lib->newFunction(
+      NS::String::string("fs_buf", NS::UTF8StringEncoding));
+  MTL::Function* fs_tex = res.lib->newFunction(
+      NS::String::string("fs_tex", NS::UTF8StringEncoding));
+  REQUIRE(vs != nullptr);
+  REQUIRE(fs_buf != nullptr);
+  REQUIRE(fs_tex != nullptr);
+
+  MTL::RenderPipelineDescriptor* pdesc =
+      MTL::RenderPipelineDescriptor::alloc()->init();
+  pdesc->setVertexFunction(vs);
+  pdesc->setFragmentFunction(fs_buf);
+  pdesc->colorAttachments()->object(0)->setPixelFormat(
+      MTL::PixelFormatRGBA8Unorm);
+  pdesc->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float_Stencil8);
+  pdesc->setStencilAttachmentPixelFormat(MTL::PixelFormatDepth32Float_Stencil8);
+  res.pso_buf = device->newRenderPipelineState(pdesc, &error);
+  REQUIRE(res.pso_buf != nullptr);
+
+  pdesc->setFragmentFunction(fs_tex);
+  res.pso_tex = device->newRenderPipelineState(pdesc, &error);
+  REQUIRE(res.pso_tex != nullptr);
+  pdesc->release();
+  fs_tex->release();
+  fs_buf->release();
+  vs->release();
+
+  MTL::DepthStencilDescriptor* ds_desc =
+      MTL::DepthStencilDescriptor::alloc()->init();
+  ds_desc->setDepthCompareFunction(MTL::CompareFunctionAlways);
+  ds_desc->setDepthWriteEnabled(false);
+  res.dss = device->newDepthStencilState(ds_desc);
+  ds_desc->release();
+  REQUIRE(res.dss != nullptr);
+
+  MTL::SamplerDescriptor* smp_desc = MTL::SamplerDescriptor::alloc()->init();
+  smp_desc->setMinFilter(MTL::SamplerMinMagFilterNearest);
+  smp_desc->setMagFilter(MTL::SamplerMinMagFilterNearest);
+  res.sampler = device->newSamplerState(smp_desc);
+  smp_desc->release();
+  REQUIRE(res.sampler != nullptr);
+
+  MTL::TextureDescriptor* tex_desc = MTL::TextureDescriptor::texture2DDescriptor(
+      MTL::PixelFormatRGBA8Unorm, 4, 4, false);
+  tex_desc->setUsage(MTL::TextureUsageShaderRead);
+  tex_desc->setStorageMode(MTL::StorageModeShared);
+  res.sample_tex = device->newTexture(tex_desc);
+  REQUIRE(res.sample_tex != nullptr);
+  uint8_t white[4 * 4 * 4];
+  std::memset(white, 255, sizeof(white));
+  res.sample_tex->replaceRegion(MTL::Region::Make2D(0, 0, 4, 4), 0, white,
+                                4 * 4);
+
+  MTL::TextureDescriptor* ds_tex_desc =
+      MTL::TextureDescriptor::texture2DDescriptor(
+          MTL::PixelFormatDepth32Float_Stencil8, 16, 16, false);
+  ds_tex_desc->setUsage(MTL::TextureUsageRenderTarget);
+  ds_tex_desc->setStorageMode(MTL::StorageModePrivate);
+  res.depth_stencil_tex = device->newTexture(ds_tex_desc);
+  REQUIRE(res.depth_stencil_tex != nullptr);
+  return res;
+}
+
+MTL::Texture* CreateRenderTarget16x16(MTL::Device* device) {
+  MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(
+      MTL::PixelFormatRGBA8Unorm, 16, 16, false);
+  desc->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
+  desc->setStorageMode(MTL::StorageModeShared);
+  MTL::Texture* tex = device->newTexture(desc);
+  REQUIRE(tex != nullptr);
+  return tex;
+}
+
+MTL::RenderPassDescriptor* CreateClearRpd(MTL::Texture* color_tex,
+                                          MTL::Texture* ds_tex) {
+  MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::alloc()->init();
+  auto* c0 = rpd->colorAttachments()->object(0);
+  c0->setTexture(color_tex);
+  c0->setLoadAction(MTL::LoadActionClear);
+  c0->setStoreAction(MTL::StoreActionStore);
+  c0->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
+  if (ds_tex) {
+    rpd->depthAttachment()->setTexture(ds_tex);
+    rpd->depthAttachment()->setLoadAction(MTL::LoadActionClear);
+    rpd->depthAttachment()->setStoreAction(MTL::StoreActionDontCare);
+    rpd->depthAttachment()->setClearDepth(1.0);
+    rpd->stencilAttachment()->setTexture(ds_tex);
+    rpd->stencilAttachment()->setLoadAction(MTL::LoadActionClear);
+    rpd->stencilAttachment()->setStoreAction(MTL::StoreActionDontCare);
+    rpd->stencilAttachment()->setClearStencil(0);
+  }
+  return rpd;
+}
+
+struct QuadVert {
+  float x, y, u, v;
+};
+
+}  // namespace
+
+TEST_CASE(
+    "DeferredRenderEncoder deduplicates identical consecutive render state "
+    "with identical rendered output",
+    "[gpu][metal_state_dedup]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  StateTestResources res = CreateStateTestResources(device);
+  MTL::Texture* rt_ref = CreateRenderTarget16x16(device);
+  MTL::Texture* rt_dedup = CreateRenderTarget16x16(device);
+  MTL::Texture* rt_direct = CreateRenderTarget16x16(device);
+
+  const QuadVert full_quad[6] = {
+      {-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 1.0f, 0.0f},
+      {-1.0f, 1.0f, 0.0f, 1.0f},  {1.0f, -1.0f, 1.0f, 0.0f},
+      {1.0f, 1.0f, 1.0f, 1.0f},   {-1.0f, 1.0f, 0.0f, 1.0f},
+  };
+  MTL::Buffer* vbuf = device->newBuffer(full_quad, sizeof(full_quad),
+                                        MTL::ResourceStorageModeShared);
+  const float color[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+  MTL::Buffer* cbuf =
+      device->newBuffer(color, sizeof(color), MTL::ResourceStorageModeShared);
+  const float push_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  REQUIRE(vbuf != nullptr);
+  REQUIRE(cbuf != nullptr);
+
+  const MTL::Viewport vp{0.0, 0.0, 16.0, 16.0, 0.0, 1.0};
+  const MTL::ScissorRect sc{0, 0, 16, 16};
+
+  auto bind_all_state = [&](DeferredRenderEncoder* enc) {
+    enc->setRenderPipelineState(res.pso_tex);
+    enc->setDepthStencilState(res.dss);
+    enc->setStencilReferenceValue(7);
+    enc->setStencilReferenceValues(7, 7);  // Same as value=7 -> must skip!
+    enc->setCullMode(MTL::CullModeNone);
+    enc->setFrontFacingWinding(MTL::WindingCounterClockwise);
+    enc->setTriangleFillMode(MTL::TriangleFillModeFill);
+    enc->setDepthClipMode(MTL::DepthClipModeClip);
+    enc->setDepthBias(0.0f, 0.0f, 0.0f);
+    enc->setBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+    enc->setViewport(vp);
+    enc->setScissorRect(sc);
+    enc->setVertexBuffer(vbuf, 0, 0);
+    enc->setFragmentBuffer(cbuf, 0, 0);
+    enc->setVertexBytes(push_tint, sizeof(push_tint), 1);
+    enc->setFragmentBytes(push_tint, sizeof(push_tint), 1);
+    enc->setVertexTexture(res.sample_tex, 0);
+    enc->setFragmentTexture(res.sample_tex, 0);
+    enc->setVertexSamplerState(res.sampler, 0);
+    enc->setFragmentSamplerState(res.sampler, 0);
+  };
+  // 20 setter calls above: on first pass, 19 emit and 1 skips
+  // (setStencilReferenceValues(7, 7) right after setStencilReferenceValue(7)).
+  // On every repeat within the same pass, all 20 skip!
+
+  // 1. Reference pass (plain Metal encoder, single bind + draw).
+  MTL::CommandBuffer* cb = queue->commandBuffer();
+  REQUIRE(cb != nullptr);
+  {
+    MTL::RenderPassDescriptor* rpd =
+        CreateClearRpd(rt_ref, res.depth_stencil_tex);
+    MTL::RenderCommandEncoder* enc = cb->renderCommandEncoder(rpd);
+    REQUIRE(enc != nullptr);
+    enc->setRenderPipelineState(res.pso_tex);
+    enc->setDepthStencilState(res.dss);
+    enc->setStencilReferenceValue(7);
+    enc->setCullMode(MTL::CullModeNone);
+    enc->setFrontFacingWinding(MTL::WindingCounterClockwise);
+    enc->setTriangleFillMode(MTL::TriangleFillModeFill);
+    enc->setDepthClipMode(MTL::DepthClipModeClip);
+    enc->setDepthBias(0.0f, 0.0f, 0.0f);
+    enc->setBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+    enc->setViewport(vp);
+    enc->setScissorRect(sc);
+    enc->setVertexBuffer(vbuf, 0, 0);
+    enc->setFragmentBuffer(cbuf, 0, 0);
+    enc->setVertexBytes(push_tint, sizeof(push_tint), 1);
+    enc->setFragmentBytes(push_tint, sizeof(push_tint), 1);
+    enc->setVertexTexture(res.sample_tex, 0);
+    enc->setFragmentTexture(res.sample_tex, 0);
+    enc->setVertexSamplerState(res.sampler, 0);
+    enc->setFragmentSamplerState(res.sampler, 0);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    enc->endEncoding();
+    rpd->release();
+  }
+
+  // 2. Deferred xpass with 3x repeated identical state binds + 2 draws.
+  DeferredRenderEncoder deferred_rec;
+  {
+    MTL::RenderPassDescriptor* rpd =
+        CreateClearRpd(rt_dedup, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = deferred_rec.OpenXpass(cb, rpd);
+    bind_all_state(enc);
+    bind_all_state(enc);
+    bind_all_state(enc);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    bind_all_state(enc);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    enc->endEncoding();
+    rpd->release();
+    deferred_rec.Barrier(cb);
+  }
+  REQUIRE(deferred_rec.stats().draw_calls == 2);
+  // 19 unique state binds + 2 draws = 21 emitted commands.
+  REQUIRE(deferred_rec.stats().encoder_cmds_emitted == 21);
+  // 1 skip on first bind_all_state + 3 * 20 skips on repeats = 61 skips!
+  REQUIRE(deferred_rec.stats().redundant_state_skips == 61);
+  REQUIRE(deferred_rec.stats().buffer_offset_upgrades == 0);
+
+  // 3. Direct (non-deferred) mode also deduplicates state identically.
+  DeferredRenderEncoder direct_rec;
+  {
+    MTL::RenderPassDescriptor* rpd =
+        CreateClearRpd(rt_direct, res.depth_stencil_tex);
+    MTL::RenderCommandEncoder* raw = cb->renderCommandEncoder(rpd);
+    REQUIRE(raw != nullptr);
+    raw->retain();
+    DeferredRenderEncoder* enc = direct_rec.Open(raw, /*deferred=*/false);
+    bind_all_state(enc);
+    bind_all_state(enc);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    enc->endEncoding();
+    enc->release();
+    rpd->release();
+  }
+  REQUIRE(direct_rec.stats().draw_calls == 1);
+  REQUIRE(direct_rec.stats().encoder_cmds_emitted == 20);
+  REQUIRE(direct_rec.stats().redundant_state_skips == 21);
+
+  cb->commit();
+  cb->waitUntilCompleted();
+  REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
+
+  // Verify bit-identical GPU output across reference, deferred, and direct.
+  std::vector<uint8_t> px_ref(16 * 16 * 4);
+  std::vector<uint8_t> px_dedup(16 * 16 * 4);
+  std::vector<uint8_t> px_direct(16 * 16 * 4);
+  rt_ref->getBytes(px_ref.data(), 16 * 4, MTL::Region::Make2D(0, 0, 16, 16), 0);
+  rt_dedup->getBytes(px_dedup.data(), 16 * 4, MTL::Region::Make2D(0, 0, 16, 16),
+                     0);
+  rt_direct->getBytes(px_direct.data(), 16 * 4,
+                      MTL::Region::Make2D(0, 0, 16, 16), 0);
+  REQUIRE(px_ref[0] == 255);
+  REQUIRE(px_ref[1] >= 127);
+  REQUIRE(px_ref[1] <= 128);
+  REQUIRE(px_ref[2] >= 63);
+  REQUIRE(px_ref[2] <= 64);
+  REQUIRE(px_ref[3] == 255);
+  REQUIRE(px_dedup == px_ref);
+  REQUIRE(px_direct == px_ref);
+
+  cbuf->release();
+  vbuf->release();
+  rt_direct->release();
+  rt_dedup->release();
+  rt_ref->release();
+  res.Release();
+  queue->release();
+  device->release();
+  pool->release();
+}
+
+TEST_CASE(
+    "DeferredRenderEncoder resets state cache across new render passes and "
+    "Sync boundaries",
+    "[gpu][metal_state_dedup]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  StateTestResources res = CreateStateTestResources(device);
+  MTL::Texture* rt_pass1 = CreateRenderTarget16x16(device);
+  MTL::Texture* rt_pass2 = CreateRenderTarget16x16(device);
+  MTL::Texture* rt_pass3 = CreateRenderTarget16x16(device);
+
+  const QuadVert full_quad[6] = {
+      {-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 1.0f, 0.0f},
+      {-1.0f, 1.0f, 0.0f, 1.0f},  {1.0f, -1.0f, 1.0f, 0.0f},
+      {1.0f, 1.0f, 1.0f, 1.0f},   {-1.0f, 1.0f, 0.0f, 1.0f},
+  };
+  MTL::Buffer* vbuf = device->newBuffer(full_quad, sizeof(full_quad),
+                                        MTL::ResourceStorageModeShared);
+  const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+  MTL::Buffer* cbuf =
+      device->newBuffer(red, sizeof(red), MTL::ResourceStorageModeShared);
+  const float push_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  const MTL::Viewport vp{0.0, 0.0, 16.0, 16.0, 0.0, 1.0};
+  const MTL::ScissorRect sc{0, 0, 16, 16};
+
+  auto bind_once = [&](DeferredRenderEncoder* enc) {
+    enc->setRenderPipelineState(res.pso_tex);
+    enc->setDepthStencilState(res.dss);
+    enc->setStencilReferenceValue(3);
+    enc->setCullMode(MTL::CullModeNone);
+    enc->setFrontFacingWinding(MTL::WindingCounterClockwise);
+    enc->setTriangleFillMode(MTL::TriangleFillModeFill);
+    enc->setDepthClipMode(MTL::DepthClipModeClip);
+    enc->setDepthBias(0.0f, 0.0f, 0.0f);
+    enc->setViewport(vp);
+    enc->setScissorRect(sc);
+    enc->setVertexBuffer(vbuf, 0, 0);
+    enc->setFragmentBuffer(cbuf, 0, 0);
+    enc->setVertexBytes(push_tint, sizeof(push_tint), 1);
+    enc->setFragmentBytes(push_tint, sizeof(push_tint), 1);
+    enc->setVertexTexture(res.sample_tex, 0);
+    enc->setFragmentTexture(res.sample_tex, 0);
+    enc->setVertexSamplerState(res.sampler, 0);
+    enc->setFragmentSamplerState(res.sampler, 0);
+  };
+
+  MTL::CommandBuffer* cb = queue->commandBuffer();
+  REQUIRE(cb != nullptr);
+  DeferredRenderEncoder rec;
+
+  // Pass 1: fresh pass, 18 state setters + 1 draw -> 0 skips.
+  {
+    MTL::RenderPassDescriptor* rpd =
+        CreateClearRpd(rt_pass1, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = rec.OpenXpass(cb, rpd);
+    bind_once(enc);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    enc->endEncoding();
+    rpd->release();
+  }
+  REQUIRE(rec.stats().redundant_state_skips == 0);
+  REQUIRE(rec.stats().encoder_cmds_emitted == 19);
+  REQUIRE(rec.stats().draw_calls == 1);
+
+  // Pass 2: brand new pass binding the EXACT same state -> MUST NOT skip any!
+  {
+    MTL::RenderPassDescriptor* rpd =
+        CreateClearRpd(rt_pass2, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = rec.OpenXpass(cb, rpd);
+    bind_once(enc);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    enc->endEncoding();
+    rpd->release();
+  }
+  REQUIRE(rec.stats().redundant_state_skips == 0);
+  REQUIRE(rec.stats().encoder_cmds_emitted == 38);
+  REQUIRE(rec.stats().draw_calls == 2);
+
+  // Pass 3: bind state, call Sync() (escapes raw encoder), re-bind exact same
+  // state -> Sync() must reset cache so none of the re-binds are skipped.
+  {
+    MTL::RenderPassDescriptor* rpd =
+        CreateClearRpd(rt_pass3, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = rec.OpenXpass(cb, rpd);
+    bind_once(enc);
+    MTL::RenderCommandEncoder* raw = enc->Sync();
+    REQUIRE(raw != nullptr);
+    bind_once(enc);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    enc->endEncoding();
+    rpd->release();
+  }
+  REQUIRE(rec.stats().redundant_state_skips == 0);
+  REQUIRE(rec.stats().encoder_cmds_emitted == 75);
+  REQUIRE(rec.stats().draw_calls == 3);
+
+  rec.Barrier(cb);
+  cb->commit();
+  cb->waitUntilCompleted();
+  REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
+
+  // Every pass must have rendered solid red (255, 0, 0, 255).
+  for (MTL::Texture* rt : {rt_pass1, rt_pass2, rt_pass3}) {
+    uint8_t px[4] = {};
+    rt->getBytes(px, 16 * 4, MTL::Region::Make2D(8, 8, 1, 1), 0);
+    REQUIRE(px[0] == 255);
+    REQUIRE(px[1] == 0);
+    REQUIRE(px[2] == 0);
+    REQUIRE(px[3] == 255);
+  }
+
+  cbuf->release();
+  vbuf->release();
+  rt_pass3->release();
+  rt_pass2->release();
+  rt_pass1->release();
+  res.Release();
+  queue->release();
+  device->release();
+  pool->release();
+}
+
+TEST_CASE(
+    "DeferredRenderEncoder handles offset-only buffer updates and "
+    "buffer-vs-bytes slot transitions",
+    "[gpu][metal_state_dedup]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  StateTestResources res = CreateStateTestResources(device);
+  MTL::Texture* rt = CreateRenderTarget16x16(device);
+
+  // One shared vertex buffer with two 256-byte-aligned quads:
+  // offset 0   -> left half  (x in [-1, 0])
+  // offset 256 -> right half (x in [0, 1])
+  constexpr size_t kStride = 256;
+  MTL::Buffer* vbuf =
+      device->newBuffer(kStride * 2, MTL::ResourceStorageModeShared);
+  MTL::Buffer* cbuf =
+      device->newBuffer(kStride * 2, MTL::ResourceStorageModeShared);
+  REQUIRE(vbuf != nullptr);
+  REQUIRE(cbuf != nullptr);
+  std::memset(vbuf->contents(), 0, kStride * 2);
+  std::memset(cbuf->contents(), 0, kStride * 2);
+
+  const QuadVert left_quad[6] = {
+      {-1.0f, -1.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 1.0f, 0.0f},
+      {-1.0f, 1.0f, 0.0f, 1.0f},  {0.0f, -1.0f, 1.0f, 0.0f},
+      {0.0f, 1.0f, 1.0f, 1.0f},   {-1.0f, 1.0f, 0.0f, 1.0f},
+  };
+  const QuadVert right_quad[6] = {
+      {0.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 1.0f, 0.0f},
+      {0.0f, 1.0f, 0.0f, 1.0f},  {1.0f, -1.0f, 1.0f, 0.0f},
+      {1.0f, 1.0f, 1.0f, 1.0f},  {0.0f, 1.0f, 0.0f, 1.0f},
+  };
+  std::memcpy(static_cast<uint8_t*>(vbuf->contents()), left_quad,
+              sizeof(left_quad));
+  std::memcpy(static_cast<uint8_t*>(vbuf->contents()) + kStride, right_quad,
+              sizeof(right_quad));
+
+  const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+  const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+  const float red_override[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+  const float push_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  std::memcpy(static_cast<uint8_t*>(cbuf->contents()), green, sizeof(green));
+  std::memcpy(static_cast<uint8_t*>(cbuf->contents()) + kStride, blue,
+              sizeof(blue));
+
+  MTL::CommandBuffer* cb = queue->commandBuffer();
+  REQUIRE(cb != nullptr);
+  DeferredRenderEncoder rec;
+  {
+    MTL::RenderPassDescriptor* rpd = CreateClearRpd(rt, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = rec.OpenXpass(cb, rpd);
+    enc->setRenderPipelineState(res.pso_buf);
+    enc->setDepthStencilState(res.dss);
+    enc->setViewport(MTL::Viewport{0.0, 0.0, 16.0, 16.0, 0.0, 1.0});
+    enc->setScissorRect(MTL::ScissorRect{0, 0, 16, 16});
+    enc->setVertexTexture(res.sample_tex, 0);
+    enc->setVertexSamplerState(res.sampler, 0);
+    enc->setVertexBytes(push_tint, sizeof(push_tint), 1);
+    enc->setFragmentBytes(push_tint, sizeof(push_tint), 1);
+
+    // Draw 1: left half green via offset 0.
+    enc->setVertexBuffer(vbuf, 0, 0);
+    enc->setFragmentBuffer(cbuf, 0, 0);
+    // Identical re-binds must be skipped.
+    enc->setVertexBuffer(vbuf, 0, 0);
+    enc->setFragmentBuffer(cbuf, 0, 0);
+    REQUIRE(rec.stats().redundant_state_skips == 2);
+    REQUIRE(rec.stats().buffer_offset_upgrades == 0);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+
+    // Offset-only changes on the same bound buffers must upgrade to
+    // set*BufferOffset instead of skipping or doing a full bind.
+    enc->setVertexBuffer(vbuf, kStride, 0);
+    enc->setFragmentBuffer(cbuf, kStride, 0);
+    REQUIRE(rec.stats().buffer_offset_upgrades == 2);
+    REQUIRE(rec.stats().redundant_state_skips == 2);
+
+    // Direct set*BufferOffset with the already-active offset must skip.
+    enc->setVertexBufferOffset(kStride, 0);
+    enc->setFragmentBufferOffset(kStride, 0);
+    REQUIRE(rec.stats().redundant_state_skips == 4);
+
+    // Inline bytes on fragment slot 0 must invalidate the buffer binding on
+    // slot 0, deduplicate identical inline bytes, and force a full buffer bind
+    // (NOT skip and NOT offset-upgrade) when cbuf@kStride is bound again.
+    enc->setFragmentBytes(red_override, sizeof(red_override), 0);
+    enc->setFragmentBytes(red_override, sizeof(red_override), 0);
+    REQUIRE(rec.stats().redundant_state_skips == 5);
+    const uint64_t emits_before = rec.stats().encoder_cmds_emitted;
+    const uint64_t upgrades_before = rec.stats().buffer_offset_upgrades;
+    enc->setFragmentBuffer(cbuf, kStride, 0);
+    REQUIRE(rec.stats().redundant_state_skips == 5);
+    REQUIRE(rec.stats().buffer_offset_upgrades == upgrades_before);
+    REQUIRE(rec.stats().encoder_cmds_emitted == emits_before + 1);
+
+    // Draw 2: right half blue via cbuf@kStride and vbuf@kStride.
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                        NS::UInteger(6), NS::UInteger(1));
+    enc->endEncoding();
+    rpd->release();
+    rec.Barrier(cb);
+  }
+
+  REQUIRE(rec.stats().draw_calls == 2);
+  cb->commit();
+  cb->waitUntilCompleted();
+  REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
+
+  uint8_t left_px[4] = {};
+  uint8_t right_px[4] = {};
+  rt->getBytes(left_px, 16 * 4, MTL::Region::Make2D(2, 8, 1, 1), 0);
+  rt->getBytes(right_px, 16 * 4, MTL::Region::Make2D(12, 8, 1, 1), 0);
+  // Left half must be green (0, 255, 0, 255).
+  REQUIRE(left_px[0] == 0);
+  REQUIRE(left_px[1] == 255);
+  REQUIRE(left_px[2] == 0);
+  REQUIRE(left_px[3] == 255);
+  // Right half must be blue (0, 0, 255, 255) — proves offset-only update AND
+  // re-bind after setFragmentBytes both took effect on GPU.
+  REQUIRE(right_px[0] == 0);
+  REQUIRE(right_px[1] == 0);
+  REQUIRE(right_px[2] == 255);
+  REQUIRE(right_px[3] == 255);
+
+  cbuf->release();
+  vbuf->release();
+  rt->release();
+  res.Release();
+  queue->release();
+  device->release();
+  pool->release();
+}
+
+TEST_CASE(
+    "DeferredRenderEncoder deduplicates IR draw constants and uses bitwise "
+    "viewport/depth-bias comparison",
+    "[gpu][metal_state_dedup]") {
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  MTL::Device* device = CreateMetalDeviceOrSkip();
+  MTL::CommandQueue* queue = device->newCommandQueue();
+  REQUIRE(queue != nullptr);
+
+  StateTestResources res = CreateStateTestResources(device);
+  MTL::Texture* rt = CreateRenderTarget16x16(device);
+
+  const QuadVert full_quad[6] = {
+      {-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 1.0f, 0.0f},
+      {-1.0f, 1.0f, 0.0f, 1.0f},  {1.0f, -1.0f, 1.0f, 0.0f},
+      {1.0f, 1.0f, 1.0f, 1.0f},   {-1.0f, 1.0f, 0.0f, 1.0f},
+  };
+  MTL::Buffer* vbuf = device->newBuffer(full_quad, sizeof(full_quad),
+                                        MTL::ResourceStorageModeShared);
+  const float color[4] = {0.25f, 0.5f, 1.0f, 1.0f};
+  MTL::Buffer* cbuf =
+      device->newBuffer(color, sizeof(color), MTL::ResourceStorageModeShared);
+  const uint16_t indices[6] = {0, 1, 2, 3, 4, 5};
+  MTL::Buffer* ibuf = device->newBuffer(indices, sizeof(indices),
+                                        MTL::ResourceStorageModeShared);
+  const float push_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+  MTL::CommandBuffer* cb = queue->commandBuffer();
+  REQUIRE(cb != nullptr);
+  DeferredRenderEncoder rec;
+  {
+    MTL::RenderPassDescriptor* rpd = CreateClearRpd(rt, res.depth_stencil_tex);
+    DeferredRenderEncoder* enc = rec.OpenXpass(cb, rpd);
+    enc->setRenderPipelineState(res.pso_buf);
+    enc->setDepthStencilState(res.dss);
+    enc->setVertexBuffer(vbuf, 0, 0);
+    enc->setFragmentBuffer(cbuf, 0, 0);
+    enc->setVertexTexture(res.sample_tex, 0);
+    enc->setVertexSamplerState(res.sampler, 0);
+    enc->setVertexBytes(push_tint, sizeof(push_tint), 1);
+    enc->setFragmentBytes(push_tint, sizeof(push_tint), 1);
+
+    // Exact bitwise comparison on viewport & depth bias (+0.0 vs -0.0).
+    enc->setViewport(MTL::Viewport{0.0, 0.0, 16.0, 16.0, 0.0, 1.0});
+    enc->setViewport(MTL::Viewport{0.0, 0.0, 16.0, 16.0, 0.0, 1.0});
+    REQUIRE(rec.stats().redundant_state_skips == 1);
+    enc->setDepthBias(0.0f, 0.0f, 0.0f);
+    enc->setDepthBias(-0.0f, 0.0f, 0.0f);  // Sign bit differs -> NOT skipped!
+    REQUIRE(rec.stats().redundant_state_skips == 1);
+    enc->setDepthBias(-0.0f, 0.0f, 0.0f);  // Bitwise identical -> skipped!
+    REQUIRE(rec.stats().redundant_state_skips == 2);
+
+    // Consecutive IRDrawIndexedPrimitives with same UInt16 index type:
+    // Draw 1 emits both slot 4 (draw params) + slot 5 (index type) + draw.
+    // Draw 2 (different index_count=3) skips slot 5 (index type) -> +1 skip.
+    // Draw 3 (identical params to Draw 2) skips both slot 4 & slot 5 -> +2 skips.
+    enc->IRDrawIndexedPrimitives(MTL::PrimitiveTypeTriangle, 6,
+                                 MTL::IndexTypeUInt16, ibuf, 0, 1, 0, 0);
+    REQUIRE(rec.stats().redundant_state_skips == 2);
+    enc->IRDrawIndexedPrimitives(MTL::PrimitiveTypeTriangle, 3,
+                                 MTL::IndexTypeUInt16, ibuf, 0, 1, 0, 0);
+    REQUIRE(rec.stats().redundant_state_skips == 3);
+    enc->IRDrawIndexedPrimitives(MTL::PrimitiveTypeTriangle, 3,
+                                 MTL::IndexTypeUInt16, ibuf, 0, 1, 0, 0);
+    REQUIRE(rec.stats().redundant_state_skips == 5);
+    REQUIRE(rec.stats().draw_calls == 3);
+
+    enc->endEncoding();
+    rpd->release();
+    rec.Barrier(cb);
+  }
+
+  cb->commit();
+  cb->waitUntilCompleted();
+  REQUIRE(cb->status() == MTL::CommandBufferStatusCompleted);
+
+  ibuf->release();
+  cbuf->release();
+  vbuf->release();
+  rt->release();
+  res.Release();
+  queue->release();
+  device->release();
+  pool->release();
+}

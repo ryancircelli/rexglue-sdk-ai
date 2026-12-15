@@ -60,14 +60,16 @@ enum class DeferredRenderEncoder::Op : uint16_t {
   kDrawIndexedPrimitivesFull,
   kDrawPatches,
   kDrawMeshThreadgroups,
-  kIRDrawPrimitives,
-  kIRDrawIndexedPrimitives,
   kEndEncoding,
   kBegin,
   kSetFragmentBytes,
+  kSetVertexTexture,
   kSetFragmentTexture,
+  kSetVertexSamplerState,
+  kSetFragmentSamplerState,
   kSetTileBytes,
   kSetTileBuffer,
+  kSetTileBufferOffset,
   kSetTileTexture,
   kDispatchThreadsPerTileDivided,
   kEncodeWaitEvent,
@@ -131,6 +133,14 @@ struct BytesArg {
 };
 struct U32Arg {
   uint32_t value;
+};
+struct StencilRefsArg {
+  uint32_t front;
+  uint32_t back;
+};
+struct SamplerArg {
+  const MTL::SamplerState* sampler;
+  NS::UInteger index;
 };
 struct FloatsArg {
   float v[4];
@@ -278,12 +288,21 @@ DeferredRenderEncoder::~DeferredRenderEncoder() {
   }
 }
 
+void DeferredRenderEncoder::ResetPassState() {
+  pass_state_.valid_mask = 0;
+  pass_state_.buffer_valid_mask.fill(0);
+  pass_state_.inline_bytes_valid_mask.fill(0);
+  pass_state_.texture_valid_mask.fill(0);
+  pass_state_.sampler_valid_mask.fill(0);
+}
+
 DeferredRenderEncoder* DeferredRenderEncoder::Open(
     MTL::RenderCommandEncoder* real, bool deferred) {
   if (xpass_ && ended_undrained_) {
     Drain();
     ended_undrained_ = false;
   }
+  ResetPassState();
   real_ = real;
   deferred_ = deferred;
   xpass_ = false;
@@ -303,6 +322,7 @@ DeferredRenderEncoder* DeferredRenderEncoder::OpenXpass(
     ended_undrained_ = false;
     xpass_cmd_ = nullptr;
   }
+  ResetPassState();
   deferred_ = true;
   xpass_ = true;
   if (!worker_.joinable()) {
@@ -331,6 +351,7 @@ DeferredRenderEncoder* DeferredRenderEncoder::OpenXpassCompute(
     ended_undrained_ = false;
     xpass_cmd_ = nullptr;
   }
+  ResetPassState();
   deferred_ = true;
   xpass_ = true;
   if (!worker_.joinable()) {
@@ -352,6 +373,7 @@ DeferredRenderEncoder* DeferredRenderEncoder::OpenXpassBlit(
     ended_undrained_ = false;
     xpass_cmd_ = nullptr;
   }
+  ResetPassState();
   deferred_ = true;
   xpass_ = true;
   if (!worker_.joinable()) {
@@ -415,6 +437,17 @@ void DeferredRenderEncoder::LogXpassStats() {
       "transfers={} tile_dispatch_failures={}",
       sd[kT], sd[kX], sd[kO], sw[kT], sw[kX], sw[kO], nu[kT], nu[kX],
       tile_dispatch_failures());
+  const uint64_t total_cmds =
+      stats_.encoder_cmds_emitted + stats_.redundant_state_skips;
+  const double skip_pct =
+      total_cmds ? (100.0 * double(stats_.redundant_state_skips) /
+                    double(total_cmds))
+                 : 0.0;
+  REXLOG_WARN(
+      "encode-thread state-dedup: draw_calls={} encoder_cmds_emitted={} "
+      "redundant_state_skips={} ({:.1f}%) buffer_offset_upgrades={}",
+      stats_.draw_calls, stats_.encoder_cmds_emitted,
+      stats_.redundant_state_skips, skip_pct, stats_.buffer_offset_upgrades);
   if (!xpass_) {
     return;
   }
@@ -592,10 +625,15 @@ MTL::RenderCommandEncoder* DeferredRenderEncoder::Sync(SyncCaller caller) {
     ++stats_.sync_drains[size_t(caller)];
     stats_.sync_wait_us[size_t(caller)] += Drain();
   }
+  // Caller receives the raw MTL::RenderCommandEncoder* and may mutate any
+  // render state directly; invalidate the pass cache so subsequent calls
+  // through this wrapper never skip state.
+  ResetPassState();
   return real_;
 }
 
 void DeferredRenderEncoder::release() {
+  ResetPassState();
   if (xpass_) {
     return;  // The worker releases the encoder when it replays the end.
   }
@@ -609,6 +647,7 @@ void DeferredRenderEncoder::release() {
 }
 
 void DeferredRenderEncoder::endEncoding() {
+  ResetPassState();
   if (xpass_) {
     Record<EmptyArg>(Op::kEndEncoding);
     PublishChunk();
@@ -625,6 +664,7 @@ void DeferredRenderEncoder::endEncoding() {
 }
 
 void DeferredRenderEncoder::setLabel(NS::String* label) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setLabel(label);
     return;
@@ -634,6 +674,7 @@ void DeferredRenderEncoder::setLabel(NS::String* label) {
 }
 
 void DeferredRenderEncoder::insertDebugSignpost(NS::String* string) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->insertDebugSignpost(string);
     return;
@@ -642,48 +683,152 @@ void DeferredRenderEncoder::insertDebugSignpost(NS::String* string) {
   Retain(string);
 }
 
-#define REX_DEFERRED_PTR(method, op, type)               \
-  void DeferredRenderEncoder::method(const type* value) { \
-    if (!deferred_) {                                     \
-      real_->method(value);                               \
-      return;                                             \
-    }                                                     \
-    Record<PtrArg>(Op::op)->object = value;               \
+void DeferredRenderEncoder::setRenderPipelineState(
+    const MTL::RenderPipelineState* state) {
+  if ((pass_state_.valid_mask & PassState::kRenderPipeline) &&
+      pass_state_.render_pipeline == state) {
+    ++stats_.redundant_state_skips;
+    return;
   }
-REX_DEFERRED_PTR(setRenderPipelineState, kSetRenderPipelineState,
-                 MTL::RenderPipelineState)
-REX_DEFERRED_PTR(setDepthStencilState, kSetDepthStencilState,
-                 MTL::DepthStencilState)
-#undef REX_DEFERRED_PTR
+  pass_state_.render_pipeline = state;
+  pass_state_.valid_mask |= PassState::kRenderPipeline;
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setRenderPipelineState(state);
+    return;
+  }
+  Record<PtrArg>(Op::kSetRenderPipelineState)->object = state;
+}
 
-#define REX_DEFERRED_U32(method, op, type)            \
-  void DeferredRenderEncoder::method(type value) {    \
-    if (!deferred_) {                                 \
-      real_->method(value);                           \
-      return;                                         \
-    }                                                 \
-    Record<U32Arg>(Op::op)->value = uint32_t(value);  \
+void DeferredRenderEncoder::setDepthStencilState(
+    const MTL::DepthStencilState* state) {
+  if ((pass_state_.valid_mask & PassState::kDepthStencil) &&
+      pass_state_.depth_stencil == state) {
+    ++stats_.redundant_state_skips;
+    return;
   }
-REX_DEFERRED_U32(setStencilReferenceValue, kSetStencilReferenceValue, uint32_t)
-REX_DEFERRED_U32(setCullMode, kSetCullMode, MTL::CullMode)
-REX_DEFERRED_U32(setFrontFacingWinding, kSetFrontFacingWinding, MTL::Winding)
-REX_DEFERRED_U32(setTriangleFillMode, kSetTriangleFillMode,
-                 MTL::TriangleFillMode)
-REX_DEFERRED_U32(setDepthClipMode, kSetDepthClipMode, MTL::DepthClipMode)
-#undef REX_DEFERRED_U32
+  pass_state_.depth_stencil = state;
+  pass_state_.valid_mask |= PassState::kDepthStencil;
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setDepthStencilState(state);
+    return;
+  }
+  Record<PtrArg>(Op::kSetDepthStencilState)->object = state;
+}
+
+void DeferredRenderEncoder::setStencilReferenceValue(uint32_t value) {
+  if ((pass_state_.valid_mask & PassState::kStencilRef) &&
+      pass_state_.stencil_ref_front == value &&
+      pass_state_.stencil_ref_back == value) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.stencil_ref_front = value;
+  pass_state_.stencil_ref_back = value;
+  pass_state_.valid_mask |= PassState::kStencilRef;
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setStencilReferenceValue(value);
+    return;
+  }
+  Record<U32Arg>(Op::kSetStencilReferenceValue)->value = value;
+}
 
 void DeferredRenderEncoder::setStencilReferenceValues(uint32_t front,
                                                       uint32_t back) {
+  if ((pass_state_.valid_mask & PassState::kStencilRef) &&
+      pass_state_.stencil_ref_front == front &&
+      pass_state_.stencil_ref_back == back) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.stencil_ref_front = front;
+  pass_state_.stencil_ref_back = back;
+  pass_state_.valid_mask |= PassState::kStencilRef;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setStencilReferenceValues(front, back);
     return;
   }
-  // Guest stencil refs are 8-bit, so both fit in one U32Arg.
-  Record<U32Arg>(Op::kSetStencilReferenceValues)->value =
-      (front & 0xFFFF) | (back << 16);
+  *Record<StencilRefsArg>(Op::kSetStencilReferenceValues) =
+      StencilRefsArg{front, back};
+}
+
+void DeferredRenderEncoder::setCullMode(MTL::CullMode mode) {
+  if ((pass_state_.valid_mask & PassState::kCullMode) &&
+      pass_state_.cull_mode == mode) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.cull_mode = mode;
+  pass_state_.valid_mask |= PassState::kCullMode;
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setCullMode(mode);
+    return;
+  }
+  Record<U32Arg>(Op::kSetCullMode)->value = uint32_t(mode);
+}
+
+void DeferredRenderEncoder::setFrontFacingWinding(MTL::Winding winding) {
+  if ((pass_state_.valid_mask & PassState::kFrontFacingWinding) &&
+      pass_state_.front_facing_winding == winding) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.front_facing_winding = winding;
+  pass_state_.valid_mask |= PassState::kFrontFacingWinding;
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setFrontFacingWinding(winding);
+    return;
+  }
+  Record<U32Arg>(Op::kSetFrontFacingWinding)->value = uint32_t(winding);
+}
+
+void DeferredRenderEncoder::setTriangleFillMode(MTL::TriangleFillMode mode) {
+  if ((pass_state_.valid_mask & PassState::kTriangleFillMode) &&
+      pass_state_.triangle_fill_mode == mode) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.triangle_fill_mode = mode;
+  pass_state_.valid_mask |= PassState::kTriangleFillMode;
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setTriangleFillMode(mode);
+    return;
+  }
+  Record<U32Arg>(Op::kSetTriangleFillMode)->value = uint32_t(mode);
+}
+
+void DeferredRenderEncoder::setDepthClipMode(MTL::DepthClipMode mode) {
+  if ((pass_state_.valid_mask & PassState::kDepthClipMode) &&
+      pass_state_.depth_clip_mode == mode) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.depth_clip_mode = mode;
+  pass_state_.valid_mask |= PassState::kDepthClipMode;
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    real_->setDepthClipMode(mode);
+    return;
+  }
+  Record<U32Arg>(Op::kSetDepthClipMode)->value = uint32_t(mode);
 }
 
 void DeferredRenderEncoder::setViewport(MTL::Viewport viewport) {
+  if ((pass_state_.valid_mask & PassState::kViewport) &&
+      std::memcmp(&pass_state_.viewport, &viewport, sizeof(MTL::Viewport)) ==
+          0) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.viewport = viewport;
+  pass_state_.valid_mask |= PassState::kViewport;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setViewport(viewport);
     return;
@@ -692,6 +837,15 @@ void DeferredRenderEncoder::setViewport(MTL::Viewport viewport) {
 }
 
 void DeferredRenderEncoder::setScissorRect(MTL::ScissorRect rect) {
+  if ((pass_state_.valid_mask & PassState::kScissorRect) &&
+      std::memcmp(&pass_state_.scissor_rect, &rect, sizeof(MTL::ScissorRect)) ==
+          0) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.scissor_rect = rect;
+  pass_state_.valid_mask |= PassState::kScissorRect;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setScissorRect(rect);
     return;
@@ -700,6 +854,15 @@ void DeferredRenderEncoder::setScissorRect(MTL::ScissorRect rect) {
 }
 
 void DeferredRenderEncoder::setBlendColor(float r, float g, float b, float a) {
+  const float values[4] = {r, g, b, a};
+  if ((pass_state_.valid_mask & PassState::kBlendColor) &&
+      std::memcmp(pass_state_.blend_color, values, sizeof(values)) == 0) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  std::memcpy(pass_state_.blend_color, values, sizeof(values));
+  pass_state_.valid_mask |= PassState::kBlendColor;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setBlendColor(r, g, b, a);
     return;
@@ -709,6 +872,15 @@ void DeferredRenderEncoder::setBlendColor(float r, float g, float b, float a) {
 
 void DeferredRenderEncoder::setDepthBias(float bias, float slope,
                                          float clamp) {
+  const float values[3] = {bias, slope, clamp};
+  if ((pass_state_.valid_mask & PassState::kDepthBias) &&
+      std::memcmp(pass_state_.depth_bias, values, sizeof(values)) == 0) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  std::memcpy(pass_state_.depth_bias, values, sizeof(values));
+  pass_state_.valid_mask |= PassState::kDepthBias;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setDepthBias(bias, slope, clamp);
     return;
@@ -718,6 +890,16 @@ void DeferredRenderEncoder::setDepthBias(float bias, float slope,
 
 void DeferredRenderEncoder::setVisibilityResultMode(
     MTL::VisibilityResultMode mode, NS::UInteger offset) {
+  if ((pass_state_.valid_mask & PassState::kVisibilityResult) &&
+      pass_state_.visibility_mode == mode &&
+      pass_state_.visibility_offset == offset) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.visibility_mode = mode;
+  pass_state_.visibility_offset = offset;
+  pass_state_.valid_mask |= PassState::kVisibilityResult;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setVisibilityResultMode(mode, offset);
     return;
@@ -728,6 +910,18 @@ void DeferredRenderEncoder::setVisibilityResultMode(
 
 void DeferredRenderEncoder::setTessellationFactorBuffer(
     const MTL::Buffer* buffer, NS::UInteger offset, NS::UInteger stride) {
+  if ((pass_state_.valid_mask & PassState::kTessFactorBuffer) &&
+      pass_state_.tess_factor_buffer == buffer &&
+      pass_state_.tess_factor_offset == offset &&
+      pass_state_.tess_factor_stride == stride) {
+    ++stats_.redundant_state_skips;
+    return;
+  }
+  pass_state_.tess_factor_buffer = buffer;
+  pass_state_.tess_factor_offset = offset;
+  pass_state_.tess_factor_stride = stride;
+  pass_state_.valid_mask |= PassState::kTessFactorBuffer;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->setTessellationFactorBuffer(buffer, offset, stride);
     return;
@@ -737,120 +931,383 @@ void DeferredRenderEncoder::setTessellationFactorBuffer(
   RetainBuffer(buffer);
 }
 
-#define REX_DEFERRED_BUFFER(method, op)                                     \
-  void DeferredRenderEncoder::method(const MTL::Buffer* buffer,             \
-                                     NS::UInteger offset,                   \
-                                     NS::UInteger index) {                  \
-    if (!deferred_) {                                                       \
-      real_->method(buffer, offset, index);                                 \
-      return;                                                               \
-    }                                                                       \
-    *Record<BufferArg>(Op::op) = BufferArg{buffer, offset, index};          \
-    RetainBuffer(buffer);                                                   \
+void DeferredRenderEncoder::EmitBufferBind(BufferStage stage, Op bind_op,
+                                           Op offset_op,
+                                           const MTL::Buffer* buffer,
+                                           NS::UInteger offset,
+                                           NS::UInteger index) {
+  const size_t s = size_t(stage);
+  if (index < kMaxCachedBufferSlots) {
+    const uint32_t bit = uint32_t(1) << index;
+    if (pass_state_.buffer_valid_mask[s] & bit) {
+      BufferSlotState& slot = pass_state_.buffers[s][index];
+      if (slot.buffer == buffer) {
+        if (!buffer || slot.offset == offset) {
+          ++stats_.redundant_state_skips;
+          return;
+        }
+        // Same non-null buffer with a new offset: emit lightweight offset update.
+        slot.offset = offset;
+        ++stats_.buffer_offset_upgrades;
+        ++stats_.encoder_cmds_emitted;
+        if (!deferred_) {
+          switch (stage) {
+            case BufferStage::kVertex:
+              real_->setVertexBufferOffset(offset, index);
+              break;
+            case BufferStage::kFragment:
+              real_->setFragmentBufferOffset(offset, index);
+              break;
+            case BufferStage::kObject:
+              real_->setObjectBufferOffset(offset, index);
+              break;
+            case BufferStage::kMesh:
+              real_->setMeshBufferOffset(offset, index);
+              break;
+            case BufferStage::kTile:
+              real_->setTileBufferOffset(offset, index);
+              break;
+            case BufferStage::kCount:
+              break;
+          }
+          return;
+        }
+        *Record<OffsetArg>(offset_op) = OffsetArg{offset, index};
+        return;
+      }
+    }
+    pass_state_.buffers[s][index] = BufferSlotState{buffer, buffer ? offset : 0};
+    pass_state_.buffer_valid_mask[s] |= bit;
+    pass_state_.inline_bytes_valid_mask[s] &= ~bit;
   }
-REX_DEFERRED_BUFFER(setVertexBuffer, kSetVertexBuffer)
-REX_DEFERRED_BUFFER(setFragmentBuffer, kSetFragmentBuffer)
-REX_DEFERRED_BUFFER(setObjectBuffer, kSetObjectBuffer)
-REX_DEFERRED_BUFFER(setMeshBuffer, kSetMeshBuffer)
-#undef REX_DEFERRED_BUFFER
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    switch (stage) {
+      case BufferStage::kVertex:
+        real_->setVertexBuffer(buffer, offset, index);
+        break;
+      case BufferStage::kFragment:
+        real_->setFragmentBuffer(buffer, offset, index);
+        break;
+      case BufferStage::kObject:
+        real_->setObjectBuffer(buffer, offset, index);
+        break;
+      case BufferStage::kMesh:
+        real_->setMeshBuffer(buffer, offset, index);
+        break;
+      case BufferStage::kTile:
+        real_->setTileBuffer(buffer, offset, index);
+        break;
+      case BufferStage::kCount:
+        break;
+    }
+    return;
+  }
+  *Record<BufferArg>(bind_op) = BufferArg{buffer, offset, index};
+  RetainBuffer(buffer);
+}
 
-#define REX_DEFERRED_OFFSET(method, op)                                     \
-  void DeferredRenderEncoder::method(NS::UInteger offset,                   \
-                                     NS::UInteger index) {                  \
-    if (!deferred_) {                                                       \
-      real_->method(offset, index);                                         \
-      return;                                                               \
-    }                                                                       \
-    *Record<OffsetArg>(Op::op) = OffsetArg{offset, index};                  \
+void DeferredRenderEncoder::EmitBufferOffset(BufferStage stage, Op offset_op,
+                                             NS::UInteger offset,
+                                             NS::UInteger index) {
+  const size_t s = size_t(stage);
+  if (index < kMaxCachedBufferSlots) {
+    const uint32_t bit = uint32_t(1) << index;
+    if (pass_state_.buffer_valid_mask[s] & bit) {
+      BufferSlotState& slot = pass_state_.buffers[s][index];
+      if (slot.buffer != nullptr) {
+        if (slot.offset == offset) {
+          ++stats_.redundant_state_skips;
+          return;
+        }
+        slot.offset = offset;
+      }
+    }
   }
-REX_DEFERRED_OFFSET(setVertexBufferOffset, kSetVertexBufferOffset)
-REX_DEFERRED_OFFSET(setFragmentBufferOffset, kSetFragmentBufferOffset)
-REX_DEFERRED_OFFSET(setObjectBufferOffset, kSetObjectBufferOffset)
-REX_DEFERRED_OFFSET(setMeshBufferOffset, kSetMeshBufferOffset)
-#undef REX_DEFERRED_OFFSET
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    switch (stage) {
+      case BufferStage::kVertex:
+        real_->setVertexBufferOffset(offset, index);
+        break;
+      case BufferStage::kFragment:
+        real_->setFragmentBufferOffset(offset, index);
+        break;
+      case BufferStage::kObject:
+        real_->setObjectBufferOffset(offset, index);
+        break;
+      case BufferStage::kMesh:
+        real_->setMeshBufferOffset(offset, index);
+        break;
+      case BufferStage::kTile:
+        real_->setTileBufferOffset(offset, index);
+        break;
+      case BufferStage::kCount:
+        break;
+    }
+    return;
+  }
+  *Record<OffsetArg>(offset_op) = OffsetArg{offset, index};
+}
 
-#define REX_DEFERRED_BYTES(method, op)                                      \
-  void DeferredRenderEncoder::method(const void* bytes, NS::UInteger length, \
-                                     NS::UInteger index) {                  \
-    if (!deferred_) {                                                       \
-      real_->method(bytes, length, index);                                  \
-      return;                                                               \
-    }                                                                       \
-    auto* arg = Record<BytesArg>(Op::op, length);                           \
-    arg->length = length;                                                   \
-    arg->index = index;                                                     \
-    std::memcpy(reinterpret_cast<uint8_t*>(arg) + Align8(sizeof(BytesArg)), \
-                bytes, length);                                             \
+void DeferredRenderEncoder::EmitInlineBytes(BufferStage stage, Op bytes_op,
+                                            const void* bytes,
+                                            NS::UInteger length,
+                                            NS::UInteger index) {
+  const size_t s = size_t(stage);
+  if (index < kMaxCachedBufferSlots) {
+    const uint32_t bit = uint32_t(1) << index;
+    pass_state_.buffer_valid_mask[s] &= ~bit;
+    if (length <= kMaxInlineBytesCache && (length == 0 || bytes != nullptr)) {
+      if ((pass_state_.inline_bytes_valid_mask[s] & bit) &&
+          inline_bytes_cache_) {
+        const InlineBytesSlot& slot = inline_bytes_cache_->slots[s][index];
+        if (slot.length == length &&
+            (length == 0 || std::memcmp(slot.data, bytes, length) == 0)) {
+          ++stats_.redundant_state_skips;
+          return;
+        }
+      }
+      if (!inline_bytes_cache_) {
+        inline_bytes_cache_ = std::make_unique<InlineBytesCache>();
+      }
+      InlineBytesSlot& slot = inline_bytes_cache_->slots[s][index];
+      slot.length = uint16_t(length);
+      if (length) {
+        std::memcpy(slot.data, bytes, length);
+      }
+      pass_state_.inline_bytes_valid_mask[s] |= bit;
+    } else {
+      pass_state_.inline_bytes_valid_mask[s] &= ~bit;
+    }
   }
-REX_DEFERRED_BYTES(setVertexBytes, kSetVertexBytes)
-REX_DEFERRED_BYTES(setObjectBytes, kSetObjectBytes)
-REX_DEFERRED_BYTES(setMeshBytes, kSetMeshBytes)
-#undef REX_DEFERRED_BYTES
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    switch (stage) {
+      case BufferStage::kVertex:
+        real_->setVertexBytes(bytes, length, index);
+        break;
+      case BufferStage::kFragment:
+        real_->setFragmentBytes(bytes, length, index);
+        break;
+      case BufferStage::kObject:
+        real_->setObjectBytes(bytes, length, index);
+        break;
+      case BufferStage::kMesh:
+        real_->setMeshBytes(bytes, length, index);
+        break;
+      case BufferStage::kTile:
+        real_->setTileBytes(bytes, length, index);
+        break;
+      case BufferStage::kCount:
+        break;
+    }
+    return;
+  }
+  auto* arg = Record<BytesArg>(bytes_op, length);
+  arg->length = length;
+  arg->index = index;
+  if (length && bytes) {
+    std::memcpy(reinterpret_cast<uint8_t*>(arg) + Align8(sizeof(BytesArg)),
+                bytes, length);
+  }
+}
+
+void DeferredRenderEncoder::EmitTextureBind(TextureStage stage, Op tex_op,
+                                            const MTL::Texture* texture,
+                                            NS::UInteger index) {
+  const size_t s = size_t(stage);
+  if (index < kMaxCachedTextureSlots) {
+    const uint32_t bit = uint32_t(1) << index;
+    if ((pass_state_.texture_valid_mask[s] & bit) &&
+        pass_state_.textures[s][index] == texture) {
+      ++stats_.redundant_state_skips;
+      return;
+    }
+    pass_state_.textures[s][index] = texture;
+    pass_state_.texture_valid_mask[s] |= bit;
+  }
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    switch (stage) {
+      case TextureStage::kVertex:
+        real_->setVertexTexture(texture, index);
+        break;
+      case TextureStage::kFragment:
+        real_->setFragmentTexture(texture, index);
+        break;
+      case TextureStage::kTile:
+        real_->setTileTexture(texture, index);
+        break;
+      case TextureStage::kCount:
+        break;
+    }
+    return;
+  }
+  *Record<TextureArg>(tex_op) = TextureArg{texture, index};
+  if (texture) {
+    Retain(texture);
+  }
+}
+
+void DeferredRenderEncoder::EmitSamplerBind(SamplerStage stage, Op sampler_op,
+                                            const MTL::SamplerState* sampler,
+                                            NS::UInteger index) {
+  const size_t s = size_t(stage);
+  if (index < kMaxCachedSamplerSlots) {
+    const uint16_t bit = uint16_t(1u << index);
+    if ((pass_state_.sampler_valid_mask[s] & bit) &&
+        pass_state_.samplers[s][index] == sampler) {
+      ++stats_.redundant_state_skips;
+      return;
+    }
+    pass_state_.samplers[s][index] = sampler;
+    pass_state_.sampler_valid_mask[s] |= bit;
+  }
+  ++stats_.encoder_cmds_emitted;
+  if (!deferred_) {
+    switch (stage) {
+      case SamplerStage::kVertex:
+        real_->setVertexSamplerState(sampler, index);
+        break;
+      case SamplerStage::kFragment:
+        real_->setFragmentSamplerState(sampler, index);
+        break;
+      case SamplerStage::kCount:
+        break;
+    }
+    return;
+  }
+  *Record<SamplerArg>(sampler_op) = SamplerArg{sampler, index};
+  if (sampler) {
+    Retain(sampler);
+  }
+}
+
+void DeferredRenderEncoder::setVertexBuffer(const MTL::Buffer* buffer,
+                                            NS::UInteger offset,
+                                            NS::UInteger index) {
+  EmitBufferBind(BufferStage::kVertex, Op::kSetVertexBuffer,
+                 Op::kSetVertexBufferOffset, buffer, offset, index);
+}
+
+void DeferredRenderEncoder::setFragmentBuffer(const MTL::Buffer* buffer,
+                                              NS::UInteger offset,
+                                              NS::UInteger index) {
+  EmitBufferBind(BufferStage::kFragment, Op::kSetFragmentBuffer,
+                 Op::kSetFragmentBufferOffset, buffer, offset, index);
+}
+
+void DeferredRenderEncoder::setObjectBuffer(const MTL::Buffer* buffer,
+                                            NS::UInteger offset,
+                                            NS::UInteger index) {
+  EmitBufferBind(BufferStage::kObject, Op::kSetObjectBuffer,
+                 Op::kSetObjectBufferOffset, buffer, offset, index);
+}
+
+void DeferredRenderEncoder::setMeshBuffer(const MTL::Buffer* buffer,
+                                          NS::UInteger offset,
+                                          NS::UInteger index) {
+  EmitBufferBind(BufferStage::kMesh, Op::kSetMeshBuffer,
+                 Op::kSetMeshBufferOffset, buffer, offset, index);
+}
+
+void DeferredRenderEncoder::setVertexBufferOffset(NS::UInteger offset,
+                                                  NS::UInteger index) {
+  EmitBufferOffset(BufferStage::kVertex, Op::kSetVertexBufferOffset, offset,
+                   index);
+}
+
+void DeferredRenderEncoder::setFragmentBufferOffset(NS::UInteger offset,
+                                                    NS::UInteger index) {
+  EmitBufferOffset(BufferStage::kFragment, Op::kSetFragmentBufferOffset, offset,
+                   index);
+}
+
+void DeferredRenderEncoder::setObjectBufferOffset(NS::UInteger offset,
+                                                  NS::UInteger index) {
+  EmitBufferOffset(BufferStage::kObject, Op::kSetObjectBufferOffset, offset,
+                   index);
+}
+
+void DeferredRenderEncoder::setMeshBufferOffset(NS::UInteger offset,
+                                                NS::UInteger index) {
+  EmitBufferOffset(BufferStage::kMesh, Op::kSetMeshBufferOffset, offset, index);
+}
+
+void DeferredRenderEncoder::setVertexBytes(const void* bytes,
+                                           NS::UInteger length,
+                                           NS::UInteger index) {
+  EmitInlineBytes(BufferStage::kVertex, Op::kSetVertexBytes, bytes, length,
+                  index);
+}
+
+void DeferredRenderEncoder::setObjectBytes(const void* bytes,
+                                           NS::UInteger length,
+                                           NS::UInteger index) {
+  EmitInlineBytes(BufferStage::kObject, Op::kSetObjectBytes, bytes, length,
+                  index);
+}
+
+void DeferredRenderEncoder::setMeshBytes(const void* bytes, NS::UInteger length,
+                                         NS::UInteger index) {
+  EmitInlineBytes(BufferStage::kMesh, Op::kSetMeshBytes, bytes, length, index);
+}
 
 void DeferredRenderEncoder::setFragmentBytes(const void* bytes,
                                              NS::UInteger length,
                                              NS::UInteger index) {
-  if (!deferred_) {
-    real_->setFragmentBytes(bytes, length, index);
-    return;
-  }
-  auto* arg = Record<BytesArg>(Op::kSetFragmentBytes, length);
-  arg->length = length;
-  arg->index = index;
-  std::memcpy(reinterpret_cast<uint8_t*>(arg) + Align8(sizeof(BytesArg)),
-              bytes, length);
+  EmitInlineBytes(BufferStage::kFragment, Op::kSetFragmentBytes, bytes, length,
+                  index);
 }
 
-void DeferredRenderEncoder::setTileBytes(const void* bytes,
-                                         NS::UInteger length,
+void DeferredRenderEncoder::setTileBytes(const void* bytes, NS::UInteger length,
                                          NS::UInteger index) {
-  if (!deferred_) {
-    real_->setTileBytes(bytes, length, index);
-    return;
-  }
-  auto* arg = Record<BytesArg>(Op::kSetTileBytes, length);
-  arg->length = length;
-  arg->index = index;
-  std::memcpy(reinterpret_cast<uint8_t*>(arg) + Align8(sizeof(BytesArg)),
-              bytes, length);
+  EmitInlineBytes(BufferStage::kTile, Op::kSetTileBytes, bytes, length, index);
 }
 
 void DeferredRenderEncoder::setTileBuffer(const MTL::Buffer* buffer,
                                           NS::UInteger offset,
                                           NS::UInteger index) {
-  if (!deferred_) {
-    real_->setTileBuffer(buffer, offset, index);
-    return;
-  }
-  *Record<BufferArg>(Op::kSetTileBuffer) = BufferArg{buffer, offset, index};
-  RetainBuffer(buffer);
+  EmitBufferBind(BufferStage::kTile, Op::kSetTileBuffer,
+                 Op::kSetTileBufferOffset, buffer, offset, index);
+}
+
+void DeferredRenderEncoder::setTileBufferOffset(NS::UInteger offset,
+                                                NS::UInteger index) {
+  EmitBufferOffset(BufferStage::kTile, Op::kSetTileBufferOffset, offset, index);
+}
+
+void DeferredRenderEncoder::setVertexTexture(const MTL::Texture* texture,
+                                             NS::UInteger index) {
+  EmitTextureBind(TextureStage::kVertex, Op::kSetVertexTexture, texture, index);
 }
 
 void DeferredRenderEncoder::setFragmentTexture(const MTL::Texture* texture,
                                                NS::UInteger index) {
-  if (!deferred_) {
-    real_->setFragmentTexture(texture, index);
-    return;
-  }
-  *Record<TextureArg>(Op::kSetFragmentTexture) = TextureArg{texture, index};
-  if (texture) {
-    Retain(texture);
-  }
+  EmitTextureBind(TextureStage::kFragment, Op::kSetFragmentTexture, texture,
+                  index);
 }
 
 void DeferredRenderEncoder::setTileTexture(const MTL::Texture* texture,
                                            NS::UInteger index) {
-  if (!deferred_) {
-    real_->setTileTexture(texture, index);
-    return;
-  }
-  *Record<TextureArg>(Op::kSetTileTexture) = TextureArg{texture, index};
-  if (texture) {
-    Retain(texture);
-  }
+  EmitTextureBind(TextureStage::kTile, Op::kSetTileTexture, texture, index);
+}
+
+void DeferredRenderEncoder::setVertexSamplerState(
+    const MTL::SamplerState* sampler, NS::UInteger index) {
+  EmitSamplerBind(SamplerStage::kVertex, Op::kSetVertexSamplerState, sampler,
+                  index);
+}
+
+void DeferredRenderEncoder::setFragmentSamplerState(
+    const MTL::SamplerState* sampler, NS::UInteger index) {
+  EmitSamplerBind(SamplerStage::kFragment, Op::kSetFragmentSamplerState,
+                  sampler, index);
 }
 
 void DeferredRenderEncoder::dispatchThreadsPerTileDivided(uint32_t x_divisor) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     const NS::UInteger w = real_->tileWidth();
     const NS::UInteger h = real_->tileHeight();
@@ -867,6 +1324,7 @@ void DeferredRenderEncoder::dispatchThreadsPerTileDivided(uint32_t x_divisor) {
 void DeferredRenderEncoder::useResource(const MTL::Resource* resource,
                                         MTL::ResourceUsage usage,
                                         MTL::RenderStages stages) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->useResource(resource, usage, stages);
     return;
@@ -878,6 +1336,7 @@ void DeferredRenderEncoder::useResource(const MTL::Resource* resource,
 void DeferredRenderEncoder::useResources(
     const MTL::Resource* const resources[], NS::UInteger count,
     MTL::ResourceUsage usage, MTL::RenderStages stages) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->useResources(resources, count, usage, stages);
     return;
@@ -893,6 +1352,7 @@ void DeferredRenderEncoder::useResources(
 }
 
 void DeferredRenderEncoder::useHeap(const MTL::Heap* heap) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->useHeap(heap);
     return;
@@ -904,6 +1364,7 @@ void DeferredRenderEncoder::useHeap(const MTL::Heap* heap) {
 void DeferredRenderEncoder::memoryBarrier(MTL::BarrierScope scope,
                                           MTL::RenderStages after,
                                           MTL::RenderStages before) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->memoryBarrier(scope, after, before);
     return;
@@ -913,6 +1374,7 @@ void DeferredRenderEncoder::memoryBarrier(MTL::BarrierScope scope,
 
 void DeferredRenderEncoder::waitForFence(const MTL::Fence* fence,
                                          MTL::RenderStages stages) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->waitForFence(fence, stages);
     return;
@@ -922,6 +1384,7 @@ void DeferredRenderEncoder::waitForFence(const MTL::Fence* fence,
 
 void DeferredRenderEncoder::updateFence(const MTL::Fence* fence,
                                         MTL::RenderStages stages) {
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->updateFence(fence, stages);
     return;
@@ -939,6 +1402,8 @@ void DeferredRenderEncoder::drawPrimitives(MTL::PrimitiveType type,
                                            NS::UInteger start,
                                            NS::UInteger count,
                                            NS::UInteger instances) {
+  ++stats_.draw_calls;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->drawPrimitives(type, start, count, instances);
     return;
@@ -950,6 +1415,8 @@ void DeferredRenderEncoder::drawPrimitives(MTL::PrimitiveType type,
 void DeferredRenderEncoder::drawIndexedPrimitives(
     MTL::PrimitiveType type, NS::UInteger count, MTL::IndexType index_type,
     const MTL::Buffer* index_buffer, NS::UInteger index_offset) {
+  ++stats_.draw_calls;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->drawIndexedPrimitives(type, count, index_type, index_buffer,
                                  index_offset);
@@ -966,6 +1433,8 @@ void DeferredRenderEncoder::drawIndexedPrimitives(
     const MTL::Buffer* index_buffer, NS::UInteger index_offset,
     NS::UInteger instances, NS::Integer base_vertex,
     NS::UInteger base_instance) {
+  ++stats_.draw_calls;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->drawIndexedPrimitives(type, count, index_type, index_buffer,
                                  index_offset, instances, base_vertex,
@@ -986,6 +1455,8 @@ void DeferredRenderEncoder::drawPatches(NS::UInteger control_points,
                                         NS::UInteger index_offset,
                                         NS::UInteger instances,
                                         NS::UInteger base_instance) {
+  ++stats_.draw_calls;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->drawPatches(control_points, patch_start, patch_count, index_buffer,
                        index_offset, instances, base_instance);
@@ -1001,6 +1472,8 @@ void DeferredRenderEncoder::drawPatches(NS::UInteger control_points,
 void DeferredRenderEncoder::drawMeshThreadgroups(MTL::Size groups,
                                                  MTL::Size object_threads,
                                                  MTL::Size mesh_threads) {
+  ++stats_.draw_calls;
+  ++stats_.encoder_cmds_emitted;
   if (!deferred_) {
     real_->drawMeshThreadgroups(groups, object_threads, mesh_threads);
     return;
@@ -1012,31 +1485,35 @@ void DeferredRenderEncoder::drawMeshThreadgroups(MTL::Size groups,
 
 void DeferredRenderEncoder::IRDrawPrimitives(MTL::PrimitiveType type,
                                              uint64_t start, uint64_t count) {
-  if (!deferred_) {
-    IRRuntimeDrawPrimitives(real_, type, start, count);
-    return;
-  }
-  *Record<DrawArg>(Op::kIRDrawPrimitives) =
-      DrawArg{type, NS::UInteger(start), NS::UInteger(count), 1};
-  REX_DEFERRED_DRAW_DONE()
+  // Route Metal shader converter draw parameters through setVertexBytes so
+  // slot state stays coherent and repeated draw/index-type constants are
+  // deduplicated across consecutive draws in the same render pass.
+  IRRuntimeDrawParams dp = {};
+  dp.draw = IRRuntimeDrawArgument{uint32_t(count), 1u, uint32_t(start), 0u};
+  setVertexBytes(&dp, sizeof(IRRuntimeDrawParams),
+                 NS::UInteger(kIRArgumentBufferDrawArgumentsBindPoint));
+  setVertexBytes(&kIRNonIndexedDraw, sizeof(uint16_t),
+                 NS::UInteger(kIRArgumentBufferUniformsBindPoint));
+  drawPrimitives(type, NS::UInteger(start), NS::UInteger(count),
+                 NS::UInteger(1));
 }
 
 void DeferredRenderEncoder::IRDrawIndexedPrimitives(
     MTL::PrimitiveType type, uint64_t count, MTL::IndexType index_type,
     const MTL::Buffer* index_buffer, uint64_t index_offset,
     uint64_t instances, int64_t base_vertex, uint64_t base_instance) {
-  if (!deferred_) {
-    IRRuntimeDrawIndexedPrimitives(
-        real_, type, count, index_type, const_cast<MTL::Buffer*>(index_buffer),
-        index_offset, instances, base_vertex, base_instance);
-    return;
-  }
-  *Record<DrawIndexedArg>(Op::kIRDrawIndexedPrimitives) = DrawIndexedArg{
-      type,      NS::UInteger(count),       index_type,
-      index_buffer, NS::UInteger(index_offset), NS::UInteger(instances),
-      NS::Integer(base_vertex), NS::UInteger(base_instance)};
-  RetainBuffer(index_buffer);
-  REX_DEFERRED_DRAW_DONE()
+  IRRuntimeDrawParams dp = {};
+  dp.drawIndexed = IRRuntimeDrawIndexedArgument{
+      uint32_t(count), uint32_t(instances), uint32_t(index_offset),
+      int32_t(base_vertex), uint32_t(base_instance)};
+  const uint16_t ir_index_type = uint16_t(index_type) + 1u;
+  setVertexBytes(&dp, sizeof(IRRuntimeDrawParams),
+                 NS::UInteger(kIRArgumentBufferDrawArgumentsBindPoint));
+  setVertexBytes(&ir_index_type, sizeof(uint16_t),
+                 NS::UInteger(kIRArgumentBufferUniformsBindPoint));
+  drawIndexedPrimitives(type, NS::UInteger(count), index_type, index_buffer,
+                        NS::UInteger(index_offset), NS::UInteger(instances),
+                        NS::Integer(base_vertex), NS::UInteger(base_instance));
 }
 
 #undef REX_DEFERRED_DRAW_DONE
@@ -1274,8 +1751,8 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
         enc->setStencilReferenceValue(arg((U32Arg*)nullptr)->value);
         break;
       case Op::kSetStencilReferenceValues: {
-        uint32_t refs = arg((U32Arg*)nullptr)->value;
-        enc->setStencilReferenceValues(refs & 0xFFFF, refs >> 16);
+        const StencilRefsArg* a = arg((StencilRefsArg*)nullptr);
+        enc->setStencilReferenceValues(a->front, a->back);
         break;
       }
       case Op::kSetCullMode:
@@ -1434,21 +1911,6 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
                                   a->mesh_threads);
         break;
       }
-      case Op::kIRDrawPrimitives: {
-        const DrawArg* a = arg((DrawArg*)nullptr);
-        IRRuntimeDrawPrimitives(enc, a->type, uint64_t(a->start),
-                                uint64_t(a->count));
-        break;
-      }
-      case Op::kIRDrawIndexedPrimitives: {
-        const DrawIndexedArg* a = arg((DrawIndexedArg*)nullptr);
-        IRRuntimeDrawIndexedPrimitives(
-            enc, a->type, uint64_t(a->count), a->index_type,
-            const_cast<MTL::Buffer*>(a->index_buffer),
-            uint64_t(a->index_offset), uint64_t(a->instances),
-            int64_t(a->base_vertex), uint64_t(a->base_instance));
-        break;
-      }
       case Op::kSetFragmentBytes:
       case Op::kSetTileBytes: {
         const BytesArg* a = arg((BytesArg*)nullptr);
@@ -1465,6 +1927,16 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
         enc->setTileBuffer(a->buffer, a->offset, a->index);
         break;
       }
+      case Op::kSetTileBufferOffset: {
+        const OffsetArg* a = arg((OffsetArg*)nullptr);
+        enc->setTileBufferOffset(a->offset, a->index);
+        break;
+      }
+      case Op::kSetVertexTexture: {
+        const TextureArg* a = arg((TextureArg*)nullptr);
+        enc->setVertexTexture(a->texture, a->index);
+        break;
+      }
       case Op::kSetFragmentTexture: {
         const TextureArg* a = arg((TextureArg*)nullptr);
         enc->setFragmentTexture(a->texture, a->index);
@@ -1473,6 +1945,16 @@ void DeferredRenderEncoder::Replay(Chunk& chunk) {
       case Op::kSetTileTexture: {
         const TextureArg* a = arg((TextureArg*)nullptr);
         enc->setTileTexture(a->texture, a->index);
+        break;
+      }
+      case Op::kSetVertexSamplerState: {
+        const SamplerArg* a = arg((SamplerArg*)nullptr);
+        enc->setVertexSamplerState(a->sampler, a->index);
+        break;
+      }
+      case Op::kSetFragmentSamplerState: {
+        const SamplerArg* a = arg((SamplerArg*)nullptr);
+        enc->setFragmentSamplerState(a->sampler, a->index);
         break;
       }
       case Op::kDispatchThreadsPerTileDivided: {

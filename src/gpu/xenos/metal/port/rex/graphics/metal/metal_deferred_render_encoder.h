@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -87,6 +88,10 @@ class DeferredRenderEncoder {
   MTL::CommandBuffer* xpass_cmd() const { return xpass_cmd_; }
   void LogXpassStats();
 
+  // Resets the per-render-pass state deduplication cache. Called automatically
+  // whenever a new encoder opens, ends, or escapes via Sync().
+  void ResetPassState();
+
   // Drains and returns the real encoder. caller only splits the counters.
   enum class SyncCaller : uint8_t { kOther, kTileResolve, kTransfers, kCount };
   MTL::RenderCommandEncoder* Sync(SyncCaller caller = SyncCaller::kOther);
@@ -138,12 +143,18 @@ class DeferredRenderEncoder {
   void setMeshBytes(const void* bytes, NS::UInteger length, NS::UInteger index);
   void setFragmentBytes(const void* bytes, NS::UInteger length,
                         NS::UInteger index);
+  void setVertexTexture(const MTL::Texture* texture, NS::UInteger index);
   void setFragmentTexture(const MTL::Texture* texture, NS::UInteger index);
+  void setVertexSamplerState(const MTL::SamplerState* sampler,
+                             NS::UInteger index);
+  void setFragmentSamplerState(const MTL::SamplerState* sampler,
+                               NS::UInteger index);
 
   // Tile shading ([encode-nosync] tile resolve).
   void setTileBytes(const void* bytes, NS::UInteger length, NS::UInteger index);
   void setTileBuffer(const MTL::Buffer* buffer, NS::UInteger offset,
                      NS::UInteger index);
+  void setTileBufferOffset(NS::UInteger offset, NS::UInteger index);
   void setTileTexture(const MTL::Texture* texture, NS::UInteger index);
   // dispatchThreadsPerTile(tileWidth / x_divisor, tileHeight, 1), the tile
   // size read from the real encoder where the dispatch is replayed. A tile
@@ -262,6 +273,11 @@ class DeferredRenderEncoder {
     uint64_t sync_drains[size_t(SyncCaller::kCount)] = {};
     uint64_t sync_wait_us[size_t(SyncCaller::kCount)] = {};
     uint64_t nosync_uses[size_t(SyncCaller::kCount)] = {};
+    // Per-render-pass state deduplication and draw/command emission telemetry.
+    uint64_t redundant_state_skips = 0;
+    uint64_t draw_calls = 0;
+    uint64_t encoder_cmds_emitted = 0;
+    uint64_t buffer_offset_upgrades = 0;
   };
   const Stats& stats() const { return stats_; }
 
@@ -289,6 +305,111 @@ class DeferredRenderEncoder {
   void WorkerMain();
   void Replay(Chunk& chunk);
 
+  enum class BufferStage : uint8_t {
+    kVertex = 0,
+    kFragment = 1,
+    kObject = 2,
+    kMesh = 3,
+    kTile = 4,
+    kCount = 5,
+  };
+  enum class TextureStage : uint8_t {
+    kVertex = 0,
+    kFragment = 1,
+    kTile = 2,
+    kCount = 3,
+  };
+  enum class SamplerStage : uint8_t {
+    kVertex = 0,
+    kFragment = 1,
+    kCount = 2,
+  };
+  static constexpr size_t kMaxCachedBufferSlots = 32;
+  static constexpr size_t kMaxCachedTextureSlots = 32;
+  static constexpr size_t kMaxCachedSamplerSlots = 16;
+  static constexpr size_t kMaxInlineBytesCache = 512;
+
+  struct BufferSlotState {
+    const MTL::Buffer* buffer = nullptr;
+    NS::UInteger offset = 0;
+  };
+  struct InlineBytesSlot {
+    uint16_t length = 0;
+    uint8_t data[kMaxInlineBytesCache] = {};
+  };
+  struct InlineBytesCache {
+    std::array<std::array<InlineBytesSlot, kMaxCachedBufferSlots>,
+               size_t(BufferStage::kCount)>
+        slots = {};
+  };
+
+  struct PassState {
+    enum Bit : uint32_t {
+      kRenderPipeline = 1u << 0,
+      kDepthStencil = 1u << 1,
+      kStencilRef = 1u << 2,
+      kViewport = 1u << 3,
+      kScissorRect = 1u << 4,
+      kBlendColor = 1u << 5,
+      kCullMode = 1u << 6,
+      kFrontFacingWinding = 1u << 7,
+      kTriangleFillMode = 1u << 8,
+      kDepthBias = 1u << 9,
+      kDepthClipMode = 1u << 10,
+      kVisibilityResult = 1u << 11,
+      kTessFactorBuffer = 1u << 12,
+    };
+
+    uint32_t valid_mask = 0;
+    const MTL::RenderPipelineState* render_pipeline = nullptr;
+    const MTL::DepthStencilState* depth_stencil = nullptr;
+    uint32_t stencil_ref_front = 0;
+    uint32_t stencil_ref_back = 0;
+    MTL::Viewport viewport = {};
+    MTL::ScissorRect scissor_rect = {};
+    float blend_color[4] = {};
+    MTL::CullMode cull_mode = MTL::CullModeNone;
+    MTL::Winding front_facing_winding = MTL::WindingClockwise;
+    MTL::TriangleFillMode triangle_fill_mode = MTL::TriangleFillModeFill;
+    float depth_bias[3] = {};
+    MTL::DepthClipMode depth_clip_mode = MTL::DepthClipModeClip;
+    MTL::VisibilityResultMode visibility_mode =
+        MTL::VisibilityResultModeDisabled;
+    NS::UInteger visibility_offset = 0;
+    const MTL::Buffer* tess_factor_buffer = nullptr;
+    NS::UInteger tess_factor_offset = 0;
+    NS::UInteger tess_factor_stride = 0;
+
+    std::array<uint32_t, size_t(BufferStage::kCount)> buffer_valid_mask = {};
+    std::array<uint32_t, size_t(BufferStage::kCount)> inline_bytes_valid_mask =
+        {};
+    std::array<std::array<BufferSlotState, kMaxCachedBufferSlots>,
+               size_t(BufferStage::kCount)>
+        buffers = {};
+
+    std::array<uint32_t, size_t(TextureStage::kCount)> texture_valid_mask = {};
+    std::array<std::array<const MTL::Texture*, kMaxCachedTextureSlots>,
+               size_t(TextureStage::kCount)>
+        textures = {};
+
+    std::array<uint16_t, size_t(SamplerStage::kCount)> sampler_valid_mask = {};
+    std::array<std::array<const MTL::SamplerState*, kMaxCachedSamplerSlots>,
+               size_t(SamplerStage::kCount)>
+        samplers = {};
+  };
+
+  void EmitBufferBind(BufferStage stage, Op bind_op, Op offset_op,
+                      const MTL::Buffer* buffer, NS::UInteger offset,
+                      NS::UInteger index);
+  void EmitBufferOffset(BufferStage stage, Op offset_op, NS::UInteger offset,
+                        NS::UInteger index);
+  void EmitInlineBytes(BufferStage stage, Op bytes_op, const void* bytes,
+                       NS::UInteger length, NS::UInteger index);
+  void EmitTextureBind(TextureStage stage, Op tex_op,
+                       const MTL::Texture* texture, NS::UInteger index);
+  void EmitSamplerBind(SamplerStage stage, Op sampler_op,
+                       const MTL::SamplerState* sampler, NS::UInteger index);
+
   MTL::RenderCommandEncoder* real_ = nullptr;
   MTL::ComputeCommandEncoder* real_compute_ = nullptr;
   MTL::BlitCommandEncoder* real_blit_ = nullptr;
@@ -298,6 +419,8 @@ class DeferredRenderEncoder {
   MTL::CommandBuffer* xpass_cmd_ = nullptr;
   bool ended_undrained_ = false;  // An End/Event was queued since the last drain.
   Stats stats_;
+  PassState pass_state_;
+  std::unique_ptr<InlineBytesCache> inline_bytes_cache_;
 
   bool worker_waiting_ = false;  // Guarded by mutex_.
   bool drain_waiting_ = false;   // Guarded by mutex_.
@@ -377,9 +500,20 @@ class RenderEncoderRef {
                           (const MTL::Buffer* buffer, NS::UInteger offset,
                            NS::UInteger index),
                           (buffer, offset, index))
+  REX_ENCODER_REF_FORWARD(setVertexTexture,
+                          (const MTL::Texture* texture, NS::UInteger index),
+                          (texture, index))
   REX_ENCODER_REF_FORWARD(setFragmentTexture,
                           (const MTL::Texture* texture, NS::UInteger index),
                           (texture, index))
+  REX_ENCODER_REF_FORWARD(setVertexSamplerState,
+                          (const MTL::SamplerState* sampler,
+                           NS::UInteger index),
+                          (sampler, index))
+  REX_ENCODER_REF_FORWARD(setFragmentSamplerState,
+                          (const MTL::SamplerState* sampler,
+                           NS::UInteger index),
+                          (sampler, index))
   REX_ENCODER_REF_FORWARD(setTileBytes,
                           (const void* bytes, NS::UInteger length,
                            NS::UInteger index),
@@ -388,6 +522,9 @@ class RenderEncoderRef {
                           (const MTL::Buffer* buffer, NS::UInteger offset,
                            NS::UInteger index),
                           (buffer, offset, index))
+  REX_ENCODER_REF_FORWARD(setTileBufferOffset,
+                          (NS::UInteger offset, NS::UInteger index),
+                          (offset, index))
   REX_ENCODER_REF_FORWARD(setTileTexture,
                           (const MTL::Texture* texture, NS::UInteger index),
                           (texture, index))
