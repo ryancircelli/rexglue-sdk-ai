@@ -752,6 +752,12 @@ class MetalPipelineCache {
   std::atomic<uint64_t> native_xlate_translate_us_{0};
   std::atomic<uint64_t> native_xlate_compile_us_{0};
   std::atomic<uint64_t> native_xlate_compile_max_us_{0};
+  // TryNativeFirst: translations one thread is compiling; others needing the
+  // same one wait for it instead of compiling a copy.
+  std::mutex native_first_busy_mutex_;
+  std::condition_variable native_first_busy_cv_;
+  std::unordered_set<MetalShader::MetalTranslation*> native_first_busy_;
+  std::atomic<uint64_t> native_first_joined_{0};
   // [msl-cache] compiled libraries loaded from / stored to the artifact store.
   std::atomic<uint64_t> msl_cache_hits_{0};
   std::atomic<uint64_t> msl_cache_stored_{0};

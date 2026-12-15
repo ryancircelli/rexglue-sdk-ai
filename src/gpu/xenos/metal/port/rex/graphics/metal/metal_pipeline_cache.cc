@@ -3210,6 +3210,11 @@ void MetalPipelineCache::PrewarmNativeGeometry(
 // ---------------------------------------------------------------------------
 
 namespace {
+// Language version of runtime compiles of translated MSL. The translator uses nothing newer than 3.0, and 3.0
+// gives the same AIR as 3.2 but compiles about 40% faster: 3.1 and 3.2 add members to every texture class
+// template, and instantiating those dominated each compile.
+constexpr MTL::LanguageVersion kNativeMslLanguageVersion = MTL::LanguageVersion3_0;
+
 uint32_t BankPrepThreadCount() {
   if (const char* v = MetalDebugEnv("SHADER_PREP_BANK_THREADS"); v && *v) {  // getenv-ok: once (prep)
     return uint32_t(std::clamp(std::atoi(v), 1, 64));
@@ -3640,7 +3645,7 @@ bool MetalPipelineCache::EnsureDepthOnlyPixelShader() {
   // no inputs, no outputs, no discard. The same empty fragment in MSL.
   if (NativeFirstMode()) {
     MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
-    options->setLanguageVersion(MTL::LanguageVersion3_2);
+    options->setLanguageVersion(kNativeMslLanguageVersion);
     options->setMathMode(MTL::MathModeSafe);
     NS::Error* error = nullptr;
     MTL::Library* library = device_->newLibrary(
@@ -4235,7 +4240,7 @@ bool MetalPipelineCache::CompileNativeXlate(
     }
   }
   MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
-  options->setLanguageVersion(MTL::LanguageVersion3_2);
+  options->setLanguageVersion(kNativeMslLanguageVersion);
   options->setMathMode(MTL::MathModeSafe);
   // The converter marks the vertex position invariant; keep it so here too.
   options->setPreserveInvariance(vertex);
@@ -4278,6 +4283,13 @@ bool MetalPipelineCache::CompileNativeXlate(
     library = device_->newLibrary(
         NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
         options, &error);
+    if (!library) {
+      // Insurance for a shape no corpus covered: the version the source was written against.
+      options->setLanguageVersion(MTL::LanguageVersion3_2);
+      library = device_->newLibrary(
+          NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
+          options, &error);
+    }
   }
   options->release();
   MTL::Function* function =
@@ -5261,6 +5273,32 @@ int MetalPipelineCache::TryNativeFirst(
              : translation->shader().type() != xenos::ShaderType::kPixel) {
     return 0;
   }
+  // Pipeline threads often need the same new shader at once. Compiling it on
+  // each wasted the copies and, on iOS, queued them in the compiler service in
+  // front of other shaders. Wait for the first thread; compile only if it failed.
+  {
+    std::unique_lock<std::mutex> lock(native_first_busy_mutex_);
+    if (native_first_busy_.count(translation)) {
+      native_first_joined_.fetch_add(1, std::memory_order_relaxed);
+      native_first_busy_cv_.wait(
+          lock, [&] { return !native_first_busy_.count(translation); });
+    }
+    if (translation->is_valid()) {
+      return -1;
+    }
+    native_first_busy_.insert(translation);
+  }
+  struct BusyRelease {
+    MetalPipelineCache* cache;
+    MetalShader::MetalTranslation* t;
+    ~BusyRelease() {
+      {
+        std::lock_guard<std::mutex> lock(cache->native_first_busy_mutex_);
+        cache->native_first_busy_.erase(t);
+      }
+      cache->native_first_busy_cv_.notify_all();
+    }
+  } busy_release{this, translation};
   // The texture / sampler binding lists (descriptor-index layout) come from
   // the DXBC translation (the SDK's translator; no converter involved).
   if (!EnsureDxbcTranslationReady(translation,
@@ -5286,12 +5324,13 @@ int MetalPipelineCache::TryNativeFirst(
   if (n == 1 || (n & (n - 1)) == 0) {
     REXLOG_INFO(
         "[native-first] {} native shaders installed ({} pixel, {} vertex; {} "
-        "translator fallbacks, {} compile failures); translate {} ms, MSL "
-        "compile {} ms total, max {} ms",
+        "translator fallbacks, {} compile failures, {} joined another "
+        "thread's compile); translate {} ms, MSL compile {} ms total, max {} ms",
         n, native_xlate_ok_ps_.load(std::memory_order_relaxed),
         native_xlate_ok_vs_.load(std::memory_order_relaxed),
         native_xlate_fallback_.load(std::memory_order_relaxed),
         native_xlate_compile_failed_.load(std::memory_order_relaxed),
+        native_first_joined_.load(std::memory_order_relaxed),
         native_xlate_translate_us_.load(std::memory_order_relaxed) / 1000,
         native_xlate_compile_us_.load(std::memory_order_relaxed) / 1000,
         native_xlate_compile_max_us_.load(std::memory_order_relaxed) / 1000);
@@ -6127,7 +6166,7 @@ void MetalPipelineCache::LiveShaderThread() {
             continue;
           }
           auto* options = MTL::CompileOptions::alloc()->init();
-          options->setLanguageVersion(MTL::LanguageVersion3_2);
+          options->setLanguageVersion(kNativeMslLanguageVersion);
           options->setMathMode(MTL::MathModeSafe);
           options->setPreserveInvariance(t->shader().type() == xenos::ShaderType::kVertex);
           library = device_->newLibrary(NS::String::string(text.c_str(), NS::UTF8StringEncoding), options, &error);

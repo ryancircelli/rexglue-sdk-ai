@@ -1006,3 +1006,152 @@ kernel void verify_wave8(device const float4* in [[buffer(0)]], device atomic_ui
     CHECK(*static_cast<const uint32_t*>(bad.contents) == 0u);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 9: translated MSL is compiled at Metal 3.0 (metal_pipeline_cache.cc,
+// kNativeMslLanguageVersion), which compiles faster than 3.2 and gives the same
+// AIR. These pin that the translator's output keeps compiling there and gives
+// the same bits on the GPU as at 3.2.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The runtime's options for translated MSL: Metal 3.0 (or 3.2), safe math.
+id<MTLLibrary> CompileAt(id<MTLDevice> device, const std::string& source, bool metal30,
+                         bool vertex = false) {
+  MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+  if (@available(macOS 15.0, *)) {
+    opts.languageVersion = metal30 ? MTLLanguageVersion3_0 : MTLLanguageVersion3_2;
+    opts.mathMode = MTLMathModeSafe;
+  }
+  opts.preserveInvariance = vertex;
+  NSError* err = nil;
+  id<MTLLibrary> lib = [device newLibraryWithSource:@(source.c_str()) options:opts error:&err];
+  if (!lib) {
+    UNSCOPED_INFO("Metal compile error: " << (err ? err.localizedDescription.UTF8String : "unknown"));
+  }
+  return lib;
+}
+
+}  // namespace
+
+TEST_CASE("Wave 9: translated shaders compile at Metal 3.0",
+          "[gpu][metal][msl_opt][msl_wave9]") {
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+      SKIP("no Metal device");
+    }
+    std::vector<uint32_t> fetch;
+    AppendCfPair(fetch, MakeExec(1, 2, 0b01u, true), MakeAlloc(0));
+    AppendTexFetch2D(fetch, 0, 03210u, 0, 0, true);
+    AppendAlu(fetch, 0 /* kAdd */, 0, 0b1111, true, 0, 0, true, 0, 0, true);
+    std::vector<uint32_t> vfetch;
+    AppendCfPair(vfetch, MakeExec(3, 2, 0b0101u, false), MakeAlloc(1));
+    AppendCfPair(vfetch, MakeExec(5, 1, 0, false), MakeAlloc(2));
+    AppendCfPair(vfetch, MakeExec(6, 1, 0, true), {0, 0});
+    AppendVertexFetch(vfetch, 1, 0, 0, 0, 6 /* k_8_8_8_8 */, 0, 2, 03210u, false);
+    AppendVertexFetch(vfetch, 2, 0, 0, 0, 6 /* k_8_8_8_8 */, 1, 2, 03210u, true);
+    AppendAlu(vfetch, 2 /* kMax */, 62 /* oPos */, 0b1111, true, 1, 0, true, 1, 0, true);
+    AppendAlu(vfetch, 2 /* kMax */, 0 /* o0 */, 0b1111, true, 2, 0, true, 2, 0, true);
+    struct Case {
+      const char* name;
+      xenos::ShaderType type;
+      std::vector<uint32_t> ucode;
+      uint64_t mod;
+    } cases[] = {
+        {"2D fetch", xenos::ShaderType::kPixel, fetch, 0x1u},
+        {"two fetches", xenos::ShaderType::kPixel, TwoFetchesSameConstant(), 0x3u},
+        {"vertex fetch", xenos::ShaderType::kVertex, vfetch, 0x1u},
+    };
+    for (const Case& c : cases) {
+      INFO(c.name);
+      auto res = TranslateUcode(c.type, c.ucode, c.mod);
+      REQUIRE(res.ok);
+      CHECK(CompileAt(device, res.source, true, c.type == xenos::ShaderType::kVertex) != nil);
+    }
+  }
+}
+
+TEST_CASE("Wave 9: translator helpers give the same bits at Metal 3.0 and 3.2 on the GPU",
+          "[gpu][metal][msl_opt][msl_wave9]") {
+  // The whole translated shader (its fragment entry included) plus a kernel that
+  // drives its xe_tex_post (every format, sign mode and exponent) and the math the
+  // emitter writes inline, over special values and a spread of bit patterns.
+  std::vector<uint32_t> ucode;
+  AppendCfPair(ucode, MakeExec(1, 2, 0b01u, true), MakeAlloc(0));
+  AppendTexFetch2D(ucode, 0, 03210u, 0, 0, true);
+  AppendAlu(ucode, 0 /* kAdd */, 0, 0b1111, true, 0, 0, true, 0, 0, true);
+  auto res = TranslateUcode(xenos::ShaderType::kPixel, ucode, 0x1u);
+  REQUIRE(res.ok);
+  REQUIRE(Contains(res.source, "static inline float4 xe_tex_post("));
+  constexpr uint32_t kOutPerThread = 8;
+  const std::string source = res.source + R"MSL(
+kernel void wave9_bits(device const float4* in [[buffer(0)]], device uint* out [[buffer(1)]],
+                       uint i [[thread_position_in_grid]]) {
+  float4 v = in[i];
+  uint fmt = i & 63u;
+  uint f3 = ((i >> 6) & 1u) | ((((i >> 7) & 63u)) << 13u);
+  uint4 sg = uint4(i >> 13, i >> 14, i >> 15, i >> 12) & 3u;
+  float4 t = xe_tex_post(v, sg, fmt, f3);
+  float4 m = fma(v, v.yzwx, float4(-0.5f));
+  float4 r = fast::rsqrt(abs(v)) + fast::exp2(v * 0.03125f) - fast::log2(abs(v.wzyx));
+  float4 f = select(fast::floor(v), rint(v * 65536.0f) * (1.0f / 65536.0f), v < 0.0f) + fast::saturate(v) / (v.zxyw + 1.0f);
+  device uint* o = out + i * 8u;
+  o[0] = as_type<uint>(t.x); o[1] = as_type<uint>(t.w);
+  o[2] = as_type<uint>(m.x); o[3] = as_type<uint>(m.y);
+  o[4] = as_type<uint>(r.x); o[5] = as_type<uint>(r.z);
+  o[6] = as_type<uint>(f.x); o[7] = as_type<uint>(f.w);
+}
+)MSL";
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+      SKIP("no Metal device");
+    }
+    const uint32_t specials[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu,
+                                 0x3F800000u, 0xBF800000u, 0x7F7FFFFFu, 0xFF7FFFFFu,
+                                 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x437F0000u,
+                                 0x3F008100u, 0xC4000000u, 0x3F000000u, 0x3EC0C0C1u};
+    constexpr uint32_t kCount = 1u << 16;
+    std::vector<uint32_t> bits(kCount * 4);
+    uint32_t x = 0x9E3779B9u;
+    for (uint32_t i = 0; i < kCount * 4; ++i) {
+      x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+      bits[i] = (i % 3 == 0) ? specials[x & 15u]
+                             : (i % 3 == 1 ? std::bit_cast<uint32_t>(float(x & 0xFFFFu) / 65535.0f) : x);
+    }
+    id<MTLBuffer> in = [device newBufferWithBytes:bits.data() length:bits.size() * 4
+                                          options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    std::vector<uint32_t> results[2];
+    for (int v = 0; v < 2; ++v) {
+      id<MTLLibrary> lib = CompileAt(device, source, v == 0);
+      REQUIRE(lib != nil);
+      NSError* err = nil;
+      id<MTLComputePipelineState> pso = [device
+          newComputePipelineStateWithFunction:[lib newFunctionWithName:@"wave9_bits"]
+                                        error:&err];
+      REQUIRE(pso != nil);
+      id<MTLBuffer> out = [device newBufferWithLength:kCount * kOutPerThread * 4
+                                              options:MTLResourceStorageModeShared];
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:pso];
+      [enc setBuffer:in offset:0 atIndex:0];
+      [enc setBuffer:out offset:0 atIndex:1];
+      [enc dispatchThreads:MTLSizeMake(kCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      REQUIRE(cb.status == MTLCommandBufferStatusCompleted);
+      const auto* p = static_cast<const uint32_t*>(out.contents);
+      results[v].assign(p, p + kCount * kOutPerThread);
+    }
+    uint32_t mismatches = 0;
+    for (size_t i = 0; i < results[0].size(); ++i) {
+      mismatches += results[0][i] != results[1][i];
+    }
+    CHECK(mismatches == 0u);
+  }
+}
