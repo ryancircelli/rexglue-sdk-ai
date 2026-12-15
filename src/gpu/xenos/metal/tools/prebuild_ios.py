@@ -69,6 +69,9 @@ _ALPHA_FACTORS = ["Zero", "One", "Zero", "Zero", "SourceAlpha", "OneMinusSourceA
 _BLEND_OPS = ["Add", "Subtract", "Min", "Max", "ReverseSubtract", "Add", "Add", "Add"]
 
 
+MSL_WAVE = 7  # msl_xlate_tool's emitter generation; bump with MslShaderTranslator::kVersion
+
+
 def rgb_factor(v):
     return _RGB_FACTORS[v] if v < len(_RGB_FACTORS) else "Zero"
 
@@ -283,6 +286,9 @@ def prebuild(opts, title_id, seed_dir, out_dir):
             "binary_archives": archives,
             "archive_set": ARCHIVE_SET,
             "ios_min": opts.ios_min, "native_ios_min": opts.native_ios_min,
+            # The emitter the function names hash (ShaderPrebuild): absent means the pre-wave-7
+            # emitter, which the runtime keeps for these older prebuilds.
+            "msl_wave": MSL_WAVE,
             "translator_config": {"scale": opts.scale, "gamma_unorm8": opts.gamma_unorm8,
                                   "msaa_2x": opts.msaa_2x, "effects_footprint": "auto"},
             "compiler_version": {"metal": tool_version("metal"), "metal-tt": tool_version("metal-tt", "-version")},

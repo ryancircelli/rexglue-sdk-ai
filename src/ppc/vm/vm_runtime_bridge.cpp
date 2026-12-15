@@ -61,6 +61,7 @@ uint32_t LoadBE32(const uint8_t* base, uint32_t ea) {
 }  // namespace
 
 struct RuntimeBridge::State {
+  State() { imports.reserve(kImportSlots); }  // CallImport indexes it without the lock
   kernel::FunctionDispatcher* dispatcher = nullptr;
   kernel::GuestAddressSpace* space = nullptr;
   uint8_t* base = nullptr;
@@ -75,6 +76,11 @@ struct RuntimeBridge::State {
   std::vector<uint32_t> entered;
   std::unordered_set<uint32_t> entered_set;
   std::unordered_set<uint32_t> missing_logged;
+  // Code ranges of the executable and the guest DLLs, append only (read without the lock).
+  static constexpr size_t kMaxCodeRanges = 64;
+  std::pair<uint32_t, uint32_t> ranges[kMaxCodeRanges] = {};
+  std::atomic<size_t> range_count{0};
+  std::vector<GuestModule> modules;
 };
 
 RuntimeBridge::RuntimeBridge(VmOptions options) : vm_(options), state_(std::make_unique<State>()) {}
@@ -104,36 +110,91 @@ Result<void> RuntimeBridge::Install(kernel::TitleRuntime& runtime) {
   s.space = s.dispatcher->GetAddressSpace();
   entry_point_ = xex->GetEntryPoint();
 
-  code_begin_ = UINT32_MAX;
-  code_end_ = 0;
-  for (const auto& section : xex->GetBinarySections()) {
-    if (!section.executable)
-      continue;
-    code_begin_ = std::min(code_begin_, section.virtual_address);
-    code_end_ = std::max(code_end_, section.virtual_address + section.virtual_size);
-  }
-  if (code_end_ <= code_begin_)
-    return Err(ErrorCategory::kRuntime, "the executable has no code section");
-  if (!s.dispatcher->InitializeFunctionTable(code_begin_, code_end_ - code_begin_,
-                                             xex->GetBaseAddress(), xex->GetImageSize(),
-                                             /*is_entrypoint=*/true))
-    return Err(ErrorCategory::kRuntime, "the function table cannot be initialized");
-
   // Host functions the kernel allocated thunks for are found through the function table.
   vm_.SetHostResolver([this](uint32_t pc) -> HostFn {
     // Runs under the VM lock, so it must not take the bridge lock.
     PPCFunc* fn = state_->dispatcher->GetFunction(pc);
-    return fn && EntrySlotIndex(fn) < 0 ? fn : nullptr;
+    if (!fn)
+      return nullptr;
+    // A guest entry of another pc: a thunk the kernel allocated for a guest DLL export
+    // (XexGetProcedureAddress), entered like any callback. Its own pc's entry stays guest code.
+    const int slot = EntrySlotIndex(fn);
+    return slot < 0 || (static_cast<uint32_t>(slot) < kGuestEntrySlots && g_entry_pcs[slot] != pc)
+               ? fn
+               : nullptr;
   });
+  REX_TRY_VOID(AddModule(*xex, /*executable=*/true));
 
-  // Imports: each thunk calls the real kernel or XAM export through a counting entry slot.
-  for (const auto& library : xex->GetImportLibraries()) {
+  // Guest DLLs loaded later (XexLoadImage) have no recompiled library: the VM runs them too.
+  s.dispatcher->SetGuestModuleLoader([](const kernel::XEXModule& dll) {
+    RuntimeBridge* bridge = g_bridge.load(std::memory_order_acquire);
+    if (!bridge)
+      return false;
+    if (!bridge->AddModule(dll, /*executable=*/false)) {
+      std::fprintf(stderr, "[ppc-vm] guest module %s could not be registered\n",
+                   dll.GetName().c_str());
+      return false;
+    }
+    return true;
+  });
+  return Ok();
+}
+
+Result<void> RuntimeBridge::AddModule(const kernel::XEXModule& xex, bool executable) {
+  State& s = *state_;
+  uint32_t begin = UINT32_MAX, end = 0;
+  for (const auto& section : xex.GetBinarySections()) {
+    if (!section.executable)
+      continue;
+    begin = std::min(begin, section.virtual_address);
+    end = std::max(end, section.virtual_address + section.virtual_size);
+  }
+  if (end <= begin)
+    return Err(ErrorCategory::kRuntime, std::format("{} has no code section", xex.GetName()));
+  if (!s.dispatcher->InitializeFunctionTable(begin, end - begin, xex.GetBaseAddress(),
+                                             xex.GetImageSize(), executable))
+    return Err(ErrorCategory::kRuntime,
+               std::format("the function table of {} cannot be initialized", xex.GetName()));
+  {
+    std::lock_guard lock(s.mutex);
+    const size_t n = s.range_count.load(std::memory_order_relaxed);
+    if (n == State::kMaxCodeRanges)
+      return Err(ErrorCategory::kRuntime, "too many guest modules");
+    s.ranges[n] = {begin, end};
+    s.range_count.store(n + 1, std::memory_order_release);
+  }
+  if (executable) {
+    code_begin_ = begin;
+    code_end_ = end;
+  }
+
+  // Imports: each kernel or XAM thunk calls the real export through a counting entry slot.
+  for (const auto& library : xex.GetImportLibraries()) {
     const auto module_id = kernel::ModuleFromName(library.name);
     for (const auto& import : library.imports) {
       if (!import.thunk_address)
         continue;
-      if (s.imports.size() == kImportSlots)
-        return Err(ErrorCategory::kRuntime, "the import trampoline pool is full");
+      if (!module_id && import.value_address) {
+        // Another guest module's export: the loader put its address in the value slot. The thunk
+        // becomes the console loader's jump to it (lis r11, ori r11, mtctr r11, bctr), run as
+        // guest code.
+        const uint32_t target = LoadBE32(s.base, import.value_address);
+        if (target & 0xFFFF0000u) {  // still the import record (type << 24 | ordinal) if not
+          // Code pages are read-only: lift that around the write, as the kernel's slot patch does.
+          kernel::BaseHeap* heap = s.space->LookupHeap(import.thunk_address);
+          const uint32_t page_size = heap ? heap->GetPageSize() : 0;
+          const uint32_t page = import.thunk_address & ~(page_size - 1);
+          const uint32_t length = ((import.thunk_address + 16 + page_size - 1) & ~(page_size - 1)) - page;
+          uint32_t previous = 0;
+          const bool unlocked =
+              heap && heap->Protect(page, length, kernel::kMemoryProtectRead | kernel::kMemoryProtectWrite,
+                                    &previous);
+          WriteImportThunk(s.base, import.thunk_address, target);
+          if (unlocked)
+            heap->Protect(page, length, previous);
+          continue;
+        }
+      }
       BridgeImport b;
       b.thunk = import.thunk_address;
       b.ordinal = import.ordinal;
@@ -142,40 +203,76 @@ Result<void> RuntimeBridge::Install(kernel::TitleRuntime& runtime) {
           module_id ? kernel::FindByOrdinal(*module_id, import.ordinal) : nullptr;
       b.name = e ? std::string(e->name) : std::format("{}@{:#x}", library.name, import.ordinal);
       b.fn = e ? e->fn : nullptr;
-      const auto slot = static_cast<uint32_t>(s.imports.size());
+      uint32_t slot;
+      {
+        std::lock_guard lock(s.mutex);
+        if (s.imports.size() == kImportSlots)
+          return Err(ErrorCategory::kRuntime, "the import trampoline pool is full");
+        slot = static_cast<uint32_t>(s.imports.size());
+        s.imports.push_back(b);
+      }
       vm_.RegisterHostFunction(b.thunk, ImportSlot(slot));
-      if (b.fn && b.thunk >= code_begin_ && b.thunk < code_end_)
+      if (b.fn && b.thunk >= begin && b.thunk < end)
         s.dispatcher->SetFunction(b.thunk, b.fn);
-      s.imports.push_back(std::move(b));
     }
   }
 
-  // Guest functions: the entry point first, then every .pdata function, then every other code
-  // address the title names, while slots last.
-  RegisterEntry(entry_point_);
-  const uint32_t pdata = xex->GetExceptionDirectoryAddress();
-  const uint32_t pdata_size = xex->GetExceptionDirectorySize();
+  // Guest functions: the entry point (a DLL's DllMain) first, then every .pdata function, then
+  // every other code address the module names, while slots last.
+  const uint32_t entry = xex.GetEntryPoint();
+  if (entry)
+    RegisterEntry(entry);
+  std::vector<uint32_t> functions;
+  const uint32_t pdata = xex.GetExceptionDirectoryAddress();
+  const uint32_t pdata_size = xex.GetExceptionDirectorySize();
   for (uint32_t off = 0; pdata && off + 8 <= pdata_size; off += 8) {
-    const uint32_t begin = LoadBE32(s.base, pdata + off);
-    if (begin >= code_begin_ && begin < code_end_)
-      functions_.push_back(begin);
+    const uint32_t pc = LoadBE32(s.base, pdata + off);
+    if (pc >= begin && pc < end)
+      functions.push_back(pc);
   }
-  std::ranges::sort(functions_);
-  functions_.erase(std::ranges::unique(functions_).begin(), functions_.end());
-  for (uint32_t pc : functions_)
+  std::ranges::sort(functions);
+  functions.erase(std::ranges::unique(functions).begin(), functions.end());
+  for (uint32_t pc : functions)
     RegisterEntry(pc);
-  for (uint32_t pc : FindCodeAddresses(*xex))
+  for (uint32_t pc : FindCodeAddresses(xex, begin, end))
     RegisterEntry(pc);
+  if (executable) {
+    functions_ = std::move(functions);
+  } else {
+    std::fprintf(stderr,
+                 "[ppc-vm] guest module %s: code 0x%08X-0x%08X, %zu .pdata functions, entry "
+                 "0x%08X\n",
+                 xex.GetName().c_str(), begin, end, functions.size(), entry);
+    std::lock_guard lock(s.mutex);
+    s.modules.push_back({xex.GetName(), begin, end, entry, functions.size()});
+  }
+  // shortcut: an unloaded DLL keeps its ranges and entries; fine while titles keep their DLLs.
   return Ok();
 }
 
-std::vector<uint32_t> RuntimeBridge::FindCodeAddresses(const kernel::XEXModule& xex) const {
+bool RuntimeBridge::InCode(uint32_t address) const {
+  if (address & 3)
+    return false;
+  const size_t n = state_->range_count.load(std::memory_order_acquire);
+  for (size_t i = 0; i < n; ++i)
+    if (address >= state_->ranges[i].first && address < state_->ranges[i].second)
+      return true;
+  return false;
+}
+
+std::vector<RuntimeBridge::GuestModule> RuntimeBridge::Modules() const {
+  std::lock_guard lock(state_->mutex);
+  return state_->modules;
+}
+
+std::vector<uint32_t> RuntimeBridge::FindCodeAddresses(const kernel::XEXModule& xex,
+                                                       uint32_t begin, uint32_t end) const {
   // A kernel or XAM callback is a code address the title named: a .pdata start, a word in its data
   // (vtables, callback tables), or a lis + addi/ori pair in its code. However deep in a struct the
   // title later stores it, it is one of these, so registering them all up front leaves only
   // computed addresses to RegisterCodePointers. Addresses never called only cost a slot.
   const uint8_t* base = state_->base;
-  const auto in_code = [this](uint32_t v) { return v >= code_begin_ && v < code_end_ && !(v & 3); };
+  const auto in_code = [begin, end](uint32_t v) { return v >= begin && v < end && !(v & 3); };
   std::vector<uint32_t> out;
   for (const auto& section : xex.GetBinarySections()) {
     uint32_t hi[32] = {};
@@ -254,7 +351,7 @@ void RuntimeBridge::RegisterCodePointers(const PPCContext& ctx) {
   // argument registers and the first words of the memory they point to.
   constexpr uint32_t kStructWords = 16;
   const auto consider = [this](uint32_t v) {
-    if (v < code_begin_ || v >= code_end_ || (v & 3))
+    if (!InCode(v))
       return;
     bool known;
     {
@@ -269,7 +366,7 @@ void RuntimeBridge::RegisterCodePointers(const PPCContext& ctx) {
   for (const PPCRegister* r : args) {
     const uint32_t v = r->u32;
     consider(v);
-    if (v >= code_begin_ && v < code_end_)
+    if (InCode(v))
       continue;
     // Both ends of the struct must be readable: TryTranslateVirtual checks one page at a time.
     const auto* words = state_->space->TryTranslateVirtual<const rex::be_u32*>(v);
@@ -314,7 +411,11 @@ void RuntimeBridge::CallImport(uint32_t slot, PPCContext& ctx, uint8_t* base) {
 }
 
 std::vector<BridgeImport> RuntimeBridge::Imports() const {
-  std::vector<BridgeImport> out = state_->imports;
+  std::vector<BridgeImport> out;
+  {
+    std::lock_guard lock(state_->mutex);
+    out = state_->imports;
+  }
   for (size_t i = 0; i < out.size(); ++i) {
     out[i].calls = state_->calls[i].load(std::memory_order_relaxed);
     out[i].first_call = state_->first[i].load(std::memory_order_relaxed);
@@ -339,6 +440,9 @@ void RuntimeBridge::WriteReport(std::FILE* out) const {
   std::fprintf(out, "code range             0x%08X-0x%08X\n", code_begin_, code_end_);
   std::fprintf(out, ".pdata functions       %zu\n", functions_.size());
   std::fprintf(out, "guest entries          %u of %u slots\n", EntryCount(), kGuestEntrySlots);
+  for (const GuestModule& m : Modules())
+    std::fprintf(out, "guest DLL              %s 0x%08X-0x%08X, %zu .pdata functions\n",
+                 m.name.c_str(), m.code_begin, m.code_end, m.functions);
   std::fprintf(out, "functions reached      %zu (translated entry at a .pdata start)\n", reached);
   std::fprintf(out, "regions translated     %llu\n", static_cast<unsigned long long>(st.regions));
   std::fprintf(out, "guest insns lowered    %llu\n",

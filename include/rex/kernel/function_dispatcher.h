@@ -13,6 +13,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -33,6 +34,7 @@
 namespace rex::kernel {
 
 class ThreadState;
+class XEXModule;
 
 class IFunctionRegistrar : public NonCopyable {
  public:
@@ -162,6 +164,16 @@ class REX_KERNEL_API FunctionDispatcher : public IFunctionRegistrar {
   /** Gives each pool's module the saved thunks; false when a pool's module is not registered. */
   bool RestoreThunks(const std::vector<ThunkPool>& pools);
 
+  /**
+   * Makes a loaded guest module without a recompiled library runnable: an interpreter (the PPC VM)
+   * registers its function table and entries. The loader calls it after the module's imports
+   * resolve and before its entry point runs, on the loading thread.
+   */
+  using GuestModuleLoader = std::function<bool(const XEXModule& xex)>;
+  void SetGuestModuleLoader(GuestModuleLoader loader);
+  /** @return False when no loader is set or it could not take the module. */
+  bool LoadGuestModule(const XEXModule& xex);
+
  private:
   bool Run(ThreadState* thread_state, u32 address, std::span<const u64> args);
   u64 RunInterrupt(ThreadState* thread_state, u32 address, u64 args[], size_t arg_count);
@@ -211,6 +223,9 @@ class REX_KERNEL_API FunctionDispatcher : public IFunctionRegistrar {
 
   mutable std::mutex recompiled_code_mutex_;
   std::vector<std::pair<std::string, std::span<const u8>>> recompiled_code_;
+
+  std::mutex guest_module_loader_mutex_;
+  GuestModuleLoader guest_module_loader_;
 };
 
 }  // namespace rex::kernel

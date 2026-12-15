@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdio>
 #include <mutex>
+#include <string_view>
 #include <system_error>
 #include <vector>
 #include <unistd.h>
@@ -318,6 +319,20 @@ std::string ShaderPrebuild::SourceFunctionName(bool vertex, const std::string& s
                      XXH3_64bits(source.data(), source.size()));
 }
 
+uint32_t ShaderPrebuild::ManifestMslWave(const std::vector<uint8_t>& manifest) {
+  const std::string_view text(reinterpret_cast<const char*>(manifest.data()), manifest.size());
+  const size_t key = text.find("\"msl_wave\"");
+  if (key == std::string_view::npos) {
+    return 0;
+  }
+  size_t i = text.find_first_not_of(" \t\r\n:", key + 10);
+  uint32_t wave = 0;
+  for (; i < text.size() && text[i] >= '0' && text[i] <= '9' && wave < 1000; ++i) {
+    wave = wave * 10 + uint32_t(text[i] - '0');
+  }
+  return wave;
+}
+
 std::string ShaderPrebuild::TitleArchiveName(uint32_t title_id, const std::string& gpu_arch) {
   return fmt::format("{:08X}.{}.binarchive", title_id, gpu_arch);
 }
@@ -395,9 +410,10 @@ std::string ShaderPrebuild::LoadTitlePrebuild(uint32_t title_id, const MetaReade
     title_functions_.insert(static_cast<NS::String*>(names->object(i))->utf8String());
   }
   title_library_ = library;
+  title_msl_wave_ = manifest ? ManifestMslWave(*manifest) : 0;
   REXLOG_INFO("[shader-prebuild] loaded embedded iOS metallib {}/{}.ios.metallib "
-              "({} functions, {} bytes, skipping MSL->AIR compile)",
-              library_where, tid, title_functions_.size(), library_size);
+              "({} functions, {} bytes, MSL wave {}, skipping MSL->AIR compile)",
+              library_where, tid, title_functions_.size(), library_size, title_msl_wave_);
 
   // Level 2: this GPU's binary archive. Metal needs a file, so it is staged once into the
   // cache: content-addressed by the manifest (sizes and hashes), written atomically.

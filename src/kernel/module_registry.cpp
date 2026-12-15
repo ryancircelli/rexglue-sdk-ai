@@ -495,7 +495,8 @@ Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool 
   auto recomp = FindRecompiledModule(path);
   if (recomp) {
     module->user.recompiled_key = recomp->guest_path;
-  } else {
+  } else if (!module->GetXEX() ||
+             !StateOf(runtime_).GetFunctionDispatcher()->LoadGuestModule(*module->GetXEX())) {
     REXSYS_WARN("Module '{}' has no recompiled library; its code cannot run", path);
   }
   bool wired_recomp = false;

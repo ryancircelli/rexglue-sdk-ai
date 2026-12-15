@@ -20,6 +20,11 @@
 #include <rex/ui/dialog.h>
 #include <rex/utility.h>
 
+namespace rex::hid {
+class IInputSystem;
+struct PadState;
+}  // namespace rex::hid
+
 namespace rex::ui {
 
 class PromptDone : public rex::MoveOnly {
@@ -60,11 +65,19 @@ class PromptDone : public rex::MoveOnly {
 
 class PromptDialog final : public DialogBase {
  public:
-  PromptDialog(PromptConfig config, PromptDone done);
+  /** input: pads that drive the prompt (any user, read through the title's block), or null. */
+  PromptDialog(PromptConfig config, PromptDone done, hid::IInputSystem* input = nullptr);
   ~PromptDialog() override;
 
   void Choose(u32 button, std::string text);
   std::string GetText() const;
+
+  enum PadBits : u32 { kPadLeft = 1, kPadRight = 2, kPadConfirm = 4, kPadCancel = 8 };
+  static u32 PadBitsFrom(const hid::PadState& pad);
+  /** One pad poll with the held PadBits: moves the focus or answers on a new press. Returns false
+   * once it answered. The first poll only records what is held. */
+  bool HandlePad(u32 held);
+  u32 focused_button() const { return focused_; }
 
   bool Draw(ImGuiIO& io) override;
 
@@ -72,12 +85,19 @@ class PromptDialog final : public DialogBase {
   void Complete(PromptResult result);
   void DrawButtons();
   void DrawInput();
+  bool DrawButton(const std::string& label, size_t index);
+  u32 PollPads() const;
 
   PromptConfig config_;
   PromptDone done_;
   std::vector<std::string> buttons_;
   std::vector<char> buffer_;
   std::string label_;
+  hid::IInputSystem* input_ = nullptr;
+  u32 focused_ = 0;
+  u32 pad_held_ = 0;
+  bool pad_primed_ = false;
+  bool pad_used_ = false;  // a pad press reached this prompt: show the controls hint
   bool opened_ = false;
   bool closing_ = false;
 };

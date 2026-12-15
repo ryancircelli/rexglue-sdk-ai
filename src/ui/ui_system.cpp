@@ -629,7 +629,8 @@ void UISystem::ShowPrompt(ui::PromptConfig config, MoveOnlyFunction<void(ui::Pro
           State& inner = *state_;
           --inner.prompt_count;
           inner.SyncOverlayBlock();
-        })));
+        }),
+        st.input));
   });
 }
 

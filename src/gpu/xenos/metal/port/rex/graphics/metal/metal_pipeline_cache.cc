@@ -18,6 +18,7 @@
 #include "rex/graphics/metal/metal_air_optimizer.h"
 #include "rex/graphics/metal/metal_ns_specialize.h"
 #include "rex/graphics/metal/metal_msl_translator.h"
+#include "rex/graphics/metal/metal_msl_translator_v2.h"
 #include "rex/graphics/metal/metal_shader_bank.h"
 
 #include <dispatch/dispatch.h>
@@ -1418,6 +1419,7 @@ MetalPipelineCache::~MetalPipelineCache() {
   pipelines_pending_.store(0, std::memory_order_relaxed);
   seed_pending_.store(0, std::memory_order_relaxed);
   seed_queued_.store(0, std::memory_order_relaxed);
+  shader_compiled_.store(false, std::memory_order_relaxed);
   rex_shader_progress_reset();
 
   for (auto& item : live_shaders_) {
@@ -2857,7 +2859,19 @@ void MetalPipelineCache::PrewarmStoredPipelines(
          skipped);
 }
 
+void MetalPipelineCache::NoteShaderCompile() {
+  if (!shader_compiled_.exchange(true, std::memory_order_relaxed)) {
+    PublishShaderProgress();
+  }
+}
+
 void MetalPipelineCache::PublishShaderProgress() const {
+  // Archive and prebuild hits take about a millisecond each: no "Warming Shaders" bar for them,
+  // only once something really compiles. The headless precompile always reports.
+  if (!headless_ && !shader_compiled_.load(std::memory_order_relaxed)) {
+    rex_shader_progress_update(0, 0, 0);
+    return;
+  }
   rex_shader_progress_update(
       pipelines_pending_.load(std::memory_order_relaxed),
       seed_queued_.load(std::memory_order_relaxed),
@@ -4107,6 +4121,7 @@ MTL::Library* MetalPipelineCache::LoadOrCompileCachedMsl(
     }
   }
   std::string error;
+  NoteShaderCompile();
   if (!CompileMslWithToolchain(source, vertex, bytes, &error)) {
     const uint64_t n =
         msl_cache_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -4219,8 +4234,18 @@ bool MetalPipelineCache::CompileNativeXlate(
     return (v && v[0]) ? std::string("// salt ") + v + "\n" : std::string();
   }();
   // [shader-prebuild] Title prebuild (iOS): this exact source, compiled offline.
-  if (msl_salt.empty() && prebuild_ &&
-      prebuild_->LookupSource(vertex, result.source, library_out, function_out)) {
+  bool prebuilt = msl_salt.empty() && prebuild_ &&
+                  prebuild_->LookupSource(vertex, result.source, library_out, function_out);
+  // A prebuild made before the kVersion 3 emitter names its (plain) functions by the frozen
+  // emitter's source: look that up too, so shipped .m360s keep hitting while every other shader
+  // keeps the current emitter.
+  if (!prebuilt && msl_salt.empty() && prebuild_ && prebuild_->title_library_pre_wave7() &&
+      baked.empty() && !expand_points && !expand_rects && !points_mesh && !domain_cpu_pattern) {
+    const MslTranslationResult v2 = MslShaderTranslatorV2(config).Translate(
+        static_cast<MetalShader&>(translation->shader()), translation->modification());
+    prebuilt = v2.ok && prebuild_->LookupSource(vertex, v2.source, library_out, function_out);
+  }
+  if (prebuilt) {
     *entry_out = (*function_out)->name()->utf8String();
     return true;
   }
@@ -4236,6 +4261,7 @@ bool MetalPipelineCache::CompileNativeXlate(
   MTL::Library* library = LoadOrCompileCachedMsl(
       result.source, vertex, prebuild_plain ? &prebuild_bytes : nullptr);
   if (!library) {
+    NoteShaderCompile();
     library = device_->newLibrary(
         NS::String::string(result.source.c_str(), NS::UTF8StringEncoding),
         options, &error);
@@ -5899,6 +5925,7 @@ MTL::RenderPipelineState* MetalPipelineCache::CreatePipelineFromHandle(
   }
   bool compiled = false;
   if (!pipeline) {
+    NoteShaderCompile();
     auto compile_start = std::chrono::steady_clock::now();
     pipeline = device_->newRenderPipelineState(desc, &error);
     compiled = true;

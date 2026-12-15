@@ -40,6 +40,8 @@ struct PromptConfig {
   std::string default_text = {};
   /** Longest text the field accepts in characters. 0 means no limit. */
   u32 max_length = 0;
+  /** Button a controller focuses first. */
+  u32 default_button = 0;
 };
 
 struct PromptResult {

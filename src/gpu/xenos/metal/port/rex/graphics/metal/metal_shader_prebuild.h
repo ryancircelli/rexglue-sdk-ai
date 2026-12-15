@@ -98,6 +98,11 @@ class ShaderPrebuild {
   // Live GPU's metal-tt arch name (MTLDevice.architecture), empty when unknown.
   static std::string GpuArchName(MTL::Device* device);
   bool title_library_loaded() const { return title_library_ != nullptr; }
+  // The title library hashes the pre-kVersion-3 emitter's source (manifest without "msl_wave" >= 7):
+  // a translation that misses is looked up again with MslShaderTranslatorV2's source.
+  bool title_library_pre_wave7() const { return title_library_ && title_msl_wave_ < 7; }
+  // The manifest's "msl_wave" (0 when absent or unreadable).
+  static uint32_t ManifestMslWave(const std::vector<uint8_t>& manifest);
 
   // Number of translations served from the store (for the seed report).
   uint64_t lookup_hits() const { return lookup_hits_.load(std::memory_order_relaxed); }
@@ -136,6 +141,7 @@ class ShaderPrebuild {
   std::string id_;
   MTL::Library* title_library_ = nullptr;  // Level 1, read-only after Initialize
   std::unordered_set<std::string> title_functions_;
+  uint32_t title_msl_wave_ = 0;
   std::atomic<uint64_t> lookup_hits_{0};
 };
 

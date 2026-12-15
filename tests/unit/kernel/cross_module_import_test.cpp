@@ -12,6 +12,8 @@
 #include "rex_test.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -382,3 +384,61 @@ REX_TEST_CASE("a kernel import record patches the thunk address into its slot",
     UnloadBoth(runtime, *importer);
   });
 }
+
+namespace {
+
+constexpr u32 kGuestDllMain = kExporterBase + 0x1100;  // in .text
+constexpr const char* kGuestDllPath = "game:\\guest.dll";
+std::atomic<int> g_dll_main_calls{0};
+std::atomic<u32> g_dll_main_reason{0};
+
+void HostDllMain(PPCContext& ctx, u8*) {
+  g_dll_main_calls.fetch_add(1);
+  g_dll_main_reason.store(ctx.r4.u32);
+  ctx.r3.u64 = 1;
+}
+
+void PopulateGuestDll(const std::filesystem::path& root) {
+  rex::test::XEXSpec spec;
+  spec.module_flags = rex::kernel::kXEXModuleDLLModule;
+  spec.load_address = kExporterBase;
+  spec.entry_point = kGuestDllMain;
+  spec.page_size_4kb = false;
+  spec.image = BuildPEImage();
+  Write(root / "guest.dll", spec);
+}
+
+}  // namespace
+
+REX_TEST_CASE("a DLL without a recompiled library goes to the guest module loader before DllMain",
+              "[kernel][module][ppc_vm]") {
+  KernelFixture fixture(PopulateGuestDll);
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto& runtime = c.GetRuntime();
+    auto& dispatcher = rex::kernel::GetFunctionDispatcher(runtime);
+    std::vector<std::string> loaded;
+    // What the VM bridge does: register the DLL's code so the kernel can call into it.
+    dispatcher.SetGuestModuleLoader([&](const rex::kernel::XEXModule& xex) {
+      loaded.push_back(xex.GetName());
+      u32 begin = UINT32_MAX, end = 0;
+      for (const auto& section : xex.GetBinarySections()) {
+        if (!section.executable) continue;
+        begin = std::min(begin, section.virtual_address);
+        end = std::max(end, section.virtual_address + section.virtual_size);
+      }
+      return dispatcher.InitializeFunctionTable(begin, end - begin, xex.GetBaseAddress(),
+                                                xex.GetImageSize()) &&
+             dispatcher.SetFunction(xex.GetEntryPoint(), &HostDllMain);
+    });
+    g_dll_main_calls = 0;
+    auto dll = runtime.GetModuleRegistry().LoadUserModule(kGuestDllPath);
+    REQUIRE(dll);
+    REQUIRE(loaded.size() == 1);
+    CHECK(loaded[0].find("guest") != std::string::npos);
+    CHECK(g_dll_main_calls == 1);
+    CHECK(g_dll_main_reason == 1);  // DLL_PROCESS_ATTACH
+    dispatcher.SetGuestModuleLoader({});
+    runtime.GetModuleRegistry().UnloadUserModule(*dll, /*call_entry=*/false);
+  });
+}
+

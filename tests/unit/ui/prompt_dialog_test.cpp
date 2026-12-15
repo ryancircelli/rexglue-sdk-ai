@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 
+#include <rex/hid/pad.h>
 #include <rex/ui/dialog.h>
 
 #include "ui/prompt.h"
@@ -74,4 +75,65 @@ REX_TEST_CASE("a prompt destroyed without a button completes cancelled", "[ui][p
   }
   CHECK(answers.calls == 1);
   CHECK(answers.last.canceled);
+}
+
+REX_TEST_CASE("a pad moves the prompt focus and clamps at the ends", "[ui][prompt][xam]") {
+  Answers answers;
+  PromptDialog dialog({.title = "Gamer profile not online",
+                       .buttons = {"Connect to Xbox LIVE", "Continue playing offline", "Cancel"},
+                       .default_button = 1},
+                      answers.Done());
+  CHECK(dialog.focused_button() == 1);
+  CHECK(dialog.HandlePad(0));
+  CHECK(dialog.HandlePad(PromptDialog::kPadRight));
+  CHECK(dialog.focused_button() == 2);
+  CHECK(dialog.HandlePad(0));
+  CHECK(dialog.HandlePad(PromptDialog::kPadRight));
+  CHECK(dialog.focused_button() == 2);  // clamped
+  CHECK(dialog.HandlePad(PromptDialog::kPadRight));  // held: no repeat
+  for (int i = 0; i < 4; ++i) {
+    CHECK(dialog.HandlePad(0));
+    CHECK(dialog.HandlePad(PromptDialog::kPadLeft));
+  }
+  CHECK(dialog.focused_button() == 0);  // clamped
+  CHECK(answers.calls == 0);
+}
+
+REX_TEST_CASE("pad A answers with the focused button and B cancels", "[ui][prompt][xam]") {
+  Answers a;
+  PromptDialog confirm({.title = "Pick", .buttons = {"No", "Yes"}}, a.Done());
+  CHECK(confirm.HandlePad(PromptDialog::kPadConfirm));  // held when opened: ignored
+  CHECK(a.calls == 0);
+  CHECK(confirm.HandlePad(0));
+  CHECK(confirm.HandlePad(PromptDialog::kPadRight));
+  CHECK(confirm.HandlePad(0));
+  CHECK_FALSE(confirm.HandlePad(PromptDialog::kPadConfirm));
+  CHECK(a.calls == 1);
+  CHECK_FALSE(a.last.canceled);
+  CHECK(a.last.button == 1);
+
+  Answers b;
+  PromptDialog cancel({.title = "Pick", .buttons = {"No", "Yes"}}, b.Done());
+  CHECK(cancel.HandlePad(0));
+  CHECK_FALSE(cancel.HandlePad(PromptDialog::kPadCancel));
+  CHECK(b.calls == 1);
+  CHECK(b.last.canceled);
+}
+
+REX_TEST_CASE("pad bits come from the d-pad, the left stick, A and B", "[ui][prompt]") {
+  rex::hid::PadState pad;
+  CHECK(PromptDialog::PadBitsFrom(pad) == 0);
+  pad.thumb_lx = -20000;
+  CHECK(PromptDialog::PadBitsFrom(pad) == PromptDialog::kPadLeft);
+  pad.thumb_lx = 8000;  // inside the deadzone
+  pad.buttons = rex::hid::kPadDPadRight | rex::hid::kPadA | rex::hid::kPadB;
+  CHECK(PromptDialog::PadBitsFrom(pad) ==
+        (PromptDialog::kPadRight | PromptDialog::kPadConfirm | PromptDialog::kPadCancel));
+}
+
+REX_TEST_CASE("an out-of-range default button focuses the last one", "[ui][prompt]") {
+  Answers answers;
+  PromptDialog dialog({.title = "Pick", .buttons = {"No", "Yes"}, .default_button = 7},
+                      answers.Done());
+  CHECK(dialog.focused_button() == 1);
 }

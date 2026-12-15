@@ -52,6 +52,7 @@ set(REXGPU_METAL_SOURCES
   port/rex/graphics/metal/metal_render_target_cache.cc
   port/rex/graphics/metal/metal_shader.cc
   port/rex/graphics/metal/metal_msl_translator.cc
+  port/rex/graphics/metal/metal_msl_translator_v2.cc
   port/rex/graphics/metal/metal_air_optimizer.cc
   port/rex/graphics/metal/metal_ref_tessellator.cc
   port/rex/graphics/metal/metal_ns_specialize.cc

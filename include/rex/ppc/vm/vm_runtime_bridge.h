@@ -10,12 +10,15 @@
 // Runs a loaded title's guest code in rexppc-vm instead of recompiled code. After
 // TitleRuntime::Load, Install binds every XEX import thunk to the real kernel or XAM export and
 // registers a VM entry for every guest function in the function table, so the main thread, kernel
-// threads, APCs, DPCs and callbacks all enter the VM. Nothing is generated at run time: the
+// threads, APCs, DPCs and callbacks all enter the VM. Guest DLLs the title loads later
+// (XexLoadImage) get the same through the kernel's guest module loader hook. Nothing is generated at run time: the
 // entries are the VM's precompiled entry slots (see EntrySlot in vm.h).
 
 #pragma once
 
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -74,6 +77,27 @@ class RuntimeBridge {
   std::vector<uint32_t> EnteredFromHost() const;
   /** Guest entries registered in the function table. */
   uint32_t EntryCount() const;
+  /** Guest DLLs registered after Install. */
+  struct GuestModule {
+    std::string name;
+    uint32_t code_begin = 0, code_end = 0;
+    uint32_t entry_point = 0;
+    size_t functions = 0; /**< .pdata functions */
+  };
+  std::vector<GuestModule> Modules() const;
+
+  /**
+   * Writes the console loader's import thunk at guest thunk: lis r11, ori r11, mtctr r11, bctr to
+   * target (another guest module's export).
+   */
+  static void WriteImportThunk(uint8_t* base, uint32_t thunk, uint32_t target) {
+    const uint32_t words[4] = {0x3D600000u | (target >> 16), 0x616B0000u | (target & 0xFFFF),
+                               0x7D6903A6u, 0x4E800420u};
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t w = std::byteswap(words[i]);
+      std::memcpy(base + thunk + 4 * i, &w, 4);
+    }
+  }
 
   /** Prints what ran: VM counters, functions reached, imports called in order, faults. */
   void WriteReport(std::FILE* out) const;
@@ -88,7 +112,12 @@ class RuntimeBridge {
   void RegisterCodePointers(const PPCContext& ctx);
   /** True if the title could read address now: mapped, committed and readable. */
   bool Readable(uint32_t address) const;
-  std::vector<uint32_t> FindCodeAddresses(const rex::kernel::XEXModule& xex) const;
+  /** A word-aligned address in the code of the executable or a registered DLL. */
+  bool InCode(uint32_t address) const;
+  /** Function table, imports and entries of the executable or a guest DLL. */
+  Result<void> AddModule(const rex::kernel::XEXModule& xex, bool executable);
+  std::vector<uint32_t> FindCodeAddresses(const rex::kernel::XEXModule& xex, uint32_t begin,
+                                          uint32_t end) const;
 
   Vm vm_;
   std::unique_ptr<State> state_;

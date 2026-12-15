@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -346,4 +347,68 @@ TEST_CASE("Title prebuild from a real .m360 layout serves the .ns1 pipeline set"
   desc->release();
   segment->release();
   lib->release();
+}
+
+TEST_CASE("Title prebuild manifests without msl_wave are pre-wave-7", "[gpu][m360]") {
+  CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"title_id\": \"454107D9\"}")) == 0);
+  CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\n \"msl_wave\": 7,\n \"x\": 1}")) == 7);
+  CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"msl_wave\":12}")) == 12);
+  CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"msl_wave\": \"7\"}")) == 0);
+  CHECK(ShaderPrebuild::ManifestMslWave(Bytes("{\"msl_wave\"")) == 0);
+
+  Fixture f;
+  REQUIRE(f.device);
+  std::vector<uint8_t> metallib;
+  if (!f.BuildMetallib(metallib)) SKIP("Metal Toolchain (xcrun metal) unavailable");
+  f.meta[f.Key("454107D9.ios.metallib")] = metallib;
+  f.meta[f.Key("454107D9.ios-prebuild.json")] = Bytes("{\"title_id\": \"454107D9\"}");
+  ShaderPrebuild old_prebuild;
+  old_prebuild.Initialize(f.device, f.dir / "cache", "abi", kTitle, f.Reader());
+  CHECK(old_prebuild.title_library_pre_wave7());
+  f.meta[f.Key("454107D9.ios-prebuild.json")] = Bytes("{\"title_id\": \"454107D9\", \"msl_wave\": 7}");
+  ShaderPrebuild new_prebuild;
+  new_prebuild.Initialize(f.device, f.dir / "cache", "abi", kTitle, f.Reader());
+  CHECK(new_prebuild.title_library_loaded());
+  CHECK_FALSE(new_prebuild.title_library_pre_wave7());
+}
+
+// Live check of a shipped prebuild: REX_TEST_TITLE_PREBUILD=<TID>:<prebuild dir>:<dir of .metal
+// translations named <vs|ps>_*.metal> (msl_xlate_tool output, --msl-v2 1 for a pre-wave-7 prebuild).
+TEST_CASE("A shipped title prebuild serves every seed translation", "[gpu][m360]") {
+  const char* spec = std::getenv("REX_TEST_TITLE_PREBUILD");
+  if (!spec) SKIP("REX_TEST_TITLE_PREBUILD not set");
+  const std::string s(spec);
+  const size_t a = s.find(':'), b = s.find(':', a + 1);
+  REQUIRE(b != std::string::npos);
+  const uint32_t title = uint32_t(std::stoul(s.substr(0, a), nullptr, 16));
+  const fs::path prebuild_dir = s.substr(a + 1, b - a - 1), msl_dir = s.substr(b + 1);
+  Fixture f;
+  REQUIRE(f.device);
+  ShaderPrebuild prebuild;
+  prebuild.Initialize(f.device, f.dir / "cache", "abi", title,
+                      [&](const std::string& rel) -> std::optional<std::vector<uint8_t>> {
+                        const fs::path p = prebuild_dir / fs::path(rel).filename();
+                        if (!fs::exists(p)) return std::nullopt;
+                        return FileBytes(p);
+                      });
+  REQUIRE(prebuild.title_library_loaded());
+  int sources = 0, hits = 0;
+  for (const auto& e : fs::directory_iterator(msl_dir)) {
+    const std::string name = e.path().filename().string();
+    if (e.path().extension() != ".metal" || name.size() < 3) continue;
+    ++sources;
+    const std::vector<uint8_t> bytes = FileBytes(e.path());
+    MTL::Library* library = nullptr;
+    MTL::Function* function = nullptr;
+    if (prebuild.LookupSource(name.rfind("vs_", 0) == 0, std::string(bytes.begin(), bytes.end()),
+                              &library, &function)) {
+      ++hits;
+      function->release();
+      library->release();
+    }
+  }
+  std::printf("title prebuild %08X: %d/%d translations served, pre-wave-7 %d\n", title, hits, sources,
+              int(prebuild.title_library_pre_wave7()));
+  CHECK(sources > 0);
+  CHECK(hits == sources);
 }

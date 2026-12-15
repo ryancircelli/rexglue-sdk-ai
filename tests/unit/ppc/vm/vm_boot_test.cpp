@@ -24,6 +24,8 @@
 #include "ppc_asm.h"
 #include "vm_test_util.h"
 
+#include <rex/ppc/vm/vm_runtime_bridge.h>
+
 using namespace vmtest;
 using rex::ppc::vm::kVmExitAddress;
 using rex::ppc::vm::Vm;
@@ -405,4 +407,34 @@ TEST_CASE("VMX128 compares, dot products and D3D unpack", "[ppc_vm][vmx]") {
                    {6u << 26 | (52u & 31) << 21 | (51u & 31) << 11 | ((52u >> 5) & 3) << 2 |
                     ((51u >> 5) & 3) | 0x610}));
   CHECK(GW(Vr(ctx, 52), 3) == 0x80112233);
+}
+
+TEST_CASE("A guest DLL import thunk jumps into the exporting module", "[ppc_vm][dll]") {
+  // A loaded DLL's import of another guest module's export: the bridge rewrites the thunk record
+  // (type 1 << 24 | ordinal, primary opcode 0) into the console loader's lis/ori/mtctr/bctr jump.
+  constexpr uint32_t kExport = 0x00051230;  // in the exporting module
+  constexpr uint32_t kThunk = 0x00040010;   // in the importing module
+  GuestMemory mem;
+  ppcasm::Asm callee(kExport);
+  callee.li(3, 0xA1);
+  callee.blr();
+  callee.Place(mem.base);
+  mem.Put32(kThunk, (1u << 24) | 0x199);
+  CHECK_FALSE(Vm::CanLower((1u << 24) | 0x199));
+  rex::ppc::vm::RuntimeBridge::WriteImportThunk(mem.base, kThunk, kExport);
+  ppcasm::Asm caller(kCode);
+  caller.mflr(31);
+  caller.bl_abs(kThunk);
+  caller.addi(3, 3, 1);
+  caller.mtlr(31);
+  caller.blr();
+  caller.Place(mem.base);
+
+  PPCContext ctx;
+  ResetContext(ctx);
+  Vm vm;
+  REQUIRE(vm.Call(ctx, mem.base, kCode));
+  CHECK(ctx.r3.u64 == 0xA2);
+  CHECK(ctx.ctr.u32 == kExport);
+  CHECK(vm.Faults().empty());
 }

@@ -35,6 +35,20 @@ FunctionDispatcher::~FunctionDispatcher() {
   }
 }
 
+void FunctionDispatcher::SetGuestModuleLoader(GuestModuleLoader loader) {
+  std::lock_guard lock(guest_module_loader_mutex_);
+  guest_module_loader_ = std::move(loader);
+}
+
+bool FunctionDispatcher::LoadGuestModule(const XEXModule& xex) {
+  GuestModuleLoader loader;
+  {
+    std::lock_guard lock(guest_module_loader_mutex_);
+    loader = guest_module_loader_;
+  }
+  return loader && loader(xex);
+}
+
 bool FunctionDispatcher::Run(ThreadState* thread_state, u32 address, std::span<const u64> args) {
   REX_PROFILE_SCOPE("cpu");
   REX_PERF_INC("functions_dispatched");
