@@ -3120,15 +3120,16 @@ void MetalPipelineCache::NoteSeedPipelineDone() {
   PublishShaderProgress();
   if (prev == 1) {
     seed_pending_.notify_all();
-    REXLOG_INFO("[shader-seed] all {} seeded pipelines created, {:.2f}s after "
-                "storage init{}",
-                seed_queued_.load(std::memory_order_relaxed),
-                std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                              warmup_start_)
-                    .count(),
-                prebuild_ ? fmt::format(", {} translations from the prebuild",
-                                        prebuild_->lookup_hits())
-                          : std::string());
+    // Archive hits are lookups (fast); misses are full driver compiles (the slow progress bar).
+    REXLOG_INFO(
+        "[shader-seed] all {} seeded pipelines created, {:.2f}s after "
+        "storage init; binary archive hits {}, misses {}{}",
+        seed_queued_.load(std::memory_order_relaxed),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - warmup_start_).count(),
+        archive_lookup_hits_.load(std::memory_order_relaxed),
+        archive_lookup_misses_.load(std::memory_order_relaxed),
+        prebuild_ ? fmt::format(", {} translations from the prebuild", prebuild_->lookup_hits())
+                  : std::string());
   }
 }
 

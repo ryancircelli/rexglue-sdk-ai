@@ -41,8 +41,11 @@ std::filesystem::path PrebuildCacheRoot(const std::filesystem::path& cache_root,
   return cache_root / "shaders" / "shareable" / "metal-prebuild" / (abi_tag + "-" + id);
 }
 
-// Title prebuild archives join the plain pipeline set (MetalPipelineCache path_suffixes[0]).
-constexpr char kTitleArchiveSet[] = "rtv-bindless";
+// Title prebuild archives join every set its pipelines are looked up in (MetalPipelineCache
+// path_suffixes): set 0 for pipelines without a pixel shader, and ".ns1" for those whose pixel
+// shader is a native translation (native-first publishes it as the optimized function, which
+// routes the pipeline to ".ns1"; installed in set 0 only, every such pipeline missed).
+constexpr const char* kTitleArchiveSets[] = {"rtv-bindless", "rtv-bindless.ns1"};
 
 std::string ContentId(const std::vector<uint8_t>& bytes) {
   constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ull;  // published FNV-1a 64-bit constants
@@ -455,7 +458,9 @@ std::string ShaderPrebuild::LoadTitlePrebuild(uint32_t title_id, const MetaReade
     return content_id;
   }
   archive->release();
-  archives_[kTitleArchiveSet].push_back(staged.string());
+  for (const char* set : kTitleArchiveSets) {
+    archives_[set].push_back(staged.string());
+  }
   REXLOG_INFO("[shader-prebuild] loaded embedded iOS binary archive {} from {} "
               "({} bytes, GPU {})",
               archive_name, where, std::filesystem::file_size(staged, ec), arch);

@@ -39,7 +39,7 @@
 //                               source matches skips the MSL -> AIR compile (Level 1).
 //   <TID>.<gpu arch>.binarchive metal-tt GPU binaries of the seed's pipelines for that GPU,
 //                               staged into the cache and installed as an archive segment
-//                               of the plain pipeline set (Level 2).
+//                               of the plain and ".ns1" pipeline sets (Level 2).
 //   <TID>.ios-prebuild.json     manifest; its bytes key the staged archive.
 // Keying on the source makes a translator or translator-config change a miss, never a
 // stale shader; a rejected or mismatched archive is a lookup miss (a normal compile).

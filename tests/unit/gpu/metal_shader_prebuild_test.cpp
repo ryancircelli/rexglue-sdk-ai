@@ -165,13 +165,15 @@ TEST_CASE("Title prebuild loads Level 1 + Level 2 from .m360 meta/shader_prebuil
   CHECK_FALSE(prebuild.LookupSource(true, kVsSource + " ", &library, &function));  // source differs
   CHECK(prebuild.lookup_hits() == 1);
 
-  // Level 2: staged once into the cache, installed for the plain pipeline set.
+  // Level 2: staged once into the cache, installed for the plain and ".ns1" pipeline sets.
   const std::vector<fs::path> archives = prebuild.ArchivesForSet("rtv-bindless");
   REQUIRE(archives.size() == 1);
   CHECK(fs::exists(archives[0]));
   CHECK(archives[0].string().find((f.dir / "cache").string()) == 0);
   CHECK(FileBytes(archives[0]) == archive);
-  CHECK(prebuild.ArchivesForSet("rtv-bindless.ns1").empty());
+  CHECK(prebuild.ArchivesForSet("rtv-bindless.ns1") == archives);
+  // Specialized pixel functions (".ns2") are never prebuilt.
+  CHECK(prebuild.ArchivesForSet("rtv-bindless.ns2").empty());
   CHECK(prebuild.id().size() == 16);
 
   // The staged archive serves the pipeline without compiling it.
@@ -257,4 +259,91 @@ TEST_CASE("Title prebuild falls back cleanly when an artifact is missing or reje
     no_reader.Initialize(f.device, f.dir / "cache", "abi", kTitle, {});
     CHECK_FALSE(no_reader.enabled());
   }
+}
+
+// A shipped .m360 exactly as packed (peggle.m360, title 58410889): its meta/shader_prebuild entries
+// and manifest. Native-first publishes a prebuilt pixel function as the translation's optimized
+// function, so the pipeline cache looks its pipelines up in the ".ns1" archive set. With the title
+// archive installed in the plain set only, every seed pipeline missed and was compiled, behind the
+// "warming shaders" progress bar, even on the GPU the archive was built for.
+TEST_CASE("Title prebuild from a real .m360 layout serves the .ns1 pipeline set", "[gpu][m360]") {
+  constexpr uint32_t kPeggle = 0x58410889;
+  // meta/shader_prebuild/58410889.ios-prebuild.json as packed (archive_set is the producer's
+  // stated set; the reader installs into every set native-first pipelines use).
+  const std::string manifest = R"({
+ "title_id": "58410889",
+ "shader_count": 9,
+ "translations": 9,
+ "translations_prebuilt": 9,
+ "pipeline_count": 8,
+ "seed_pipelines": 12,
+ "seed_standard_pipelines": 8,
+ "native_archive_coverage": {
+  "standard_pipelines_covered": 8,
+  "percent_of_standard": 100.0,
+  "skipped_unknown_format": 0,
+  "applegpu_g17p": {
+   "pipelines_in_archive": 8,
+   "pipelines_requested": 8
+  }
+ },
+ "metallib_file": "58410889.ios.metallib",
+ "binary_archives": {
+  "applegpu_g17p": "58410889.applegpu_g17p.binarchive"
+ },
+ "archive_set": "rtv-bindless",
+ "ios_min": "17.0",
+ "native_ios_min": "27.0"
+})";
+  CHECK(ShaderPrebuild::TitleArchiveName(kPeggle, "applegpu_g17p") ==
+        "58410889.applegpu_g17p.binarchive");
+
+  Fixture f;
+  REQUIRE(f.device);
+  const std::string arch = ShaderPrebuild::GpuArchName(f.device);
+  REQUIRE(!arch.empty());
+  std::vector<uint8_t> metallib, archive;
+  if (!f.BuildMetallib(metallib))
+    SKIP("Metal Toolchain (xcrun metal) unavailable");
+  REQUIRE(f.BuildArchive(metallib, archive));
+  // The meta-mount paths the packer wrote (TOC shader_prebuild_files), this GPU's arch name in
+  // place of applegpu_g17p.
+  f.meta["shader_prebuild/58410889.ios.metallib"] = metallib;
+  f.meta["shader_prebuild/58410889." + arch + ".binarchive"] = archive;
+  f.meta["shader_prebuild/58410889.ios-prebuild.json"] = Bytes(manifest);
+
+  ShaderPrebuild prebuild;
+  prebuild.Initialize(f.device, f.dir / "cache", "abi", kPeggle, f.Reader());
+  REQUIRE(prebuild.enabled());
+  REQUIRE(prebuild.title_library_loaded());
+  const std::vector<fs::path> plain = prebuild.ArchivesForSet("rtv-bindless");
+  const std::vector<fs::path> ns1 = prebuild.ArchivesForSet("rtv-bindless.ns1");
+  REQUIRE(ns1.size() == 1);
+  CHECK(plain == ns1);
+  CHECK(fs::exists(ns1[0]));
+
+  // A native-first seed pipeline (both functions from the title metallib) is an archive hit from
+  // the ".ns1" set's segment: a lookup, no compile.
+  NS::Error* error = nullptr;
+  dispatch_data_t data = dispatch_data_create(metallib.data(), metallib.size(), nullptr,
+                                              DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  MTL::Library* lib = f.device->newLibrary(data, &error);
+  dispatch_release(data);
+  REQUIRE(lib);
+  auto* archive_desc = MTL::BinaryArchiveDescriptor::alloc()->init();
+  archive_desc->setUrl(
+      NS::URL::fileURLWithPath(NS::String::string(ns1[0].c_str(), NS::UTF8StringEncoding)));
+  MTL::BinaryArchive* segment = f.device->newBinaryArchive(archive_desc, &error);
+  archive_desc->release();
+  REQUIRE(segment);
+  MTL::RenderPipelineDescriptor* desc = f.Pipeline(lib);
+  desc->setBinaryArchives(NS::Array::array(segment));
+  MTL::RenderPipelineState* state = f.device->newRenderPipelineState(
+      desc, MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &error);
+  CHECK(state);
+  if (state)
+    state->release();
+  desc->release();
+  segment->release();
+  lib->release();
 }
