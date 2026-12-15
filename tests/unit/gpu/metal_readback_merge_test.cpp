@@ -69,5 +69,27 @@ int main() {
   CHECK((retired_ids == std::vector<uint32_t>{1, 3, 4}));
   CHECK(watches.empty());
 
+  // Only pages that just became valid need the write watch armed again.
+  {
+    
+    uint32_t first = UINT32_MAX, last = 0;
+    // Everything in the block was already valid: nothing to arm.
+    AccumulateNewlyValidPages(3, ~0ull, ~0ull, first, last);
+    CHECK(first == UINT32_MAX && last == 0);
+    // Pages 4..7 of block 1 are new, 0..3 were valid already.
+    AccumulateNewlyValidPages(1, 0xFFull, 0x0Full, first, last);
+    CHECK(first == 64 + 4 && last == 64 + 7);
+    // A later block widens the span; lowest and highest bit of a block count.
+    AccumulateNewlyValidPages(2, 1ull | (1ull << 63), 0, first, last);
+    CHECK(first == 64 + 4 && last == 128 + 63);
+    // An earlier block moves the start down; already-valid bits inside are skipped.
+    AccumulateNewlyValidPages(0, 0b1010ull, 0b0010ull, first, last);
+    CHECK(first == 3 && last == 128 + 63);
+    // Block 0 page 0 alone is a real span, not the "none" sentinel.
+    uint32_t f0 = UINT32_MAX, l0 = 0;
+    AccumulateNewlyValidPages(0, 1ull, 0, f0, l0);
+    CHECK(f0 == 0 && l0 == 0);
+  }
+
   std::cout << "metal_readback_merge_tests ok\n";
 }

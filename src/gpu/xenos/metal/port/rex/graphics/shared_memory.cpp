@@ -10,6 +10,7 @@
  */
 
 #include "rex/graphics/shared_memory.h"
+#include "rex/graphics/metal/metal_readback_merge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -437,6 +438,8 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
   uint32_t valid_block_first = valid_page_first >> 6;
   uint32_t valid_block_last = valid_page_last >> 6;
 
+  uint32_t watch_page_first = UINT32_MAX;
+  uint32_t watch_page_last = 0;
   {
     auto global_lock = global_critical_region_.Acquire();
 
@@ -451,7 +454,10 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
       // SystemPageFlagsBlock& block = system_page_flags_[i];
       uint64_t* valid_flags =
           active_valid_flags_.load(std::memory_order_relaxed);
-      StoreValidBits(valid_flags[i], LoadValidBits(valid_flags[i]) | valid_bits);
+      const uint64_t old_valid = LoadValidBits(valid_flags[i]);
+      rex::graphics::metal::AccumulateNewlyValidPages(
+          i, valid_bits, old_valid, watch_page_first, watch_page_last);
+      StoreValidBits(valid_flags[i], old_valid | valid_bits);
       if (written_by_gpu) {
         system_page_flags_valid_and_gpu_written_[i] |= valid_bits;
         // Mark as dirty to trigger copy in
@@ -467,10 +473,12 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
     }
   }
 
-  if (memory_invalidation_callback_handle_) {
+  // Already-valid pages stay write-watched until the CPU invalidates them, so
+  // a resolve rewriting a valid range skips the watch mutex and page scan.
+  if (memory_invalidation_callback_handle_ && watch_page_first != UINT32_MAX) {
     memory().EnablePhysicalMemoryAccessCallbacks(
-        valid_page_first << page_size_log2_,
-        (valid_page_last - valid_page_first + 1) << page_size_log2_, true,
+        watch_page_first << page_size_log2_,
+        (watch_page_last - watch_page_first + 1) << page_size_log2_, true,
         false);
   }
 }

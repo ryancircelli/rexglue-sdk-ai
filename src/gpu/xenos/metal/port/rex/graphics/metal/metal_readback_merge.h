@@ -3,12 +3,28 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
 
 namespace rex::graphics::metal {
+
+// Widens [first, last] to cover pages of a 64-page flag block that `valid_bits`
+// sets and `old_bits` did not. Pages already valid are already write-watched, so
+// MakeRangeValid only has to arm the span of pages that just became valid.
+// first == UINT32_MAX means no page is new yet (last then starts at 0).
+inline void AccumulateNewlyValidPages(uint32_t block, uint64_t valid_bits,
+                                      uint64_t old_bits, uint32_t& first,
+                                      uint32_t& last) {
+  const uint64_t added = valid_bits & ~old_bits;
+  if (!added) {
+    return;
+  }
+  first = std::min(first, (block << 6) + uint32_t(std::countr_zero(added)));
+  last = std::max(last, (block << 6) + 63 - uint32_t(std::countl_zero(added)));
+}
 
 // Transitively expands [start, end) to cover any watched ranges that overlap it
 // (directly or via a chain of overlapping resolves), so overlapping resolves are
