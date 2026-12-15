@@ -343,6 +343,9 @@ Result<void> MetalGraphicsSystem::AttachTitle(
   if (!provider_) CreateProvider(false);
 
   command_processor_ = CreateCommandProcessor();
+  if (command_processor_) {
+    command_processor_->SetSafePointHook(rex::kernel::savepoint::AtSafePoint);
+  }
   if (!command_processor_ || !command_processor_->Initialize()) {
     return Err(ErrorCategory::kRuntime, "Unable to initialize Metal command processor");
   }

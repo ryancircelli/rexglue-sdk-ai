@@ -91,6 +91,9 @@ class CommandProcessor {
   virtual ~CommandProcessor();
 
   uint32_t counter() const { return counter_; }
+  // Runs between packets on the worker thread; the save point backend sets it before Initialize
+  // so shared GPU code does not include the kernel.
+  void SetSafePointHook(void (*hook)(uint32_t frame)) { safe_point_hook_ = hook; }
   // The last swap's frontbuffer (address, width, height) and fetch constant 0 as it was then:
   // a loaded save point shows that frame again.
   const uint32_t* last_swap() const { return last_swap_; }
@@ -310,6 +313,7 @@ class CommandProcessor {
   std::vector<uint32_t> me_bin_;
 
   uint32_t counter_ = 0;
+  void (*safe_point_hook_)(uint32_t frame) = nullptr;
   uint32_t last_swap_[9] = {};
 
   uint32_t primary_buffer_ptr_ = 0;

@@ -33,7 +33,6 @@
 #include <rex/graphics/swap_hook.h>
 #include <rex/graphics/trace/trace_hooks.h>
 #include <rex/graphics/xenos.h>
-#include <rex/kernel/savepoint.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
@@ -298,7 +297,9 @@ void CommandProcessor::WorkerThreadMain() {
   };
 
   while (worker_running_) {
-    rex::kernel::savepoint::AtSafePoint(counter_);
+    if (safe_point_hook_) {
+      safe_point_hook_(counter_);
+    }
     RunPendingFunctions();
 
     uint32_t write_ptr_index = 0;
@@ -318,7 +319,9 @@ void CommandProcessor::WorkerThreadMain() {
         }
 
         rex::thread::MaybeYield();
-        rex::kernel::savepoint::AtSafePoint(counter_);
+        if (safe_point_hook_) {
+          safe_point_hook_(counter_);
+        }
         loop_count++;
       } while (worker_running_ && !HasPendingFunctions() && ring_idle(write_ptr_index));
       ReturnFromWait();
