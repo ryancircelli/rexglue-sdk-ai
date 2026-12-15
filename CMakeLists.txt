@@ -184,6 +184,14 @@ add_compile_options(
   -fno-char8_t
 )
 
+# Keep the checkout and build folder paths out of binaries (__FILE__ in asserts, debug info). This
+# covers every target and the vendored FFmpeg, which is built from CMake sources, not configure.
+# When several maps match, clang and gcc use the last one, so the build folder (usually inside the
+# checkout) must come after the source folder.
+add_compile_options(
+  "-ffile-prefix-map=${REXGLUE_ROOT}=rexglue" "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build"
+)
+
 rexglue_cpu_flags(REXGLUE_CPU_FLAGS)
 add_compile_options(${REXGLUE_CPU_FLAGS})
 rexglue_link_flags(REXGLUE_LINK_FLAGS)
