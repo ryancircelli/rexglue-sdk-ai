@@ -11,6 +11,7 @@
 #include "rex_test.h"
 
 #include <rex/ppc/context.h>
+#include <rex/ppc/fpu.h>
 
 namespace {
 
@@ -79,4 +80,23 @@ REX_TEST_CASE("SetCSR masks host exceptions while preserving guest control bits"
   CHECK((fpscr.GetCSR() & rex::ppc::FPSCRRegister::Platform::kExceptionMask) ==
         rex::ppc::FPSCRRegister::Platform::kExceptionsMasked);
   CHECK((fpscr.GetCSR() & rex::ppc::FPSCRRegister::kGuestMask) == guest_bits);
+}
+
+REX_TEST_CASE("Singles load and store exactly while the host flushes denormals", "[ppc][fpscr]") {
+  const RestoreCSR restore;
+  rex::ppc::FPSCRRegister fpscr{};
+  fpscr.csr = fpscr.GetCSR();
+  fpscr.SetFlushMode(true);
+  // Small integers copied through lfs and stfs have the bit patterns of denormal singles.
+  for (const u32 bits :
+       {0x00000001u, 0x00000019u, 0x00012345u, 0x007FFFFFu, 0x80000001u, 0x807FFFFFu, 0x00800000u,
+        0x3F800000u, 0xC2C80000u, 0x00000000u, 0x80000000u, 0x7F800000u}) {
+    const volatile u32 in = bits;
+    INFO(bits);
+    CHECK(rex::ppc::DoubleToSingle(rex::ppc::SingleToDouble(in)) == bits);
+  }
+  const volatile u32 smallest = 1;
+  CHECK(rex::ppc::SingleToDouble(smallest) == 0x1p-149);
+  const volatile f64 step_and_a_half = 0x1p-149 * 1.5;
+  CHECK(rex::ppc::DoubleToSingle(step_and_a_half) == 2u);  // rounds to even
 }

@@ -36,6 +36,8 @@ constexpr u32 kVaddfp = 0x1020180A;
 constexpr u32 kVsubfp = 0x1040184A;
 constexpr u32 kMtvscr = 0x10001644;
 constexpr u32 kFadd = 0xFC22182A;
+constexpr u32 kLfsF1 = 0xC0230000;
+constexpr u32 kStfsF1 = 0xD0230004;
 constexpr u32 kBlr = 0x4E800020;
 constexpr u32 kNop = 0x60000000;
 constexpr u32 kBeqSkipOne = 0x41820008;
@@ -167,4 +169,14 @@ REX_TEST_CASE("sticky FTZ still updates host flush mode on mtvscr", "[codegen][f
   const std::string code = EmitFunction("sticky_mtvscr", {kFadd, kMtvscr, kFadd, kBlr}, true);
   CHECK(Count(code, kSet) == 1);
   CHECK(Count(code, "DisableFlushMode") == 0);
+}
+
+REX_TEST_CASE("sticky FTZ loads and stores singles without flushing their bits",
+              "[codegen][flush]") {
+  // The host can still flush denormals here, so lfs and stfs must not convert through it.
+  const std::string code =
+      EmitFunction("sticky_single_copy", {kVaddfp, kLfsF1, kStfsF1, kBlr}, true);
+  CHECK(Count(code, "DisableFlushMode") == 0);
+  CHECK(Count(code, "= rex::ppc::SingleToDouble(") == 1);
+  CHECK(Count(code, "= rex::ppc::DoubleToSingle(") == 1);
 }

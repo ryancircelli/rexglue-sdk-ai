@@ -156,14 +156,14 @@ REX_TEST_CASE("Only r1 slots forward", "[codegen][forwarding]") {
 
 REX_TEST_CASE("A float write forwards its single precision pattern", "[codegen][forwarding]") {
   const auto tree = Forwarded({kFloatWriteF1Slot50, kLfsF2Slot50, kBlr});
-  CHECK(Has(tree, "fwd0.f32 = f32("));
-  CHECK(Has(tree, "= f64(fwd0.f32);"));
+  CHECK(Has(tree, "fwd0.u32 = rex::ppc::DoubleToSingle("));
+  CHECK(Has(tree, "= rex::ppc::SingleToDouble(fwd0.u32);"));
   CHECK_FALSE(Has(tree, "LOAD_U32"));
 }
 
 REX_TEST_CASE("A word write forwards to a float load", "[codegen][forwarding]") {
   const auto tree = Forwarded({kStwR11Slot50, kLfsF0Slot50, kBlr});
-  CHECK(Has(tree, "= f64(fwd0.f32);"));
+  CHECK(Has(tree, "= rex::ppc::SingleToDouble(fwd0.u32);"));
   CHECK_FALSE(Has(tree, "LOAD_U32"));
 }
 

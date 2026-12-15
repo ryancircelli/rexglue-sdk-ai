@@ -348,6 +348,36 @@ inline constexpr u64 kQNaN64 = 0x7FF8000000000000ull;
   return std::bit_cast<f64>(static_cast<u64>(exponent) << 52 | (base & kMantissa64));
 }
 
+/**
+ * Widens the single precision bits lfs loads to a double.
+ *
+ * A denormal single keeps its value even while the host flushes denormals to zero (VSCR NJ left
+ * on by sticky FTZ), as on the guest FPU. Code that copies a 32-bit field through lfs and stfs
+ * relies on that.
+ */
+[[nodiscard]] inline f64 SingleToDouble(u32 bits) noexcept {
+  if ((bits & 0x7F800000u) == 0 && (bits & 0x007FFFFFu) != 0) [[unlikely]] {
+    const f64 magnitude = static_cast<f64>(bits & 0x007FFFFFu) * 0x1p-149;
+    return (bits & kSign32) != 0 ? -magnitude : magnitude;
+  }
+  return static_cast<f64>(std::bit_cast<f32>(bits));
+}
+
+/**
+ * Narrows a double to the single precision bits stfs stores, rounding in the host rounding mode.
+ *
+ * A result below the smallest normal single keeps its denormal bits even while the host flushes
+ * denormals to zero, as on the guest FPU.
+ */
+[[nodiscard]] inline u32 DoubleToSingle(f64 x) noexcept {
+  if (std::fabs(x) < 0x1p-126 && x != 0) [[unlikely]] {
+    // Rounds in steps of the smallest denormal; a carry into bit 23 gives the smallest normal.
+    const f64 steps = std::nearbyint(x * 0x1p149);
+    return (std::signbit(x) ? kSign32 : 0u) | static_cast<u32>(std::fabs(steps));
+  }
+  return std::bit_cast<u32>(static_cast<f32>(x));
+}
+
 namespace simd {
 
 namespace detail {

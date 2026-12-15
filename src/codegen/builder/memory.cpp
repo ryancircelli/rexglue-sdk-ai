@@ -357,14 +357,15 @@ template <>
 bool Build<PPC_INST_LFS>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
   if (const auto held = ctx.FindStackWrite(4)) {
-    ctx.Println("\t{}.f64 = f64({}.f32);", ctx.F(ctx.insn.operands[0]), *held);
+    ctx.Println("\t{}.f64 = rex::ppc::SingleToDouble({}.u32);", ctx.F(ctx.insn.operands[0]), *held);
     return true;
   }
   ctx.Print("\t{}.u32 = {}(", ctx.Temp(), ctx.StackMacro("REX_LOAD_U32"));
   if (ctx.insn.operands[2] != 0)
     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[2]));
   ctx.Println("{});", static_cast<i32>(ctx.insn.operands[1]));
-  ctx.Println("\t{}.f64 = f64({}.f32);", ctx.F(ctx.insn.operands[0]), ctx.Temp());
+  ctx.Println("\t{}.f64 = rex::ppc::SingleToDouble({}.u32);", ctx.F(ctx.insn.operands[0]),
+              ctx.Temp());
   return true;
 }
 
@@ -375,7 +376,8 @@ bool Build<PPC_INST_LFSX>(BuilderContext& ctx) {
   if (ctx.insn.operands[1] != 0)
     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[1]));
   ctx.Println("{}.u32);", ctx.R(ctx.insn.operands[2]));
-  ctx.Println("\t{}.f64 = f64({}.f32);", ctx.F(ctx.insn.operands[0]), ctx.Temp());
+  ctx.Println("\t{}.f64 = rex::ppc::SingleToDouble({}.u32);", ctx.F(ctx.insn.operands[0]),
+              ctx.Temp());
   return true;
 }
 
@@ -405,7 +407,8 @@ bool Build<PPC_INST_LFSU>(BuilderContext& ctx) {
   ctx.Println("\t{} = {} + {}.u32;", ctx.EA(), static_cast<i32>(ctx.insn.operands[1]),
               ctx.R(ctx.insn.operands[2]));
   ctx.Println("\t{}.u32 = {}({});", ctx.Temp(), ctx.StackMacro("REX_LOAD_U32"), ctx.EA());
-  ctx.Println("\t{}.f64 = f64({}.f32);", ctx.F(ctx.insn.operands[0]), ctx.Temp());
+  ctx.Println("\t{}.f64 = rex::ppc::SingleToDouble({}.u32);", ctx.F(ctx.insn.operands[0]),
+              ctx.Temp());
   ctx.Println("\t{}.u32 = {};", ctx.R(ctx.insn.operands[2]), ctx.EA());
   return true;
 }
@@ -416,7 +419,8 @@ bool Build<PPC_INST_LFSUX>(BuilderContext& ctx) {
   ctx.Println("\t{} = {}.u32 + {}.u32;", ctx.EA(), ctx.R(ctx.insn.operands[1]),
               ctx.R(ctx.insn.operands[2]));
   ctx.Println("\t{}.u32 = {}({});", ctx.Temp(), ctx.StackMacro("REX_LOAD_U32"), ctx.EA());
-  ctx.Println("\t{}.f64 = f64({}.f32);", ctx.F(ctx.insn.operands[0]), ctx.Temp());
+  ctx.Println("\t{}.f64 = rex::ppc::SingleToDouble({}.u32);", ctx.F(ctx.insn.operands[0]),
+              ctx.Temp());
   ctx.Println("\t{}.u32 = {};", ctx.R(ctx.insn.operands[1]), ctx.EA());
   return true;
 }
@@ -612,12 +616,13 @@ template <>
 bool Build<PPC_INST_STFS>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
   if (const auto held = ctx.HoldStackWrite(4)) {
-    ctx.Println("\t{}.f32 = f32({}.f64);", *held, ctx.F(ctx.insn.operands[0]));
+    ctx.Println("\t{}.u32 = rex::ppc::DoubleToSingle({}.f64);", *held, ctx.F(ctx.insn.operands[0]));
     ctx.Println("\t{}({}.u32 + {}, {}.u32);", ctx.MMIOMacro("REX_STORE_U32"), ctx.R(1),
                 static_cast<i32>(ctx.insn.operands[1]), *held);
     return true;
   }
-  ctx.Println("\t{}.f32 = f32({}.f64);", ctx.Temp(), ctx.F(ctx.insn.operands[0]));
+  ctx.Println("\t{}.u32 = rex::ppc::DoubleToSingle({}.f64);", ctx.Temp(),
+              ctx.F(ctx.insn.operands[0]));
   ctx.Print("\t{}(", ctx.MMIOMacro("REX_STORE_U32"));
   if (ctx.insn.operands[2] != 0)
     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[2]));
@@ -628,7 +633,8 @@ bool Build<PPC_INST_STFS>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_STFSX>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.f32 = f32({}.f64);", ctx.Temp(), ctx.F(ctx.insn.operands[0]));
+  ctx.Println("\t{}.u32 = rex::ppc::DoubleToSingle({}.f64);", ctx.Temp(),
+              ctx.F(ctx.insn.operands[0]));
   ctx.Print("\t{}(", ctx.MMIOMacro("REX_STORE_U32"));
   if (ctx.insn.operands[1] != 0)
     ctx.Print("{}.u32 + ", ctx.R(ctx.insn.operands[1]));
@@ -651,7 +657,8 @@ bool Build<PPC_INST_STFSU>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
   ctx.Println("\t{} = {} + {}.u32;", ctx.EA(), static_cast<i32>(ctx.insn.operands[1]),
               ctx.R(ctx.insn.operands[2]));
-  ctx.Println("\t{}.f32 = f32({}.f64);", ctx.Temp(), ctx.F(ctx.insn.operands[0]));
+  ctx.Println("\t{}.u32 = rex::ppc::DoubleToSingle({}.f64);", ctx.Temp(),
+              ctx.F(ctx.insn.operands[0]));
   ctx.Println("\t{}({}, {}.u32);", ctx.MMIOMacro("REX_STORE_U32"), ctx.EA(), ctx.Temp());
   ctx.Println("\t{}.u32 = {};", ctx.R(ctx.insn.operands[2]), ctx.EA());
   return true;
@@ -660,7 +667,8 @@ bool Build<PPC_INST_STFSU>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_STFSUX>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.f32 = f32({}.f64);", ctx.Temp(), ctx.F(ctx.insn.operands[0]));
+  ctx.Println("\t{}.u32 = rex::ppc::DoubleToSingle({}.f64);", ctx.Temp(),
+              ctx.F(ctx.insn.operands[0]));
   ctx.Println("\t{} = {}.u32 + {}.u32;", ctx.EA(), ctx.R(ctx.insn.operands[1]),
               ctx.R(ctx.insn.operands[2]));
   ctx.Println("\t{}({}, {}.u32);", ctx.MMIOMacro("REX_STORE_U32"), ctx.EA(), ctx.Temp());
