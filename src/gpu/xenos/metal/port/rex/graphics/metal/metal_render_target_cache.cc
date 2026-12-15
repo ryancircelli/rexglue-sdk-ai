@@ -11741,6 +11741,12 @@ bool XferPrewarmEnabled() {
   return on;
 }
 constexpr char kXferKeysHeader[] = "XFERKEYS 1";
+// Depth-only (no colour attachment) transfers that Minecraft's first launch
+// built on the draw path and the shared default list lacks.
+constexpr char kXferKeysAllTitles[] = R"KEYS(
+3 2 0 0 0 0 0 0 0 0 0 0 0 260 260 0
+5 2 0 0 0 0 0 0 1 0 0 0 0 260 260 0
+)KEYS";
 }  // namespace
 
 struct MetalRenderTargetCache::XferPrewarm {
@@ -11835,13 +11841,17 @@ void MetalRenderTargetCache::StartTransferPrewarm(
       parse(in, false);
     }
   }
-  // The built-in keys were captured from Fable II sessions: used by default
-  // only with the fable2 title quirk (=1 / =0 overrides).
+  // The built-in keys are the common colour/depth transfer formats (8888,
+  // 2_10_10_10, 16-bit float, D24S8), not one title's: every title builds
+  // them on the background threads so the first launch has no mid-frame
+  // compiles for them (a title's own keys still come first, REX_METAL_XFER_
+  // PREWARM_DEFAULTS=0 drops the built-in list).
   const char* use_defaults = MetalDebugEnv("XFER_PREWARM_DEFAULTS");
-  if (use_defaults && use_defaults[0] ? use_defaults[0] != '0'
-                                      : REXCVAR_GET(metal_xfer_prewarm_defaults)) {
+  if (!(use_defaults && use_defaults[0] == '0')) {
     std::istringstream in(kXferKeysDefault);
     parse(in, true);
+    std::istringstream extra(kXferKeysAllTitles);
+    parse(extra, true);
   }
   state->loaded = uint32_t(state->entries.size());
   xfer_prewarm_ = state;
