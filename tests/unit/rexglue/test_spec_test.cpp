@@ -114,7 +114,7 @@ REX_TEST_CASE("XER operands and Xenia memory annotations are preserved",
   CHECK(specs[0].outputs[0].value == "A0000000");
   REQUIRE(specs[0].mem_inputs.size() == 1);
   CHECK(specs[0].mem_inputs[0].address == "10001050");
-  CHECK(specs[0].mem_inputs[0].data == std::vector<rex::u8>{0, 1, 2, 0});
+  CHECK(specs[0].mem_inputs[0].data == std::vector<rex::u8>{0x01, 0x02});
 }
 
 REX_TEST_CASE("Malformed memory expectations are rejected with a source line",
