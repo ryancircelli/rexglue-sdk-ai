@@ -19,6 +19,9 @@
 #if defined(__AVX2__)
 #include <simde/x86/avx2.h>
 #endif
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+#include <arm_neon.h>
+#endif
 
 #include <rex/types.h>
 
@@ -425,31 +428,76 @@ inline constexpr Plane16 kPlane16 = [] {
   return plane;
 }();
 
-inline simde__m128i Set(u32 value) {
+inline simde__m128i Set(u32 value) noexcept {
   return simde_mm_set1_epi32(static_cast<i32>(value));
 }
 
-inline simde__m128i Select(simde__m128i mask, simde__m128i yes, simde__m128i no) {
+inline simde__m128i Select(simde__m128i mask, simde__m128i yes, simde__m128i no) noexcept {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u32(
+      vbslq_u32(vreinterpretq_u32_s64(mask), vreinterpretq_u32_s64(yes),
+                vreinterpretq_u32_s64(no)));
+#else
   return simde_mm_blendv_epi8(no, yes, mask);
+#endif
 }
 
-inline simde__m128i Equal(simde__m128i a, u32 value) {
+inline simde__m128i Equal(simde__m128i a, u32 value) noexcept {
   return simde_mm_cmpeq_epi32(a, Set(value));
 }
 
+inline bool AnyNonZero(simde__m128i mask) noexcept {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vmaxvq_u32(vreinterpretq_u32_s64(mask)) != 0;
+#else
+  return simde_mm_movemask_epi8(mask) != 0;
+#endif
+}
+
+/** Multiplies four pairs of small non-negative integers packed in the low 16 bits of each lane. */
+inline simde__m128i MulLow16(simde__m128i a, simde__m128i b) noexcept {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u32(vmulq_u32(vreinterpretq_u32_s64(a), vreinterpretq_u32_s64(b)));
+#else
+  return simde_mm_madd_epi16(a, b);
+#endif
+}
+
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+struct Controls {
+  uint8x16_t index;
+};
+
+inline Controls MakeControls(simde__m128i index) noexcept {
+  return {vreinterpretq_u8_u32(vorrq_u32(vreinterpretq_u32_s64(index), vdupq_n_u32(0x80808000u)))};
+}
+
+/** Reads one plane of a 32 entry table into byte 0 of each lane. */
+template <const Plane32& Plane>
+inline simde__m128i Fetch32(const Controls& controls) noexcept {
+  const uint8x16x2_t table = {{vld1q_u8(Plane.lo), vld1q_u8(Plane.hi)}};
+  return vreinterpretq_s64_u8(vqtbl2q_u8(table, controls.index));
+}
+
+/** Reads one plane of a 16 entry table into byte 0 of each lane. */
+template <const Plane16& Plane>
+inline simde__m128i Fetch16(simde__m128i control) noexcept {
+  return vreinterpretq_s64_u8(vqtbl1q_u8(vld1q_u8(Plane.bytes), vreinterpretq_u8_s64(control)));
+}
+#else
 struct Controls {
   simde__m128i lo;
   simde__m128i hi;
 };
 
-inline Controls MakeControls(simde__m128i index) {
+inline Controls MakeControls(simde__m128i index) noexcept {
   const auto lo = simde_mm_or_si128(simde_mm_add_epi32(index, Set(0x70)), Set(0x80808000u));
   return {lo, simde_mm_xor_si128(lo, Set(0x80))};
 }
 
 /** Reads one plane of a 32 entry table into byte 0 of each lane. */
 template <const Plane32& Plane>
-inline simde__m128i Fetch32(const Controls& controls) {
+inline simde__m128i Fetch32(const Controls& controls) noexcept {
   const auto lo = simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(Plane.lo));
   const auto hi = simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(Plane.hi));
   return simde_mm_or_si128(simde_mm_shuffle_epi8(lo, controls.lo),
@@ -458,14 +506,15 @@ inline simde__m128i Fetch32(const Controls& controls) {
 
 /** Reads one plane of a 16 entry table into byte 0 of each lane. */
 template <const Plane16& Plane>
-inline simde__m128i Fetch16(simde__m128i control) {
+inline simde__m128i Fetch16(simde__m128i control) noexcept {
   const auto bytes = simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(Plane.bytes));
   return simde_mm_shuffle_epi8(bytes, control);
 }
+#endif
 
 /** Reads the cell of a 32 entry table for the index of each lane. */
 template <u32 (*Cell)(u32), u32 Planes>
-inline simde__m128i Lookup32(simde__m128i index) {
+inline simde__m128i Lookup32(simde__m128i index) noexcept {
   const auto controls = MakeControls(index);
   const auto byte0 = Fetch32<kPlane32<Cell, 0>>(controls);
   const auto byte1 = Fetch32<kPlane32<Cell, 1>>(controls);
@@ -481,7 +530,7 @@ inline simde__m128i Lookup32(simde__m128i index) {
 
 /** Reads the cell of a 16 entry table for the index of each lane. */
 template <u32 (*Cell)(u32)>
-inline simde__m128i Lookup16(simde__m128i index) {
+inline simde__m128i Lookup16(simde__m128i index) noexcept {
   const auto control = simde_mm_or_si128(index, Set(0x80808000u));
   const auto byte0 = Fetch16<kPlane16<Cell, 0>>(control);
   const auto byte1 = Fetch16<kPlane16<Cell, 1>>(control);
@@ -491,10 +540,14 @@ inline simde__m128i Lookup16(simde__m128i index) {
 }
 
 /** Reports whether any lane of the value is below the lowest or above the highest bound. */
-inline bool AnyOutside(simde__m128i value, u32 lowest, u32 highest) {
+inline bool AnyOutside(simde__m128i value, u32 lowest, u32 highest) noexcept {
   const auto offset = simde_mm_add_epi32(value, Set(kSign32 - lowest));
   const auto outside = simde_mm_cmpgt_epi32(offset, Set(kSign32 + (highest - lowest)));
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return AnyNonZero(outside);
+#else
   return simde_mm_testz_si128(outside, outside) == 0;
+#endif
 }
 
 }  // namespace detail
@@ -509,7 +562,7 @@ inline bool AnyOutside(simde__m128i value, u32 lowest, u32 highest) {
   const auto u = simde_mm_and_si128(simde_mm_srli_epi32(a, 9), Set(0x1FF));
   const auto base = simde_mm_and_si128(simde_mm_srli_epi32(cell, 1), Set(0x7FFE00));
   const auto mantissa =
-      simde_mm_sub_epi32(base, simde_mm_madd_epi16(simde_mm_and_si128(cell, Set(0x3FF)), u));
+      simde_mm_sub_epi32(base, MulLow16(simde_mm_and_si128(cell, Set(0x3FF)), u));
   const auto top = simde_mm_and_si128(a, Set(0xFF800000u));
   auto result = simde_mm_or_si128(simde_mm_sub_epi32(Set(253u << 23), top), mantissa);
   if (!AnyOutside(biased, 1u << 23, 252u << 23)) [[likely]] {
@@ -540,7 +593,7 @@ inline bool AnyOutside(simde__m128i value, u32 lowest, u32 highest) {
       simde_mm_and_si128(simde_mm_srli_epi32(simde_mm_xor_si128(a, Set(1u << 23)), 19), Set(31));
   const auto cell = Lookup32<ReciprocalSqrtCell, 4>(index);
   const auto u = simde_mm_and_si128(simde_mm_srli_epi32(a, 9), Set(0x3FF));
-  const auto product = simde_mm_madd_epi16(simde_mm_and_si128(cell, Set(0x7FF)), u);
+  const auto product = MulLow16(simde_mm_and_si128(cell, Set(0x7FF)), u);
   const auto tie = simde_mm_and_si128(simde_mm_srli_epi32(product, 2), Set(1));
   const auto quotient =
       simde_mm_srli_epi32(simde_mm_add_epi32(simde_mm_add_epi32(product, Set(1)), tie), 2);
@@ -577,7 +630,7 @@ inline bool AnyOutside(simde__m128i value, u32 lowest, u32 highest) {
   const auto u = simde_mm_and_si128(shifted, Set(0x7F));
   const auto fraction = simde_mm_srli_epi32(
       simde_mm_add_epi32(simde_mm_srli_epi32(cell, 4),
-                         simde_mm_madd_epi16(simde_mm_and_si128(cell, Set(15)), u)),
+                         MulLow16(simde_mm_and_si128(cell, Set(15)), u)),
       3);
   const auto exponent =
       simde_mm_sub_epi32(simde_mm_and_si128(shifted, Set(0x7F800)), Set(127u << 11));
@@ -612,7 +665,7 @@ inline bool AnyOutside(simde__m128i value, u32 lowest, u32 highest) {
   const auto cell = Lookup16<Exp2Cell>(simde_mm_srli_epi32(fraction, 7));
   const auto u = simde_mm_and_si128(fraction, Set(0x7F));
   const auto sum = simde_mm_add_epi32(simde_mm_srli_epi32(cell, 4),
-                                      simde_mm_madd_epi16(simde_mm_and_si128(cell, Set(15)), u));
+                                      MulLow16(simde_mm_and_si128(cell, Set(15)), u));
   const auto exponent = simde_mm_add_epi32(simde_mm_srai_epi32(fixed, 11), Set(127));
   auto result = simde_mm_or_si128(simde_mm_slli_epi32(exponent, 23),
                                   simde_mm_and_si128(simde_mm_slli_epi32(sum, 9), Set(0x7FF000)));
@@ -639,7 +692,7 @@ namespace detail {
  * @return The estimate bits.
  */
 template <simde__m128 (*Estimate)(simde__m128)>
-inline u32 EstimateOne(u32 bits) {
+inline u32 EstimateOne(u32 bits) noexcept {
   return static_cast<u32>(simde_mm_cvtsi128_si32(simde_mm_castps_si128(
       Estimate(simde_mm_castsi128_ps(simde_mm_set1_epi32(static_cast<i32>(bits)))))));
 }
@@ -650,7 +703,7 @@ inline u32 EstimateOne(u32 bits) {
  * @param bits The operand bits.
  * @return True when the magnitude is nonzero and below the smallest normal.
  */
-inline bool IsDenormal(u32 bits) {
+inline bool IsDenormal(u32 bits) noexcept {
   return (bits & kInfinity32) == 0 && (bits & 0x7FFFFFu) != 0;
 }
 
@@ -660,7 +713,7 @@ inline bool IsDenormal(u32 bits) {
  * @param bits The denormal operand bits.
  * @return The scaled normal operand bits.
  */
-inline u32 ScaleDenormal(u32 bits) {
+inline u32 ScaleDenormal(u32 bits) noexcept {
   const u32 mantissa = bits & 0x7FFFFFu;
   const i32 shift = std::countl_zero(mantissa) - 8;
   const u32 biased = static_cast<u32>(1 - shift + 64);
@@ -676,7 +729,7 @@ inline u32 ScaleDenormal(u32 bits) {
  * @return The results with the special lanes replaced.
  */
 template <u32 (*Rule)(u32), bool (*Needs)(u32)>
-inline simde__m128 ReplaceLanes(simde__m128 v, simde__m128 fast) {
+inline simde__m128 ReplaceLanes(simde__m128 v, simde__m128 fast) noexcept {
   alignas(16) std::array<u32, 4> in;
   alignas(16) std::array<u32, 4> out;
   simde_mm_store_si128(reinterpret_cast<simde__m128i*>(in.data()), simde_mm_castps_si128(v));
@@ -690,12 +743,12 @@ inline simde__m128 ReplaceLanes(simde__m128 v, simde__m128 fast) {
       simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(out.data())));
 }
 
-inline bool ReciprocalNeedsRule(u32 bits) {
+inline bool ReciprocalNeedsRule(u32 bits) noexcept {
   const u32 biased = (bits >> 23) & 0xFFu;
   return IsDenormal(bits) || biased == 253 || biased == 254;
 }
 
-inline u32 ReciprocalRule(u32 bits) {
+inline u32 ReciprocalRule(u32 bits) noexcept {
   const u32 sign = bits & kSign32;
   const u32 biased = (bits >> 23) & 0xFFu;
   if (IsDenormal(bits)) {
@@ -715,7 +768,7 @@ inline u32 ReciprocalRule(u32 bits) {
   return sign | (kept + ((dropped > half || (dropped == half && (kept & 1))) ? 1u : 0u));
 }
 
-inline u32 ReciprocalSqrtRule(u32 bits) {
+inline u32 ReciprocalSqrtRule(u32 bits) noexcept {
   const u32 estimate = EstimateOne<ReciprocalSqrtEstimate>(ScaleDenormal(bits));
   if ((estimate & kInfinity32) == kInfinity32) {
     return estimate;
@@ -723,7 +776,7 @@ inline u32 ReciprocalSqrtRule(u32 bits) {
   return estimate + (32u << 23);
 }
 
-inline u32 Log2Rule(u32 bits) {
+inline u32 Log2Rule(u32 bits) noexcept {
   const u32 estimate = EstimateOne<Log2Estimate>(ScaleDenormal(bits));
   if ((estimate & kInfinity32) == kInfinity32) {
     return estimate;
@@ -847,7 +900,7 @@ struct DotTerm {
  * @param flush True to take a denormal operand as a zero.
  * @return The term, with a zero mantissa when either operand is zero.
  */
-inline DotTerm MakeDotTerm(u32 a, u32 b, bool flush) {
+inline DotTerm MakeDotTerm(u32 a, u32 b, bool flush) noexcept {
   const auto split = [flush](u32 bits, u32& mantissa, i32& exponent) {
     const u32 biased = (bits >> 23) & 0xFFu;
     mantissa = biased == 0 ? 0 : ((bits & 0x7FFFFFu) | 0x800000u);
@@ -875,7 +928,7 @@ inline DotTerm MakeDotTerm(u32 a, u32 b, bool flush) {
  * @param lowest The exponent of the lowest fixed point bit.
  * @return The result bits.
  */
-inline u32 FinishDot(i64 sum, bool majority_negative, i32 lowest) {
+inline u32 FinishDot(i64 sum, bool majority_negative, i32 lowest) noexcept {
   const i64 flip = sum >> 63;
   const u32 sign = (majority_negative ? kSign32 : 0u) ^ (static_cast<u32>(flip) & kSign32);
   const u64 magnitude = static_cast<u64>(sum ^ flip);
@@ -912,7 +965,7 @@ inline u32 FinishDot(i64 sum, bool majority_negative, i32 lowest) {
  */
 template <u32 Terms>
 inline u32 DotProductReference(const std::array<u32, Terms>& a, const std::array<u32, Terms>& b,
-                               bool flush = true) {
+                               bool flush = true) noexcept {
   bool any_nan = false;
   bool any_invalid = false;
   u32 infinities = 0;
@@ -984,7 +1037,7 @@ inline u32 DotProductReference(const std::array<u32, Terms>& a, const std::array
  */
 template <u32 Terms>
 inline u32 DotProductFinite(simde__m128i words_a, simde__m128i words_b, simde__m128i biased_a,
-                            simde__m128i biased_b) {
+                            simde__m128i biased_b) noexcept {
   constexpr i32 kNone = -0x40000000;
   const auto used = simde_mm_set_epi32(-1, -1, -1, Terms == 4 ? -1 : 0);
   const auto zero = simde_mm_setzero_si128();
@@ -997,6 +1050,12 @@ inline u32 DotProductFinite(simde__m128i words_a, simde__m128i words_b, simde__m
   const auto exponent = simde_mm_sub_epi32(simde_mm_add_epi32(biased_a, biased_b), Set(300));
   const auto live = simde_mm_and_si128(live_a, live_b);
   const auto candidate = Select(live, exponent, Set(static_cast<u32>(kNone)));
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  const i32 highest = vmaxvq_s32(vreinterpretq_s32_s64(candidate));
+  const auto negative = simde_mm_srai_epi32(simde_mm_xor_si128(words_a, words_b), 31);
+  const u32 negatives = static_cast<u32>(
+      -vaddvq_s32(vandq_s32(vreinterpretq_s32_s64(negative), vreinterpretq_s32_s64(used))));
+#else
   auto highest_lanes = simde_mm_max_epi32(candidate, simde_mm_shuffle_epi32(candidate, 0x4E));
   highest_lanes = simde_mm_max_epi32(highest_lanes, simde_mm_shuffle_epi32(highest_lanes, 0xB1));
   const i32 highest = simde_mm_cvtsi128_si32(highest_lanes);
@@ -1004,6 +1063,7 @@ inline u32 DotProductFinite(simde__m128i words_a, simde__m128i words_b, simde__m
   const u32 negative_bits = static_cast<u32>(
       simde_mm_movemask_ps(simde_mm_castsi128_ps(simde_mm_and_si128(negative, used))));
   const u32 negatives = static_cast<u32>((0x4332322132212110ull >> (negative_bits * 4)) & 0xFu);
+#endif
   if (highest == kNone) {
     return negatives == Terms ? kSign32 : 0u;
   }
@@ -1021,6 +1081,22 @@ inline u32 DotProductFinite(simde__m128i words_a, simde__m128i words_b, simde__m
   const auto pair = simde_mm_add_epi64(simde_mm256_castsi256_si128(terms),
                                        simde_mm256_extracti128_si256(terms, 1));
   const i64 total = simde_mm_cvtsi128_si64(pair) + simde_mm_extract_epi64(pair, 1);
+  return FinishDot(total, majority, lowest);
+#elif defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  const uint32x4_t ma = vreinterpretq_u32_s64(mantissa_a);
+  const uint32x4_t mb = vreinterpretq_u32_s64(mantissa_b);
+  const uint64x2_t prod_lo = vmull_u32(vget_low_u32(ma), vget_low_u32(mb));
+  const uint64x2_t prod_hi = vmull_high_u32(ma, mb);
+  const int32x4_t neg_shift = vmaxq_s32(
+      vsubq_s32(vreinterpretq_s32_s64(exponent), vdupq_n_s32(lowest)), vdupq_n_s32(-64));
+  const uint64x2_t aligned_lo = vshlq_u64(prod_lo, vmovl_s32(vget_low_s32(neg_shift)));
+  const uint64x2_t aligned_hi = vshlq_u64(prod_hi, vmovl_high_s32(neg_shift));
+  const int32x4_t min32 = vreinterpretq_s32_s64(minority);
+  const int64x2_t terms_lo =
+      veorq_s64(vreinterpretq_s64_u64(aligned_lo), vmovl_s32(vget_low_s32(min32)));
+  const int64x2_t terms_hi =
+      veorq_s64(vreinterpretq_s64_u64(aligned_hi), vmovl_high_s32(min32));
+  const i64 total = vaddvq_s64(vaddq_s64(terms_lo, terms_hi));
   return FinishDot(total, majority, lowest);
 #else
   const auto field = simde_mm_add_epi32(simde_mm_sub_epi32(exponent, simde_mm_set1_epi32(lowest)),
@@ -1053,7 +1129,7 @@ inline u32 DotProductFinite(simde__m128i words_a, simde__m128i words_b, simde__m
  * @return The result in all 4 lanes.
  */
 template <u32 Terms>
-inline simde__m128 DotProductVector(simde__m128 a, simde__m128 b, bool flush) {
+inline simde__m128 DotProductVector(simde__m128 a, simde__m128 b, bool flush) noexcept {
   const auto words_a = simde_mm_castps_si128(a);
   const auto words_b = simde_mm_castps_si128(b);
   const auto used = simde_mm_set_epi32(-1, -1, -1, Terms == 4 ? -1 : 0);
@@ -1074,7 +1150,7 @@ inline simde__m128 DotProductVector(simde__m128 a, simde__m128 b, bool flush) {
   }
   special = simde_mm_and_si128(special, used);
   u32 result;
-  if (simde_mm_movemask_epi8(special) == 0) {
+  if (!AnyNonZero(special)) [[likely]] {
     result = DotProductFinite<Terms>(words_a, words_b, biased_a, biased_b);
   } else {
     alignas(16) std::array<u32, 4> host_a;
@@ -1143,9 +1219,15 @@ namespace detail {
  *
  * @return The lanes with the denormals flushed.
  */
-inline simde__m128i FlushDenormals(simde__m128i v) {
+inline simde__m128i FlushDenormals(simde__m128i v) noexcept {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  const uint32x4_t bits = vreinterpretq_u32_s64(v);
+  const uint32x4_t normal = vtstq_u32(bits, vdupq_n_u32(kInfinity32));
+  return vreinterpretq_s64_u32(vandq_u32(bits, vorrq_u32(normal, vdupq_n_u32(kSign32))));
+#else
   const auto denormal = Equal(simde_mm_and_si128(v, Set(kInfinity32)), 0);
   return Select(denormal, simde_mm_and_si128(v, Set(kSign32)), v);
+#endif
 }
 
 /**
@@ -1153,7 +1235,7 @@ inline simde__m128i FlushDenormals(simde__m128i v) {
  *
  * @return The sum with an inexact result forced to an odd last bit.
  */
-inline simde__m128d SumToOdd(simde__m128d p, simde__m128d c) {
+inline simde__m128d SumToOdd(simde__m128d p, simde__m128d c) noexcept {
   const auto s = simde_mm_add_pd(p, c);
   const auto virtual_c = simde_mm_sub_pd(s, p);
   const auto err = simde_mm_add_pd(simde_mm_sub_pd(p, simde_mm_sub_pd(s, virtual_c)),
@@ -1175,7 +1257,7 @@ inline simde__m128d SumToOdd(simde__m128d p, simde__m128d c) {
  *
  * @return The lanes with the tiny magnitudes flushed.
  */
-inline simde__m128d FlushTiny(simde__m128d s) {
+inline simde__m128d FlushTiny(simde__m128d s) noexcept {
   const auto sign = simde_mm_castsi128_pd(simde_mm_set1_epi64x(static_cast<i64>(kSign64)));
   const auto tiny = simde_mm_cmplt_pd(simde_mm_andnot_pd(sign, s), simde_mm_set1_pd(0x1p-126));
   return simde_mm_blendv_pd(s, simde_mm_and_pd(s, sign), tiny);
@@ -1187,7 +1269,8 @@ inline simde__m128d FlushTiny(simde__m128d s) {
  * @param flush True to flush a result below the smallest f32 normal to a zero.
  * @return The two rounded f32 results in the low half.
  */
-inline simde__m128 MultiplyAddHalf(simde__m128 a, simde__m128 b, simde__m128 c, bool flush) {
+inline simde__m128 MultiplyAddHalf(simde__m128 a, simde__m128 b, simde__m128 c,
+                                   bool flush) noexcept {
   const auto product = simde_mm_mul_pd(simde_mm_cvtps_pd(a), simde_mm_cvtps_pd(b));
   const auto sum = SumToOdd(product, simde_mm_cvtps_pd(c));
   return simde_mm_cvtpd_ps(flush ? FlushTiny(sum) : sum);
@@ -1200,7 +1283,8 @@ inline simde__m128 MultiplyAddHalf(simde__m128 a, simde__m128 b, simde__m128 c, 
  * @param flush True for VSCR NJ set, which flushes denormal operands and results to a zero.
  */
 template <bool Negate>
-inline simde__m128 MultiplyAddFull(simde__m128 a, simde__m128 b, simde__m128 c, bool flush) {
+inline simde__m128 MultiplyAddFull(simde__m128 a, simde__m128 b, simde__m128 c,
+                                   bool flush) noexcept {
   const auto bits_a = simde_mm_castps_si128(a);
   const auto bits_b = simde_mm_castps_si128(b);
   const auto bits_c = simde_mm_castps_si128(c);
@@ -1238,7 +1322,8 @@ inline simde__m128 MultiplyAddFull(simde__m128 a, simde__m128 b, simde__m128 c, 
  * @param flush True for VSCR NJ set, which flushes denormal operands and results to a zero.
  */
 template <bool Negate>
-inline simde__m128 MultiplyAddWide(simde__m128 a, simde__m128 b, simde__m128 c, bool flush) {
+inline simde__m128 MultiplyAddWide(simde__m128 a, simde__m128 b, simde__m128 c,
+                                   bool flush) noexcept {
   if (!flush) [[unlikely]] {
     return MultiplyAddFull<Negate>(a, b, c, flush);
   }
@@ -1266,9 +1351,8 @@ inline simde__m128 MultiplyAddWide(simde__m128 a, simde__m128 b, simde__m128 c, 
   const auto close = simde_mm_and_si128(simde_mm_cmpgt_epi32(gap, simde_mm_set1_epi32(-5)),
                                         simde_mm_cmpgt_epi32(simde_mm_set1_epi32(28), gap));
   const auto exact = simde_mm_or_si128(any_zero, close);
-  if (simde_mm_movemask_epi8(simde_mm_or_si128(
-          special, simde_mm_andnot_si128(exact, simde_mm_cmpeq_epi32(zero, zero)))) != 0)
-      [[unlikely]] {
+  if (AnyNonZero(simde_mm_or_si128(
+          special, simde_mm_andnot_si128(exact, simde_mm_cmpeq_epi32(zero, zero))))) [[unlikely]] {
     return MultiplyAddFull<Negate>(a, b, c, flush);
   }
   auto addend = simde_mm_castps_si128(flushed_c);
@@ -1291,7 +1375,7 @@ inline simde__m128 MultiplyAddWide(simde__m128 a, simde__m128 b, simde__m128 c, 
   return simde_mm_castsi128_ps(result);
 }
 
-#if defined(__FMA__)
+#if defined(__FMA__) || (defined(SIMDE_ARM_NEON_A64V8_NATIVE) && defined(__ARM_FEATURE_FMA))
 /**
  * Computes the fused multiply add of 4 lanes, or its negated subtract form, with the host fused
  * instruction. A NaN result lane and a result of exactly the smallest normal take MultiplyAddFull,
@@ -1300,7 +1384,32 @@ inline simde__m128 MultiplyAddWide(simde__m128 a, simde__m128 b, simde__m128 c, 
  * @tparam Negate True for -(a * b - c).
  */
 template <bool Negate>
-inline simde__m128 MultiplyAddFused(simde__m128 a, simde__m128 b, simde__m128 c) {
+inline simde__m128 MultiplyAddFused(simde__m128 a, simde__m128 b, simde__m128 c) noexcept {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) && defined(__ARM_FEATURE_FMA)
+  const uint32x4_t inf_mask = vdupq_n_u32(kInfinity32);
+  const uint32x4_t sign_mask = vdupq_n_u32(kSign32);
+  const auto flush_denorm = [inf_mask, sign_mask](uint32x4_t bits) noexcept {
+    return vandq_u32(bits, vorrq_u32(vtstq_u32(bits, inf_mask), sign_mask));
+  };
+  const float32x4_t fa = vreinterpretq_f32_u32(flush_denorm(vreinterpretq_u32_f32(a)));
+  const float32x4_t fb = vreinterpretq_f32_u32(flush_denorm(vreinterpretq_u32_f32(b)));
+  const float32x4_t fc = vreinterpretq_f32_u32(flush_denorm(vreinterpretq_u32_f32(c)));
+  // Negate == true computes -(a * b - c): negate c before vfmaq_f32 to preserve exact IEEE-754
+  // signed-zero semantics of fmsub (a * b + (-c)), then negate the final result.
+  const float32x4_t raw = Negate ? vfmaq_f32(vnegq_f32(fc), fa, fb) : vfmaq_f32(fc, fa, fb);
+  const uint32x4_t bits = vreinterpretq_u32_f32(raw);
+  const uint32x4_t magnitude = vbicq_u32(bits, sign_mask);
+  const uint32x4_t unordered = vcgtq_u32(magnitude, inf_mask);
+  const uint32x4_t smallest = vceqq_u32(magnitude, vdupq_n_u32(0x00800000u));
+  if (vmaxvq_u32(vorrq_u32(unordered, smallest)) != 0) [[unlikely]] {
+    return MultiplyAddFull<Negate>(a, b, c, true);
+  }
+  const float32x4_t result = vreinterpretq_f32_u32(flush_denorm(bits));
+  if constexpr (Negate) {
+    return vnegq_f32(result);
+  }
+  return result;
+#else
   const auto flushed_a = simde_mm_castsi128_ps(FlushDenormals(simde_mm_castps_si128(a)));
   const auto flushed_b = simde_mm_castsi128_ps(FlushDenormals(simde_mm_castps_si128(b)));
   const auto flushed_c = simde_mm_castsi128_ps(FlushDenormals(simde_mm_castps_si128(c)));
@@ -1319,6 +1428,7 @@ inline simde__m128 MultiplyAddFused(simde__m128 a, simde__m128 b, simde__m128 c)
     result = simde_mm_xor_si128(result, Set(kSign32));
   }
   return simde_mm_castsi128_ps(result);
+#endif
 }
 #endif
 
@@ -1329,8 +1439,8 @@ inline simde__m128 MultiplyAddFused(simde__m128 a, simde__m128 b, simde__m128 c)
  * @param flush True for VSCR NJ set, which flushes denormal operands and results to a zero.
  */
 template <bool Negate>
-inline simde__m128 MultiplyAdd(simde__m128 a, simde__m128 b, simde__m128 c, bool flush) {
-#if defined(__FMA__)
+inline simde__m128 MultiplyAdd(simde__m128 a, simde__m128 b, simde__m128 c, bool flush) noexcept {
+#if defined(__FMA__) || (defined(SIMDE_ARM_NEON_A64V8_NATIVE) && defined(__ARM_FEATURE_FMA))
   if (flush) [[likely]] {
     return MultiplyAddFused<Negate>(a, b, c);
   }

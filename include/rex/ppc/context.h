@@ -21,6 +21,9 @@
 #include <cstdint>
 #include <cstring>
 #include <simde/x86/sse2.h>
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+#include <arm_neon.h>
+#endif
 
 #include <rex/ppc/recompiled_code.h>
 #include <rex/types.h>
@@ -193,6 +196,16 @@ struct CRRegister {
    * @param imm The sign mask that sets lt.
    */
   void SetFromMask(simde__m128 mask, int imm) noexcept {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+    if (imm == 0xF) {
+      const u32 count = vaddvq_u32(vshrq_n_u32(vreinterpretq_u32_f32(mask), 31));
+      lt = count == 4;
+      gt = 0;
+      eq = count == 0;
+      so = 0;
+      return;
+    }
+#endif
     int m = simde_mm_movemask_ps(mask);
     lt = m == imm;
     gt = 0;
@@ -208,6 +221,16 @@ struct CRRegister {
    * @param imm The sign mask that sets lt.
    */
   void SetFromMask(simde__m128i mask, int imm) noexcept {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+    if (imm == 0xFFFF) {
+      const u32 count = vaddvq_u8(vshrq_n_u8(vreinterpretq_u8_s64(mask), 7));
+      lt = count == 16;
+      gt = 0;
+      eq = count == 0;
+      so = 0;
+      return;
+    }
+#endif
     int m = simde_mm_movemask_epi8(mask);
     lt = m == imm;
     gt = 0;
