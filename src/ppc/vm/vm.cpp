@@ -1282,10 +1282,8 @@ VM_HANDLER(FpArith) {
     VM_NEXT_FFWD(d.f64);
   }
   if constexpr (Op == Fp::kCtid || Op == Fp::kCtidz) {
-    d.s64 = std::isnan(b)     ? INT64_MIN
-            : (b >= 0x1p63)   ? LLONG_MAX
-            : Op == Fp::kCtid ? simde_mm_cvtsd_si64(simde_mm_load_sd(&b))
-                              : simde_mm_cvttsd_si64(simde_mm_load_sd(&b));
+    // Same helpers as recompiled code, so the VM and AOT saturate identically.
+    d.s64 = Op == Fp::kCtid ? rex::ppc::FloatToInt64(b) : rex::ppc::FloatToInt64Trunc(b);
     VM_NEXT_FFWD(d.f64);
   }
   if constexpr (Op == Fp::kCfid) {
@@ -1300,11 +1298,8 @@ VM_HANDLER(FpArith) {
     VM_NEXT_FFWD(d.f64);
   }
   if constexpr (Op == Fp::kCtiwz || Op == Fp::kCtiw) {
-    d.s64 = std::isnan(b) ? int64_t{INT_MIN}
-            : (b >= double(INT_MAX))
-                ? INT_MAX
-                : (Op == Fp::kCtiwz ? simde_mm_cvttsd_si32(simde_mm_load_sd(&b))
-                                    : simde_mm_cvtsd_si32(simde_mm_load_sd(&b)));
+    // SIMDe's cvtsd_si32 returned INT_MIN for 2147483646.5 (rounds to INT_MAX, which fits).
+    d.s64 = Op == Fp::kCtiwz ? rex::ppc::FloatToInt32Trunc(b) : rex::ppc::FloatToInt32(b);
     VM_NEXT_FFWD(d.f64);
   }
   const double v = Single ? static_cast<double>(static_cast<float>(r)) : r;

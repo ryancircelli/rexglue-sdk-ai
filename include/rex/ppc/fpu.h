@@ -389,7 +389,12 @@ namespace detail {
 [[nodiscard]] REX_NOINLINE REX_PRESERVE_ALL inline u32 DoubleToSingle(f64 x) noexcept {
   const u32 bits = std::bit_cast<u32>(static_cast<f32>(x));
   if ((bits & 0x7FFFFFFFu) == 0) [[unlikely]] {
-    const u64 bits64 = std::bit_cast<u64>(x);
+    u64 bits64 = std::bit_cast<u64>(x);
+#if defined(__GNUC__)
+    // Opaque to the optimizer: Clang otherwise folds the integer test below into fcmp d0, #0.0,
+    // which host FZ flushes, losing double subnormals under sticky FTZ with RP/RM.
+    __asm__("" : "+r"(bits64));
+#endif
     const u32 sign = static_cast<u32>(bits64 >> 32) & kSign32;
     if ((bits64 << 1) != 0) [[unlikely]] {
       // Rounds in steps of the smallest denormal; a carry into bit 23 gives the smallest normal.

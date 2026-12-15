@@ -58,7 +58,9 @@ struct FPSCRPlatform {
   static u32 GetCSR() noexcept { return simde_mm_getcsr(); }
 
   /** Writes MXCSR. */
-  static void SetCSR(u32 csr) noexcept { simde_mm_setcsr(csr); }
+  static void SetCSR(u32 csr, [[maybe_unused]] const void* owner = nullptr) noexcept {
+    simde_mm_setcsr(csr);
+  }
 
   /**
    * Masks every floating point exception in a control word.
@@ -93,9 +95,14 @@ struct FPSCRPlatform {
     return static_cast<u32>(csr);
   }
 
-  /** Writes FPCR. */
-  static inline void SetCSR(u32 csr) noexcept {
-    __asm__ __volatile__("msr fpcr, %0" : : "r"(static_cast<u64>(csr)));
+  /**
+   * Writes FPCR. The memory clobber stops LLVM hoisting loop-invariant FP loads and ops above the
+   * write, which would run them under the old flush mode. Recompiled code takes its context as a
+   * restrict reference, so the clobber alone does not cover it: owner, a pointer into that
+   * context, tells LLVM the write may touch the whole context too.
+   */
+  static inline void SetCSR(u32 csr, const void* owner = nullptr) noexcept {
+    __asm__ __volatile__("msr fpcr, %0" : : "r"(static_cast<u64>(csr)), "r"(owner) : "memory");
   }
 
   /**
@@ -300,7 +307,7 @@ struct FPSCRRegister {
    */
   void SetCSR(u32 value) noexcept {
     Platform::InitHostExceptions(value);
-    Platform::SetCSR(value);
+    Platform::SetCSR(value, this);
   }
 
   /** Restores the guest owned bits of csr from a saved word. */
