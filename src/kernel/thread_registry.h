@@ -99,14 +99,21 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
   std::vector<u32> GetThreadNotifications();
 
  private:
+  struct ThreadEntry {
+    u32 id;
+    std::unique_ptr<KernelThread> thread;
+  };
+
   static void Dispose(std::unique_ptr<KernelThread> thread);
 
   TitleRuntime& runtime_;
   ObjectTable& table_;
+  const u64 registry_id_;
   rex::platform::RankedSharedMutex mutex_{rex::platform::lock_rank::kThreadRegistry};
-  std::unordered_map<u32, std::unique_ptr<KernelThread>> threads_;
+  std::vector<ThreadEntry> threads_;
   std::atomic<u32> next_id_{0};
-  rex::platform::RankedMutex fiber_mutex_{rex::platform::LockRank::kLeaf};
+  rex::platform::RankedSharedMutex fiber_mutex_{rex::platform::LockRank::kLeaf};
+  std::atomic<u64> fiber_generation_{1};
   rex::platform::RankedMutex notify_mutex_{rex::platform::LockRank::kLeaf};
   std::vector<u32> thread_notifications_;
   std::unordered_map<u32, GuestFiber> fiber_map_;

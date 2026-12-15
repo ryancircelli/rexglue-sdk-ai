@@ -72,6 +72,7 @@ struct GuestFiber {
   u32 guest_context_addr;
   u32 guest_stack_bottom; /**< First byte of the guest stack allocation, 0 for a thread fiber. */
   bool is_thread_fiber;   /**< True for ConvertThreadToFiber, whose stack the thread owns. */
+  PPCFunc* start_fn = nullptr; /**< Guest entry function for CreateFiber fibers, null for thread fibers. */
 };
 
 /** Waits on host and guest objects for XAM. A wait on a guest thread throws ThreadStop when the

@@ -13,8 +13,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
-#include <list>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -142,11 +142,12 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   u32 dpc_list_head_ = 0;
   u32 dpc_stack_base_ = 0;
   u32 dpc_stack_top_ = 0;
+  std::atomic<bool> dpc_queue_empty_{true};
   std::atomic<bool> draining_{false};
   rex::platform::RankedMutex dpc_mutex_{rex::platform::lock_rank::kDPC};
   rex::platform::RankedMutex dispatch_mutex_{rex::platform::LockRank::kLeaf};
   std::condition_variable_any dispatch_cond_;
-  std::list<rex::MoveOnlyFunction<void()>> dispatch_queue_;
+  std::deque<rex::MoveOnlyFunction<void()>> dispatch_queue_;
   bool dispatch_busy_ = false;
   std::atomic<bool> dispatch_thread_running_{false};
   X_HANDLE dispatch_thread_ = 0;

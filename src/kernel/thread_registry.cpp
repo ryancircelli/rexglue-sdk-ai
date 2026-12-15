@@ -2,6 +2,8 @@
 #include "kernel/guest_stack.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
@@ -21,12 +23,37 @@
 
 namespace rex::kernel {
 
+namespace {
+
+std::atomic<u64> g_next_registry_id{1};
+
+struct FiberCacheSlot {
+  u64 registry_id = 0;
+  u64 generation = 0;
+  u32 address = 0;
+  GuestFiber info{};
+};
+
+struct FiberCache {
+  static constexpr size_t kSlots = 4;
+  std::array<FiberCacheSlot, kSlots> slots{};
+  size_t next_victim = 0;
+};
+
+thread_local FiberCache t_fiber_cache;
+
+}  // namespace
+
 ThreadRef::~ThreadRef() {
   registry->MarkHandlesClosed(thread_id);
 }
 
 ThreadRegistry::ThreadRegistry(TitleRuntime& runtime, ObjectTable& table)
-    : runtime_(runtime), table_(table) {}
+    : runtime_(runtime),
+      table_(table),
+      registry_id_(g_next_registry_id.fetch_add(1, std::memory_order_relaxed)) {
+  threads_.reserve(16);
+}
 
 ThreadRegistry::~ThreadRegistry() = default;
 
@@ -116,7 +143,14 @@ Result<X_HANDLE> ThreadRegistry::Launch(std::unique_ptr<KernelThread> thread) {
     std::unique_lock lock(mutex_);
     if (!raw->IsGuestThread() ||
         (!StateOf(runtime_).IsTerminatingTitle() && !StateOf(runtime_).IsRetiringGuestThreads())) {
-      threads_.emplace(raw->GetThreadID(), std::move(thread));
+      const u32 id = raw->GetThreadID();
+      if (threads_.empty() || threads_.back().id < id) [[likely]] {
+        threads_.push_back(ThreadEntry{id, std::move(thread)});
+      } else {
+        auto it = std::lower_bound(threads_.begin(), threads_.end(), id,
+                                   [](const ThreadEntry& e, u32 key) { return e.id < key; });
+        threads_.insert(it, ThreadEntry{id, std::move(thread)});
+      }
       published = true;
     }
   }
@@ -134,19 +168,23 @@ bool ThreadRegistry::DropStoppedGuestThreads() {
   std::vector<std::unique_ptr<KernelThread>> dropped;
   {
     std::unique_lock lock(mutex_);
-    for (const auto& [id, thread] : threads_) {
-      if (thread->IsGuestThread() && thread->IsRunning()) {
+    for (const auto& entry : threads_) {
+      if (entry.thread->IsGuestThread() && entry.thread->IsRunning()) {
         return false;
       }
     }
-    for (auto it = threads_.begin(); it != threads_.end();) {
-      if (it->second->IsGuestThread()) {
-        dropped.push_back(std::move(it->second));
-        it = threads_.erase(it);
+    auto out = threads_.begin();
+    for (auto it = threads_.begin(); it != threads_.end(); ++it) {
+      if (it->thread->IsGuestThread()) {
+        dropped.push_back(std::move(it->thread));
       } else {
-        ++it;
+        if (out != it) {
+          *out = std::move(*it);
+        }
+        ++out;
       }
     }
+    threads_.erase(out, threads_.end());
   }
   for (auto& thread : dropped) {
     // Its handle stays in the table until the restore replaces it; id 0 keeps that from
@@ -161,7 +199,7 @@ bool ThreadRegistry::DropStoppedGuestThreads() {
     thread->scratch_address_ = 0;
     thread->stack_alloc_base_ = 0;
     thread->pcr_address_ = 0;
-    thread->guest_object_ptr_ = 0;
+    thread->SetGuestObject(0);
     Dispose(std::move(thread));
   }
   return true;
@@ -169,10 +207,10 @@ bool ThreadRegistry::DropStoppedGuestThreads() {
 
 ThreadPin ThreadRegistry::FindMainGuestThread() {
   std::shared_lock lock(mutex_);
-  for (const auto& [id, thread] : threads_) {
-    if (thread->IsGuestThread() && thread->IsMainThread()) {
-      thread->pins.Pin();
-      return ThreadPin(thread.get());
+  for (const auto& entry : threads_) {
+    if (entry.thread->IsGuestThread() && entry.thread->IsMainThread()) {
+      entry.thread->pins.Pin();
+      return ThreadPin(entry.thread.get());
     }
   }
   return {};
@@ -181,28 +219,37 @@ ThreadPin ThreadRegistry::FindMainGuestThread() {
 X_STATUS ThreadRegistry::AdoptRestored(std::unique_ptr<KernelThread> thread) {
   KernelThread* raw = thread.get();
   raw->registry_ = this;
-  for (u32 id = next_id_.load(); id < raw->GetThreadID() &&
-                                 !next_id_.compare_exchange_weak(id, raw->GetThreadID());) {
+  const u32 id = raw->GetThreadID();
+  for (u32 cur = next_id_.load(); cur < id && !next_id_.compare_exchange_weak(cur, id);) {
   }
   const X_STATUS status = raw->CreateRestored();
   if (XFAILED(status)) {
     return status;
   }
   std::unique_lock lock(mutex_);
-  if (!threads_.emplace(raw->GetThreadID(), std::move(thread)).second) {
+  auto it = std::lower_bound(threads_.begin(), threads_.end(), id,
+                             [](const ThreadEntry& e, u32 key) { return e.id < key; });
+  if (it != threads_.end() && it->id == id) {
     return X_STATUS_OBJECT_NAME_COLLISION;
   }
+  threads_.insert(it, ThreadEntry{id, std::move(thread)});
   return X_STATUS_SUCCESS;
 }
 
 ThreadPin ThreadRegistry::Find(u32 thread_id) {
+  if (KernelThread* self = KernelThread::TryGetCallingThread();
+      self && self->registry_ == this && self->thread_id_ == thread_id) {
+    self->pins.Pin();
+    return ThreadPin(self);
+  }
   std::shared_lock lock(mutex_);
-  auto it = threads_.find(thread_id);
-  if (it == threads_.end()) {
+  auto it = std::lower_bound(threads_.begin(), threads_.end(), thread_id,
+                             [](const ThreadEntry& e, u32 key) { return e.id < key; });
+  if (it == threads_.end() || it->id != thread_id) {
     return {};
   }
-  it->second->pins.Pin();
-  return ThreadPin(it->second.get());
+  it->thread->pins.Pin();
+  return ThreadPin(it->thread.get());
 }
 
 ThreadPin ThreadRegistry::FindByHandle(X_HANDLE handle) {
@@ -217,9 +264,9 @@ std::vector<ThreadPin> ThreadRegistry::All() {
   std::vector<ThreadPin> results;
   std::shared_lock lock(mutex_);
   results.reserve(threads_.size());
-  for (auto& [id, thread] : threads_) {
-    thread->pins.Pin();
-    results.emplace_back(thread.get());
+  for (auto& entry : threads_) {
+    entry.thread->pins.Pin();
+    results.emplace_back(entry.thread.get());
   }
   return results;
 }
@@ -230,9 +277,13 @@ void ThreadRegistry::MarkExited(KernelThread& thread) {
     std::unique_lock lock(mutex_);
     thread.exited_ = true;
     if (thread.handles_closed_) {
-      auto it = threads_.find(thread.GetThreadID());
-      retired = std::move(it->second);
-      threads_.erase(it);
+      const u32 id = thread.GetThreadID();
+      auto it = std::lower_bound(threads_.begin(), threads_.end(), id,
+                                 [](const ThreadEntry& e, u32 key) { return e.id < key; });
+      if (it != threads_.end() && it->id == id) {
+        retired = std::move(it->thread);
+        threads_.erase(it);
+      }
     }
   }
   Dispose(std::move(retired));
@@ -242,13 +293,14 @@ void ThreadRegistry::MarkHandlesClosed(u32 thread_id) {
   std::unique_ptr<KernelThread> retired;
   {
     std::unique_lock lock(mutex_);
-    auto it = threads_.find(thread_id);
-    if (it == threads_.end()) {
+    auto it = std::lower_bound(threads_.begin(), threads_.end(), thread_id,
+                               [](const ThreadEntry& e, u32 key) { return e.id < key; });
+    if (it == threads_.end() || it->id != thread_id) {
       return;
     }
-    it->second->handles_closed_ = true;
-    if (it->second->exited_) {
-      retired = std::move(it->second);
+    it->thread->handles_closed_ = true;
+    if (it->thread->exited_) {
+      retired = std::move(it->thread);
       threads_.erase(it);
     }
   }
@@ -374,19 +426,45 @@ void ThreadRegistry::FreeTLS(PPCContext* context, u32 slot) {
 }
 
 std::optional<GuestFiber> ThreadRegistry::FindFiber(u32 address) {
-  std::lock_guard lock(fiber_mutex_);
+  const u64 gen = fiber_generation_.load(std::memory_order_acquire);
+  auto& cache = t_fiber_cache;
+  for (const auto& slot : cache.slots) {
+    if (slot.address == address && slot.registry_id == registry_id_ && slot.generation == gen)
+        [[likely]] {
+      return slot.info;
+    }
+  }
+
+  std::shared_lock lock(fiber_mutex_);
   auto it = fiber_map_.find(address);
-  return it != fiber_map_.end() ? std::optional<GuestFiber>(it->second) : std::nullopt;
+  if (it == fiber_map_.end()) {
+    return std::nullopt;
+  }
+  const u64 locked_gen = fiber_generation_.load(std::memory_order_relaxed);
+  const GuestFiber found = it->second;
+  size_t idx = cache.next_victim;
+  for (size_t i = 0; i < FiberCache::kSlots; ++i) {
+    if (cache.slots[i].registry_id != registry_id_ || cache.slots[i].generation != locked_gen ||
+        cache.slots[i].address == address) {
+      idx = i;
+      break;
+    }
+  }
+  cache.slots[idx] = FiberCacheSlot{registry_id_, locked_gen, address, found};
+  cache.next_victim = (idx + 1) % FiberCache::kSlots;
+  return found;
 }
 
 void ThreadRegistry::RegisterFiber(u32 address, const GuestFiber& info) {
-  std::lock_guard lock(fiber_mutex_);
+  std::unique_lock lock(fiber_mutex_);
   fiber_map_[address] = info;
+  fiber_generation_.fetch_add(1, std::memory_order_release);
 }
 
 void ThreadRegistry::UnregisterFiber(u32 address) {
-  std::lock_guard lock(fiber_mutex_);
+  std::unique_lock lock(fiber_mutex_);
   fiber_map_.erase(address);
+  fiber_generation_.fetch_add(1, std::memory_order_release);
 }
 
 const char* ThreadRegistry::GetOrCreateFiberName(u32 address, const char* thread_name) {
@@ -406,8 +484,9 @@ const char* ThreadRegistry::GetOrCreateFiberName(u32 address, const char* thread
 void ThreadRegistry::DestroyFibers() {
   decltype(fiber_map_) fibers;
   {
-    std::lock_guard lock(fiber_mutex_);
+    std::unique_lock lock(fiber_mutex_);
     fibers.swap(fiber_map_);
+    fiber_generation_.fetch_add(1, std::memory_order_release);
   }
   for (auto& [guest_addr, info] : fibers) {
     if (info.host_fiber && !info.is_thread_fiber) {
@@ -439,12 +518,8 @@ std::vector<u32> ThreadRegistry::GetThreadNotifications() {
   return thread_notifications_;
 }
 
-}  // namespace rex::kernel
-
-namespace rex::kernel {
-
 bool ThreadRegistry::HasGuestFibers() {
-  std::lock_guard lock(fiber_mutex_);
+  std::shared_lock lock(fiber_mutex_);
   for (const auto& [address, fiber] : fiber_map_) {
     if (!fiber.is_thread_fiber) {
       return true;

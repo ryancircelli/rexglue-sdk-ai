@@ -330,10 +330,16 @@ std::jthread Spawn(std::string_view name, F&& fn) {
 }  // namespace rex::platform
 
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#if defined(REX_ARCH_ARM64) && !defined(__ARM_FEATURE_PAC_DEFAULT) && \
+    !defined(__ARM_FEATURE_BTI_DEFAULT)
+#define REX_FIBER_USE_ARM64_ASM 1
+#else
+#define REX_FIBER_USE_ARM64_ASM 0
 #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700
 #endif
 #include <ucontext.h>
+#endif
 #include <cstdint>
 #include <vector>
 #endif
@@ -377,7 +383,17 @@ struct REX_API Fiber {
   void* handle_ = nullptr;
   bool is_thread_fiber_ = false;
 #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#if REX_FIBER_USE_ARM64_ASM
+  // AAPCS64 callee-saved state (x19-x28, fp, lr, sp, d8-d15). x18 is reserved by Apple Darwin.
+  struct alignas(16) Arm64Context {
+    u64 x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30;
+    u64 sp, pad;
+    u64 d8, d9, d10, d11, d12, d13, d14, d15;
+  };
+  Arm64Context context_{};
+#else
   ucontext_t context_{};
+#endif
   void* stack_ = nullptr;  // mmap'd: guard page at the low end, pages committed on touch
   size_t stack_size_ = 0;
   void (*entry_)(void*) = nullptr;

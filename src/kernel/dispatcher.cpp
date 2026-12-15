@@ -205,6 +205,7 @@ bool Dispatcher::Queue(u32 dpc, u32 arg1, u32 arg2) {
   object->arg1 = arg1;
   object->arg2 = arg2;
   kernel::InsertTailList(dpc_list_head_, dpc + kDPCListEntryOffset, memory);
+  dpc_queue_empty_.store(false, std::memory_order_seq_cst);
   return true;
 }
 
@@ -217,13 +218,20 @@ bool Dispatcher::Remove(u32 dpc) {
   }
   kernel::RemoveEntryList(&object->list_entry, memory);
   object->inserted_number = 0;
+  auto* head = memory->TranslateVirtual<X_LIST_ENTRY*>(dpc_list_head_);
+  if (kernel::IsListEmpty(head, memory)) {
+    dpc_queue_empty_.store(true, std::memory_order_release);
+  }
   return true;
 }
 
 bool Dispatcher::HasQueuedDPCs() {
   auto* memory = StateOf(runtime_).GetAddressSpace();
   std::lock_guard lock(dpc_mutex_);
-  return !kernel::IsListEmpty(memory->TranslateVirtual<X_LIST_ENTRY*>(dpc_list_head_), memory);
+  const bool empty =
+      kernel::IsListEmpty(memory->TranslateVirtual<X_LIST_ENTRY*>(dpc_list_head_), memory);
+  dpc_queue_empty_.store(empty, std::memory_order_release);
+  return !empty;
 }
 
 std::optional<Dispatcher::QueuedDPC> Dispatcher::PopDPC() {
@@ -231,11 +239,15 @@ std::optional<Dispatcher::QueuedDPC> Dispatcher::PopDPC() {
   std::lock_guard lock(dpc_mutex_);
   auto* head = memory->TranslateVirtual<X_LIST_ENTRY*>(dpc_list_head_);
   if (kernel::IsListEmpty(head, memory)) {
+    dpc_queue_empty_.store(true, std::memory_order_release);
     return std::nullopt;
   }
   const u32 address = kernel::RemoveHeadList(head, memory) - kDPCListEntryOffset;
   auto* object = memory->TranslateVirtual<X_KDPC*>(address);
   object->inserted_number = 0;
+  if (kernel::IsListEmpty(head, memory)) {
+    dpc_queue_empty_.store(true, std::memory_order_release);
+  }
   return QueuedDPC{address, object->routine, object->context, object->arg1, object->arg2};
 }
 
@@ -256,20 +268,23 @@ void Dispatcher::RunQueuedDPCs(ThreadState& state) {
 }
 
 void Dispatcher::Drain() {
+  if (dpc_queue_empty_.load(std::memory_order_acquire)) [[likely]] {
+    return;
+  }
   ThreadState* state = ThreadState::Get();
   if (!state || !state->GetContext()->r13.u64 || !dpc_stack_top_ || t_interrupt_depth ||
       t_draining) {
     return;
   }
-  while (HasQueuedDPCs()) {
+  while (!dpc_queue_empty_.load(std::memory_order_seq_cst)) {
     bool expected = false;
-    if (!draining_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    if (!draining_.compare_exchange_strong(expected, true, std::memory_order_seq_cst)) {
       return;
     }
     t_draining = true;
     RunQueuedDPCs(*state);
     t_draining = false;
-    draining_.store(false, std::memory_order_release);
+    draining_.store(false, std::memory_order_seq_cst);
   }
 }
 
@@ -286,8 +301,11 @@ void Dispatcher::PostDrain() {
 }
 
 bool Dispatcher::IsDispatchThread() const {
-  return dispatch_thread_ && KernelThread::IsInThread() &&
-         KernelThread::GetCallingThread()->GetHandle() == dispatch_thread_;
+  if (!dispatch_thread_) {
+    return false;
+  }
+  KernelThread* self = KernelThread::TryGetCallingThread();
+  return self && self->GetHandle() == dispatch_thread_;
 }
 
 bool Dispatcher::IsRunning() const {
@@ -317,7 +335,7 @@ void Dispatcher::DispatchTimerExpiry(u64 generation,
 
 bool Dispatcher::TryAbandonForRewind() {
   std::vector<std::weak_ptr<rex::platform::TimerQueueWaitItem>> old_timers;
-  std::list<rex::MoveOnlyFunction<void()>> old_work;
+  std::deque<rex::MoveOnlyFunction<void()>> old_work;
   {
     // Timer callbacks may enqueue dispatch work. Use the same order and never wait
     // for a lock that may be owned by a suspended title thread.
@@ -331,6 +349,8 @@ bool Dispatcher::TryAbandonForRewind() {
     std::unique_lock expiry(expiry_mutex_, std::try_to_lock);
     if (!expiry) return false;
     timer_generation_.fetch_add(1, std::memory_order_acq_rel);
+    // Restored guest memory may repopulate dpc_list_head_; force the next Drain to inspect it.
+    dpc_queue_empty_.store(false, std::memory_order_release);
     old_timers.swap(timer_expiries_);
     old_work.swap(dispatch_queue_);
   }

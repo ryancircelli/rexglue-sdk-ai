@@ -16,12 +16,15 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include <rex/assert.h>
 #include <rex/kernel/types/status.h>
@@ -120,6 +123,9 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   static KernelThread* GetCallingThread();
 
+  /** Returns the calling thread without asserting, or null on a non-kernel thread. */
+  static KernelThread* TryGetCallingThread() noexcept;
+
   static u32 GetCurrentThreadHandle();
 
   /**
@@ -145,7 +151,7 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   TitleRuntime& GetRuntime() const { return *runtime_; }
 
-  kernel::GuestAddressSpace* GetAddressSpace() const;
+  kernel::GuestAddressSpace* GetAddressSpace() const { return memory_; }
 
   /**
    * @return The handle, 0 before launch.
@@ -157,7 +163,11 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   /** Returns the thread block as a host pointer. */
   template <typename T>
   T* GetGuestObject() {
-    return GetAddressSpace()->TranslateVirtual<T*>(guest_object_ptr_);
+    if constexpr (std::is_same_v<T, X_KTHREAD>) {
+      return kthread_;
+    } else {
+      return memory_->TranslateVirtual<T*>(guest_object_ptr_);
+    }
   }
 
   // A copy: SetName may replace the name on another thread at any time.
@@ -184,9 +194,9 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   bool IsMainThread() const override { return main_thread_; }
 
-  bool IsRunning() const { return running_; }
+  bool IsRunning() const { return running_.load(std::memory_order_acquire); }
   /** Set once the thread has begun to finish; it runs no guest code after. */
-  bool IsExiting() const { return exiting_; }
+  bool IsExiting() const { return exiting_.load(std::memory_order_acquire); }
   /** True while the thread waits in its own NtSuspendThread for a resume (read with threads parked). */
   bool IsSelfSuspendWaiting() const {
     return self_suspend_waiting_.load(std::memory_order_acquire) &&
@@ -268,12 +278,24 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
    * @param value_out Receives the value.
    * @return True when the slot is in range.
    */
-  bool GetTLSValue(u32 slot, u32* value_out) const;
+  bool GetTLSValue(u32 slot, u32* value_out) const {
+    if (slot >= tls_slot_count_.load(std::memory_order_acquire)) [[unlikely]] {
+      return false;
+    }
+    *value_out = memory::load<be_u32>(tls_dynamic_host_ + static_cast<size_t>(slot) * 4);
+    return true;
+  }
 
   /**
    * @return True when the slot is in range.
    */
-  bool SetTLSValue(u32 slot, u32 value);
+  bool SetTLSValue(u32 slot, u32 value) {
+    if (slot >= tls_slot_count_.load(std::memory_order_acquire)) [[unlikely]] {
+      return false;
+    }
+    memory::store<be_u32>(tls_dynamic_host_ + static_cast<size_t>(slot) * 4, value);
+    return true;
+  }
 
   u32 GetSuspendCount();
 
@@ -300,7 +322,7 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   rex::platform::Thread* GetThread() { return thread_.get(); }
 
-  kernel::ThreadState* GetThreadState() { return thread_state_.get(); }
+  kernel::ThreadState* GetThreadState() { return thread_state_ ? &*thread_state_ : nullptr; }
 
   /** What a save point keeps of a guest thread; guest memory holds the rest. */
   struct SaveRecord {
@@ -348,12 +370,18 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   CreationParams creation_params_ = {0, 0, 0, 0, 0, 0};
 
+  static constexpr u32 kScratchArgsSize = 64;
+  static constexpr u32 kApcPoolSlots = 8;
+  static constexpr u32 kScratchBlockSize = kScratchArgsSize + kApcPoolSlots * XAPC::kSize;
+
   u32 thread_id_ = 0;
-  /** Guest address of the scratch block that carries the arguments of APC kernel routine calls. */
+  /** Guest address of the scratch block holding APC dispatch args and the inline APC slot pool. */
   u32 scratch_address_ = 0;
-  u32 scratch_size_ = 0; /**< Size in bytes of the scratch block, 64. */
+  u32 scratch_size_ = 0;
+  std::atomic<u32> apc_pool_free_mask_{0};
   u32 tls_static_address_ = 0;
   u32 tls_dynamic_address_ = 0;
+  u8* tls_dynamic_host_ = nullptr;
   /** Number of 4 byte dynamic TLS slots, read by the TLS accessors for bounds checks. */
   std::atomic<u32> tls_slot_count_{0};
   u32 pcr_address_ = 0;
@@ -379,16 +407,16 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   /** Copy of the name cut to 63 characters, readable by a crash report without locking. */
   std::array<char, 64> crash_name_{};
   std::atomic<u8> crash_name_length_{0};
-  std::unique_ptr<kernel::ThreadState> thread_state_;
+  std::optional<kernel::ThreadState> thread_state_;
 
   i32 priority_ = 0;
 
-  struct SuspendWait;
   /**
-   * Holds the mutex that guards the suspend count in the X_KTHREAD and suspend_deferred_, and the
-   * condition variable Resume signals to release a thread waiting in a deferred suspend.
+   * Guards the suspend count in the X_KTHREAD and suspend_deferred_; suspend_cv_ is signaled by
+   * Resume to release a thread waiting in a deferred suspend.
    */
-  std::unique_ptr<SuspendWait> suspend_wait_;
+  std::mutex suspend_mutex_;
+  std::condition_variable suspend_cv_;
   /** True when Suspend could not stop the thread, which suspends itself at its next CheckStop. */
   std::atomic<bool> suspend_deferred_{false};
   std::atomic<bool> self_suspend_waiting_{false};
@@ -419,7 +447,9 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   /** Ends a created host thread that never ran, and waits until it has ended. */
   void Abandon();
   void SetHandle(X_HANDLE handle) { handle_ = handle; }
-  void SetGuestObject(u32 address) { guest_object_ptr_ = address; }
+  void SetGuestObject(u32 address);
+  u32 AllocAPCBlock();
+  void FreeAPCBlock(u32 apc_ptr);
   int Execute();
   void Finish(int exit_code);
   [[noreturn]] static void ThrowStop();
@@ -451,9 +481,11 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
   void WriteExitState(u32 exit_code);
 
   TitleRuntime* runtime_;
+  kernel::GuestAddressSpace* memory_ = nullptr;
   ThreadRegistry* registry_ = nullptr;
   X_HANDLE handle_ = 0;
   u32 guest_object_ptr_ = 0;
+  X_KTHREAD* kthread_ = nullptr;
   rex::MoveOnlyFunction<int()> host_fn_;
   std::function<int(KernelThread&)> restore_park_;
   std::atomic<bool> released_{false};

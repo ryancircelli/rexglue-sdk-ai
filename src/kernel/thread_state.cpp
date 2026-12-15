@@ -24,7 +24,9 @@ void detail::AbortNoRuntime() {
                rex::platform::GetCallerThreadID());
 }
 
-thread_local ThreadState* thread_state = nullptr;
+namespace {
+thread_local ThreadState* t_thread_state = nullptr;
+}  // namespace
 
 ThreadState::ThreadState(u32 thread_id, u32 stack_base, u32 pcr_address, GuestAddressSpace* memory,
                          TitleRuntime* runtime)
@@ -44,17 +46,17 @@ ThreadState::ThreadState(u32 thread_id, u32 stack_base, u32 pcr_address, GuestAd
 }
 
 ThreadState::~ThreadState() {
-  if (thread_state == this) {
-    thread_state = nullptr;
+  if (t_thread_state == this) {
+    t_thread_state = nullptr;
   }
 }
 
 void ThreadState::Bind(ThreadState* state) {
-  thread_state = state;
+  t_thread_state = state;
 }
 
 ThreadState* ThreadState::Get() {
-  return thread_state;
+  return t_thread_state;
 }
 
 u32 ThreadState::GetBoundThreadID() {

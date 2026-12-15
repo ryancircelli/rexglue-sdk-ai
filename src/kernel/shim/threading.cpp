@@ -49,7 +49,7 @@ struct GuestThreadPtrs {
 
 GuestThreadPtrs GetGuestThreadPtrs(KernelThread* thread) {
   auto* ctx = thread->GetThreadState()->GetContext();
-  auto* mem = StateOf(thread->GetRuntime()).GetAddressSpace();
+  auto* mem = thread->GetAddressSpace();
   auto* pcr = mem->TranslateVirtual<X_KPCR*>(static_cast<u32>(ctx->r13.u64));
   auto* kthread =
       mem->TranslateVirtual<X_KTHREAD*>(static_cast<u32>(pcr->prcb_data.current_thread));
@@ -66,29 +66,29 @@ void UpdateGuestStackPointers(X_KTHREAD* kthread, X_KPCR* pcr, PPCContext* ctx, 
   ctx->r1.u64 = sp;
 }
 
-struct FiberEntryData {
-  PPCFunc* start_fn;
-  u32 guest_fiber_addr;
-  TitleRuntime* runtime;
-};
-
 static void FiberEntryPoint(void* raw_arg) {
-  auto args = std::unique_ptr<FiberEntryData>(static_cast<FiberEntryData*>(raw_arg));
+  const u32 guest_fiber_addr = static_cast<u32>(reinterpret_cast<uintptr_t>(raw_arg));
   auto* thread = KernelThread::GetCallingThread();
-  auto* mem = StateOf(*args->runtime).GetAddressSpace();
+  TitleRuntime& runtime = thread->GetRuntime();
+  auto* mem = thread->GetAddressSpace();
   PPCContext& ctx = *thread->GetThreadState()->GetContext();
-  ctx.fpscr.SetCSR(ctx.fpscr.csr);
+  if (rex::ppc::FPSCRPlatform::GetCSR() != ctx.fpscr.csr) [[unlikely]] {
+    ctx.fpscr.SetCSR(ctx.fpscr.csr);
+  }
 
-  auto* fiber = mem->TranslateVirtual<X_FIBER_CONTEXT*>(args->guest_fiber_addr);
+  auto* fiber = mem->TranslateVirtual<X_FIBER_CONTEXT*>(guest_fiber_addr);
   ctx.r3.u64 = static_cast<u32>(fiber->fiber_data);
 #if !REX_PLATFORM_WIN32
   rex::platform::GetSEHThreadState().top = nullptr;
 #endif
 
-  try {
-    args->start_fn(ctx, mem->GetVirtualMembase());
-  } catch (const rex::ThreadStop& stop) {
-    thread->RequestStop(stop.exit_code);
+  const auto info = runtime.GetThreadRegistry().FindFiber(guest_fiber_addr);
+  if (info && info->start_fn) {
+    try {
+      info->start_fn(ctx, mem->GetVirtualMembase());
+    } catch (const rex::ThreadStop& stop) {
+      thread->RequestStop(stop.exit_code);
+    }
   }
 
   if (thread->GetMainFiber()) {
@@ -189,8 +189,7 @@ REX_SHIM_FN(ConvertFiberToThread, u32) {
 REX_SHIM_FN(CreateFiber, u32, u32 dwStackSize, u32 lpStartAddress, MappedVoid lpParameter) {
   auto* thread = KernelThread::GetCallingThread();
   TitleRuntime& runtime = thread->GetRuntime();
-  auto* mem = StateOf(runtime).GetAddressSpace();
-  auto [kthread, pcr, ctx, _mem] = GetGuestThreadPtrs(thread);
+  auto [kthread, pcr, ctx, mem] = GetGuestThreadPtrs(thread);
 
   const auto* process =
       mem->TranslateVirtual<const X_KPROCESS*>(static_cast<u32>(kthread->process));
@@ -225,20 +224,19 @@ REX_SHIM_FN(CreateFiber, u32, u32 dwStackSize, u32 lpStartAddress, MappedVoid lp
   fiber->sp_save = initial_sp;
 
   // Recompiled code needs the same host stack on a fiber as on a thread (pages commit on touch).
-  const size_t host_stack = 16_MiB;
-  auto args_owner = std::make_unique<FiberEntryData>(FiberEntryData{
-      start_fn,
-      buf_addr,
-      &runtime,
-  });
-  auto* host_fiber = rex::platform::Fiber::Create(host_stack, FiberEntryPoint, args_owner.get());
-  if (host_fiber) {
-    std::ignore = args_owner.release();
+  constexpr size_t kHostStack = 16_MiB;
+  auto* host_fiber = rex::platform::Fiber::Create(
+      kHostStack, FiberEntryPoint, reinterpret_cast<void*>(static_cast<uintptr_t>(buf_addr)));
+  if (!host_fiber) {
+    mem->SystemHeapFree(buf_addr);
+    FreeGuestStack(*mem, stack->alloc_base);
+    kthread->last_error = 8;
+    return 0;
   }
 
   runtime.GetThreadRegistry().RegisterFiber(
       buf_addr, GuestFiber{host_fiber, kernel::GetCurrentState().fiber_count++, buf_addr,
-                           stack->alloc_base, false});
+                           stack->alloc_base, false, start_fn});
 
   REXKRNL_DEBUG("CreateFiber: fiber={:#010x} start={:#010x} stack={:#x} param={:#010x}", buf_addr,
                 lpStartAddress, guest_stack_size, lpParameter.GetGuestAddress());
@@ -248,8 +246,7 @@ REX_SHIM_FN(CreateFiber, u32, u32 dwStackSize, u32 lpStartAddress, MappedVoid lp
 REX_SHIM_FN(DeleteFiber, void, MappedVoid lpFiber) {
   auto* thread = KernelThread::GetCallingThread();
   TitleRuntime& runtime = thread->GetRuntime();
-  auto* mem = StateOf(runtime).GetAddressSpace();
-  auto [kthread, pcr, ctx, _mem] = GetGuestThreadPtrs(thread);
+  auto [kthread, pcr, ctx, mem] = GetGuestThreadPtrs(thread);
   u32 fiber_addr = lpFiber.GetGuestAddress();
 
   if (static_cast<u32>(kthread->fiber_ptr) == fiber_addr) {
@@ -278,17 +275,21 @@ REX_SHIM_FN(DeleteFiber, void, MappedVoid lpFiber) {
 REX_SHIM_FN(SwitchToFiber, void, MappedVoid lpFiber) {
   auto* thread = KernelThread::GetCallingThread();
   TitleRuntime& runtime = thread->GetRuntime();
-  auto* mem = StateOf(runtime).GetAddressSpace();
-  auto [kthread, pcr, ctx, _mem] = GetGuestThreadPtrs(thread);
-  u32 target_addr = lpFiber.GetGuestAddress();
+  auto [kthread, pcr, ctx, mem] = GetGuestThreadPtrs(thread);
+  const u32 target_addr = lpFiber.GetGuestAddress();
+  const u32 current_addr = static_cast<u32>(kthread->fiber_ptr);
+
+  if (current_addr && current_addr == target_addr) [[unlikely]] {
+    KernelThread::CheckStop();
+    return;
+  }
 
   auto target_info = runtime.GetThreadRegistry().FindFiber(target_addr);
-  if (!target_info || !target_info->host_fiber) {
+  if (!target_info || !target_info->host_fiber) [[unlikely]] {
     REXKRNL_WARN("SwitchToFiber: no valid fiber for {:#010x}, skipping", target_addr);
     return;
   }
 
-  u32 current_addr = static_cast<u32>(kthread->fiber_ptr);
   if (current_addr) {
     auto* current_fiber = mem->TranslateVirtual<X_FIBER_CONTEXT*>(current_addr);
     ctx->SaveNonVolatiles(current_fiber->register_save_area);
@@ -322,7 +323,9 @@ REX_SHIM_FN(SwitchToFiber, void, MappedVoid lpFiber) {
 #if !REX_PLATFORM_WIN32
   rex::platform::GetSEHThreadState().top = scope;
 #endif
-  ctx->fpscr.SetCSR(ctx->fpscr.csr);
+  if (rex::ppc::FPSCRPlatform::GetCSR() != ctx->fpscr.csr) [[unlikely]] {
+    ctx->fpscr.SetCSR(ctx->fpscr.csr);
+  }
   KernelThread::CheckStop();
 }
 

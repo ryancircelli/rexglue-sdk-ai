@@ -764,3 +764,134 @@ REX_TEST_CASE("A thread name read while another thread renames it is always whol
     CHECK(whole);
   });
 }
+
+REX_TEST_CASE(
+    "threads: inline APC pool handles overflow, FIFO delivery, reuse, and critical regions",
+    "[kernel][threads][apc]") {
+  static std::vector<u32> g_seen_args;
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto* self = rex::kernel::KernelThread::GetCallingThread();
+    auto* dispatcher = StateOf(c.GetRuntime()).GetFunctionDispatcher();
+    const u32 routine = dispatcher->AllocateThunk(
+        +[](PPCContext& ctx, u8*) {
+          g_seen_args.push_back(ctx.r3.u32 + ctx.r4.u32 * 100 + ctx.r5.u32 * 10000);
+          ctx.r3.u64 = 0;
+        },
+        0);
+    REQUIRE(routine != 0);
+
+    // Queue 16 APCs at once (exceeding the 8-slot inline pool) across 2 batches to exercise
+    // both pool allocation, heap overflow fallback, and slot reclamation.
+    constexpr u32 kBatch = 16;
+    for (int batch = 0; batch < 2; ++batch) {
+      g_seen_args.clear();
+      CHECK_FALSE(self->HasPendingAPCs());
+
+      self->EnterCriticalRegion();
+      for (u32 i = 0; i < kBatch; ++i) {
+        self->EnqueueAPC(routine, i, i + 1, static_cast<u32>(batch));
+      }
+      // Inside a critical region, HasPendingAPCs must report false and DeliverAPCs must not run.
+      CHECK_FALSE(self->HasPendingAPCs());
+      self->DeliverAPCs();
+      CHECK(g_seen_args.empty());
+
+      self->LeaveCriticalRegion();
+      CHECK(self->HasPendingAPCs());
+      self->DeliverAPCs();
+      CHECK_FALSE(self->HasPendingAPCs());
+
+      REQUIRE(g_seen_args.size() == kBatch);
+      for (u32 i = 0; i < kBatch; ++i) {
+        CHECK(g_seen_args[i] == i + (i + 1) * 100 + static_cast<u32>(batch) * 10000);
+      }
+    }
+
+    // Verify rundown cleanly frees both pooled and overflow APCs on thread exit.
+    const u32 child = c.Spawn([routine](Caller&) {
+      auto* t = rex::kernel::KernelThread::GetCallingThread();
+      for (u32 i = 0; i < 12; ++i) {
+        t->EnqueueAPC(routine, i, 0, 0);
+      }
+    });
+    Join(c, child);
+  });
+}
+
+REX_TEST_CASE("threads: TryGetCallingThread and ThreadRegistry::Find self fast path",
+              "[kernel][threads]") {
+  CHECK(rex::kernel::KernelThread::TryGetCallingThread() == nullptr);
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto* self = rex::kernel::KernelThread::GetCallingThread();
+    CHECK(rex::kernel::KernelThread::TryGetCallingThread() == self);
+
+    auto& registry = c.GetRuntime().GetThreadRegistry();
+    auto self_pin = registry.Find(self->GetThreadID());
+    REQUIRE(self_pin);
+    CHECK(self_pin.GetThread() == self);
+
+    // Cross-thread lookup and non-existent ID lookup still work via sorted flat table.
+    auto missing = registry.Find(0x7FFFFF00u);
+    CHECK_FALSE(missing);
+
+    auto gate_p = std::make_shared<std::promise<void>>();
+    auto gate = gate_p->get_future().share();
+    auto child_id = std::make_shared<std::atomic<u32>>(0);
+    const u32 handle = c.Spawn([gate, child_id](Caller&) {
+      child_id->store(rex::kernel::KernelThread::GetCallingThread()->GetThreadID(),
+                      std::memory_order_release);
+      gate.wait();
+    });
+    while (child_id->load(std::memory_order_acquire) == 0) {
+      std::this_thread::yield();
+    }
+    auto other_pin = registry.Find(child_id->load(std::memory_order_acquire));
+    REQUIRE(other_pin);
+    CHECK(other_pin->GetThreadID() == child_id->load(std::memory_order_acquire));
+    other_pin.Reset();
+    gate_p->set_value();
+    Join(c, handle);
+  });
+}
+
+REX_TEST_CASE("threads: concurrent DPC queue and drain delivers every queued DPC without loss",
+              "[kernel][threads][dpc]") {
+  static std::atomic<u32> g_dpc_total{0};
+  g_dpc_total.store(0, std::memory_order_relaxed);
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto* dispatcher = StateOf(c.GetRuntime()).GetFunctionDispatcher();
+    const u32 thunk = dispatcher->AllocateThunk(
+        +[](PPCContext& ctx, u8*) {
+          g_dpc_total.fetch_add(1, std::memory_order_relaxed);
+          ctx.r3.u64 = 0;
+        },
+        0);
+    REQUIRE(thunk != 0);
+
+    constexpr int kWorkers = 4;
+    constexpr int kIters = 250;
+    std::vector<u32> handles;
+    handles.reserve(kWorkers);
+    for (int w = 0; w < kWorkers; ++w) {
+      handles.push_back(c.Spawn([thunk](Caller& t) {
+        const u32 dpc = t.Alloc(0x20);
+        t.Kernel("KeInitializeDpc", {dpc, thunk, 0});
+        for (int i = 0; i < kIters; ++i) {
+          // Spin until this thread's own KDPC is accepted (re-inserted once prior run popped it).
+          while (t.Kernel("KeInsertQueueDpc", {dpc, 0, 0}) == 0) {
+            StateOf(t.GetRuntime()).GetDPCQueue().Drain();
+          }
+        }
+        StateOf(t.GetRuntime()).GetDPCQueue().Drain();
+      }));
+    }
+    for (u32 h : handles) {
+      Join(c, h);
+    }
+    StateOf(c.GetRuntime()).GetDPCQueue().Drain();
+    CHECK(g_dpc_total.load(std::memory_order_acquire) == kWorkers * kIters);
+  });
+}
