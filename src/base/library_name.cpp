@@ -39,6 +39,23 @@ std::filesystem::path ModuleFileName(std::string_view name) {
   return LibraryFileName(std::format("{}{}", name, BuildPostfix()));
 }
 
+std::filesystem::path FindLibraryInFolder(const std::filesystem::path& folder,
+                                          const std::filesystem::path& file_name) {
+  std::error_code ec;
+  if (std::filesystem::exists(folder / file_name, ec)) {
+    return folder / file_name;
+  }
+  const std::string name = file_name.filename().string();
+  if (name.size() > 9 && name.starts_with("lib") && name.ends_with(".dylib")) {
+    const std::string stem = name.substr(3, name.size() - 9);
+    const std::filesystem::path framework = folder / (stem + ".framework") / stem;
+    if (std::filesystem::exists(framework, ec)) {
+      return framework;
+    }
+  }
+  return {};
+}
+
 std::filesystem::path FindLibraryFile(const std::filesystem::path& file_name,
                                       std::vector<std::filesystem::path>& folders) {
   folders.clear();
@@ -48,9 +65,8 @@ std::filesystem::path FindLibraryFile(const std::filesystem::path& file_name,
     folders.push_back(executable);
   }
   for (const std::filesystem::path& folder : folders) {
-    std::error_code ec;
-    if (std::filesystem::exists(folder / file_name, ec)) {
-      return folder / file_name;
+    if (std::filesystem::path found = FindLibraryInFolder(folder, file_name); !found.empty()) {
+      return found;
     }
   }
   return {};

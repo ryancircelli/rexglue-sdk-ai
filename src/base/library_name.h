@@ -33,6 +33,17 @@ REX_API std::filesystem::path LibraryFileName(std::string_view name);
 REX_API std::filesystem::path ModuleFileName(std::string_view name);
 
 /**
+ * Finds a library file in one folder. A missing `lib<stem>.dylib` falls back to
+ * `<stem>.framework/<stem>`, the layout the App Store requires inside an iOS app's Frameworks/.
+ *
+ * @param folder The folder to look in.
+ * @param file_name The file name from LibraryFileName or ModuleFileName.
+ * @return The path of the file that exists, or empty when neither does.
+ */
+REX_API std::filesystem::path FindLibraryInFolder(const std::filesystem::path& folder,
+                                                  const std::filesystem::path& file_name);
+
+/**
  * Finds a library or module file in the folder rexbase was loaded from, then in the executable
  * folder. When the two are the same folder it looks once.
  *

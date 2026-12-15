@@ -51,7 +51,13 @@ std::filesystem::path GetLibraryFolder() {
     std::error_code ec;
     const std::filesystem::path file = std::filesystem::absolute(info.dli_fname, ec);
     if (!ec && !file.parent_path().empty()) {
-      return file.parent_path().lexically_normal();
+      std::filesystem::path folder = file.parent_path().lexically_normal();
+      // rexbase.framework/rexbase in an iOS app: the libraries sit beside the bundle in
+      // Frameworks/.
+      if (folder.extension() == ".framework") {
+        folder = folder.parent_path();
+      }
+      return folder;
     }
   }
   return GetExecutableFolder();

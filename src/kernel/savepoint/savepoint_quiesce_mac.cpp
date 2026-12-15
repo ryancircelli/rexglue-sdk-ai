@@ -151,14 +151,16 @@ bool BuildUuid(u8 out[16]) {
     }
   }
   for (const auto& binary : binaries) {
-    const std::string file = binary.filename().string();
+    std::string file = binary.filename().string();
+    // A .framework binary has no lib prefix (rexgpu-xenos-metal.framework/rexgpu-xenos-metal).
+    if (file.starts_with("lib"))
+      file.erase(0, 3);
     // Host-only driver/support dylibs never hold recompiled guest code or appear on quiesced
     // guest stacks; excluding them lets dylib-swap A/B GPU/UI/APU/HID changes against golden
     // savepoints without weakening guest-code build matching.
-    if (file.starts_with("librexgpu") || file.starts_with("librexui") ||
-        file.starts_with("librexapu") || file.starts_with("librexhid") ||
-        file.starts_with("libSDL") || file.starts_with("libTracy") ||
-        file.starts_with("libusb")) {
+    if (file.starts_with("rexgpu") || file.starts_with("rexui") || file.starts_with("rexapu") ||
+        file.starts_with("rexhid") || file.starts_with("SDL") || file.starts_with("Tracy") ||
+        file.starts_with("usb")) {
       continue;
     }
     std::vector<u8> head(64 * 1024);

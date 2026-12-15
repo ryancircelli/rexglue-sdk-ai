@@ -10,7 +10,10 @@
 
 #include "rex_test.h"
 
+#include <chrono>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <span>
 #include <string>
 #include <vector>
@@ -520,4 +523,32 @@ REX_TEST_CASE("the private factory finds a private interface a module serves", "
   IHidden* found = group.GetPrivateFactory().Get<IHidden>();
   REQUIRE(found != nullptr);
   CHECK(found->GetValue() == 9);
+}
+
+REX_TEST_CASE("a library is found as lib<stem>.dylib first, then as <stem>.framework/<stem>",
+              "[base][module]") {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() /
+      std::format("rex_libfind_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+  fs::remove_all(dir);
+  fs::create_directories(dir / "rexppc-vm.framework");
+  fs::create_directories(dir / "rexbase.framework");
+  const auto touch = [](const fs::path& path) { std::ofstream(path) << "x"; };
+  touch(dir / "librexbase.dylib");
+  touch(dir / "rexbase.framework" / "rexbase");
+  touch(dir / "rexppc-vm.framework" / "rexppc-vm");
+  touch(dir / "game.dll");
+
+  using rex::detail::FindLibraryInFolder;
+  // Both layouts present: the loose dylib wins, so macOS and sideloaded builds are unchanged.
+  CHECK(FindLibraryInFolder(dir, "librexbase.dylib") == dir / "librexbase.dylib");
+  CHECK(FindLibraryInFolder(dir, "librexppc-vm.dylib") ==
+        dir / "rexppc-vm.framework" / "rexppc-vm");
+  CHECK(FindLibraryInFolder(dir, "librexgpu-xenos-metal.dylib").empty());
+  CHECK(FindLibraryInFolder(dir, "game.dll") == dir / "game.dll");
+  // Only lib<stem>.dylib names have a framework form.
+  CHECK(FindLibraryInFolder(dir, "rexppc-vm.so").empty());
+  CHECK(FindLibraryInFolder(dir, "lib.dylib").empty());
+  fs::remove_all(dir);
 }

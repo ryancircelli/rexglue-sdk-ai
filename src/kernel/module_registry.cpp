@@ -712,6 +712,10 @@ std::string ModuleRegistry::CheckUserModuleRecompiledLibrary(
     return std::format("saved module {} requires unavailable recompiled library {}", guest_path,
                        file_name.string());
   }
+  // dyld names a .framework image by its binary, so expect that name rather than lib<stem>.dylib.
+  if (expected_image_name) {
+    *expected_image_name = found.filename().string();
+  }
   return {};
 }
 
