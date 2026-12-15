@@ -226,7 +226,6 @@ class XMAContext {
   static i16 GetPacketNumber(size_t size, size_t bit_offset);
   static u32 GetCurrentInputBufferSize(XMA_CONTEXT_DATA* data);
 
-  u32 GetAmountOfBitsToRead(u32 remaining_stream_bits, u32 frame_size);
   const u8* GetNextPacket(XMA_CONTEXT_DATA* data, u32 next_packet_index,
                           u32 current_input_packet_count) const;
   u32 GetNextPacketReadOffset(u8* buffer, u32 next_packet_index, u32 current_input_packet_count);

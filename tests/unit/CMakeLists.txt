@@ -9,6 +9,7 @@ add_executable(
   apu/audio_telemetry_test.cpp
   apu/sdl3_audio_test.cpp
   apu/coreaudio_audio_test.cpp
+  apu/xma_decode_bench_test.cpp
   ${PROJECT_SOURCE_DIR}/src/apu/coreaudio/coreaudio_audio_system.cpp
   hid/input_system_test.cpp
   hid/pad_claims_test.cpp

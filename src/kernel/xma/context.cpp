@@ -95,11 +95,11 @@ bool XMAContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
-  // Another thread (worker, or a lock/clear/block on a pending kick) may have taken this kick.
-  if (!IsAllocated() || !IsEnabled()) {
+  // Another thread (worker, or a lock/clear/block on a pending kick) may have taken this kick. The
+  // exchange claims it, so a lock-free Enable() landing during this pass stays set for the next one.
+  if (!IsAllocated() || !is_enabled_.exchange(false, std::memory_order_acq_rel)) {
     return false;
   }
-  SetEnabled(false);
 
   auto context_ptr = GetAddressSpace()->TranslateVirtual(GetGuestPtr());
   XMA_CONTEXT_DATA data(context_ptr);
@@ -188,7 +188,7 @@ bool XMAContext::Work() {
 }
 
 void XMAContext::Enable() {
-  std::lock_guard<std::mutex> lock(lock_);
+  // No lock: a kick must not wait out a decode pass already in flight on this context.
   SetEnabled(true);
 }
 
@@ -359,10 +359,6 @@ u8* XMAContext::GetCurrentInputBuffer(XMA_CONTEXT_DATA* data) const {
   return GetAddressSpace()->TranslatePhysical(data->GetCurrentInputBufferAddress());
 }
 
-u32 XMAContext::GetAmountOfBitsToRead(u32 remaining_stream_bits, u32 frame_size) {
-  return std::min(remaining_stream_bits, frame_size);
-}
-
 const u8* XMAContext::GetNextPacket(XMA_CONTEXT_DATA* data, u32 next_packet_index,
                                     u32 current_input_packet_count) const {
   if (next_packet_index < current_input_packet_count) {
@@ -517,9 +513,10 @@ u8 XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* da
     return 0;
   }
 
+  const u8 total_subframes = (kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo;
+  REX_ASSERT(current_frame_remaining_subframes_ <= total_subframes);
+  const u8 consumed = total_subframes - current_frame_remaining_subframes_;
   if (loop_frame_output_limit_ > 0) {
-    const u8 total_subframes = (kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo;
-    const u8 consumed = total_subframes - current_frame_remaining_subframes_;
     if (consumed >= loop_frame_output_limit_) {
       remaining_subframe_blocks_in_output_buffer_ -= data->output_buffer_padding;
       current_frame_remaining_subframes_ = 0;
@@ -533,18 +530,13 @@ u8 XMAContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* da
                                    static_cast<i8>(subframe_decode_count_min));
 
   if (loop_frame_output_limit_ > 0) {
-    const u8 total_subframes = (kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo;
-    const u8 consumed = total_subframes - current_frame_remaining_subframes_;
     const i8 remaining_until_limit = static_cast<i8>(loop_frame_output_limit_ - consumed);
     if (subframes_to_write > remaining_until_limit) {
       subframes_to_write = remaining_until_limit;
     }
   }
 
-  const i8 raw_frame_read_offset = static_cast<i8>(
-      static_cast<i32>((kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo) -
-      current_frame_remaining_subframes_);
-  REX_ASSERT(raw_frame_read_offset >= 0);
+  const i8 raw_frame_read_offset = static_cast<i8>(consumed);
 
   output_rb->Write(
       raw_frame_.data() + static_cast<i64>(kOutputBytesPerBlock) * raw_frame_read_offset,
@@ -639,7 +631,8 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
 
   u8* current_input_buffer = GetCurrentInputBuffer(data);
 
-  input_buffer_.fill(0);
+  // The first packet half is always copied in before a read; only the second may stay unwritten.
+  std::fill(input_buffer_.begin() + kBytesPerPacketData, input_buffer_.end(), u8{0});
 
   bool is_loop_end_frame = false;
   if (data->loop_count > 0 && data->loop_end >= kBitsPerPacketHeader) {
@@ -756,8 +749,8 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
                            (static_cast<size_t>(packet_index) + 1) * kBitsPerPacket);
   stream.SetOffset(data->input_buffer_read_offset);
 
-  const u64 bits_to_copy = GetAmountOfBitsToRead(static_cast<u32>(stream.GetBitsRemaining()),
-                                                 packet_info.current_frame_size);
+  const u64 bits_to_copy =
+      std::min(static_cast<u32>(stream.GetBitsRemaining()), packet_info.current_frame_size);
 
   if (bits_to_copy == 0) {
     REXAPU_ERROR("XMAContext {}: There are no bits to copy!", GetID());
@@ -786,12 +779,14 @@ void XMAContext::Decode(XMA_CONTEXT_DATA* data) {
       memory::BitStream(input_buffer_.data(), size_t{kBitsPerPacket - kBitsPerPacketHeader} * 2);
   stream.SetOffset(relative_offset - kBitsPerPacketHeader);
 
-  xma_frame_.fill(0);
+  // Copy ORs bits into the frame, so zero what it writes and what the decoder may read past the
+  // packet; the rest of the 4KB scratch is never read.
+  std::memset(xma_frame_.data(), 0,
+              std::min(xma_frame_.size(),
+                       size_t{3} + packet_info.current_frame_size / 8 + AV_INPUT_BUFFER_PADDING_SIZE));
 
   const u32 padding_start =
       static_cast<u8>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size));
-
-  decoded_frame_.fill(0);
 
   if (PrepareDecoder(data->sample_rate, static_cast<bool>(data->is_stereo)) == 1) {
     // A reopened codec restarts its output, so the carried tail is stale.
