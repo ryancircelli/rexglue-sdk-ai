@@ -868,3 +868,29 @@ target_link_libraries(patch_test_lib_v3 PRIVATE rex::base)
 rexglue_link_host_allocator(patch_test_lib_v3)
 
 add_subdirectory(ppc/vm)
+
+# Recompiled code against the zero-JIT VM: the ppc_diff_fuzz tool, and a test that replays a corpus
+# the tool recompiles at build time.
+if (NOT WIN32)
+  add_subdirectory(
+    ${PROJECT_SOURCE_DIR}/tools/ppc_diff_fuzz ${CMAKE_CURRENT_BINARY_DIR}/ppc_diff_fuzz
+  )
+  set(_aot_vm_corpus ${CMAKE_CURRENT_BINARY_DIR}/ppc_diff_fuzz_corpus)
+  add_custom_command(
+    OUTPUT ${_aot_vm_corpus}/aot_vm_diff_corpus.cpp ${_aot_vm_corpus}/ppc_config.h
+    COMMAND ppc_diff_fuzz --emit-corpus ${_aot_vm_corpus} --seed 0x67 --corpus-cases 400
+    DEPENDS ppc_diff_fuzz ${PROJECT_SOURCE_DIR}/tools/ppc_diff_fuzz/known_divergent.inc
+    COMMENT "Recompiling the AOT and VM differential corpus"
+    VERBATIM
+  )
+  set_source_files_properties(
+    ${_aot_vm_corpus}/aot_vm_diff_corpus.cpp PROPERTIES GENERATED TRUE COMPILE_OPTIONS "-w"
+  )
+  add_executable(
+    ppc_diff_fuzz_tests ppc/aot_vm_diff_fuzz_test.cpp ${_aot_vm_corpus}/aot_vm_diff_corpus.cpp
+  )
+  target_include_directories(ppc_diff_fuzz_tests PRIVATE ${_aot_vm_corpus})
+  target_link_libraries(ppc_diff_fuzz_tests PRIVATE ppc_diff_fuzz_runtime Catch2::Catch2WithMain)
+  rexglue_link_host_allocator(ppc_diff_fuzz_tests)
+  catch_discover_tests(ppc_diff_fuzz_tests)
+endif ()
