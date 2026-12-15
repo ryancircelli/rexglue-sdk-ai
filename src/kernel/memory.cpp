@@ -1302,6 +1302,7 @@ void BaseHeap::Initialize(kernel::GuestAddressSpace* memory, u8* membase, HeapTy
   page_size_shift_ = rex::log2_floor(page_size_);
   host_address_offset_ = host_address_offset;
   page_table_.resize(heap_size / page_size);
+  used_bits_.assign((page_table_.size() + 63) / 64, 0);
   unreserved_page_count_ = static_cast<u32>(page_table_.size());
   switch (heap_base) {
     case 0x00000000:
@@ -1364,6 +1365,166 @@ u32 BaseHeap::GetSystemRangeBase() const {
     reserved = page_size_ == 0x10000 ? 0x0F000000 : 0x10000000;
   }
   return heap_base_ + heap_size_ - reserved;
+}
+
+void BaseHeap::StorePage(u32 page_number, PageEntry entry) {
+  StorePageEntry(page_table_[page_number], entry);
+  const u64 bit = u64{1} << (page_number & 63);
+  if (entry.state) {
+    used_bits_[page_number >> 6] |= bit;
+  } else {
+    used_bits_[page_number >> 6] &= ~bit;
+  }
+}
+
+void BaseHeap::RebuildUsedBits() {
+  std::ranges::fill(used_bits_, 0);
+  for (u32 page_number = 0; page_number < page_table_.size(); ++page_number) {
+    if (page_table_[page_number].state) {
+      used_bits_[page_number >> 6] |= u64{1} << (page_number & 63);
+    }
+  }
+}
+
+u32 BaseHeap::FindPage(u32 from, u32 limit, bool used) const {
+  if (from >= limit) {
+    return limit;
+  }
+  const u64* const words = used_bits_.data();
+  const u32 last_word = (limit - 1) >> 6;
+  u32 word_index = from >> 6;
+  const u64 invert = used ? 0 : ~u64{0};
+  u64 word = (words[word_index] ^ invert) & (~u64{0} << (from & 63));
+  while (!word) {
+    if (++word_index > last_word) {
+      return limit;
+    }
+    word = words[word_index] ^ invert;
+  }
+  return std::min(limit, (word_index << 6) + static_cast<u32>(std::countr_zero(word)));
+}
+
+u32 BaseHeap::FindFreeRun(u32 page_count, u32 low_page, u32 max_base_page, u32 stride,
+                          bool top_down) const {
+  // Candidates match the old page by page scan. Only candidates that cannot fit are skipped.
+  const u32 total_pages = static_cast<u32>(page_table_.size());
+  // Runs of up to 64 pages on a power of 2 stride: test 64 candidates per step, with the run
+  // length folded in by shifts, so a heap full of small holes costs a few word ops per 64 pages.
+  if (page_count <= 64 && stride <= 64 && std::has_single_bit(stride) &&
+      (top_down || low_page % stride == 0)) {
+    const u32 word_count = static_cast<u32>(used_bits_.size());
+    u64 candidate_mask = 0;
+    for (u32 bit = 0; bit < 64; bit += stride) {
+      candidate_mask |= u64{1} << bit;
+    }
+    // Bit b of the result is set when pages 64 * word + b .. + page_count - 1 are all free.
+    const auto run_mask = [&](u32 word) {
+      u64 low = ~used_bits_[word];
+      u64 high = word + 1 < word_count ? ~used_bits_[word + 1] : 0;
+      for (u32 have = 1; have < page_count;) {
+        const u32 step = std::min(have, page_count - have);
+        low &= (low >> step) | (high << (64 - step));
+        high &= high >> step;
+        have += step;
+      }
+      return low & candidate_mask;
+    };
+    const u32 low_word = low_page >> 6;
+    if (top_down) {
+      const u32 high_word = max_base_page >> 6;
+      for (i64 word = high_word; word >= low_word; --word) {
+        u64 mask = run_mask(static_cast<u32>(word));
+        if (word == high_word) {
+          mask &= ~u64{0} >> (63 - (max_base_page & 63));
+        }
+        if (word == low_word) {
+          mask &= ~u64{0} << (low_page & 63);
+        }
+        if (mask) {
+          return (static_cast<u32>(word) << 6) + 63 - static_cast<u32>(std::countl_zero(mask));
+        }
+      }
+    } else {
+      for (u32 word = low_word; word < word_count && (word << 6) <= max_base_page; ++word) {
+        u64 mask = run_mask(word);
+        if (word == low_word) {
+          mask &= ~u64{0} << (low_page & 63);
+        }
+        if (mask) {
+          const u32 base = (word << 6) + static_cast<u32>(std::countr_zero(mask));
+          return base <= max_base_page ? base : UINT_MAX;
+        }
+      }
+    }
+    return UINT_MAX;
+  }
+  // Highest free page at or below from, or -1.
+  const auto PrevFreePage = [this](u32 from) -> i64 {
+    i64 page = from;
+    while (page >= 0) {
+      const u32 word_index = static_cast<u32>(page) >> 6;
+      const u32 bit = static_cast<u32>(page) & 63;
+      const u64 word = ~used_bits_[word_index] & (~u64{0} >> (63 - bit));
+      if (word) {
+        return (i64{word_index} << 6) + 63 - std::countl_zero(word);
+      }
+      page = (i64{word_index} << 6) - 1;
+    }
+    return -1;
+  };
+  if (top_down) {
+    i64 base = max_base_page - max_base_page % stride;
+    while (base >= low_page) {
+      const u32 start = static_cast<u32>(base);
+      const u32 first_used = FindPage(start, start + page_count, true);
+      if (first_used == start + page_count) {
+        return start;
+      }
+      u32 next;
+      if (first_used == start) {
+        // The candidate page is reserved: continue at the highest free page below it.
+        const i64 free_page = PrevFreePage(start);
+        if (free_page < 0) {
+          break;
+        }
+        next = static_cast<u32>(free_page);
+      } else {
+        if (page_count > first_used) {
+          break;
+        }
+        next = first_used - page_count;
+      }
+      base = next - next % stride;
+    }
+  } else {
+    u32 base = low_page;
+    if (stride == 1) {
+      // Every page is a candidate, so after a miss go straight to the next free page.
+      base = FindPage(base, total_pages, false);
+      while (base <= max_base_page) {
+        const u32 first_used = FindPage(base + 1, base + page_count, true);
+        if (first_used == base + page_count) {
+          return base;
+        }
+        base = FindPage(first_used + 1, total_pages, false);
+      }
+      return UINT_MAX;
+    }
+    while (base <= max_base_page) {
+      const u32 first_used = FindPage(base, base + page_count, true);
+      if (first_used == base + page_count) {
+        return base;
+      }
+      if (first_used == base) {
+        // The candidate page is reserved: skip to the first candidate at or past the next free page.
+        const u32 free_page = FindPage(base, total_pages, false);
+        base += std::max(stride, rex::RoundUp(free_page - base, stride));
+      } else {
+        base = rex::RoundUpNonZero(first_used + 1, stride);
+      }
+    }
+  }
+  return UINT_MAX;
 }
 
 bool BaseHeap::Alloc(u32 size, u32 alignment, u32 allocation_type, u32 protect, bool top_down,
@@ -1495,7 +1656,7 @@ bool BaseHeap::AllocFixedLocked(u32 base_address, u32 size, u32 alignment, u32 a
     page_entry.allocation_protect = protect;
     page_entry.current_protect = protect;
     page_entry.state = kernel::kMemoryAllocationReserve | allocation_type;
-    StorePageEntry(page_table_[page_number], page_entry);
+    StorePage(page_number, page_entry);
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
@@ -1547,63 +1708,14 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
 
   u32 start_page_number = UINT_MAX;
   u32 end_page_number = UINT_MAX;
-  u32 page_scan_stride = alignment >> page_size_shift_;
-  u32 max_base_page_number = high_page_number + 1 - page_count;
-  if (top_down) {
-    max_base_page_number -= max_base_page_number % page_scan_stride;
-    for (i64 base_page_number = max_base_page_number; base_page_number >= low_page_number;
-         base_page_number -= page_scan_stride) {
-      if (page_table_[base_page_number].state != 0) {
-        continue;
-      }
-      start_page_number = static_cast<u32>(base_page_number);
-      end_page_number = static_cast<u32>(base_page_number) + page_count - 1;
-      REX_ASSERT(end_page_number < page_table_.size());
-      bool any_taken = false;
-      for (u32 page_number = static_cast<u32>(base_page_number);
-           !any_taken && page_number <= end_page_number; ++page_number) {
-        bool is_free = page_table_[page_number].state == 0;
-        if (!is_free) {
-          any_taken = true;
-          if (page_count > page_number) {
-            base_page_number = -1;
-          } else {
-            base_page_number = page_number - page_count;
-            base_page_number -= base_page_number % page_scan_stride;
-            base_page_number += page_scan_stride;
-          }
-          break;
-        }
-      }
-      if (!any_taken) {
-        break;
-      }
-      start_page_number = end_page_number = UINT_MAX;
-    }
-  } else {
-    for (u32 base_page_number = low_page_number; base_page_number <= max_base_page_number;
-         base_page_number += page_scan_stride) {
-      if (page_table_[base_page_number].state != 0) {
-        continue;
-      }
-      start_page_number = base_page_number;
-      end_page_number = base_page_number + page_count - 1;
-      bool any_taken = false;
-      for (u32 page_number = base_page_number; !any_taken && page_number <= end_page_number;
-           ++page_number) {
-        bool is_free = page_table_[page_number].state == 0;
-        if (!is_free) {
-          any_taken = true;
-          base_page_number = rex::RoundUpNonZero(page_number + 1, page_scan_stride);
-          base_page_number -= page_scan_stride;
-          break;
-        }
-      }
-      if (!any_taken) {
-        break;
-      }
-      start_page_number = end_page_number = UINT_MAX;
-    }
+  const u32 page_scan_stride = alignment >> page_size_shift_;
+  const u32 max_base_page_number = high_page_number + 1 - page_count;
+  const u32 found = FindFreeRun(page_count, low_page_number, max_base_page_number,
+                                page_scan_stride, top_down);
+  if (found != UINT_MAX) {
+    start_page_number = found;
+    end_page_number = found + page_count - 1;
+    REX_ASSERT(end_page_number < page_table_.size());
   }
   if (start_page_number == UINT_MAX || end_page_number == UINT_MAX) {
     REXSYS_WARN("BaseHeap::Alloc failed to find contiguous range");
@@ -1646,7 +1758,7 @@ bool BaseHeap::AllocRangeLocked(u32 low_address, u32 high_address, u32 size, u32
     page_entry.current_protect = protect;
     page_entry.state = kernel::kMemoryAllocationReserve | allocation_type;
     page_entry.title = title_pages != 0;
-    StorePageEntry(page_table_[page_number], page_entry);
+    StorePage(page_number, page_entry);
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
@@ -1682,7 +1794,7 @@ bool BaseHeap::DecommitLocked(u32 address, u32 size) {
       OnPageDecommitted(page_number);
     }
     page_entry.state &= ~kernel::kMemoryAllocationCommit;
-    StorePageEntry(page_table_[page_number], page_entry);
+    StorePage(page_number, page_entry);
   }
   memory_->ReleaseBudgetPages(released * (page_size_ >> 12));
 
@@ -1739,7 +1851,7 @@ bool BaseHeap::ReleaseLocked(u32 base_address, u32* out_region_size) {
     if (page_entry.state & kernel::kMemoryAllocationCommit) {
       OnPageDecommitted(page_number);
     }
-    StorePageEntry(page_table_[page_number], PageEntry{});
+    StorePage(page_number, PageEntry{});
     unreserved_page_count_++;
   }
   memory_->ReleaseBudgetPages(released * (page_size_ >> 12));
@@ -1806,7 +1918,7 @@ bool BaseHeap::ReleaseRangeLocked(u32 address, u32 size, u32* out_address, u32* 
     if (page_entry.state & kernel::kMemoryAllocationCommit) {
       OnPageDecommitted(page_number);
     }
-    StorePageEntry(page_table_[page_number], PageEntry{});
+    StorePage(page_number, PageEntry{});
     unreserved_page_count_++;
   }
   memory_->ReleaseBudgetPages(released * (page_size_ >> 12));
@@ -1815,7 +1927,7 @@ bool BaseHeap::ReleaseRangeLocked(u32 address, u32 size, u32* out_address, u32* 
     for (u32 page_number = region_first; page_number < first_page; ++page_number) {
       PageEntry page_entry = page_table_[page_number];
       page_entry.region_page_count = first_page - region_first;
-      StorePageEntry(page_table_[page_number], page_entry);
+      StorePage(page_number, page_entry);
     }
   }
   if (last_page < region_last) {
@@ -1824,7 +1936,7 @@ bool BaseHeap::ReleaseRangeLocked(u32 address, u32 size, u32* out_address, u32* 
       PageEntry page_entry = page_table_[page_number];
       page_entry.base_address = new_first;
       page_entry.region_page_count = region_last - last_page;
-      StorePageEntry(page_table_[page_number], page_entry);
+      StorePage(page_number, page_entry);
     }
   }
 
@@ -1914,7 +2026,7 @@ bool BaseHeap::ProtectLocked(u32 address, u32 size, u32 protect, u32* old_protec
   for (u32 page_number = start_page_number; page_number <= end_page_number; ++page_number) {
     PageEntry page_entry = page_table_[page_number];
     page_entry.current_protect = protect;
-    StorePageEntry(page_table_[page_number], page_entry);
+    StorePage(page_number, page_entry);
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
@@ -1976,8 +2088,8 @@ bool BaseHeap::QuerySize(u32 address, u32* out_size) {
     *out_size = 0;
     return false;
   }
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
-  auto page_entry = page_table_[page_number];
+  // One entry is stored whole, so a read needs no heap lock.
+  const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
   *out_size = (page_entry.region_page_count << page_size_shift_);
   return true;
 }
@@ -2003,7 +2115,13 @@ rex::memory::PageAccess BaseHeap::QueryRangeAccess(u32 low_address, u32 high_add
   u32 high_page_number = (high_address - heap_base_) >> page_size_shift_;
   bool all_readable = true;
   bool all_writable = true;
-  {
+  if (low_page_number == high_page_number) {
+    // MmIsAddressValid asks about one page: one whole entry read, no heap lock.
+    const u32 page_protect = LoadPageEntry(page_table_[low_page_number]).current_protect;
+    all_readable = (page_protect & kernel::kMemoryProtectRead) != 0;
+    all_writable = (page_protect & kernel::kMemoryProtectWrite) ||
+                   (page_protect & kernel::kMemoryProtectWriteCombine);
+  } else {
     std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
     for (u32 i = low_page_number; i <= high_page_number; ++i) {
       u32 page_protect = page_table_[i].current_protect;
@@ -2630,6 +2748,7 @@ bool BaseHeap::RestorePageState(const PageState& state) {
   }
   unreserved_page_count_ = state.unreserved_page_count;
   committed_pages_.store(committed, std::memory_order_relaxed);
+  RebuildUsedBits();
   return true;
 }
 

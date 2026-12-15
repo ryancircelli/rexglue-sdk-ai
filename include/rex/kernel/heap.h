@@ -348,6 +348,18 @@ class REX_KERNEL_API BaseHeap {
 
   BaseHeap();
 
+  /** Stores a page table entry and keeps the reserved bit of the page in step. Heap mutex held. */
+  void StorePage(u32 page_number, PageEntry entry);
+  /** Rebuilds the reserved bits from the page table. Heap mutex held. */
+  void RebuildUsedBits();
+  /** Returns the first page in [from, limit) that is reserved (used) or free, else limit. */
+  u32 FindPage(u32 from, u32 limit, bool used) const;
+  /**
+   * Finds the first run of page_count free pages that starts on a scan candidate: low_page + k *
+   * stride bottom up, or a multiple of stride from max_base_page down. Returns UINT_MAX when none.
+   */
+  u32 FindFreeRun(u32 page_count, u32 low_page, u32 max_base_page, u32 stride, bool top_down) const;
+
   /**
    * Returns the union of the committed guest protection of the guest pages in a host page, ignoring
    * write watches. The caller holds the same locks as for GetHostPageAccess.
@@ -455,6 +467,9 @@ class REX_KERNEL_API BaseHeap {
   const char* profile_plot_ = nullptr;
   std::recursive_mutex heap_mutex_; /**< Guards the page table and the counters of the heap. */
   std::vector<PageEntry> page_table_;
+  /** One bit per page, set while the page is reserved. Kept in step with page_table_ under the
+   * heap mutex so the free range scan can skip 64 pages per word. */
+  std::vector<u64> used_bits_;
 };
 
 class REX_KERNEL_API VirtualHeap : public BaseHeap {

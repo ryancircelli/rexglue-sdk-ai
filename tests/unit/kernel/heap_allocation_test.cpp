@@ -10,14 +10,20 @@
 
 #include "rex_test.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <future>
+#include <random>
+#include <set>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <rex/logging/log_category.h>
+#include <rex/math.h>
 #include <rex/kernel/heap.h>
 #include <rex/memory/virtual_memory.h>
 
@@ -856,4 +862,335 @@ REX_TEST_CASE("QueryProtect reads a whole entry while Protect changes it", "[ker
 
   CHECK(unexpected.load() == 0);
   heap->Release(addr, nullptr);
+}
+
+namespace {
+
+// Replays the allocator's scan with a plain page-per-page model, so the range finder can be
+// checked against an independent first fit.
+class RangeModel {
+ public:
+  static constexpr u32 kBase = 0x20000000;
+  static constexpr u32 kPage = 4096;
+  static constexpr u32 kWindowPages = 512;
+  static constexpr u32 kPadPages = 64;  // The rounded up high bound can reach past the window.
+
+  RangeModel() : used_(kWindowPages + kPadPages, false) {}
+
+  // Returns the expected base address, or 0 when the scan finds no run.
+  u32 Alloc(u32 low, u32 high, u32 count, u32 alignment, bool top_down) {
+    low = rex::RoundUpPow2(low, alignment);
+    high = rex::RoundUpPow2(high, alignment);
+    const u32 low_page = (low - 0) / kPage - kBase / kPage;
+    const u32 high_page = (high - 0) / kPage - kBase / kPage;
+    const u32 stride = alignment / kPage;
+    const u32 max_base = high_page + 1 - count;
+    auto fits = [&](u32 base) {
+      for (u32 i = 0; i < count; ++i) {
+        if (used_[base + i]) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (top_down) {
+      for (i64 base = max_base - max_base % stride; base >= low_page; base -= stride) {
+        if (fits(static_cast<u32>(base))) {
+          return Mark(static_cast<u32>(base), count);
+        }
+      }
+    } else {
+      for (u32 base = low_page; base <= max_base; base += stride) {
+        if (fits(base)) {
+          return Mark(base, count);
+        }
+      }
+    }
+    return 0;
+  }
+
+  void Free(u32 address, u32 count) {
+    const u32 first = (address - kBase) / kPage;
+    for (u32 i = 0; i < count; ++i) {
+      used_[first + i] = false;
+    }
+  }
+
+ private:
+  u32 Mark(u32 base, u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+      used_[base + i] = true;
+    }
+    return kBase + base * kPage;
+  }
+
+  std::vector<bool> used_;
+};
+
+}  // namespace
+
+REX_TEST_CASE("AllocRange picks the same range as a page by page first fit", "[kernel][heap]") {
+  auto& memory = GetTestMemory();
+  auto* heap = MutableHeap(memory.LookupHeap(RangeModel::kBase));
+  REQUIRE(heap != nullptr);
+
+  struct Live {
+    u32 address;
+    u32 count;
+  };
+  std::vector<Live> live;
+  RangeModel model;
+  std::mt19937 rng(0xB0A1);
+  constexpr u32 kAlignments[] = {4096, 8192, 16384, 65536, 262144};
+
+  for (u32 iteration = 0; iteration < 4000; ++iteration) {
+    if (!live.empty() && (rng() % 100) < 45) {
+      const size_t index = rng() % live.size();
+      REQUIRE(heap->Release(live[index].address, nullptr));
+      model.Free(live[index].address, live[index].count);
+      live[index] = live.back();
+      live.pop_back();
+      continue;
+    }
+    const u32 count = (rng() % 10 == 0) ? 40 + rng() % 40 : 1 + rng() % 24;
+    const u32 alignment = kAlignments[rng() % 5];
+    const bool top_down = (rng() & 1) != 0;
+    const u32 low_page = rng() % RangeModel::kWindowPages;
+    const u32 high_page = low_page + rng() % (RangeModel::kWindowPages - low_page);
+    const u32 low = RangeModel::kBase + low_page * RangeModel::kPage;
+    const u32 high = RangeModel::kBase + high_page * RangeModel::kPage + RangeModel::kPage - 1;
+    if (rex::RoundUpPow2(high, alignment) < rex::RoundUpPow2(low, alignment) ||
+        count > (rex::RoundUpPow2(high, alignment) - rex::RoundUpPow2(low, alignment)) /
+                        RangeModel::kPage +
+                    1) {
+      continue;  // The heap rejects these before it scans.
+    }
+    const u32 expected = model.Alloc(low, high, count, alignment, top_down);
+    u32 address = 0;
+    const bool ok = heap->AllocRange(low, high, count * RangeModel::kPage, alignment,
+                                     rex::kernel::kMemoryAllocationReserve,
+                                     rex::kernel::kMemoryProtectRead, top_down, &address);
+    REQUIRE(ok == (expected != 0));
+    REQUIRE(address == expected);
+    if (ok) {
+      live.push_back({address, count});
+    }
+  }
+  for (const Live& entry : live) {
+    REQUIRE(heap->Release(entry.address, nullptr));
+  }
+}
+
+REX_TEST_CASE("Concurrent allocation, query and release never share a page", "[kernel][heap]") {
+  constexpr u32 kThreads = 4;
+  constexpr u32 kCycles = 3000;
+  auto& memory = GetTestMemory();
+  auto* heap = MutableHeap(memory.LookupHeap(0x10000000));
+  REQUIRE(heap != nullptr);
+
+  std::atomic<u32> failures{0};
+  std::vector<std::thread> threads;
+  for (u32 t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      std::mt19937 rng(t + 1);
+      for (u32 i = 0; i < kCycles; ++i) {
+        const u32 protect = (i & 1) ? rex::kernel::kMemoryProtectRead
+                                    : rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite;
+        const u32 size = 4096 * (1 + rng() % 4);
+        u32 address = 0;
+        if (!heap->Alloc(size, 4096,
+                         rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit,
+                         protect, (rng() & 1) != 0, &address)) {
+          failures.fetch_add(1);
+          continue;
+        }
+        if (protect & rex::kernel::kMemoryProtectWrite) {
+          auto* bytes = static_cast<std::atomic<u32>*>(
+              static_cast<void*>(memory.TranslateVirtual(address)));
+          bytes->store(t + 1);
+          std::this_thread::yield();
+          if (bytes->load() != t + 1) {
+            failures.fetch_add(1);
+          }
+        }
+        u32 queried = 0;
+        if (!heap->QueryProtect(address, &queried) || queried != protect) {
+          failures.fetch_add(1);
+        }
+        if (!heap->Release(address, nullptr)) {
+          failures.fetch_add(1);
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  CHECK(failures.load() == 0);
+}
+
+REX_TEST_CASE("Restoring a page table makes the range scan see the restored pages",
+              "[kernel][heap]") {
+  auto& memory = GetTestMemory();
+  auto* heap = MutableHeap(memory.LookupHeap(0x10000000));
+  REQUIRE(heap != nullptr);
+  constexpr u32 kReserve = rex::kernel::kMemoryAllocationReserve;
+  constexpr u32 kProtect = rex::kernel::kMemoryProtectRead;
+
+  const auto before = heap->CapturePageState();
+  u32 first = 0;
+  REQUIRE(heap->AllocRange(0x20000000, 0x20100000, 0x4000, 4096, kReserve, kProtect, false, &first));
+  REQUIRE(first == 0x20000000);
+  REQUIRE(heap->RestorePageState(before));
+
+  u32 again = 0;
+  REQUIRE(heap->AllocRange(0x20000000, 0x20100000, 0x4000, 4096, kReserve, kProtect, false, &again));
+  CHECK(again == first);
+  REQUIRE(heap->Release(again, nullptr));
+
+  // A page table captured with a region in it must make the scan skip that region.
+  REQUIRE(heap->AllocRange(0x20000000, 0x20100000, 0x4000, 4096, kReserve, kProtect, false, &first));
+  const auto with_region = heap->CapturePageState();
+  REQUIRE(heap->Release(first, nullptr));
+  REQUIRE(heap->RestorePageState(with_region));
+  u32 next = 0;
+  REQUIRE(heap->AllocRange(0x20000000, 0x20100000, 0x4000, 4096, kReserve, kProtect, false, &next));
+  CHECK(next == first + 0x4000);
+  REQUIRE(heap->Release(next, nullptr));
+  REQUIRE(heap->Release(first, nullptr));
+}
+
+namespace {
+
+using BenchClock = std::chrono::steady_clock;
+
+template <typename F>
+double BestNsPerOp(u32 ops, F&& body) {
+  double best = 1e30;
+  for (int round = 0; round < 5; ++round) {
+    const auto start = BenchClock::now();
+    body();
+    const double ns =
+        std::chrono::duration<double, std::nano>(BenchClock::now() - start).count() / ops;
+    best = std::min(best, ns);
+  }
+  return best;
+}
+
+}  // namespace
+
+// Hidden: run by name, prints ns per operation. BENCH lines feed the report.
+REX_TEST_CASE("Heap fast path benchmarks", "[.heap-bench]") {
+  auto& memory = GetTestMemory();
+  constexpr u32 kRw = rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite;
+  constexpr u32 kReserveCommit =
+      rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit;
+
+  {
+    auto* heap = MutableHeap(memory.LookupHeap(0x10000000));
+    u32 address = 0;
+    REQUIRE(heap->Alloc(4096, 4096, kReserveCommit, kRw, false, &address));
+    volatile u32 sink = 0;
+    const double ns = BestNsPerOp(100000, [&] {
+      for (u32 i = 0; i < 100000; ++i) {
+        u32 protect = 0;
+        const auto* looked_up = memory.LookupHeap(address);
+        MutableHeap(looked_up)->QueryProtect(address, &protect);
+        sink = sink + protect;
+      }
+    });
+    std::printf("BENCH LookupHeap+QueryProtect: %.1f ns/op\n", ns);
+    heap->Release(address, nullptr);
+  }
+
+  // A 4 KB heap with holes among reserved pages: a two page request has to walk past every hole.
+  for (const u32 hole_every : {2u, 8u}) {
+    auto* heap = MutableHeap(memory.LookupHeap(0x10000000));
+    std::vector<u32> pages(4096);
+    for (u32& page : pages) {
+      REQUIRE(heap->Alloc(4096, 4096, rex::kernel::kMemoryAllocationReserve, kRw, false, &page));
+    }
+    for (size_t i = 0; i < pages.size(); i += hole_every) {
+      REQUIRE(heap->Release(pages[i], nullptr));
+    }
+    for (bool top_down : {false, true}) {
+      const double ns = BestNsPerOp(10000, [&] {
+        for (u32 i = 0; i < 10000; ++i) {
+          u32 address = 0;
+          if (heap->Alloc(8192, 4096, rex::kernel::kMemoryAllocationReserve, kRw, top_down,
+                          &address)) {
+            heap->Release(address, nullptr);
+          }
+        }
+      });
+      std::printf("BENCH 4KB heap, 1 free page in %u (%s) alloc+release: %.1f ns/op\n", hole_every,
+                  top_down ? "top-down" : "bottom-up", ns);
+    }
+    for (size_t i = 0; i < pages.size(); ++i) {
+      if (i % hole_every != 0) {
+        REQUIRE(heap->Release(pages[i], nullptr));
+      }
+    }
+  }
+
+  // The physical heap scans its parent top down, past the fragments of earlier allocations.
+  {
+    auto* heap = MutableHeap(memory.LookupHeap(0xA0000000));
+    std::vector<u32> blocks(1024);
+    for (u32& block : blocks) {
+      REQUIRE(heap->Alloc(0x10000, 0x10000, rex::kernel::kMemoryAllocationReserve, kRw, true,
+                          &block));
+    }
+    for (size_t i = 0; i < blocks.size(); i += 2) {
+      REQUIRE(heap->Release(blocks[i], nullptr));
+    }
+    const double ns = BestNsPerOp(10000, [&] {
+      for (u32 i = 0; i < 10000; ++i) {
+        u32 address = 0;
+        if (heap->Alloc(0x20000, 0x10000, rex::kernel::kMemoryAllocationReserve, kRw, true,
+                        &address)) {
+          heap->Release(address, nullptr);
+        }
+      }
+    });
+    std::printf("BENCH fragmented physical 64KB heap alloc+release: %.1f ns/op\n", ns);
+    for (size_t i = 1; i < blocks.size(); i += 2) {
+      REQUIRE(heap->Release(blocks[i], nullptr));
+    }
+  }
+
+  // Committed alloc and free on an empty heap, the common NtAllocateVirtualMemory pattern.
+  {
+    auto* heap = MutableHeap(memory.LookupHeap(0x10000000));
+    const double ns = BestNsPerOp(10000, [&] {
+      for (u32 i = 0; i < 10000; ++i) {
+        u32 address = 0;
+        if (heap->Alloc(0x10000, 4096, kReserveCommit, kRw, false, &address)) {
+          heap->Release(address, nullptr);
+        }
+      }
+    });
+    std::printf("BENCH empty 4KB heap committed alloc+release: %.1f ns/op\n", ns);
+  }
+}
+
+REX_TEST_CASE("QuerySize and a one page QueryRangeAccess follow the page entry", "[kernel][heap]") {
+  auto& memory = GetTestMemory();
+  auto* heap = MutableHeap(memory.LookupHeap(0x10000000));
+  constexpr u32 kReadOnly = rex::kernel::kMemoryProtectRead;
+  constexpr u32 kReadWrite = rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite;
+  u32 addr = 0;
+  REQUIRE(heap->Alloc(0x3000, 4096,
+                      rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit,
+                      kReadWrite, false, &addr));
+  u32 size = 0;
+  REQUIRE(heap->QuerySize(addr + 0x1000, &size));
+  CHECK(size == 0x3000);
+  CHECK(heap->QueryRangeAccess(addr, addr) == rex::memory::PageAccess::kReadWrite);
+  REQUIRE(heap->Protect(addr, 0x1000, kReadOnly, nullptr));
+  CHECK(heap->QueryRangeAccess(addr, addr) == rex::memory::PageAccess::kReadOnly);
+  CHECK(heap->QueryRangeAccess(addr, addr + 0x1FFF) == rex::memory::PageAccess::kReadOnly);
+  CHECK(heap->QueryRangeAccess(addr + 0x1000, addr + 0x1000) == rex::memory::PageAccess::kReadWrite);
+  heap->Release(addr, nullptr);
+  CHECK(heap->QueryRangeAccess(addr, addr) == rex::memory::PageAccess::kNoAccess);
 }
