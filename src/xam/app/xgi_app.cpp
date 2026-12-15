@@ -811,6 +811,57 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
       REXXAM_DEBUG("XUserReadStats({}, {}, {:08X}, {}, {:08X}, {}, {:08X})", title_id, xuids_count,
                    xuids_ptr, specs_count, specs_ptr, results_size, results_ptr);
 
+      // Offline, every asked-for player is unranked: one row per XUID in each view, rank and
+      // rating 0, and each asked-for column present with no value. Titles read view 0, row 0
+      // without checking dwNumRows (end-of-level high-score compares), so the rows must exist.
+      constexpr u32 kSpecSize = 136, kViewSize = 16, kRowSize = 48, kColumnSize = 24;
+      constexpr u8 kDataTypeNull = 0xFF;
+      if (!xuids_count || !specs_count || !xuids_ptr || !specs_ptr || !results_ptr) {
+        return kernel::X_E_INVALIDARG;
+      }
+      const u8* specs = membase_.TranslateVirtual<const u8*>(specs_ptr);
+      u64 needed = 8 + u64{specs_count} * (kViewSize + u64{xuids_count} * kRowSize);
+      for (u32 i = 0; i < specs_count && needed <= results_size; ++i) {
+        const u32 columns = *reinterpret_cast<const be_u32*>(specs + size_t{i} * kSpecSize + 4);
+        if (columns > 64) {
+          return kernel::X_E_INVALIDARG;
+        }
+        needed += u64{xuids_count} * columns * kColumnSize;
+      }
+      if (needed > results_size) {
+        return kernel::XHRESULTFromWin32(kernel::X_ERROR_INSUFFICIENT_BUFFER);
+      }
+
+      u8* out = membase_.TranslateVirtual<u8*>(results_ptr);
+      const auto* xuids = membase_.TranslateVirtual<const be_u64*>(xuids_ptr);
+      std::memset(out, 0, static_cast<size_t>(needed));
+      const auto put32 = [&](u32 offset, u32 value) {
+        *reinterpret_cast<be_u32*>(out + offset) = value;
+      };
+      put32(0, specs_count);
+      put32(4, results_ptr + 8);
+      u32 next = 8 + specs_count * kViewSize;  // rows and columns follow the view array
+      for (u32 v = 0; v < specs_count; ++v) {
+        const u8* spec = specs + size_t{v} * kSpecSize;
+        const u32 columns = *reinterpret_cast<const be_u32*>(spec + 4);
+        const u32 view = 8 + v * kViewSize;
+        put32(view + 0, *reinterpret_cast<const be_u32*>(spec));  // dwViewId
+        put32(view + 8, xuids_count);                             // dwNumRows
+        put32(view + 12, results_ptr + next);                     // pRows
+        const u32 rows = next;
+        next += xuids_count * kRowSize;
+        for (u32 r = 0; r < xuids_count; ++r) {
+          const u32 row = rows + r * kRowSize;
+          *reinterpret_cast<be_u64*>(out + row) = xuids[r];
+          put32(row + 40, columns);             // dwNumColumns
+          put32(row + 44, results_ptr + next);  // pColumns
+          for (u32 c = 0; c < columns; ++c, next += kColumnSize) {
+            *reinterpret_cast<be_u16*>(out + next) =
+                *reinterpret_cast<const be_u16*>(spec + 8 + c * 2);
+            out[next + 8] = kDataTypeNull;
+          }
+        }
+      }
       return kernel::X_E_SUCCESS;
     }
     case 0x000B0025: {

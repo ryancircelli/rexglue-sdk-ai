@@ -241,7 +241,6 @@ REX_EXPORT_STUB_RETURN(__imp__XNetLogonGetServiceInfo, 0x80004005);
 REX_EXPORT_STUB_RETURN(__imp__XNetLogonGetServiceNetworkID, 0x80004005);
 REX_EXPORT_STUB_RETURN(__imp__XNetLogonGetState, 0);
 REX_EXPORT_STUB_RETURN(__imp__XNetLogonGetTicketOpt, 0x80004005);
-REX_EXPORT_STUB_RETURN(__imp__XNetLogonGetTitleID, 0);  // no reference implementation; success
 REX_EXPORT_STUB_RETURN(__imp__XNetLogonGetTitleVersion, 0x80004005);
 REX_EXPORT_STUB_RETURN(__imp__XNetLogonGetUserPrivileges, 0x80004005);
 REX_EXPORT_STUB_RETURN(__imp__XNetLogonInitOverrideInfo, 0x80004005);

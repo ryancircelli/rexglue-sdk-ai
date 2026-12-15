@@ -663,6 +663,8 @@ REX_XAM_BODY(__imp__XGetAVPack, rex::xam::XGetAVPack_entry)
 REX_XAM_BODY(__imp__XGetGameRegion, rex::xam::XGetGameRegion_entry)
 REX_XAM_BODY(__imp__XGetLanguage, rex::xam::XGetLanguage_entry)
 REX_XAM_BODY(__imp__XamGetCurrentTitleId, rex::xam::XamGetCurrentTitleId_entry)
+// Offline, the title logged on to Live is the running one.
+REX_XAM_BODY(__imp__XNetLogonGetTitleID, rex::xam::XamGetCurrentTitleId_entry)
 REX_XAM_BODY(__imp__XamGetExecutionId, rex::xam::XamGetExecutionId_entry)
 REX_XAM_BODY(__imp__XamLoaderSetLaunchData, rex::xam::XamLoaderSetLaunchData_entry)
 REX_XAM_BODY(__imp__XamLoaderGetLaunchDataSize, rex::xam::XamLoaderGetLaunchDataSize_entry)

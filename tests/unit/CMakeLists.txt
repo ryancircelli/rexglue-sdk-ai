@@ -231,6 +231,7 @@ add_executable(
   xam/session_info_test.cpp
   xam/live_broker_test.cpp
   xam/keyboard_answer_test.cpp
+  xam/stats_read_test.cpp
   kernel/thread_wait_test.cpp
   kernel/runtime_error_test.cpp
   kernel/runtime_interfaces_test.cpp
