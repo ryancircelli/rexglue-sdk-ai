@@ -866,3 +866,5 @@ target_link_libraries(patch_test_lib_v2 PRIVATE rex::base)
 rexglue_link_host_allocator(patch_test_lib_v2)
 target_link_libraries(patch_test_lib_v3 PRIVATE rex::base)
 rexglue_link_host_allocator(patch_test_lib_v3)
+
+add_subdirectory(ppc/vm)
