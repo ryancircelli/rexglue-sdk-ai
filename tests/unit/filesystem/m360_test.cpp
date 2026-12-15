@@ -551,7 +551,7 @@ REX_TEST_CASE_METHOD(Fixture,
                      "M360 v2 zlib/lz4 entries read byte-identical across blocks and threads",
                      "[filesystem][m360]") {
   const std::string codec = GENERATE(std::string("zlib"), std::string("lz4"));
-  // 12 MiB + odd tail: exceeds the 8 MiB block cache so eviction is exercised.
+  // 12 MiB + odd tail: exceeds the 4 MiB block cache so eviction is exercised.
   const std::string big = MakeMixedData(12 * 1024 * 1024 + 12345, 42);
   const std::string tiny = "tiny compressible compressible compressible compressible payload";
   const std::string plain = MakeMixedData(200000, 9);
@@ -683,7 +683,302 @@ REX_TEST_CASE_METHOD(Fixture, "M360 v2 rejects malformed compression metadata an
                     BuildBlockStream({{raw4k, true}, {garbage, true}, {tail, true}}));
 }
 
+REX_TEST_CASE_METHOD(Fixture,
+                     "M360 shared archive cache reuses live TOC and block cache and invalidates on change",
+                     "[filesystem][m360]") {
+  const std::string payload = MakeMixedData(256 * 1024, 77);
+  const auto path = WriteSyntheticM360(
+      GetTemp() / "shared.m360",
+      {
+          {"game", "default.xex", payload, "lz4"},
+          {"meta", "shader_seed/415608C3.xsh", "SEED_V1"},
+          {"meta", "shader_seed/415608C3.metal.xpso", "XPSO_V1"},
+      });
+
+  const M360OpenCacheStats s0 = M360Archive::GetOpenCacheStats();
+  auto a1 = M360Archive::Open(path);
+  REQUIRE(a1);
+  const M360OpenCacheStats s1 = M360Archive::GetOpenCacheStats();
+  CHECK(s1.cold_parses == s0.cold_parses + 1);
+
+  // Repeated Open() calls while a1 is alive must reuse the exact same archive instance
+  // (including non-canonical paths and symlinks).
+  const std::filesystem::path non_canonical = path.parent_path() / "." / path.filename();
+  auto a2 = M360Archive::Open(path);
+  auto a3 = M360Archive::Open(non_canonical);
+  REQUIRE(a2);
+  REQUIRE(a3);
+  CHECK(a2->get() == a1->get());
+  CHECK(a3->get() == a1->get());
+
+  std::error_code sym_ec;
+  const std::filesystem::path link_path = GetTemp() / "shared_link.m360";
+  std::filesystem::create_symlink(path, link_path, sym_ec);
+  if (!sym_ec) {
+    auto a_link = M360Archive::Open(link_path);
+    REQUIRE(a_link);
+    CHECK(a_link->get() == a1->get());
+  }
+
+  // Repeated ReadLayeredMetaFile calls during startup reuse the live cached archive with 0 parses.
+  for (int i = 0; i < 4; ++i) {
+    auto meta = M360Archive::ReadLayeredMetaFile(path, "shader_seed/415608C3.xsh");
+    REQUIRE(meta);
+    CHECK(std::string(meta->begin(), meta->end()) == "SEED_V1");
+  }
+  const M360OpenCacheStats s2 = M360Archive::GetOpenCacheStats();
+  CHECK(s2.cold_parses == s1.cold_parses);
+  CHECK(s2.live_hits >= s1.live_hits + 6);
+
 #if defined(__APPLE__)
+  // Shared block cache: decoding a block via a1 yields an immediate cache hit via a2.
+  const M360Entry* e1 = FindEntry(**a1, "default.xex");
+  const M360Entry* e2 = FindEntry(**a2, "default.xex");
+  REQUIRE(e1);
+  REQUIRE(e2);
+  CHECK(e1 == e2);
+  (*a1)->ClearBlockCache();
+  std::array<u8, 128> slice{};
+  REQUIRE((*a1)->ReadSlice(*e1, 0, slice));
+  const M360BlockCacheStats bc1 = (*a1)->GetBlockCacheStats();
+  REQUIRE((*a2)->ReadSlice(*e2, 256, slice));
+  const M360BlockCacheStats bc2 = (*a2)->GetBlockCacheStats();
+  CHECK(bc2.hits == bc1.hits + 1);
+  CHECK(bc2.misses == bc1.misses);
+#endif
+
+  // Dropping all external shared_ptr references must expire the weak cache entry (no FD/RAM leak).
+  std::weak_ptr<M360Archive> weak_obs = *a1;
+  a1->reset();
+  a2->reset();
+  a3->reset();
+  CHECK(weak_obs.expired());
+
+  // Re-opening after expiration reuses the bounded parsed-TOC cache without a full cold parse.
+  auto a_reopen = M360Archive::Open(path);
+  REQUIRE(a_reopen);
+  const M360OpenCacheStats s3 = M360Archive::GetOpenCacheStats();
+  CHECK(s3.cold_parses == s2.cold_parses);
+  CHECK(s3.toc_hits == s2.toc_hits + 1);
+
+  // Modifying the archive size while a_reopen is still alive invalidates the cache entry.
+  WriteSyntheticM360(path,
+                     {
+                         {"game", "default.xex", payload, "lz4"},
+                         {"game", "extra.bin", "NEW_ENTRY_PAYLOAD"},
+                         {"meta", "shader_seed/415608C3.xsh", "SEED_V2"},
+                     });
+  auto a_resized = M360Archive::Open(path);
+  REQUIRE(a_resized);
+  CHECK(a_resized->get() != a_reopen->get());
+  const M360OpenCacheStats s4 = M360Archive::GetOpenCacheStats();
+  CHECK(s4.cold_parses == s3.cold_parses + 1);
+  auto meta_v2 = M360Archive::ReadLayeredMetaFile(path, "shader_seed/415608C3.xsh");
+  REQUIRE(meta_v2);
+  CHECK(std::string(meta_v2->begin(), meta_v2->end()) == "SEED_V2");
+
+  // Modifying content with the exact same file size + advanced mtime also invalidates the cache.
+  const auto old_mtime = std::filesystem::last_write_time(path);
+  WriteSyntheticM360(path,
+                     {
+                         {"game", "default.xex", payload, "lz4"},
+                         {"game", "extra.bin", "NEW_ENTRY_PAYLOAD"},
+                         {"meta", "shader_seed/415608C3.xsh", "SEED_V3"},
+                     });
+  std::filesystem::last_write_time(path, old_mtime + std::chrono::seconds(2));
+  auto a_touched = M360Archive::Open(path);
+  REQUIRE(a_touched);
+  CHECK(a_touched->get() != a_resized->get());
+  const M360OpenCacheStats s5 = M360Archive::GetOpenCacheStats();
+  CHECK(s5.cold_parses == s4.cold_parses + 1);
+  auto meta_v3 = M360Archive::ReadLayeredMetaFile(path, "shader_seed/415608C3.xsh");
+  REQUIRE(meta_v3);
+  CHECK(std::string(meta_v3->begin(), meta_v3->end()) == "SEED_V3");
+
+  // Concurrent Open() storm from 8 threads on a brand-new archive shares a single live instance.
+  const auto race_path = WriteSyntheticM360(
+      GetTemp() / "concurrent_open.m360", {{"game", "default.xex", "CONCURRENT_OPEN_DATA"}});
+  constexpr size_t kThreads = 8;
+  std::array<std::shared_ptr<M360Archive>, kThreads> results{};
+  std::atomic<size_t> ready{0};
+  std::atomic<bool> go{false};
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (size_t t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      ready.fetch_add(1, std::memory_order_acq_rel);
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      auto opened = M360Archive::Open(race_path);
+      if (opened) {
+        results[t] = std::move(*opened);
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kThreads) {
+  }
+  go.store(true, std::memory_order_release);
+  for (auto& th : threads) th.join();
+  REQUIRE(results[0] != nullptr);
+  for (size_t t = 1; t < kThreads; ++t) {
+    CHECK(results[t].get() == results[0].get());
+  }
+}
+
+#if defined(__APPLE__)
+REX_TEST_CASE_METHOD(
+    Fixture,
+    "M360 v2 LZ4 block LRU cache stays strictly bounded and accelerates clustered and sequential reads",
+    "[filesystem][m360]") {
+  // Build a highly compressible 10 MiB payload (160 x 64 KiB blocks) so every block is LZ4-coded.
+  std::string data;
+  data.reserve(10 * 1024 * 1024);
+  for (size_t i = 0; data.size() < 10 * 1024 * 1024; ++i) {
+    data += std::format("zone/mp_tomb/asset_{:06d}_shader_vertex_stream_block_payload_0123456789\n",
+                        i % 2048);
+  }
+  data.resize(10 * 1024 * 1024);
+
+  const auto path =
+      WriteSyntheticM360(GetTemp() / "lz4_cache_perf.m360", {{"game", "packed.ff", data, "lz4"}});
+  auto opened = M360Archive::Open(path);
+  REQUIRE(opened);
+  const M360Archive& archive = **opened;
+  const M360Entry& entry = archive.GetEntries().front();
+  REQUIRE(entry.stored_size < entry.size / 2);
+
+  // 1) Clustered random 4 KiB reads inside a 2 MiB (32-block) hot window: uncached vs warm cached.
+  constexpr size_t kClusterBytes = 2 * 1024 * 1024;
+  constexpr size_t kReadSize = 4096;
+  constexpr int kUncachedIters = 256;
+  constexpr int kCachedIters = 10000;
+  std::mt19937_64 rng(2026);
+  std::vector<u64> offsets(kCachedIters);
+  for (u64& off : offsets) {
+    off = rng() % (kClusterBytes - kReadSize);
+  }
+
+  std::vector<u8> buf(kReadSize);
+  using clock = std::chrono::steady_clock;
+
+  // Baseline: force a cold LZ4 block decompression on every read (pre-cache behavior).
+  double uncached_total_us = 0.0;
+  for (int i = 0; i < kUncachedIters; ++i) {
+    archive.ClearBlockCache();
+    const auto t0 = clock::now();
+    auto r = archive.ReadSlice(entry, offsets[i], buf);
+    const auto t1 = clock::now();
+    REQUIRE(r);
+    REQUIRE(*r == kReadSize);
+    REQUIRE(std::memcmp(buf.data(), data.data() + offsets[i], kReadSize) == 0);
+    uncached_total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+  }
+  const double uncached_us = uncached_total_us / kUncachedIters;
+
+  // Warm the 32-block cluster, then time 10,000 clustered random 4 KiB reads.
+  archive.ClearBlockCache();
+  for (u64 off = 0; off < kClusterBytes; off += kM360DefaultBlockSize) {
+    REQUIRE(archive.ReadSlice(entry, off, buf));
+  }
+  const M360BlockCacheStats before_warm = archive.GetBlockCacheStats();
+  bool warm_ok = true;
+  const auto warm_t0 = clock::now();
+  for (int i = 0; i < kCachedIters; ++i) {
+    auto r = archive.ReadSlice(entry, offsets[i], buf);
+    if (!r || *r != kReadSize) {
+      warm_ok = false;
+      break;
+    }
+  }
+  const auto warm_t1 = clock::now();
+  REQUIRE(warm_ok);
+  for (int i = 0; i < 256; ++i) {
+    REQUIRE(SliceMatches(archive, entry, data, offsets[i], kReadSize));
+  }
+  const M360BlockCacheStats after_warm = archive.GetBlockCacheStats();
+  const double cached_us =
+      std::chrono::duration<double, std::micro>(warm_t1 - warm_t0).count() / kCachedIters;
+  const double clustered_speedup = uncached_us / std::max(cached_us, 1e-6);
+
+  // Every read in the warm 2 MiB cluster must hit RAM (zero misses).
+  CHECK(after_warm.misses == before_warm.misses);
+  CHECK(after_warm.hits >= before_warm.hits + kCachedIters);
+  CHECK(after_warm.cached_blocks <= kM360BlockCacheMaxSlots);
+  CHECK(after_warm.cached_bytes <= kM360BlockCacheBytes);
+
+  // 2) Sequential 4 KiB reads across 4 MiB (1024 reads -> 64 decompressions + 960 RAM hits).
+  constexpr size_t kSeqBytes = 4 * 1024 * 1024;
+  constexpr size_t kSeqReads = kSeqBytes / kReadSize;
+  std::vector<u8> seq_out(kSeqBytes);
+  archive.ClearBlockCache();
+  bool seq_ok = true;
+  const auto seq_t0 = clock::now();
+  for (u64 off = 0; off < kSeqBytes; off += kReadSize) {
+    auto r = archive.ReadSlice(entry, off, std::span<u8>(seq_out.data() + off, kReadSize));
+    if (!r || *r != kReadSize) {
+      seq_ok = false;
+      break;
+    }
+  }
+  const auto seq_t1 = clock::now();
+  REQUIRE(seq_ok);
+  CHECK(std::memcmp(seq_out.data(), data.data(), kSeqBytes) == 0);
+  const double seq_us =
+      std::chrono::duration<double, std::micro>(seq_t1 - seq_t0).count() / kSeqReads;
+  const double seq_speedup = uncached_us / std::max(seq_us, 1e-6);
+
+  // 3) Eviction & strict memory bound verification across all 10 MiB (160 blocks > 64 slots).
+  for (u64 off = 0; off < data.size(); off += kM360DefaultBlockSize) {
+    REQUIRE(SliceMatches(archive, entry, data, off + 13, 512));
+  }
+  const M360BlockCacheStats after_evict = archive.GetBlockCacheStats();
+  CHECK(after_evict.evictions > 0);
+  CHECK(after_evict.cached_blocks <= kM360BlockCacheMaxSlots);
+  CHECK(after_evict.cached_bytes <= kM360BlockCacheBytes);
+
+  // 4) Multi-thread concurrent clustered + evicting stress (8 threads, 100% byte-identical).
+  std::atomic<bool> mt_ok{true};
+  std::vector<std::thread> reader_threads;
+  reader_threads.reserve(8);
+  for (u32 t = 0; t < 8; ++t) {
+    reader_threads.emplace_back([&, t] {
+      std::mt19937_64 trng(5000 + t);
+      for (int i = 0; i < 600 && mt_ok.load(std::memory_order_relaxed); ++i) {
+        const bool clustered = (i % 3) != 0;
+        const u64 max_off = clustered ? kClusterBytes : data.size();
+        const u64 off = trng() % max_off;
+        const size_t len = (i % 7 == 0) ? kM360DefaultBlockSize : (1 + trng() % 8192);
+        if (!SliceMatches(archive, entry, data, off, len)) {
+          mt_ok.store(false, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& th : reader_threads) th.join();
+  CHECK(mt_ok.load());
+  const M360BlockCacheStats after_mt = archive.GetBlockCacheStats();
+  CHECK(after_mt.cached_blocks <= kM360BlockCacheMaxSlots);
+  CHECK(after_mt.cached_bytes <= kM360BlockCacheBytes);
+
+  std::printf("[m360-cache] lz4 4K uncached %6.2f us/read | clustered cached %5.3f us/read "
+              "(%5.1fx faster) | seq 4K %5.2f us/read (%4.1fx faster) | "
+              "cache=%zu/%zu slots, %zu/%zu bytes\n",
+              uncached_us, cached_us, clustered_speedup, seq_us, seq_speedup,
+              after_mt.cached_blocks, kM360BlockCacheMaxSlots, after_mt.cached_bytes,
+              kM360BlockCacheBytes);
+
+  CHECK(clustered_speedup > 5.0);
+  CHECK(cached_us < 2.0);
+  CHECK(seq_speedup > 5.0);
+
+  archive.ClearBlockCache();
+  const M360BlockCacheStats cleared = archive.GetBlockCacheStats();
+  CHECK(cleared.cached_blocks == 0);
+  CHECK(cleared.cached_bytes == 0);
+  CHECK(cleared.hits == 0);
+  CHECK(cleared.misses == 0);
+}
+
 REX_TEST_CASE_METHOD(Fixture, "M360 v2 compression ratio and throughput on mixed data",
                      "[filesystem][m360][m360-bench]") {
   const std::string data = MakeMixedData(48 * 1024 * 1024, 2026);
@@ -707,12 +1002,18 @@ REX_TEST_CASE_METHOD(Fixture, "M360 v2 compression ratio and throughput on mixed
       REQUIRE((*archive)->ReadSlice(e, rng() % e.size, small));
     }
     const auto t2 = clock::now();
+    constexpr size_t kClusterBytes = 2 * 1024 * 1024;
+    for (int i = 0; i < kRandomReads; ++i) {
+      REQUIRE((*archive)->ReadSlice(e, rng() % (kClusterBytes - small.size()), small));
+    }
+    const auto t3 = clock::now();
     const double seq_s = std::chrono::duration<double>(t1 - t0).count();
     const double rnd_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / kRandomReads;
+    const double clu_us = std::chrono::duration<double, std::micro>(t3 - t2).count() / kRandomReads;
     std::printf("[m360-bench] %-5s stored %6.2f%% of %zu bytes | 64K sequential %7.0f MB/s | "
-                "4K random %6.2f us/read\n",
+                "4K random %6.2f us/read | 4K clustered(2M) %5.3f us/read\n",
                 codec.c_str(), 100.0 * static_cast<double>(e.stored_size) / e.size, data.size(),
-                static_cast<double>(e.size) / seq_s / 1e6, rnd_us);
+                static_cast<double>(e.size) / seq_s / 1e6, rnd_us, clu_us);
     return e.stored_size;
   };
   CHECK(bench("none") == data.size());

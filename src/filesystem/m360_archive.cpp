@@ -12,6 +12,7 @@
 #include <array>
 #include <bit>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -32,6 +34,10 @@
 #include <rex/filesystem/file_system_error.h>
 #include <rex/logging/log_category.h>
 #include <rex/string/text.h>
+
+#if defined(__APPLE__) || defined(__unix__)
+#include <sys/stat.h>
+#endif
 
 #if defined(__APPLE__)
 #include <compression.h>
@@ -46,6 +52,209 @@ namespace {
 
 constexpr std::array<u8, 4> kM360Magic = {'M', '3', '6', '0'};
 constexpr size_t kMaxJsonDepth = 32;
+constexpr size_t kThreadScratchRetainBytes = 256u * 1024u;
+constexpr size_t kArchiveCachePruneThreshold = 32u;
+constexpr size_t kTocCacheMaxEntries = 4u;
+constexpr u64 kTocCacheMaxRawBytes = 2ull * 1024ull * 1024ull;
+
+struct ThreadScratch {
+  std::unique_ptr<u8[]> compressed;
+  size_t compressed_cap = 0;
+  std::unique_ptr<u8[]> decoded;
+  size_t decoded_cap = 0;
+};
+
+ThreadScratch& GetThreadScratch() {
+  thread_local ThreadScratch scratch;
+  return scratch;
+}
+
+struct FileStamp {
+  u64 size = 0;
+  i64 mtime_ns = 0;
+  u64 dev = 0;
+  u64 ino = 0;
+
+  bool operator==(const FileStamp&) const = default;
+};
+
+struct FileIdentity {
+  std::string canonical_path;
+  FileStamp stamp;
+  bool exists = false;
+  bool is_regular = false;
+  std::string stat_error;
+};
+
+FileIdentity StatFileIdentity(const std::filesystem::path& path) {
+  FileIdentity id;
+#if defined(__APPLE__) || defined(__unix__)
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) {
+    const int err = errno;
+    if (err == ENOENT || err == ENOTDIR) {
+      return id;
+    }
+    id.stat_error = std::strerror(err);
+    return id;
+  }
+  id.exists = true;
+  id.is_regular = S_ISREG(st.st_mode);
+  if (!id.is_regular) {
+    return id;
+  }
+  id.stamp.size = static_cast<u64>(st.st_size);
+#if defined(__APPLE__)
+  id.stamp.mtime_ns = static_cast<i64>(st.st_mtimespec.tv_sec) * 1'000'000'000LL +
+                      static_cast<i64>(st.st_mtimespec.tv_nsec);
+#else
+  id.stamp.mtime_ns =
+      static_cast<i64>(st.st_mtim.tv_sec) * 1'000'000'000LL + static_cast<i64>(st.st_mtim.tv_nsec);
+#endif
+  id.stamp.dev = static_cast<u64>(st.st_dev);
+  id.stamp.ino = static_cast<u64>(st.st_ino);
+#else
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    return id;
+  }
+  id.exists = true;
+  id.is_regular = std::filesystem::is_regular_file(path, ec);
+  if (!id.is_regular) {
+    return id;
+  }
+  const u64 sz = std::filesystem::file_size(path, ec);
+  if (ec) {
+    id.stat_error = ec.message();
+    return id;
+  }
+  const auto mtime = std::filesystem::last_write_time(path, ec);
+  if (ec) {
+    id.stat_error = ec.message();
+    return id;
+  }
+  id.stamp.size = sz;
+  id.stamp.mtime_ns = static_cast<i64>(mtime.time_since_epoch().count());
+#endif
+  std::error_code canon_ec;
+  std::filesystem::path canon = std::filesystem::canonical(path, canon_ec);
+  if (canon_ec) {
+    canon = std::filesystem::weakly_canonical(path, canon_ec);
+    if (canon_ec) {
+      canon = path.lexically_normal();
+    }
+  }
+  id.canonical_path = string::PathToUTF8(canon);
+  return id;
+}
+
+struct CachedArchiveEntry {
+  FileStamp stamp;
+  std::weak_ptr<M360Archive> archive;
+};
+
+struct CachedTocEntry {
+  std::string canonical_path;
+  FileStamp stamp;
+  std::shared_ptr<const M360Archive::ParsedToc> toc;
+  u64 lru_stamp = 0;
+};
+
+struct ArchiveCache {
+  std::mutex mutex;
+  std::unordered_map<std::string, CachedArchiveEntry> by_path;
+  std::vector<CachedTocEntry> toc_lru;
+  u64 toc_clock = 0;
+  M360OpenCacheStats stats{};
+};
+
+ArchiveCache& GetArchiveCache() {
+  static auto* cache = new ArchiveCache();
+  return *cache;
+}
+
+struct ArchiveCacheLookup {
+  std::shared_ptr<M360Archive> live;
+  std::shared_ptr<const M360Archive::ParsedToc> toc;
+};
+
+ArchiveCacheLookup LookupArchiveOrTocCache(const std::string& canonical_path,
+                                           const FileStamp& stamp, bool count_live_hit) {
+  ArchiveCache& cache = GetArchiveCache();
+  std::lock_guard lock(cache.mutex);
+  if (const auto it = cache.by_path.find(canonical_path);
+      it != cache.by_path.end() && it->second.stamp == stamp) {
+    if (auto live = it->second.archive.lock()) {
+      if (count_live_hit) {
+        ++cache.stats.live_hits;
+      }
+      return {std::move(live), nullptr};
+    }
+  }
+  for (CachedTocEntry& entry : cache.toc_lru) {
+    if (entry.canonical_path == canonical_path && entry.stamp == stamp) {
+      entry.lru_stamp = ++cache.toc_clock;
+      return {nullptr, entry.toc};
+    }
+  }
+  return {};
+}
+
+bool HasCachedArchiveOrToc(const std::filesystem::path& path) {
+  const FileIdentity id = StatFileIdentity(path);
+  if (!id.exists || !id.is_regular || !id.stat_error.empty()) {
+    return false;
+  }
+  const ArchiveCacheLookup found = LookupArchiveOrTocCache(id.canonical_path, id.stamp, false);
+  return found.live != nullptr || found.toc != nullptr;
+}
+
+std::pair<std::shared_ptr<M360Archive>, bool> StoreOrReuseArchiveCache(
+    const std::string& canonical_path, const FileStamp& stamp,
+    std::shared_ptr<M360Archive> fresh, std::shared_ptr<const M360Archive::ParsedToc> toc,
+    bool from_toc_cache) {
+  ArchiveCache& cache = GetArchiveCache();
+  std::lock_guard lock(cache.mutex);
+  if (const auto it = cache.by_path.find(canonical_path);
+      it != cache.by_path.end() && it->second.stamp == stamp) {
+    if (auto existing = it->second.archive.lock()) {
+      ++cache.stats.live_hits;
+      return {std::move(existing), false};
+    }
+  }
+  cache.by_path[canonical_path] = CachedArchiveEntry{stamp, fresh};
+  if (cache.by_path.size() > kArchiveCachePruneThreshold) {
+    std::erase_if(cache.by_path, [](const auto& kv) { return kv.second.archive.expired(); });
+  }
+  if (toc && toc->metadata.toc_size <= kTocCacheMaxRawBytes) {
+    bool updated = false;
+    for (CachedTocEntry& entry : cache.toc_lru) {
+      if (entry.canonical_path == canonical_path) {
+        entry.stamp = stamp;
+        entry.toc = toc;
+        entry.lru_stamp = ++cache.toc_clock;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      if (cache.toc_lru.size() >= kTocCacheMaxEntries) {
+        auto victim = std::ranges::min_element(
+            cache.toc_lru, {}, [](const CachedTocEntry& e) { return e.lru_stamp; });
+        *victim = CachedTocEntry{canonical_path, stamp, std::move(toc), ++cache.toc_clock};
+      } else {
+        cache.toc_lru.push_back(
+            CachedTocEntry{canonical_path, stamp, std::move(toc), ++cache.toc_clock});
+      }
+    }
+  }
+  if (from_toc_cache) {
+    ++cache.stats.toc_hits;
+    return {std::move(fresh), false};
+  }
+  ++cache.stats.cold_parses;
+  return {std::move(fresh), true};
+}
 
 u16 LoadLE16(const u8* p) {
   return static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8);
@@ -513,9 +722,23 @@ std::optional<size_t> M360DecodeLZ4Block(std::span<const u8> src, std::span<u8> 
   }
 }
 
-M360Archive::M360Archive(Key, std::unique_ptr<HostFile> file, M360Metadata metadata,
-                         std::vector<M360Entry> entries)
-    : file_(std::move(file)), metadata_(std::move(metadata)), entries_(std::move(entries)) {}
+M360Archive::M360Archive(Key, std::unique_ptr<HostFile> file, std::shared_ptr<const ParsedToc> toc)
+    : file_(std::move(file)),
+      toc_(std::move(toc)),
+      block_table_ptrs_(toc_->entries.empty()
+                            ? nullptr
+                            : std::make_unique<std::atomic<const BlockTable*>[]>(
+                                  toc_->entries.size())) {
+  for (size_t i = 0; i < toc_->entries.size(); ++i) {
+    block_table_ptrs_[i].store(nullptr, std::memory_order_relaxed);
+  }
+}
+
+M360OpenCacheStats M360Archive::GetOpenCacheStats() {
+  ArchiveCache& cache = GetArchiveCache();
+  std::lock_guard lock(cache.mutex);
+  return cache.stats;
+}
 
 u32 M360Archive::ComputeCRC32(std::span<const u8> data) {
   const auto& table = CRC32Table();
@@ -527,6 +750,9 @@ u32 M360Archive::ComputeCRC32(std::span<const u8> data) {
 }
 
 bool M360Archive::IsM360File(const std::filesystem::path& path) {
+  if (HasCachedArchiveOrToc(path)) {
+    return true;
+  }
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec)) {
     return false;
@@ -602,24 +828,40 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
         BuildError(FileSystemError::kCorrupt, std::format("M360 '{}': {}", utf8_path, detail)));
   };
 
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
+  const FileIdentity id = StatFileIdentity(path);
+  if (!id.stat_error.empty()) {
+    return Err<std::shared_ptr<M360Archive>>(BuildError(
+        FileSystemError::kIO, std::format("cannot stat M360 '{}', {}", utf8_path, id.stat_error)));
+  }
+  if (!id.exists) {
     return Err<std::shared_ptr<M360Archive>>(
         BuildError(FileSystemError::kNotFound, std::format("M360 '{}' does not exist", utf8_path)));
   }
-  if (!std::filesystem::is_regular_file(path, ec)) {
+  if (!id.is_regular) {
     return corrupt("not a regular file");
   }
-  const u64 actual_size = std::filesystem::file_size(path, ec);
-  if (ec) {
-    return Err<std::shared_ptr<M360Archive>>(BuildError(
-        FileSystemError::kIO, std::format("cannot stat M360 '{}', {}", utf8_path, ec.message())));
-  }
+  const u64 actual_size = id.stamp.size;
   if (actual_size < kM360HeaderSize) {
     return corrupt(std::format("file too small ({} bytes, minimum {})", actual_size, kM360HeaderSize));
   }
+  const ArchiveCacheLookup cached = LookupArchiveOrTocCache(id.canonical_path, id.stamp, true);
+  if (cached.live) {
+    REXFS_DEBUG("reused cached M360 '{}' ({} entries, {} bytes)", utf8_path,
+                cached.live->GetEntries().size(), cached.live->GetTotalSize());
+    return cached.live;
+  }
 
   REX_TRY(std::unique_ptr<HostFile> file, HostFile::OpenExisting(path, Access::kReadData));
+
+  if (cached.toc) {
+    auto fresh = std::make_shared<M360Archive>(Key{}, std::move(file), cached.toc);
+    auto [shared, inserted] =
+        StoreOrReuseArchiveCache(id.canonical_path, id.stamp, std::move(fresh), cached.toc, true);
+    (void)inserted;
+    REXFS_DEBUG("reused cached M360 TOC '{}' ({} entries, {} bytes)", utf8_path,
+                shared->GetEntries().size(), shared->GetTotalSize());
+    return shared;
+  }
 
   std::array<u8, kM360HeaderSize> header{};
   {
@@ -843,20 +1085,62 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
     entries.push_back(std::move(entry));
   }
 
-  REXFS_INFO("opened M360 '{}' (game_id='{}', title_id='{}', {} entries, {} bytes)", utf8_path,
-             meta.game_id, meta.title_id, entries.size(), meta.total_size);
-  return std::make_shared<M360Archive>(Key{}, std::move(file), std::move(meta), std::move(entries));
+  auto toc = std::make_shared<ParsedToc>(ParsedToc{std::move(meta), std::move(entries)});
+  auto fresh = std::make_shared<M360Archive>(Key{}, std::move(file), toc);
+  auto [shared, inserted] =
+      StoreOrReuseArchiveCache(id.canonical_path, id.stamp, std::move(fresh), std::move(toc), false);
+  if (inserted) {
+    REXFS_INFO("opened M360 '{}' (game_id='{}', title_id='{}', {} entries, {} bytes)", utf8_path,
+               shared->GetMetadata().game_id, shared->GetMetadata().title_id,
+               shared->GetEntries().size(), shared->GetTotalSize());
+  }
+  return shared;
+}
+
+M360BlockCacheStats M360Archive::GetBlockCacheStats() const {
+  M360BlockCacheStats stats{};
+  for (BlockCacheShard& shard : cache_shards_) {
+    std::lock_guard lock(shard.mutex);
+    stats.hits += shard.hits;
+    stats.misses += shard.misses;
+    stats.evictions += shard.evictions;
+    stats.cached_blocks += shard.cached_slots;
+    stats.cached_bytes += shard.cached_bytes;
+  }
+  return stats;
+}
+
+void M360Archive::ClearBlockCache() const {
+  for (BlockCacheShard& shard : cache_shards_) {
+    std::array<std::unique_ptr<u8[]>, kBlockCacheSlotsPerShard> to_free;
+    {
+      std::lock_guard lock(shard.mutex);
+      shard.keys.fill(kInvalidBlockKey);
+      shard.stamps.fill(0);
+      for (size_t i = 0; i < kBlockCacheSlotsPerShard; ++i) {
+        to_free[i] = std::move(shard.slots[i].data);
+        shard.slots[i].size = 0;
+        shard.slots[i].capacity = 0;
+      }
+      shard.clock = 0;
+      shard.cached_bytes = 0;
+      shard.cached_slots = 0;
+      shard.hits = 0;
+      shard.misses = 0;
+      shard.evictions = 0;
+    }
+  }
 }
 
 bool M360Archive::HasMount(std::string_view mount) const {
-  return std::ranges::any_of(entries_, [&](const M360Entry& entry) {
+  return std::ranges::any_of(toc_->entries, [&](const M360Entry& entry) {
     return string::utf8_equal_case(entry.mount, mount);
   });
 }
 
 std::vector<const M360Entry*> M360Archive::EntriesForMount(std::string_view mount) const {
   std::vector<const M360Entry*> out;
-  for (const M360Entry& entry : entries_) {
+  for (const M360Entry& entry : toc_->entries) {
     if (string::utf8_equal_case(entry.mount, mount)) {
       out.push_back(&entry);
     }
@@ -900,17 +1184,13 @@ Result<size_t> M360Archive::ReadSlice(const M360Entry& entry, u64 rel_offset,
   return ReadAt(entry.offset + rel_offset, buffer.first(to_read));
 }
 
-Result<std::shared_ptr<const M360Archive::BlockTable>> M360Archive::GetBlockTable(
-    const M360Entry& entry, size_t index) const {
-  using R = Result<std::shared_ptr<const BlockTable>>;
-  {
-    std::lock_guard lock(cache_mutex_);
-    if (auto it = block_tables_.find(index); it != block_tables_.end()) {
-      return it->second;
-    }
+Result<const M360Archive::BlockTable*> M360Archive::GetBlockTable(const M360Entry& entry,
+                                                                  size_t index) const {
+  if (const BlockTable* existing = block_table_ptrs_[index].load(std::memory_order_acquire)) {
+    return existing;
   }
   const auto corrupt = [&](std::string detail) {
-    return Err<std::shared_ptr<const BlockTable>>(BuildError(
+    return Err<const BlockTable*>(BuildError(
         FileSystemError::kCorrupt,
         std::format("M360 entry '{}:{}' block table: {}", entry.mount, entry.path, detail)));
   };
@@ -918,12 +1198,12 @@ Result<std::shared_ptr<const M360Archive::BlockTable>> M360Archive::GetBlockTabl
   // Open() guaranteed stored_size >= 4 + 4 * count, so the table fits in the entry's range.
   std::vector<u8> raw(static_cast<size_t>(4 + 4 * count));
   if (auto r = ReadExact(entry.offset, raw); !r) {
-    return Err<std::shared_ptr<const BlockTable>>(r.error());
+    return Err<const BlockTable*>(r.error());
   }
   if (LoadLE32(raw.data()) != count) {
     return corrupt(std::format("block_count {} != expected {}", LoadLE32(raw.data()), count));
   }
-  auto table = std::make_shared<BlockTable>();
+  auto table = std::make_unique<BlockTable>();
   table->words.resize(static_cast<size_t>(count));
   table->starts.resize(static_cast<size_t>(count));
   u64 pos = entry.offset + raw.size();
@@ -944,25 +1224,43 @@ Result<std::shared_ptr<const M360Archive::BlockTable>> M360Archive::GetBlockTabl
   if (pos != end) {
     return corrupt(std::format("blocks end at {} but stored_size ends at {}", pos, end));
   }
-  std::lock_guard lock(cache_mutex_);
-  return R(block_tables_.try_emplace(index, std::move(table)).first->second);
+  std::lock_guard lock(block_table_mutex_);
+  if (const BlockTable* existing = block_table_ptrs_[index].load(std::memory_order_relaxed)) {
+    return existing;
+  }
+  const BlockTable* raw_ptr = table.get();
+  block_tables_owned_.push_back(std::move(table));
+  block_table_ptrs_[index].store(raw_ptr, std::memory_order_release);
+  return raw_ptr;
 }
 
 Result<void> M360Archive::DecodeBlock(const M360Entry& entry, u64 start, u32 stored,
                                       std::span<u8> out) const {
-  thread_local std::vector<u8> scratch;
-  scratch.resize(stored);
-  REX_TRY_VOID(ReadExact(start, scratch));
+  std::unique_ptr<u8[]> temp_compressed;
+  std::span<u8> compressed_span;
+  if (stored <= kThreadScratchRetainBytes) {
+    ThreadScratch& tl = GetThreadScratch();
+    if (tl.compressed_cap < stored) {
+      const size_t alloc_size = std::max<size_t>(stored, kM360DefaultBlockSize);
+      tl.compressed = std::make_unique_for_overwrite<u8[]>(alloc_size);
+      tl.compressed_cap = alloc_size;
+    }
+    compressed_span = std::span<u8>(tl.compressed.get(), stored);
+  } else {
+    temp_compressed = std::make_unique_for_overwrite<u8[]>(stored);
+    compressed_span = std::span<u8>(temp_compressed.get(), stored);
+  }
+  REX_TRY_VOID(ReadExact(start, compressed_span));
   size_t decoded = 0;
 #if defined(__APPLE__)
   // COMPRESSION_ZLIB is raw RFC 1951 DEFLATE (no zlib header); LZ4_RAW is a bare LZ4 block.
   // libcompression's LZ4 measured ~3x faster than the portable decoder on Apple Silicon.
   decoded = compression_decode_buffer(
-      out.data(), out.size(), scratch.data(), scratch.size(), nullptr,
+      out.data(), out.size(), compressed_span.data(), compressed_span.size(), nullptr,
       entry.compression == M360Compression::kLZ4 ? COMPRESSION_LZ4_RAW : COMPRESSION_ZLIB);
 #else
   if (entry.compression == M360Compression::kLZ4) {
-    decoded = M360DecodeLZ4Block(scratch, out).value_or(0);
+    decoded = M360DecodeLZ4Block(compressed_span, out).value_or(0);
   } else {
     return Err(BuildError(FileSystemError::kUnsupported,
                           std::format("M360 entry '{}:{}': zlib blocks need Apple libcompression",
@@ -979,14 +1277,96 @@ Result<void> M360Archive::DecodeBlock(const M360Entry& entry, u64 start, u32 sto
   return Ok();
 }
 
+bool M360Archive::LookupCachedBlock(BlockCacheShard& shard, u64 key, size_t in_block,
+                                    std::span<u8> out) {
+  std::lock_guard lock(shard.mutex);
+  for (size_t i = 0; i < kBlockCacheSlotsPerShard; ++i) {
+    if (shard.keys[i] == key) {
+      shard.stamps[i] = ++shard.clock;
+      ++shard.hits;
+      std::memcpy(out.data(), shard.slots[i].data.get() + in_block, out.size());
+      return true;
+    }
+  }
+  ++shard.misses;
+  return false;
+}
+
+void M360Archive::InsertCachedBlock(BlockCacheShard& shard, u64 key, std::unique_ptr<u8[]> data,
+                                    u32 logical, u32 capacity, std::unique_ptr<u8[]>& recycled_out,
+                                    size_t& recycled_cap_out) {
+  std::unique_ptr<u8[]> evicted_buf;
+  size_t evicted_cap = 0;
+  std::vector<std::unique_ptr<u8[]>> deferred_frees;
+  {
+    std::lock_guard lock(shard.mutex);
+    bool already_present = false;
+    for (size_t i = 0; i < kBlockCacheSlotsPerShard; ++i) {
+      if (shard.keys[i] == key) {
+        shard.stamps[i] = ++shard.clock;
+        evicted_buf = std::move(data);
+        evicted_cap = capacity;
+        already_present = true;
+        break;
+      }
+    }
+    if (!already_present) {
+      while (shard.cached_slots > 0 &&
+             (shard.cached_slots >= kBlockCacheSlotsPerShard ||
+              shard.cached_bytes + capacity > kBlockCacheShardBytes)) {
+        size_t victim = kBlockCacheSlotsPerShard;
+        u64 min_stamp = std::numeric_limits<u64>::max();
+        for (size_t i = 0; i < kBlockCacheSlotsPerShard; ++i) {
+          if (shard.keys[i] != kInvalidBlockKey && shard.stamps[i] < min_stamp) {
+            min_stamp = shard.stamps[i];
+            victim = i;
+          }
+        }
+        if (victim == kBlockCacheSlotsPerShard) {
+          break;
+        }
+        BlockSlot& slot = shard.slots[victim];
+        shard.cached_bytes -= slot.capacity;
+        --shard.cached_slots;
+        ++shard.evictions;
+        shard.keys[victim] = kInvalidBlockKey;
+        shard.stamps[victim] = 0;
+        const size_t cap = slot.capacity;
+        slot.size = 0;
+        slot.capacity = 0;
+        if (!evicted_buf && cap <= kThreadScratchRetainBytes) {
+          evicted_buf = std::move(slot.data);
+          evicted_cap = cap;
+        } else if (slot.data) {
+          deferred_frees.push_back(std::move(slot.data));
+        }
+      }
+      for (size_t i = 0; i < kBlockCacheSlotsPerShard; ++i) {
+        if (shard.keys[i] == kInvalidBlockKey) {
+          shard.keys[i] = key;
+          shard.stamps[i] = ++shard.clock;
+          shard.slots[i].data = std::move(data);
+          shard.slots[i].size = logical;
+          shard.slots[i].capacity = capacity;
+          shard.cached_bytes += capacity;
+          ++shard.cached_slots;
+          break;
+        }
+      }
+    }
+  }
+  recycled_out = std::move(evicted_buf);
+  recycled_cap_out = evicted_cap;
+}
+
 Result<size_t> M360Archive::ReadCompressed(const M360Entry& entry, u64 rel_offset,
                                            std::span<u8> buffer) const {
-  const M360Entry* base = entries_.data();
-  if (std::less<>{}(&entry, base) || !std::less<>{}(&entry, base + entries_.size())) {
+  const M360Entry* base = toc_->entries.data();
+  if (std::less<>{}(&entry, base) || !std::less<>{}(&entry, base + toc_->entries.size())) {
     return Err<size_t>(BuildError(FileSystemError::kCorrupt, "M360 entry not in this archive"));
   }
   const size_t index = static_cast<size_t>(&entry - base);
-  REX_TRY(std::shared_ptr<const BlockTable> table, GetBlockTable(entry, index));
+  REX_TRY(const BlockTable* table, GetBlockTable(entry, index));
   const u64 bs = entry.block_size;
   size_t done = 0;
   while (done < buffer.size()) {
@@ -1000,36 +1380,58 @@ Result<size_t> M360Archive::ReadCompressed(const M360Entry& entry, u64 rel_offse
     const u64 start = table->starts[b];
     if (word & kM360RawBlockFlag) {
       REX_TRY_VOID(ReadExact(start + in_block, out));
-    } else if (n == logical) {
-      // Whole-block request: decode straight into the caller's buffer, skip the cache.
-      REX_TRY_VOID(DecodeBlock(entry, start, word, out));
     } else {
       const u64 key = (static_cast<u64>(index) << 32) | b;
-      Block block;
-      {
-        std::lock_guard lock(cache_mutex_);
-        if (auto it = lru_index_.find(key); it != lru_index_.end()) {
-          lru_.splice(lru_.begin(), lru_, it->second);
-          block = it->second->second;
-        }
-      }
-      if (!block) {
-        auto fresh = std::make_shared<std::vector<u8>>(static_cast<size_t>(logical));
-        REX_TRY_VOID(DecodeBlock(entry, start, word, *fresh));
-        block = fresh;
-        std::lock_guard lock(cache_mutex_);
-        if (!lru_index_.contains(key)) {
-          lru_.emplace_front(key, block);
-          lru_index_.emplace(key, lru_.begin());
-          lru_bytes_ += block->size();
-          while (lru_bytes_ > kM360BlockCacheBytes && lru_.size() > 1) {
-            lru_bytes_ -= lru_.back().second->size();
-            lru_index_.erase(lru_.back().first);
-            lru_.pop_back();
+      const size_t shard_idx = static_cast<size_t>(
+          (b ^ (static_cast<u64>(index) * 0x9E3779B9u)) & (kBlockCacheShards - 1));
+      BlockCacheShard& shard = cache_shards_[shard_idx];
+      if (!LookupCachedBlock(shard, key, static_cast<size_t>(in_block), out)) {
+        if (n == logical) {
+          // Whole-block miss: decode straight into the caller's buffer to avoid cache pollution.
+          REX_TRY_VOID(DecodeBlock(entry, start, word, out));
+        } else if (logical > kBlockCacheShardBytes) {
+          // Block larger than a shard's RAM budget: decode ephemerally without caching.
+          auto temp = std::make_unique_for_overwrite<u8[]>(static_cast<size_t>(logical));
+          REX_TRY_VOID(
+              DecodeBlock(entry, start, word, std::span<u8>(temp.get(), static_cast<size_t>(logical))));
+          std::memcpy(out.data(), temp.get() + in_block, n);
+        } else {
+          const size_t target_cap =
+              entry.block_size <= kM360DefaultBlockSize
+                  ? static_cast<size_t>(std::max<u64>(logical, entry.block_size))
+                  : static_cast<size_t>(logical);
+          ThreadScratch& tl = GetThreadScratch();
+          std::unique_ptr<u8[]> buf;
+          size_t buf_cap = 0;
+          if (tl.decoded && tl.decoded_cap >= static_cast<size_t>(logical) &&
+              tl.decoded_cap <= target_cap) {
+            buf = std::move(tl.decoded);
+            buf_cap = tl.decoded_cap;
+            tl.decoded_cap = 0;
+          } else {
+            buf = std::make_unique_for_overwrite<u8[]>(target_cap);
+            buf_cap = target_cap;
+          }
+          if (auto r = DecodeBlock(entry, start, word,
+                                   std::span<u8>(buf.get(), static_cast<size_t>(logical)));
+              !r) {
+            if (buf_cap <= kThreadScratchRetainBytes && !tl.decoded) {
+              tl.decoded = std::move(buf);
+              tl.decoded_cap = buf_cap;
+            }
+            return Err<size_t>(r.error());
+          }
+          std::memcpy(out.data(), buf.get() + in_block, n);
+          std::unique_ptr<u8[]> recycled;
+          size_t recycled_cap = 0;
+          InsertCachedBlock(shard, key, std::move(buf), static_cast<u32>(logical),
+                            static_cast<u32>(buf_cap), recycled, recycled_cap);
+          if (recycled && recycled_cap <= kThreadScratchRetainBytes && !tl.decoded) {
+            tl.decoded = std::move(recycled);
+            tl.decoded_cap = recycled_cap;
           }
         }
       }
-      std::memcpy(out.data(), block->data() + in_block, n);
     }
     done += n;
   }
@@ -1057,7 +1459,11 @@ Result<std::vector<u8>> M360Archive::ReadEntry(const M360Entry& entry) const {
 
 Result<std::vector<u8>> M360Archive::ReadLayeredMetaFile(const std::filesystem::path& base_path,
                                                          std::string_view rel_path) {
-  if (rel_path.empty() || !IsM360File(base_path)) {
+  if (rel_path.empty()) {
+    return Err<std::vector<u8>>(
+        BuildError(FileSystemError::kNotFound, "not an M360 archive or empty meta path"));
+  }
+  if (!HasCachedArchiveOrToc(base_path) && !IsM360File(base_path)) {
     return Err<std::vector<u8>>(
         BuildError(FileSystemError::kNotFound, "not an M360 archive or empty meta path"));
   }

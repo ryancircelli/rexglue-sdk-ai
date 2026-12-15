@@ -8,15 +8,16 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <filesystem>
-#include <list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include <rex/result.h>
@@ -37,8 +38,24 @@ inline constexpr u32 kM360MinBlockSize = 4u * 1024u;
 inline constexpr u32 kM360MaxBlockSize = 16u * 1024u * 1024u;
 /** Set in a block-table word when that block is stored raw (low 31 bits = raw length). */
 inline constexpr u32 kM360RawBlockFlag = 0x80000000u;
-/** Decoded-block LRU budget per archive. */
-inline constexpr size_t kM360BlockCacheBytes = 8u * 1024u * 1024u;
+/** Maximum number of decoded blocks held in an archive's LRU cache (64 slots). */
+inline constexpr size_t kM360BlockCacheMaxSlots = 64u;
+/** Maximum decoded-block LRU memory budget per archive (64 x 64 KiB = 4 MiB). */
+inline constexpr size_t kM360BlockCacheBytes = 4u * 1024u * 1024u;
+
+struct M360BlockCacheStats {
+  u64 hits = 0;
+  u64 misses = 0;
+  u64 evictions = 0;
+  size_t cached_blocks = 0;
+  size_t cached_bytes = 0;
+};
+
+struct M360OpenCacheStats {
+  u64 live_hits = 0;   /**< Open() reused a live shared M360Archive (TOC + FD + block cache). */
+  u64 toc_hits = 0;    /**< Open() reused a cached parsed TOC without re-reading/re-parsing. */
+  u64 cold_parses = 0; /**< Open() performed a full header + TOC read, CRC32, and JSON parse. */
+};
 
 enum class M360Compression : u8 { kNone, kZlib, kLZ4 };
 
@@ -82,14 +99,20 @@ struct M360Metadata {
  *
  * Uses a single shared read-only HostFile handle with positional pread() I/O, thread-safe across
  * concurrent guest threads with zero mmap VA pressure. Uncompressed entries are lock-free;
- * compressed entries share a small mutex-guarded decoded-block LRU.
+ * compressed entries use lock-free cached block tables and a bounded sharded decoded-block LRU.
+ * Open() shares live parsed archive instances across the process via a weak cache keyed by
+ * canonical path and file identity (mtime, size).
  */
 class M360Archive final : public NonCopyable {
   struct Key {};
 
  public:
-  M360Archive(Key, std::unique_ptr<HostFile> file, M360Metadata metadata,
-              std::vector<M360Entry> entries);
+  struct ParsedToc {
+    M360Metadata metadata;
+    std::vector<M360Entry> entries;
+  };
+
+  M360Archive(Key, std::unique_ptr<HostFile> file, std::shared_ptr<const ParsedToc> toc);
 
   /**
    * Checks whether `path` is a regular file beginning with the v1 or v2 M360 header magic.
@@ -105,16 +128,26 @@ class M360Archive final : public NonCopyable {
 
   /**
    * Opens and validates an .m360 archive, verifying magic, total_size (truncation check),
-   * TOC CRC32, JSON schema, and every entry's byte bounds.
+   * TOC CRC32, JSON schema, and every entry's byte bounds. Reuses an already-open archive from
+   * the process-wide weak cache when canonical path and file identity (mtime, size) match.
    */
   [[nodiscard]] static Result<std::shared_ptr<M360Archive>> Open(const std::filesystem::path& path);
+
+  /** Returns a snapshot of decoded-block LRU cache counters and current occupancy. */
+  [[nodiscard]] M360BlockCacheStats GetBlockCacheStats() const;
+
+  /** Drops all cached decoded blocks and resets cache hit/miss/eviction counters. */
+  void ClearBlockCache() const;
+
+  /** Returns process-wide M360Archive::Open() cache statistics. */
+  [[nodiscard]] static M360OpenCacheStats GetOpenCacheStats();
 
   /** Computes standard IEEE 802.3 CRC32 (polynomial 0xEDB88320). */
   [[nodiscard]] static u32 ComputeCRC32(std::span<const u8> data);
 
-  [[nodiscard]] const M360Metadata& GetMetadata() const { return metadata_; }
-  [[nodiscard]] const std::vector<M360Entry>& GetEntries() const { return entries_; }
-  [[nodiscard]] u64 GetTotalSize() const { return metadata_.total_size; }
+  [[nodiscard]] const M360Metadata& GetMetadata() const { return toc_->metadata; }
+  [[nodiscard]] const std::vector<M360Entry>& GetEntries() const { return toc_->entries; }
+  [[nodiscard]] u64 GetTotalSize() const { return toc_->metadata.total_size; }
 
   /** Returns true when at least one entry belongs to `mount` (case-insensitive). */
   [[nodiscard]] bool HasMount(std::string_view mount) const;
@@ -144,30 +177,61 @@ class M360Archive final : public NonCopyable {
       const std::filesystem::path& base_path, std::string_view rel_path);
 
  private:
+  static constexpr size_t kBlockCacheShards = 4;
+  static constexpr size_t kBlockCacheSlotsPerShard = kM360BlockCacheMaxSlots / kBlockCacheShards;
+  static constexpr size_t kBlockCacheShardBytes = kM360BlockCacheBytes / kBlockCacheShards;
+  static constexpr u64 kInvalidBlockKey = std::numeric_limits<u64>::max();
+
   struct BlockTable {
     std::vector<u32> words;  /**< Per-block stored length, kM360RawBlockFlag if raw. */
     std::vector<u64> starts; /**< Absolute file offset of each block. */
   };
-  using Block = std::shared_ptr<const std::vector<u8>>;
+
+  struct BlockSlot {
+    u32 size = 0;     /**< Valid logical bytes stored in `data`. */
+    u32 capacity = 0; /**< Allocated capacity of `data`. */
+    std::unique_ptr<u8[]> data;
+  };
+
+  struct alignas(64) BlockCacheShard {
+    std::mutex mutex;
+    std::array<u64, kBlockCacheSlotsPerShard> keys;
+    std::array<u64, kBlockCacheSlotsPerShard> stamps;
+    std::array<BlockSlot, kBlockCacheSlotsPerShard> slots;
+    u64 clock = 0;
+    size_t cached_bytes = 0;
+    size_t cached_slots = 0;
+    u64 hits = 0;
+    u64 misses = 0;
+    u64 evictions = 0;
+
+    BlockCacheShard() {
+      keys.fill(kInvalidBlockKey);
+      stamps.fill(0);
+    }
+  };
 
   [[nodiscard]] Result<size_t> ReadAt(u64 file_offset, std::span<u8> buffer) const;
   [[nodiscard]] Result<void> ReadExact(u64 file_offset, std::span<u8> buffer) const;
   [[nodiscard]] Result<size_t> ReadCompressed(const M360Entry& entry, u64 rel_offset,
                                               std::span<u8> buffer) const;
-  [[nodiscard]] Result<std::shared_ptr<const BlockTable>> GetBlockTable(const M360Entry& entry,
-                                                                        size_t index) const;
+  [[nodiscard]] Result<const BlockTable*> GetBlockTable(const M360Entry& entry,
+                                                        size_t index) const;
   [[nodiscard]] Result<void> DecodeBlock(const M360Entry& entry, u64 start, u32 stored,
                                          std::span<u8> out) const;
+  static bool LookupCachedBlock(BlockCacheShard& shard, u64 key, size_t in_block,
+                                std::span<u8> out);
+  static void InsertCachedBlock(BlockCacheShard& shard, u64 key, std::unique_ptr<u8[]> data,
+                                u32 logical, u32 capacity, std::unique_ptr<u8[]>& recycled_out,
+                                size_t& recycled_cap_out);
 
   std::unique_ptr<HostFile> file_;
-  M360Metadata metadata_;
-  std::vector<M360Entry> entries_;
+  std::shared_ptr<const ParsedToc> toc_;
 
-  mutable std::mutex cache_mutex_;
-  mutable std::unordered_map<size_t, std::shared_ptr<const BlockTable>> block_tables_;
-  mutable std::list<std::pair<u64, Block>> lru_; /**< Front = most recently used. */
-  mutable std::unordered_map<u64, std::list<std::pair<u64, Block>>::iterator> lru_index_;
-  mutable size_t lru_bytes_ = 0;
+  mutable std::unique_ptr<std::atomic<const BlockTable*>[]> block_table_ptrs_;
+  mutable std::mutex block_table_mutex_;
+  mutable std::vector<std::unique_ptr<BlockTable>> block_tables_owned_;
+  mutable std::array<BlockCacheShard, kBlockCacheShards> cache_shards_;
 };
 
 }  // namespace rex::filesystem
