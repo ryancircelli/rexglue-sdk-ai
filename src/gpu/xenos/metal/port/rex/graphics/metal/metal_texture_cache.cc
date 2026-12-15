@@ -2302,8 +2302,8 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
 
   MTL::ComputePipelineState* pipeline =
       texture_resolution_scaled
-          ? load_pipelines_scaled_[static_cast<size_t>(load_shader)]
-          : load_pipelines_[static_cast<size_t>(load_shader)];
+          ? load_pipelines_scaled_[static_cast<size_t>(load_shader)].Get()
+          : load_pipelines_[static_cast<size_t>(load_shader)].Get();
   if (!pipeline) {
     return false;
   }
@@ -2440,7 +2440,8 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       ShouldUploadViaBlit() && TexLoadDirectEnabled() && !is_3d &&
       dimension != xenos::DataDimension::kCube && !host_block_compressed &&
       level_last < level_packed) {
-    direct_pipeline = load_pipelines_scaled_tex_[static_cast<size_t>(load_shader)];
+    direct_pipeline =
+        load_pipelines_scaled_tex_[static_cast<size_t>(load_shader)].Get();
     if (direct_pipeline) {
       direct_view = metal_texture->GetOrCreateDirectWriteView(
           load_shader_info.bytes_per_host_block);
@@ -2996,7 +2997,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
 
         bool requires_staging = (source_offset_bytes % blit_alignment) != 0;
         if (requires_staging) {
-          if (!texture_upload_repack_pipeline_ ||
+          if (!texture_upload_repack_pipeline_.Get() ||
               (level_depth != 0 &&
                blit_bytes_per_image >
                    std::numeric_limits<size_t>::max() / level_depth)) {
@@ -3496,7 +3497,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
       encoder->pushDebugGroup(NS::String::string("XeniaTextureUploadRepack",
                                                  NS::UTF8StringEncoding));
     }
-    encoder->setComputePipelineState(texture_upload_repack_pipeline_);
+    encoder->setComputePipelineState(texture_upload_repack_pipeline_.Get());
     encoder->setBuffer(dest_buffer, 0, 1);
     MTL::Size repack_threads_per_group = MTL::Size::Make(128, 1, 1);
     for (const PendingRepackUpload& upload : repack_uploads) {
@@ -3889,52 +3890,16 @@ bool MetalTextureCache::InitializeLoadPipelines() {
     return false;
   }
 
-  auto create_pipeline_from_metallib =
-      [device](const uint8_t* data, size_t size) -> MTL::ComputePipelineState* {
-    if (!data || !size) {
-      return nullptr;
-    }
-    NS::Error* error = nullptr;
-    dispatch_data_t dispatch_data = dispatch_data_create(
-        data, size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    MTL::Library* lib = device->newLibrary(dispatch_data, &error);
-    dispatch_release(dispatch_data);
-    if (!lib) {
-      REXLOG_ERROR("MetalTextureCache: failed to create texture_load library: {}",
-             error ? error->localizedDescription()->utf8String() : "unknown");
-      return nullptr;
-    }
-    NS::String* fn_name =
-        NS::String::string("entry_xe", NS::UTF8StringEncoding);
-    MTL::Function* fn = lib->newFunction(fn_name);
-    if (!fn) {
-      REXLOG_ERROR(
-          "MetalTextureCache: texture_load metallib missing entry_xe "
-          "function");
-      lib->release();
-      return nullptr;
-    }
-    MTL::ComputePipelineState* pipeline =
-        device->newComputePipelineState(fn, &error);
-    fn->release();
-    lib->release();
-    if (!pipeline) {
-      REXLOG_ERROR("MetalTextureCache: failed to create texture_load pipeline: {}",
-             error ? error->localizedDescription()->utf8String() : "unknown");
-      return nullptr;
-    }
-    return pipeline;
+  // [utility-archive] Registered first (the archive is keyed by all their
+  // sources); only the common loaders are built here, the rest on first use
+  // or in the background (load_prewarm_).
+  load_archive_ = std::make_unique<UtilityPipelineArchive>(device, "texture-load");
+  std::vector<const LazyComputePipeline*> slots;
+  auto defer = [&](LazyComputePipeline& slot, const uint8_t* data,
+                   size_t size) {
+    slot.SetMetallib(load_archive_.get(), data, size, nullptr);
+    slots.push_back(&slot);
   };
-
-  // [startup-par] Collected first, then created in parallel (metal_startup_parallel.h).
-  struct LoadPipelineJob {
-    MTL::ComputePipelineState** slot;
-    const uint8_t* data;
-    size_t size;
-  };
-  std::vector<LoadPipelineJob> jobs;
-  auto defer = [&jobs](MTL::ComputePipelineState*& slot, const uint8_t* data,
-                       size_t size) { jobs.push_back({&slot, data, size}); };
   auto init_pipeline = [&](TextureCache::LoadShaderIndex index,
                            const uint8_t* data, size_t size) -> void {
     defer(load_pipelines_[index], data, size);
@@ -4184,18 +4149,33 @@ bool MetalTextureCache::InitializeLoadPipelines() {
       texture_load_depth_float_scaled_tex_cs_metallib, sizeof(texture_load_depth_float_scaled_tex_cs_metallib));
   }
 
-  const auto par_start = std::chrono::steady_clock::now();
-  startup::ParallelFor(jobs.size(), [&](size_t i) {
-    *jobs[i].slot = create_pipeline_from_metallib(jobs[i].data, jobs[i].size);
-  });
-  REXLOG_INFO("[startup-par] texture load pipelines: {} in {:.0f} ms", jobs.size(),
-              startup::MsSince(par_start));
+  uint64_t source_hash = 0;
+  for (const LazyComputePipeline* slot : slots) {
+    source_hash = slot->Hash(source_hash);
+  }
+  load_archive_->Open(source_hash);
 
   // Require at least the common loaders.
-  return load_pipelines_[TextureCache::kLoadShaderIndex32bpb] != nullptr &&
-         load_pipelines_[TextureCache::kLoadShaderIndex16bpb] != nullptr &&
-         load_pipelines_[TextureCache::kLoadShaderIndex8bpb] != nullptr &&
-         texture_upload_repack_pipeline_ != nullptr;
+  const LazyComputePipeline* required[] = {
+      &texture_upload_repack_pipeline_,
+      &load_pipelines_[TextureCache::kLoadShaderIndex32bpb],
+      &load_pipelines_[TextureCache::kLoadShaderIndex16bpb],
+      &load_pipelines_[TextureCache::kLoadShaderIndex8bpb],
+  };
+  const auto par_start = std::chrono::steady_clock::now();
+  startup::ParallelFor(std::size(required),
+                       [&](size_t i) { required[i]->Get(); });
+  REXLOG_INFO(
+      "[startup-par] texture load pipelines: {} of {} in {:.0f} ms, the rest "
+      "lazy",
+      std::size(required), slots.size(), startup::MsSince(par_start));
+  for (const LazyComputePipeline* slot : required) {
+    if (!slot->Peek()) {
+      return false;
+    }
+  }
+  load_prewarm_.Start("texture-load", std::move(slots), load_archive_.get());
+  return true;
 }
 
 void MetalTextureCache::InitializeNorm16Selection(MTL::Device* device) {
@@ -4243,25 +4223,14 @@ void MetalTextureCache::Shutdown() {
   rename_pool_.clear();
   rename_retired_bytes_ = rename_pool_bytes_ = 0;
 
-  if (texture_upload_repack_pipeline_) {
-    texture_upload_repack_pipeline_->release();
-    texture_upload_repack_pipeline_ = nullptr;
-  }
-
+  load_prewarm_.Stop();
+  texture_upload_repack_pipeline_.Reset(true);
   for (size_t i = 0; i < kLoadShaderCount; ++i) {
-    if (load_pipelines_[i]) {
-      load_pipelines_[i]->release();
-      load_pipelines_[i] = nullptr;
-    }
-    if (load_pipelines_scaled_tex_[i]) {
-      load_pipelines_scaled_tex_[i]->release();
-      load_pipelines_scaled_tex_[i] = nullptr;
-    }
-    if (load_pipelines_scaled_[i]) {
-      load_pipelines_scaled_[i]->release();
-      load_pipelines_scaled_[i] = nullptr;
-    }
+    load_pipelines_[i].Reset(true);
+    load_pipelines_scaled_tex_[i].Reset(true);
+    load_pipelines_scaled_[i].Reset(true);
   }
+  load_archive_.reset();  // Saves.
 
   // Release persistent bindless heap slots for null textures/samplers.
   if (null_texture_2d_bindless_index_ != UINT32_MAX) {
@@ -5404,8 +5373,8 @@ MTL::Texture* MetalTextureCache::RequestSwapTexture(
     } else {
       MTL::ComputePipelineState* load_pipeline =
           key.scaled_resolve
-              ? load_pipelines_scaled_[static_cast<size_t>(load_shader)]
-              : load_pipelines_[static_cast<size_t>(load_shader)];
+              ? load_pipelines_scaled_[static_cast<size_t>(load_shader)].Get()
+              : load_pipelines_[static_cast<size_t>(load_shader)].Get();
       if (!load_pipeline) {
         log_swap_failure_once(SwapFailure::kMissingPipeline, key,
                               "missing load pipeline");
@@ -5757,7 +5726,7 @@ bool MetalTextureCache::IsScaledResolveSupportedForFormat(
     TextureKey key) const {
   LoadShaderIndex load_shader = GetLoadShaderIndexForKey(key);
   return load_shader != kLoadShaderIndexUnknown &&
-         load_pipelines_scaled_[load_shader] != nullptr;
+         load_pipelines_scaled_[load_shader].Get() != nullptr;
 }
 
 bool MetalTextureCache::EnsureScaledResolveMemoryCommitted(

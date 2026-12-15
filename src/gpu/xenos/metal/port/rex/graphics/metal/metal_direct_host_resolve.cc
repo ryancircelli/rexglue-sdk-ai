@@ -8,7 +8,6 @@
  ******************************************************************************
  */
 
-#include "rex/graphics/metal/metal_startup_parallel.h"
 #include "rex/graphics/metal/metal_hitch.h"
 #include "rex/graphics/metal/metal_render_target_cache.h"
 #include "rex/graphics/metal/metal_pass_trace.h"
@@ -149,58 +148,6 @@ class ScopedAutoreleasePool {
   NS::AutoreleasePool* pool_;
 };
 
-MTL::ComputePipelineState* CreateComputePipelineFromEmbeddedLibrary(
-    MTL::Device* device, const void* metallib_data, size_t metallib_size,
-    const char* debug_name) {
-  if (!device || !metallib_data || !metallib_size) {
-    return nullptr;
-  }
-  hitch::Scope hitch_scope(hitch::kPsoRt);
-
-  NS::Error* error = nullptr;
-
-  dispatch_data_t data = dispatch_data_create(
-      metallib_data, metallib_size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  MTL::Library* lib = device->newLibrary(data, &error);
-  dispatch_release(data);
-  if (!lib) {
-    REXLOG_ERROR("Metal: failed to create {} library: {}", debug_name,
-           error ? error->localizedDescription()->utf8String() : "unknown");
-    return nullptr;
-  }
-
-  NS::String* fn_name = NS::String::string("entry_xe", NS::UTF8StringEncoding);
-  MTL::Function* fn = lib->newFunction(fn_name);
-  if (!fn) {
-    REXLOG_ERROR("Metal: {} missing entry_xe", debug_name);
-    lib->release();
-    return nullptr;
-  }
-
-  MTL::ComputePipelineDescriptor* pipeline_desc =
-      MTL::ComputePipelineDescriptor::alloc()->init();
-  pipeline_desc->setComputeFunction(fn);
-  if (debug_name) {
-    pipeline_desc->setLabel(
-        NS::String::string(debug_name, NS::UTF8StringEncoding));
-  }
-  MTL::ComputePipelineState* pipeline = device->newComputePipelineState(
-      pipeline_desc, MTL::PipelineOptionNone,
-      static_cast<MTL::AutoreleasedComputePipelineReflection*>(nullptr),
-      &error);
-  pipeline_desc->release();
-  fn->release();
-  lib->release();
-
-  if (!pipeline) {
-    REXLOG_ERROR("Metal: failed to create {} pipeline: {}", debug_name,
-           error ? error->localizedDescription()->utf8String() : "unknown");
-    return nullptr;
-  }
-
-  return pipeline;
-}
-
 bool IsResolveDirectHostRTFastCandidate(
     draw_util::ResolveCopyShaderIndex shader) {
   switch (shader) {
@@ -325,9 +272,9 @@ void PushEncoderDebugGroup(EncoderT encoder,
 
 void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
     bool draw_resolution_scaled) {
-  // [startup-par] Each config writes its own slot; created in parallel.
-  const auto par_start = std::chrono::steady_clock::now();
-  std::mutex label_map_mutex;
+  // [utility-archive] Registered only; built on first use or by the
+  // render-target cache's background prewarm.
+  UtilityPipelineArchive* archive = utility_archive_.get();
   struct DirectHostResolvePipelineConfig {
     const void* metallib_data;
     size_t metallib_size;
@@ -367,34 +314,20 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
 #undef XE_DIRECT_HOST_RESOLVE_MSAA
 #undef XE_DIRECT_HOST_RESOLVE_CONFIG
 
-  startup::ParallelFor(sizeof(kDirectHostResolvePipelineConfigs) / sizeof(kDirectHostResolvePipelineConfigs[0]), [&](size_t cfg_index) {
-    const DirectHostResolvePipelineConfig& cfg = kDirectHostResolvePipelineConfigs[cfg_index];
-    if (cfg.scaled && !draw_resolution_scaled) {
-      return;
-    }
-    MTL::ComputePipelineState* pipeline =
-        CreateComputePipelineFromEmbeddedLibrary(
-            device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
-    if (!pipeline) {
-      REXLOG_WARN(
-          "Metal: failed to initialize optional direct host resolve "
-          "pipeline {}",
-          cfg.debug_name);
-      return;
-    }
+  for (const DirectHostResolvePipelineConfig& cfg :
+       kDirectHostResolvePipelineConfigs) {
     size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
-    if (msaa_index >= kDirectHostResolveMsaaCount) {
-      pipeline->release();
-      return;
+    if ((cfg.scaled && !draw_resolution_scaled) ||
+        msaa_index >= kDirectHostResolveMsaaCount) {
+      continue;
     }
     direct_host_resolve_pipelines_[DirectHostResolveBppIndex(cfg.is_64bpp)]
                                   [msaa_index][cfg.scaled ? 1u : 0u]
-                                  [cfg.source_is_uint ? 1u : 0u] = pipeline;
-    {
-      std::lock_guard<std::mutex> lock(label_map_mutex);
-      direct_host_resolve_pipeline_labels_[pipeline] = cfg.debug_name;
-    }
-  });
+                                  [cfg.source_is_uint ? 1u : 0u]
+                                      .SetMetallib(archive, cfg.metallib_data,
+                                                   cfg.metallib_size,
+                                                   cfg.debug_name);
+  }
 
   struct DirectHostColorFullResolvePipelineConfig {
     const void* metallib_data;
@@ -451,36 +384,24 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
 #undef XE_DIRECT_HOST_COLOR_FULL_RESOLVE_MSAA
 #undef XE_DIRECT_HOST_COLOR_FULL_RESOLVE_CONFIG
 
-  startup::ParallelFor(sizeof(kDirectHostColorFullResolvePipelineConfigs) / sizeof(kDirectHostColorFullResolvePipelineConfigs[0]), [&](size_t cfg_index) {
-    const DirectHostColorFullResolvePipelineConfig& cfg = kDirectHostColorFullResolvePipelineConfigs[cfg_index];
-    if (cfg.scaled && !draw_resolution_scaled) {
-      return;
-    }
-    MTL::ComputePipelineState* pipeline =
-        CreateComputePipelineFromEmbeddedLibrary(
-            device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
-    if (!pipeline) {
-      REXLOG_WARN(
-          "Metal: failed to initialize optional direct host full color "
-          "resolve pipeline {}",
-          cfg.debug_name);
-      return;
-    }
+  for (const DirectHostColorFullResolvePipelineConfig& cfg :
+       kDirectHostColorFullResolvePipelineConfigs) {
     size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
     size_t dest_index = DirectHostResolveFullDestIndex(cfg.copy_shader);
-    if (msaa_index >= kDirectHostResolveMsaaCount ||
+    if ((cfg.scaled && !draw_resolution_scaled) ||
+        msaa_index >= kDirectHostResolveMsaaCount ||
         dest_index >= kDirectHostResolveFullDestCount) {
-      pipeline->release();
-      return;
+      continue;
     }
     direct_host_color_full_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u]
                                              [cfg.source_is_uint ? 1u : 0u]
-                                             [dest_index] = pipeline;
-    {
-      std::lock_guard<std::mutex> lock(label_map_mutex);
-      direct_host_resolve_pipeline_labels_[pipeline] = cfg.debug_name;
-    }
-  });
+                                             [dest_index]
+                                                 .SetMetallib(
+                                                     archive,
+                                                     cfg.metallib_data,
+                                                     cfg.metallib_size,
+                                                     cfg.debug_name);
+  }
 
   struct DirectHostDepthResolvePipelineConfig {
     const void* metallib_data;
@@ -505,63 +426,27 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
 #undef XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA
 #undef XE_DIRECT_HOST_DEPTH_RESOLVE_CONFIG
 
-  startup::ParallelFor(sizeof(kDirectHostDepthResolvePipelineConfigs) / sizeof(kDirectHostDepthResolvePipelineConfigs[0]), [&](size_t cfg_index) {
-    const DirectHostDepthResolvePipelineConfig& cfg = kDirectHostDepthResolvePipelineConfigs[cfg_index];
-    if (cfg.scaled && !draw_resolution_scaled) {
-      return;
-    }
-    MTL::ComputePipelineState* pipeline =
-        CreateComputePipelineFromEmbeddedLibrary(
-            device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
-    if (!pipeline) {
-      REXLOG_WARN(
-          "Metal: failed to initialize optional direct host depth resolve "
-          "pipeline {}",
-          cfg.debug_name);
-      return;
-    }
+  for (const DirectHostDepthResolvePipelineConfig& cfg :
+       kDirectHostDepthResolvePipelineConfigs) {
     size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
-    if (msaa_index >= kDirectHostResolveMsaaCount) {
-      pipeline->release();
-      return;
+    if ((cfg.scaled && !draw_resolution_scaled) ||
+        msaa_index >= kDirectHostResolveMsaaCount) {
+      continue;
     }
-    direct_host_depth_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u] =
-        pipeline;
-    {
-      std::lock_guard<std::mutex> lock(label_map_mutex);
-      direct_host_resolve_pipeline_labels_[pipeline] = cfg.debug_name;
-    }
-  });
-  REXLOG_INFO("[startup-par] direct host resolve pipelines in {:.0f} ms",
-              startup::MsSince(par_start));
-}
-
-namespace {
-// Recursively release+null every MTL::ComputePipelineState* in an arbitrarily
-// dimensioned C array. Replaces the per-array hand-written nested loops.
-template <typename T>
-void ReleaseComputePipelineArray(T& element, bool release_existing) {
-  if constexpr (std::is_array_v<T>) {
-    for (auto& sub : element) {
-      ReleaseComputePipelineArray(sub, release_existing);
-    }
-  } else {
-    if (release_existing && element) {
-      element->release();
-    }
-    element = nullptr;
+    direct_host_depth_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u]
+        .SetMetallib(archive, cfg.metallib_data, cfg.metallib_size,
+                     cfg.debug_name);
   }
 }
-}  // namespace
 
 void MetalRenderTargetCache::ResetDirectHostResolvePipelines(
     bool release_existing) {
-  direct_host_resolve_pipeline_labels_.clear();
-  ReleaseComputePipelineArray(direct_host_resolve_pipelines_, release_existing);
-  ReleaseComputePipelineArray(direct_host_color_full_resolve_pipelines_,
-                              release_existing);
-  ReleaseComputePipelineArray(direct_host_depth_resolve_pipelines_,
-                              release_existing);
+  auto reset = [release_existing](LazyComputePipeline& slot) {
+    slot.Reset(release_existing);
+  };
+  ForEachLazyPipeline(direct_host_resolve_pipelines_, reset);
+  ForEachLazyPipeline(direct_host_color_full_resolve_pipelines_, reset);
+  ForEachLazyPipeline(direct_host_depth_resolve_pipelines_, reset);
 }
 
 bool MetalRenderTargetCache::PrepareResolveDestinationBuffer(
@@ -638,7 +523,8 @@ MTL::ComputePipelineState* MetalRenderTargetCache::GetDirectHostResolvePipeline(
     return nullptr;
   }
   return direct_host_resolve_pipelines_[DirectHostResolveBppIndex(
-      is_64bpp)][msaa_index][scaled ? 1u : 0u][source_is_uint ? 1u : 0u];
+      is_64bpp)][msaa_index][scaled ? 1u : 0u][source_is_uint ? 1u : 0u]
+      .Get();
 }
 
 MTL::ComputePipelineState*
@@ -653,7 +539,8 @@ MetalRenderTargetCache::GetDirectHostColorFullResolvePipeline(
   }
   return direct_host_color_full_resolve_pipelines_[msaa_index][scaled ? 1u : 0u]
                                                   [source_is_uint ? 1u : 0u]
-                                                  [dest_index];
+                                                  [dest_index]
+                                                      .Get();
 }
 
 MTL::ComputePipelineState*
@@ -663,7 +550,8 @@ MetalRenderTargetCache::GetDirectHostDepthResolvePipeline(
   if (msaa_index >= kDirectHostResolveMsaaCount) {
     return nullptr;
   }
-  return direct_host_depth_resolve_pipelines_[msaa_index][scaled ? 1u : 0u];
+  return direct_host_depth_resolve_pipelines_[msaa_index][scaled ? 1u : 0u]
+      .Get();
 }
 
 // [rtt-cover] REX_METAL_DHR_REJECT_TRACE=1 (diagnostic): why resolves fall back
@@ -1090,16 +978,9 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
       request.host_constants = &constants;
       request.host_constants_size = sizeof(constants);
       request.source_texture = source.texture;
-      if (auto label_it =
-              direct_host_resolve_pipeline_labels_.find(source.pipeline);
-          label_it != direct_host_resolve_pipeline_labels_.end() &&
-          label_it->second) {
-        request.pipeline_label = label_it->second;
-      } else {
-        request.pipeline_label =
-            source.pipeline->label() ? source.pipeline->label()->utf8String()
-                                     : "";
-      }
+      request.pipeline_label =
+          source.pipeline->label() ? source.pipeline->label()->utf8String()
+                                   : "";
       request.pixels_per_thread = source.pixels_per_thread;
       request.scaled = draw_resolution_scaled;
       request.dest_buffer = destination.buffer;

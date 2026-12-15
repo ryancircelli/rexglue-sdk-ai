@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "rex/graphics/metal/metal_deferred_render_encoder.h"
+#include "rex/graphics/metal/metal_render_target_cache.h"
 #include "rex/graphics/pipeline/shader/dxbc.h"
 #include "rex/graphics/register_file.h"
 #include "rex/graphics/pipeline/texture/cache.h"
@@ -480,11 +481,14 @@ class MetalTextureCache : public TextureCache {
 
   // Metal compute pipelines for texture_load_* shaders (unscaled and
   // resolution-scaled variants), indexed by TextureCache::LoadShaderIndex.
-  MTL::ComputePipelineState* load_pipelines_[kLoadShaderCount] = {};
-  MTL::ComputePipelineState* load_pipelines_scaled_[kLoadShaderCount] = {};
+  // [utility-archive] Built lazily (the common few at startup) and by
+  // load_prewarm_ in the background.
+  std::unique_ptr<UtilityPipelineArchive> load_archive_;
+  LazyComputePipeline load_pipelines_[kLoadShaderCount];
+  LazyComputePipeline load_pipelines_scaled_[kLoadShaderCount];
   // [tex-load-direct] scaled loads writing the host texture directly
   // (backends/metal/shaders/texture_load_dest_texture.metal).
-  MTL::ComputePipelineState* load_pipelines_scaled_tex_[kLoadShaderCount] = {};
+  LazyComputePipeline load_pipelines_scaled_tex_[kLoadShaderCount];
  public:
   // REX_METAL_TEX_LOAD_DIRECT (default on): resolution-scaled texture loads write
   // the texture from the untile compute instead of a staging buffer + blit.
@@ -620,7 +624,9 @@ class MetalTextureCache : public TextureCache {
   std::unordered_map<const void*, MipLodTraceEntry> miplod_trace_;
   struct RttPrewarm;
   std::shared_ptr<RttPrewarm> rtt_prewarm_;
-  MTL::ComputePipelineState* texture_upload_repack_pipeline_ = nullptr;
+  LazyComputePipeline texture_upload_repack_pipeline_;
+  // After every lazy pipeline, so it stops before they are destroyed.
+  UtilityPipelinePrewarm load_prewarm_;
   // Number of LoadTextureDataFromResidentMemoryImpl calls. Used only to derive
   // the per-request load count reported to command-processor telemetry.
   uint64_t loaded_texture_data_count_ = 0;

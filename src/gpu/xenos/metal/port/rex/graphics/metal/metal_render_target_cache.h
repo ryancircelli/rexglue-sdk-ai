@@ -12,6 +12,7 @@
 #define XENIA_GPU_METAL_METAL_RENDER_TARGET_CACHE_H_
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <compare>
 #include <cstdint>
@@ -20,6 +21,8 @@
 #include <mutex>
 #include <string>
 #include <map>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +44,105 @@ namespace metal {
 
 class MetalCommandProcessor;
 class MetalHeapPool;
+
+// [utility-archive] The backend's own compute pipelines (texture loads,
+// resolves, host depth stores, direct host resolves, EDRAM dumps, fused
+// resolves) are looked up in a persistent MTLBinaryArchive before compiling:
+// <cache>/shaders/local/metal/<GPU>/utility/<name>.os<ver>.<hash>.binarchive.
+// The hash covers the shaders the archive serves, so an OS or shader change
+// starts a new file and the old one is deleted. A hit skips the driver compile
+// (up to ~0.7 s each on a cold iPhone). REX_METAL_UTILITY_ARCHIVE=0: off.
+class UtilityPipelineArchive {
+ public:
+  UtilityPipelineArchive(MTL::Device* device, const char* name);
+  ~UtilityPipelineArchive();  // Saves.
+  UtilityPipelineArchive(const UtilityPipelineArchive&) = delete;
+  UtilityPipelineArchive& operator=(const UtilityPipelineArchive&) = delete;
+  static uint64_t HashSource(uint64_t seed, const void* data, size_t size);
+  // Loads (or starts) the archive file for `source_hash`. Before this, or
+  // without a cache root, pipelines still build (memory-only archive).
+  void Open(uint64_t source_hash);
+  // `entry_xe` of an embedded metallib, or `function` of MSL source.
+  MTL::ComputePipelineState* NewMetallibPipeline(const void* data, size_t size,
+                                                 const char* label);
+  MTL::ComputePipelineState* NewSourcePipeline(const std::string& source,
+                                               const char* function);
+  // Adds the pipelines compiled since the last save and writes the file.
+  // Done off the build path: adding compiles each pipeline into the archive.
+  void Save();
+
+ private:
+  MTL::ComputePipelineState* NewPipeline(MTL::Library* lib,
+                                         const char* function,
+                                         const char* label);
+  MTL::Device* device_;
+  std::string name_;
+  std::filesystem::path path_;
+  MTL::BinaryArchive* archive_ = nullptr;  // Set by Open, before any build.
+  // Lookups run concurrently with adds, as in MetalPipelineCache.
+  std::mutex save_mutex_;  // Adds and the file write.
+  std::mutex pending_mutex_;
+  std::vector<MTL::ComputePipelineDescriptor*> pending_adds_;
+  std::atomic<uint32_t> hits_{0}, misses_{0};
+};
+
+// A compute pipeline built on first use, once; concurrent callers wait for
+// that build. A failed build stays null, as a failed startup build did.
+class LazyComputePipeline {
+ public:
+  void SetMetallib(UtilityPipelineArchive* archive, const void* data,
+                   size_t size, const char* label);
+  void SetSource(UtilityPipelineArchive* archive, std::string source,
+                 const char* function);
+  bool has_source() const { return archive_ != nullptr; }
+  uint64_t Hash(uint64_t seed) const;
+  MTL::ComputePipelineState* Get() const;
+  // Null until built; never builds.
+  MTL::ComputePipelineState* Peek() const {
+    return pipeline_.load(std::memory_order_acquire);
+  }
+  void Reset(bool release_existing);
+
+ private:
+  mutable std::mutex mutex_;
+  mutable std::atomic<MTL::ComputePipelineState*> pipeline_{nullptr};
+  mutable bool tried_ = false;
+  UtilityPipelineArchive* archive_ = nullptr;
+  const void* data_ = nullptr;
+  size_t size_ = 0;
+  std::string source_;
+  const char* name_ = nullptr;
+};
+
+// Calls fn on every LazyComputePipeline of a (multi-dimensional) array.
+template <typename T, typename F>
+void ForEachLazyPipeline(T& element, F&& fn) {
+  if constexpr (std::is_array_v<T>) {
+    for (auto& sub : element) {
+      ForEachLazyPipeline(sub, fn);
+    }
+  } else {
+    fn(element);
+  }
+}
+
+// Builds lazy pipelines on utility-QoS threads after startup, so the draw
+// path rarely builds one itself, then saves the archive.
+class UtilityPipelinePrewarm {
+ public:
+  ~UtilityPipelinePrewarm() { Stop(); }
+  void Start(const char* what, std::vector<const LazyComputePipeline*> slots,
+             UtilityPipelineArchive* archive);
+  // Waits for the builds in flight; the rest are skipped.
+  void Stop();
+  // [shader-prep] pipelines (and the archive save) not done yet.
+  uint32_t pending() const { return pending_.load(std::memory_order_acquire); }
+
+ private:
+  std::thread thread_;
+  std::atomic<bool> stop_{false};
+  std::atomic<uint32_t> pending_{0};
+};
 
 // Apple TBDR: a render target may live only in tile memory when nothing outside
 // its own render pass touches it. Any usage beyond RenderTarget (sampling,
@@ -560,22 +662,24 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   static constexpr size_t kEdramDumpBppCount = 2;     // 32, 64
   static constexpr size_t kEdramDumpSourceCount = 2;  // float, uint
   static constexpr size_t kEdramDumpMsaaCount = 3;    // 1x, 2x, 4x
-  MTL::ComputePipelineState*
+  // [utility-archive] Built lazily (resolves and host depth stores at
+  // startup), and the rest by utility_prewarm_ in the background.
+  std::unique_ptr<UtilityPipelineArchive> utility_archive_;
+  LazyComputePipeline
       edram_dump_color_pipelines_[kEdramDumpBppCount][kEdramDumpSourceCount]
-                                 [kEdramDumpMsaaCount] = {};
-  MTL::ComputePipelineState* edram_dump_depth_pipelines_[kEdramDumpMsaaCount] =
-      {};
+                                 [kEdramDumpMsaaCount];
+  LazyComputePipeline edram_dump_depth_pipelines_[kEdramDumpMsaaCount];
 
   // Resolve compute shaders (Metal XeSL -> MSL metallib).
   static constexpr size_t kResolveScaledCount = 2;    // false, true
   static constexpr size_t kResolveFullDestCount = 5;  // 8, 16, 32, 64, 128
   static constexpr size_t kResolveFastBppCount = 2;   // 32, 64
   static constexpr size_t kResolveFastMsaaCount = 2;  // 1/2x, 4x
-  MTL::ComputePipelineState*
-      resolve_full_pipelines_[kResolveScaledCount][kResolveFullDestCount] = {};
-  MTL::ComputePipelineState*
+  LazyComputePipeline
+      resolve_full_pipelines_[kResolveScaledCount][kResolveFullDestCount];
+  LazyComputePipeline
       resolve_fast_pipelines_[kResolveScaledCount][kResolveFastBppCount]
-                             [kResolveFastMsaaCount] = {};
+                             [kResolveFastMsaaCount];
 
   // Direct host resolve compute shaders (host RT -> shared/scaled resolve
   // memory) for fast and full color copies plus depth copies.
@@ -585,17 +689,15 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   static constexpr size_t kDirectHostResolveSourceCount = 2;  // float, uint
   static constexpr size_t kDirectHostResolveFullDestCount =
       5;  // 8, 16, 32, 64, 128
-  MTL::ComputePipelineState* direct_host_resolve_pipelines_
+  LazyComputePipeline direct_host_resolve_pipelines_
       [kDirectHostResolveBppCount][kDirectHostResolveMsaaCount]
-      [kDirectHostResolveScaledCount][kDirectHostResolveSourceCount] = {};
-  MTL::ComputePipelineState* direct_host_color_full_resolve_pipelines_
+      [kDirectHostResolveScaledCount][kDirectHostResolveSourceCount];
+  LazyComputePipeline direct_host_color_full_resolve_pipelines_
       [kDirectHostResolveMsaaCount][kDirectHostResolveScaledCount]
-      [kDirectHostResolveSourceCount][kDirectHostResolveFullDestCount] = {};
-  MTL::ComputePipelineState*
+      [kDirectHostResolveSourceCount][kDirectHostResolveFullDestCount];
+  LazyComputePipeline
       direct_host_depth_resolve_pipelines_[kDirectHostResolveMsaaCount]
-                                          [kDirectHostResolveScaledCount] = {};
-  std::unordered_map<const MTL::ComputePipelineState*, const char*>
-      direct_host_resolve_pipeline_labels_;
+                                          [kDirectHostResolveScaledCount];
 
   // [tile-resolve] state of a kept-open draw pass (TileResolveOffer).
   bool tile_resolve_open_ = false;
@@ -630,7 +732,9 @@ class MetalRenderTargetCache final : public RenderTargetCache {
   bool TryTileResolveEncode(const TileResolveRequest& request);
 
   // Host depth store compute shaders (1x/2x/4x MSAA).
-  MTL::ComputePipelineState* host_depth_store_pipelines_[3] = {};
+  LazyComputePipeline host_depth_store_pipelines_[3];
+  // After every lazy pipeline above, so it stops before they are destroyed.
+  UtilityPipelinePrewarm utility_prewarm_;
 
   // TransferMode list mirrors D3D12RenderTargetCache::TransferMode so logs and
   // structure stay in sync, even if many modes are not implemented yet.

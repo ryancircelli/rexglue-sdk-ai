@@ -538,9 +538,13 @@ const RttFusedLibrary kRttFusedLibraries[] = {
     {"resolve_host_depth_32bpp_4xmsaa_rtt_cs", resolve_host_depth_32bpp_4xmsaa_rtt_cs_metallib, sizeof(resolve_host_depth_32bpp_4xmsaa_rtt_cs_metallib)},
 };
 
-MTL::ComputePipelineState* BuildRttFusedPipeline(MTL::Device* device,
-                                                 const RttFusedLibrary& lib,
-                                                 NS::Error** error) {
+MTL::ComputePipelineState* BuildRttFusedPipeline(
+    MTL::Device* device, const RttFusedLibrary& lib, NS::Error** error,
+    UtilityPipelineArchive* archive) {
+  if (archive) {
+    // [utility-archive] Same function, label and descriptor, from the archive.
+    return archive->NewMetallibPipeline(lib.data, lib.size, lib.name);
+  }
   dispatch_data_t data = dispatch_data_create(
       lib.data, lib.size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   MTL::Library* library = device->newLibrary(data, error);
@@ -582,6 +586,7 @@ struct MetalTextureCache::RttPrewarm {
   uint32_t taken = 0, done = 0;
   double build_ms = 0.0;
   std::chrono::steady_clock::time_point start;
+  std::unique_ptr<UtilityPipelineArchive> archive;
   std::vector<std::thread> threads;
 };
 
@@ -602,6 +607,12 @@ void MetalTextureCache::StartRttPrewarm() {
     if (!scaled && std::strstr(lib.name, "_scaled_")) continue;
     state->todo.push_back(&lib);
   }
+  state->archive = std::make_unique<UtilityPipelineArchive>(device, "rtt-fused");
+  uint64_t source_hash = 0;
+  for (const RttFusedLibrary& lib : kRttFusedLibraries) {
+    source_hash = UtilityPipelineArchive::HashSource(source_hash, lib.data, lib.size);
+  }
+  state->archive->Open(source_hash);
   rtt_prewarm_ = state;
   for (int t = 0; t < 2; ++t) {
     state->threads.emplace_back([state, device]() {
@@ -618,14 +629,20 @@ void MetalTextureCache::StartRttPrewarm() {
         NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
         NS::Error* error = nullptr;
         MTL::ComputePipelineState* fused =
-            BuildRttFusedPipeline(device, *lib, &error);
+            BuildRttFusedPipeline(device, *lib, &error, state->archive.get());
         pool->release();
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
-        std::lock_guard<std::mutex> lock(state->mutex);
+        std::unique_lock<std::mutex> lock(state->mutex);
         state->build_ms += ms;
         if (fused) state->built.emplace(lib->name, fused);
+        if (state->done + 1 == state->todo.size()) {
+          // Saved before the last one counts as done ([shader-prep] waits).
+          lock.unlock();
+          state->archive->Save();
+          lock.lock();
+        }
         if (++state->done == state->todo.size()) {
           REXLOG_INFO(
               "[rtt-prewarm] {} fused resolve pipelines built in background "
@@ -646,11 +663,14 @@ void MetalTextureCache::StartRttPrewarm() {
 }
 
 uint32_t MetalTextureCache::RttPrewarmPending() {
-  // [shader-prep] fused resolve pipelines not built yet.
+  // [shader-prep] fused resolve pipelines not built yet, and the
+  // [utility-archive] texture load builds (so the archive is saved first).
+  const uint32_t loads = load_prewarm_.pending();
   RttPrewarm* state = rtt_prewarm_.get();
-  if (!state) return 0;
+  if (!state) return loads;
   std::lock_guard<std::mutex> lock(state->mutex);
-  return state->stop ? 0 : uint32_t(state->todo.size() - state->done);
+  return loads +
+         (state->stop ? 0 : uint32_t(state->todo.size() - state->done));
 }
 
 MTL::ComputePipelineState* MetalTextureCache::RttFusedPipeline(
@@ -683,7 +703,9 @@ MTL::ComputePipelineState* MetalTextureCache::RttFusedPipeline(
       MTL::Device* device = command_processor_->GetMetalDevice();
       NS::Error* error = nullptr;
       const auto build_start = std::chrono::steady_clock::now();
-      fused = BuildRttFusedPipeline(device, lib, &error);
+      fused = BuildRttFusedPipeline(
+          device, lib, &error,
+          rtt_prewarm_ ? rtt_prewarm_->archive.get() : nullptr);
       static uint32_t logged = 0;
       if (logged < 32) {
         ++logged;

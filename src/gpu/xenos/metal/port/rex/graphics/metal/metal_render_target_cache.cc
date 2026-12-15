@@ -31,6 +31,8 @@
 #include <thread>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <unistd.h>
+#include <cctype>
 #include <cstring>
 #include <unordered_map>
 #include <string>
@@ -47,6 +49,9 @@
 #include "rex/graphics/metal/metal_heap_pool.h"
 #include "rex/graphics/metal/metal_shared_memory.h"
 #include "rex/graphics/metal/metal_texture_cache.h"
+#include "rex/graphics/shader_storage.h"
+#include "rex/path_settings.h"
+#include "xxhash.h"
 #include "rex/graphics/shaders/bytecode/metal/host_depth_store_1xmsaa_cs.h"
 #include "rex/graphics/shaders/bytecode/metal/host_depth_store_2xmsaa_cs.h"
 #include "rex/graphics/shaders/bytecode/metal/host_depth_store_4xmsaa_cs.h"
@@ -138,62 +143,6 @@ const std::string& MslSalt() {
     return (v && v[0]) ? std::string("// salt ") + v + "\n" : std::string();
   }();
   return salt;
-}
-
-MTL::ComputePipelineState* CreateComputePipelineFromEmbeddedLibrary(
-    MTL::Device* device, const void* metallib_data, size_t metallib_size,
-    const char* debug_name) {
-  if (!device || !metallib_data || !metallib_size) {
-    return nullptr;
-  }
-  hitch::Scope hitch_scope(hitch::kPsoRt);
-
-  NS::Error* error = nullptr;
-
-  dispatch_data_t data = dispatch_data_create(
-      metallib_data, metallib_size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  MTL::Library* lib = device->newLibrary(data, &error);
-  dispatch_release(data);
-  if (!lib) {
-    REXLOG_ERROR("Metal: failed to create {} library: {}", debug_name,
-           error ? error->localizedDescription()->utf8String() : "unknown");
-    return nullptr;
-  }
-
-  // XeSL compute entrypoint name used in the embedded metallibs.
-  NS::String* fn_name = NS::String::string("entry_xe", NS::UTF8StringEncoding);
-  MTL::Function* fn = lib->newFunction(fn_name);
-  if (!fn) {
-    REXLOG_ERROR("Metal: {} missing entry_xe", debug_name);
-    lib->release();
-    return nullptr;
-  }
-
-  // Label the pipeline so each resolve variant is distinguishable in the
-  // Xcode GPU trace; the entrypoint is always "entry_xe", so without a label
-  // every variant looks identical there.
-  MTL::ComputePipelineDescriptor* pipeline_desc =
-      MTL::ComputePipelineDescriptor::alloc()->init();
-  pipeline_desc->setComputeFunction(fn);
-  if (debug_name) {
-    pipeline_desc->setLabel(
-        NS::String::string(debug_name, NS::UTF8StringEncoding));
-  }
-  MTL::ComputePipelineState* pipeline = device->newComputePipelineState(
-      pipeline_desc, MTL::PipelineOptionNone,
-      static_cast<MTL::AutoreleasedComputePipelineReflection*>(nullptr),
-      &error);
-  pipeline_desc->release();
-  fn->release();
-  lib->release();
-
-  if (!pipeline) {
-    REXLOG_ERROR("Metal: failed to create {} pipeline: {}", debug_name,
-           error ? error->localizedDescription()->utf8String() : "unknown");
-    return nullptr;
-  }
-
-  return pipeline;
 }
 
 bool IsResolveDirectHostRTFastCandidate(
@@ -788,6 +737,327 @@ void MetalRenderTargetCache::CollectBindlessResources(
   }
 }
 
+namespace {
+bool UtilityArchiveEnabled() {
+  static const bool on = [] {
+    const char* v = MetalDebugEnv("UTILITY_ARCHIVE");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
+
+MTL::BinaryArchive* NewUtilityArchive(MTL::Device* device,
+                                      const std::filesystem::path& path) {
+  MTL::BinaryArchiveDescriptor* desc =
+      MTL::BinaryArchiveDescriptor::alloc()->init();
+  if (!path.empty()) {
+    desc->setUrl(NS::URL::fileURLWithPath(
+        NS::String::string(path.c_str(), NS::UTF8StringEncoding)));
+  }
+  NS::Error* error = nullptr;
+  MTL::BinaryArchive* archive = nullptr;
+  // Metal can throw C++ exceptions out of archive loads (see
+  // metal_pipeline_cache.cc); a failed load starts an empty archive.
+  try {
+    archive = device->newBinaryArchive(desc, &error);
+  } catch (...) {
+  }
+  desc->release();
+  return archive;
+}
+}  // namespace
+
+uint64_t UtilityPipelineArchive::HashSource(uint64_t seed, const void* data,
+                                            size_t size) {
+  return XXH3_64bits_withSeed(data, size, seed);
+}
+
+UtilityPipelineArchive::UtilityPipelineArchive(MTL::Device* device,
+                                               const char* name)
+    : device_(device), name_(name) {}
+
+UtilityPipelineArchive::~UtilityPipelineArchive() {
+  Save();
+  if (archive_) {
+    archive_->release();
+  }
+}
+
+void UtilityPipelineArchive::Open(uint64_t source_hash) {
+  if (!device_ || archive_ || !UtilityArchiveEnabled()) {
+    return;
+  }
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  const std::filesystem::path cache_root = REX_PATHS().cache_root.Get();
+  std::error_code ec;
+  if (!cache_root.empty()) {
+    std::string gpu = device_->name() ? device_->name()->utf8String() : "unknown";
+    for (char& c : gpu) {
+      if (!std::isalnum(static_cast<unsigned char>(c))) c = '_';
+    }
+    const std::filesystem::path dir =
+        GetShaderStorageLocalRoot(cache_root) / "metal" / gpu / "utility";
+    std::filesystem::create_directories(dir, ec);
+    if (!ec) {
+      const NS::OperatingSystemVersion os =
+          NS::ProcessInfo::processInfo()->operatingSystemVersion();
+      path_ = dir / fmt::format("{}.os{}.{}.{}.{:016x}.binarchive", name_,
+                                os.majorVersion, os.minorVersion,
+                                os.patchVersion, source_hash);
+      // Other OS or shader versions of this archive, and interrupted saves.
+      const std::string prefix = name_ + ".";
+      for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.path() != path_ &&
+            entry.path().filename().string().starts_with(prefix)) {
+          std::error_code remove_ec;
+          std::filesystem::remove(entry.path(), remove_ec);
+        }
+      }
+    }
+  }
+  const bool existed = !path_.empty() && std::filesystem::exists(path_, ec);
+  archive_ = NewUtilityArchive(device_, existed ? path_ : std::filesystem::path());
+  if (!archive_ && existed) {
+    // Unreadable (corrupt, or from another GPU compiler): start over.
+    std::filesystem::remove(path_, ec);
+    archive_ = NewUtilityArchive(device_, {});
+  }
+  REXLOG_INFO("[utility-archive] {}: {} {}", name_,
+              !archive_ ? "unavailable" : existed ? "loaded" : "new",
+              path_.empty() ? std::string("(memory only)") : path_.string());
+  pool->release();
+}
+
+MTL::ComputePipelineState* UtilityPipelineArchive::NewMetallibPipeline(
+    const void* data, size_t size, const char* label) {
+  if (!device_ || !data || !size) {
+    return nullptr;
+  }
+  NS::Error* error = nullptr;
+  dispatch_data_t dispatch_data =
+      dispatch_data_create(data, size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  MTL::Library* lib = device_->newLibrary(dispatch_data, &error);
+  dispatch_release(dispatch_data);
+  if (!lib) {
+    REXLOG_ERROR("Metal: failed to create {} library: {}",
+                 label ? label : name_,
+                 error ? error->localizedDescription()->utf8String() : "unknown");
+    return nullptr;
+  }
+  MTL::ComputePipelineState* pipeline = NewPipeline(lib, "entry_xe", label);
+  lib->release();
+  return pipeline;
+}
+
+MTL::ComputePipelineState* UtilityPipelineArchive::NewSourcePipeline(
+    const std::string& source, const char* function) {
+  if (!device_) {
+    return nullptr;
+  }
+  NS::Error* error = nullptr;
+  MTL::Library* lib = device_->newLibrary(
+      NS::String::string(source.c_str(), NS::UTF8StringEncoding), nullptr,
+      &error);
+  if (!lib) {
+    REXLOG_WARN("Metal: failed to compile {} shader: {}", function,
+                error ? error->localizedDescription()->utf8String() : "unknown");
+    return nullptr;
+  }
+  MTL::ComputePipelineState* pipeline = NewPipeline(lib, function, nullptr);
+  lib->release();
+  return pipeline;
+}
+
+MTL::ComputePipelineState* UtilityPipelineArchive::NewPipeline(
+    MTL::Library* lib, const char* function, const char* label) {
+  const std::string what =
+      label ? std::string(label) : fmt::format("{} {}", name_, function);
+  MTL::Function* fn =
+      lib->newFunction(NS::String::string(function, NS::UTF8StringEncoding));
+  if (!fn) {
+    REXLOG_ERROR("Metal: {} missing {}", what, function);
+    return nullptr;
+  }
+  MTL::ComputePipelineDescriptor* desc =
+      MTL::ComputePipelineDescriptor::alloc()->init();
+  desc->setComputeFunction(fn);
+  if (label) {
+    desc->setLabel(NS::String::string(label, NS::UTF8StringEncoding));
+  }
+  MTL::ComputePipelineState* pipeline = nullptr;
+  if (archive_) {
+    NS::Error* miss = nullptr;
+    desc->setBinaryArchives(NS::Array::array(archive_));
+    pipeline = device_->newComputePipelineState(
+        desc, MTL::PipelineOptionFailOnBinaryArchiveMiss,
+        static_cast<MTL::AutoreleasedComputePipelineReflection*>(nullptr),
+        &miss);
+    desc->setBinaryArchives(nullptr);
+  }
+  if (pipeline) {
+    hits_.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    NS::Error* error = nullptr;
+    pipeline = device_->newComputePipelineState(
+        desc, MTL::PipelineOptionNone,
+        static_cast<MTL::AutoreleasedComputePipelineReflection*>(nullptr),
+        &error);
+    if (!pipeline) {
+      REXLOG_ERROR("Metal: failed to create {} pipeline: {}", what,
+                   error ? error->localizedDescription()->utf8String()
+                         : "unknown");
+    } else if (archive_ && !path_.empty()) {
+      misses_.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lock(pending_mutex_);
+      desc->retain();
+      pending_adds_.push_back(desc);
+    }
+  }
+  desc->release();
+  fn->release();
+  return pipeline;
+}
+
+void UtilityPipelineArchive::Save() {
+  std::lock_guard<std::mutex> save_lock(save_mutex_);
+  std::vector<MTL::ComputePipelineDescriptor*> adds;
+  {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    adds.swap(pending_adds_);
+  }
+  if (adds.empty()) {
+    return;
+  }
+  NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+  bool added = false;
+  for (MTL::ComputePipelineDescriptor* desc : adds) {
+    NS::Error* add_error = nullptr;
+    // Metal can throw C++ exceptions out of archive calls (see
+    // metal_pipeline_cache.cc); a failed add only costs a compile next launch.
+    try {
+      added |= archive_->addComputePipelineFunctions(desc, &add_error);
+    } catch (...) {
+    }
+    desc->release();
+  }
+  if (!added) {
+    pool->release();
+    return;
+  }
+  std::filesystem::path tmp = path_;
+  tmp += fmt::format(".tmp-{}", getpid());
+  NS::Error* error = nullptr;
+  bool saved = false;
+  try {
+    saved = archive_->serializeToURL(
+        NS::URL::fileURLWithPath(
+            NS::String::string(tmp.c_str(), NS::UTF8StringEncoding)),
+        &error);
+  } catch (...) {
+  }
+  std::error_code ec;
+  if (saved) {
+    std::filesystem::rename(tmp, path_, ec);
+  } else {
+    std::filesystem::remove(tmp, ec);
+  }
+  REXLOG_INFO("[utility-archive] {}: {} ({} from the archive, {} compiled)",
+              name_, saved && !ec ? "saved" : "save failed",
+              hits_.load(std::memory_order_relaxed),
+              misses_.load(std::memory_order_relaxed));
+  pool->release();
+}
+
+void LazyComputePipeline::SetMetallib(UtilityPipelineArchive* archive,
+                                      const void* data, size_t size,
+                                      const char* label) {
+  archive_ = archive;
+  data_ = data;
+  size_ = size;
+  name_ = label;
+}
+
+void LazyComputePipeline::SetSource(UtilityPipelineArchive* archive,
+                                    std::string source, const char* function) {
+  archive_ = archive;
+  source_ = std::move(source);
+  name_ = function;
+}
+
+uint64_t LazyComputePipeline::Hash(uint64_t seed) const {
+  return source_.empty()
+             ? UtilityPipelineArchive::HashSource(seed, data_, size_)
+             : UtilityPipelineArchive::HashSource(seed, source_.data(),
+                                                  source_.size());
+}
+
+MTL::ComputePipelineState* LazyComputePipeline::Get() const {
+  if (MTL::ComputePipelineState* p = pipeline_.load(std::memory_order_acquire)) {
+    return p;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!tried_ && archive_) {
+    tried_ = true;
+    hitch::Scope hitch_scope(hitch::kPsoRt);
+    NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+    pipeline_.store(source_.empty()
+                        ? archive_->NewMetallibPipeline(data_, size_, name_)
+                        : archive_->NewSourcePipeline(source_, name_),
+                    std::memory_order_release);
+    pool->release();
+  }
+  return pipeline_.load(std::memory_order_acquire);
+}
+
+void LazyComputePipeline::Reset(bool release_existing) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  MTL::ComputePipelineState* p = pipeline_.exchange(nullptr);
+  if (release_existing && p) {
+    p->release();
+  }
+  archive_ = nullptr;
+  source_.clear();
+  tried_ = false;
+}
+
+void UtilityPipelinePrewarm::Start(
+    const char* what, std::vector<const LazyComputePipeline*> slots,
+    UtilityPipelineArchive* archive) {
+  Stop();
+  stop_.store(false, std::memory_order_relaxed);
+  pending_.store(uint32_t(slots.size()) + 1, std::memory_order_relaxed);
+  thread_ = std::thread([this, what, archive, slots = std::move(slots)] {
+    pthread_setname_np("Utility PSO Prewarm");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    const auto start = std::chrono::steady_clock::now();
+    struct Context {
+      UtilityPipelinePrewarm* self;
+      const std::vector<const LazyComputePipeline*>* slots;
+    } context{this, &slots};
+    dispatch_apply_f(slots.size(), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                     &context, [](void* c, size_t i) {
+                       auto& ctx = *static_cast<Context*>(c);
+                       if (!ctx.self->stop_.load(std::memory_order_relaxed)) {
+                         (*ctx.slots)[i]->Get();
+                       }
+                       ctx.self->pending_.fetch_sub(1, std::memory_order_relaxed);
+                     });
+    if (!stop_.load(std::memory_order_relaxed)) {
+      if (archive) archive->Save();
+      REXLOG_INFO("[utility-archive] {}: {} pipelines ready in background in {:.0f} ms",
+                  what, slots.size(), startup::MsSince(start));
+    }
+    pending_.store(0, std::memory_order_release);
+  });
+}
+
+void UtilityPipelinePrewarm::Stop() {
+  stop_.store(true, std::memory_order_relaxed);
+  if (thread_.joinable()) {
+    thread_.join();
+  }
+}
+
 bool MetalRenderTargetCache::Initialize() {
   device_ = command_processor_.GetMetalDevice();
   if (!device_) {
@@ -1025,32 +1295,12 @@ void MetalRenderTargetCache::Shutdown(bool from_destructor) {
 bool MetalRenderTargetCache::InitializeEdramComputeShaders() {
   // Initialize the resolve / EDRAM compute pipelines used by the Metal backend.
   const bool draw_resolution_scaled = IsDrawResolutionScaled();
-  for (auto& by_bpp : edram_dump_color_pipelines_) {
-    for (auto& by_source : by_bpp) {
-      for (auto*& pipeline : by_source) {
-        pipeline = nullptr;
-      }
-    }
-  }
-  for (auto*& pipeline : edram_dump_depth_pipelines_) {
-    pipeline = nullptr;
-  }
-  for (auto& by_scaled : resolve_full_pipelines_) {
-    for (auto*& pipeline : by_scaled) {
-      pipeline = nullptr;
-    }
-  }
-  for (auto& by_scaled : resolve_fast_pipelines_) {
-    for (auto& by_bpp : by_scaled) {
-      for (auto*& pipeline : by_bpp) {
-        pipeline = nullptr;
-      }
-    }
-  }
-  ResetDirectHostResolvePipelines(false);
-  for (size_t i = 0; i < rex::countof(host_depth_store_pipelines_); ++i) {
-    host_depth_store_pipelines_[i] = nullptr;
-  }
+  // [utility-archive] Every pipeline below is registered first (the archive
+  // is keyed by all their sources), then only the resolves and host depth
+  // stores are built here; the rest build on first use or in the background.
+  utility_archive_ =
+      std::make_unique<UtilityPipelineArchive>(device_, "render-target");
+  UtilityPipelineArchive* archive = utility_archive_.get();
 
   struct ResolveFullPipelineConfig {
     const void* metallib_data;
@@ -1107,72 +1357,36 @@ bool MetalRenderTargetCache::InitializeEdramComputeShaders() {
 #undef XE_RESOLVE_FAST_CONFIG
 #undef XE_RESOLVE_FULL_CONFIG
 
-  // [startup-par] Resolve, host depth store (and below, EDRAM dump) pipelines
-  // are created in parallel (metal_startup_parallel.h); each writes its slot.
-  struct EmbeddedComputeJob {
-    MTL::ComputePipelineState** slot;
-    const void* data;
-    size_t size;
-    const char* name;
-  };
-  std::vector<EmbeddedComputeJob> compute_jobs;
   for (const ResolveFullPipelineConfig& cfg : kResolveFullPipelineConfigs) {
     if (cfg.scaled && !draw_resolution_scaled) {
       continue;
     }
-    size_t scaled_index = cfg.scaled ? 1u : 0u;
-    compute_jobs.push_back(
-        {&resolve_full_pipelines_[scaled_index]
-                                 [DirectHostResolveFullDestIndex(
-                                     cfg.copy_shader)],
-         cfg.metallib_data, cfg.metallib_size, cfg.debug_name});
+    resolve_full_pipelines_[cfg.scaled ? 1u : 0u]
+                           [DirectHostResolveFullDestIndex(cfg.copy_shader)]
+                               .SetMetallib(archive, cfg.metallib_data,
+                                            cfg.metallib_size, cfg.debug_name);
   }
   for (const ResolveFastPipelineConfig& cfg : kResolveFastPipelineConfigs) {
     if (cfg.scaled && !draw_resolution_scaled) {
       continue;
     }
-    size_t scaled_index = cfg.scaled ? 1u : 0u;
-    compute_jobs.push_back(
-        {&resolve_fast_pipelines_[scaled_index][ResolveFastBppIndex(
-             cfg.copy_shader)][ResolveFastMsaaIndex(cfg.copy_shader)],
-         cfg.metallib_data, cfg.metallib_size, cfg.debug_name});
+    resolve_fast_pipelines_[cfg.scaled ? 1u : 0u]
+                           [ResolveFastBppIndex(cfg.copy_shader)]
+                           [ResolveFastMsaaIndex(cfg.copy_shader)]
+                               .SetMetallib(archive, cfg.metallib_data,
+                                            cfg.metallib_size, cfg.debug_name);
   }
-  const size_t resolve_job_count = compute_jobs.size();
-  compute_jobs.push_back(
-      {&host_depth_store_pipelines_[size_t(xenos::MSAASamples::k1X)],
-       host_depth_store_1xmsaa_cs_metallib,
-       sizeof(host_depth_store_1xmsaa_cs_metallib), "host_depth_store_1xmsaa"});
-  compute_jobs.push_back(
-      {&host_depth_store_pipelines_[size_t(xenos::MSAASamples::k2X)],
-       host_depth_store_2xmsaa_cs_metallib,
-       sizeof(host_depth_store_2xmsaa_cs_metallib), "host_depth_store_2xmsaa"});
-  compute_jobs.push_back(
-      {&host_depth_store_pipelines_[size_t(xenos::MSAASamples::k4X)],
-       host_depth_store_4xmsaa_cs_metallib,
-       sizeof(host_depth_store_4xmsaa_cs_metallib), "host_depth_store_4xmsaa"});
-  const auto par_start = std::chrono::steady_clock::now();
-  startup::ParallelFor(compute_jobs.size(), [&](size_t i) {
-    const EmbeddedComputeJob& job = compute_jobs[i];
-    *job.slot = CreateComputePipelineFromEmbeddedLibrary(device_, job.data,
-                                                         job.size, job.name);
-  });
-  for (size_t i = 0; i < resolve_job_count; ++i) {
-    if (!*compute_jobs[i].slot) {
-      REXLOG_ERROR("Metal: failed to initialize resolve compute pipelines");
-      return false;
-    }
-  }
-  REXLOG_INFO("[startup-par] resolve + host depth store pipelines: {} in {:.0f} ms",
-              compute_jobs.size(), startup::MsSince(par_start));
+  host_depth_store_pipelines_[size_t(xenos::MSAASamples::k1X)].SetMetallib(
+      archive, host_depth_store_1xmsaa_cs_metallib,
+      sizeof(host_depth_store_1xmsaa_cs_metallib), "host_depth_store_1xmsaa");
+  host_depth_store_pipelines_[size_t(xenos::MSAASamples::k2X)].SetMetallib(
+      archive, host_depth_store_2xmsaa_cs_metallib,
+      sizeof(host_depth_store_2xmsaa_cs_metallib), "host_depth_store_2xmsaa");
+  host_depth_store_pipelines_[size_t(xenos::MSAASamples::k4X)].SetMetallib(
+      archive, host_depth_store_4xmsaa_cs_metallib,
+      sizeof(host_depth_store_4xmsaa_cs_metallib), "host_depth_store_4xmsaa");
 
   InitializeDirectHostResolvePipelines(draw_resolution_scaled);
-
-  for (size_t i = 0; i < rex::countof(host_depth_store_pipelines_); ++i) {
-    if (!host_depth_store_pipelines_[i]) {
-      REXLOG_ERROR("Metal: failed to initialize host depth store pipelines");
-      return false;
-    }
-  }
 
   // EDRAM dump compute shaders -- parameterized MSL template compiled for
   // float, uint ownership-transfer, and depth sources.
@@ -1623,7 +1837,7 @@ kernel void DUMP_KERNEL_NAME(
     uint32_t bpp;
     uint32_t is_depth;
     uint32_t source_is_uint;
-    MTL::ComputePipelineState** pipeline;
+    LazyComputePipeline* pipeline;
   };
   const EdramDumpConfig kEdramDumpConfigs[] = {
       {"edram_dump_color_32bpp_1xmsaa", 1, 32, 0, 0,
@@ -1675,11 +1889,7 @@ kernel void DUMP_KERNEL_NAME(
     src.push_back('\n');
   };
 
-  const auto dump_start = std::chrono::steady_clock::now();
-  const size_t dump_count = sizeof(kEdramDumpConfigs) / sizeof(kEdramDumpConfigs[0]);
-  startup::ParallelFor(dump_count, [&](size_t dump_index) {
-    const auto& cfg = kEdramDumpConfigs[dump_index];
-    NS::Error* error = nullptr;
+  for (const EdramDumpConfig& cfg : kEdramDumpConfigs) {
     std::string dump_source;
     dump_source.reserve(8192);
 
@@ -1703,79 +1913,59 @@ kernel void DUMP_KERNEL_NAME(
     dump_source.append(kEdramDumpPreamble);
     dump_source.append(kEdramDumpKernelTemplate);
 
-    NS::String* ns_source =
-        NS::String::string(dump_source.c_str(), NS::UTF8StringEncoding);
-    MTL::Library* lib = device_->newLibrary(ns_source, nullptr, &error);
-    if (!lib) {
-      REXLOG_WARN("Metal: failed to compile {} shader: {}", cfg.kernel_name,
-             error ? error->localizedDescription()->utf8String() : "unknown");
-      return;
-    }
-    NS::String* fn_name =
-        NS::String::string(cfg.kernel_name, NS::UTF8StringEncoding);
-    MTL::Function* fn = lib->newFunction(fn_name);
-    if (!fn) {
-      REXLOG_WARN("Metal: {} missing entrypoint", cfg.kernel_name);
-      lib->release();
-      return;
-    }
-    *cfg.pipeline = device_->newComputePipelineState(fn, &error);
-    fn->release();
-    lib->release();
-    if (!*cfg.pipeline) {
-      REXLOG_WARN("Metal: failed to create {} pipeline: {}", cfg.kernel_name,
-             error ? error->localizedDescription()->utf8String() : "unknown");
-    }
-  });
-  REXLOG_INFO("[startup-par] EDRAM dump pipelines: {} in {:.0f} ms", dump_count,
-              startup::MsSince(dump_start));
+    cfg.pipeline->SetSource(archive, std::move(dump_source), cfg.kernel_name);
+  }
 
+  std::vector<const LazyComputePipeline*> slots;
+  auto collect = [&slots](const LazyComputePipeline& slot) {
+    if (slot.has_source()) {
+      slots.push_back(&slot);
+    }
+  };
+  // Startup builds first: resolves and host depth stores are required.
+  ForEachLazyPipeline(resolve_full_pipelines_, collect);
+  ForEachLazyPipeline(resolve_fast_pipelines_, collect);
+  ForEachLazyPipeline(host_depth_store_pipelines_, collect);
+  const size_t startup_count = slots.size();
+  ForEachLazyPipeline(direct_host_resolve_pipelines_, collect);
+  ForEachLazyPipeline(direct_host_color_full_resolve_pipelines_, collect);
+  ForEachLazyPipeline(direct_host_depth_resolve_pipelines_, collect);
+  ForEachLazyPipeline(edram_dump_color_pipelines_, collect);
+  ForEachLazyPipeline(edram_dump_depth_pipelines_, collect);
+  uint64_t source_hash = 0;
+  for (const LazyComputePipeline* slot : slots) {
+    source_hash = slot->Hash(source_hash);
+  }
+  archive->Open(source_hash);
+
+  const auto par_start = std::chrono::steady_clock::now();
+  startup::ParallelFor(startup_count, [&](size_t i) { slots[i]->Get(); });
+  for (size_t i = 0; i < startup_count; ++i) {
+    if (!slots[i]->Peek()) {
+      REXLOG_ERROR("Metal: failed to initialize resolve / host depth store "
+                   "compute pipelines");
+      return false;
+    }
+  }
+  REXLOG_INFO(
+      "[startup-par] resolve + host depth store pipelines: {} in {:.0f} ms; "
+      "{} direct host resolve and EDRAM dump pipelines lazy",
+      startup_count, startup::MsSince(par_start), slots.size() - startup_count);
+  utility_prewarm_.Start("render-target", std::move(slots), archive);
   return true;
 }
 
 void MetalRenderTargetCache::ShutdownEdramComputeShaders() {
-  for (auto& by_bpp : edram_dump_color_pipelines_) {
-    for (auto& by_source : by_bpp) {
-      for (auto*& pipeline : by_source) {
-        if (pipeline) {
-          pipeline->release();
-          pipeline = nullptr;
-        }
-      }
-    }
-  }
-  for (auto*& pipeline : edram_dump_depth_pipelines_) {
-    if (pipeline) {
-      pipeline->release();
-      pipeline = nullptr;
-    }
-  }
-  for (auto& by_scaled : resolve_full_pipelines_) {
-    for (auto*& pipeline : by_scaled) {
-      if (pipeline) {
-        pipeline->release();
-        pipeline = nullptr;
-      }
-    }
-  }
-  for (auto& by_scaled : resolve_fast_pipelines_) {
-    for (auto& by_bpp : by_scaled) {
-      for (auto*& pipeline : by_bpp) {
-        if (pipeline) {
-          pipeline->release();
-          pipeline = nullptr;
-        }
-      }
-    }
-  }
+  utility_prewarm_.Stop();
+  auto release = [](LazyComputePipeline& slot) { slot.Reset(true); };
+  ForEachLazyPipeline(edram_dump_color_pipelines_, release);
+  ForEachLazyPipeline(edram_dump_depth_pipelines_, release);
+  ForEachLazyPipeline(resolve_full_pipelines_, release);
+  ForEachLazyPipeline(resolve_fast_pipelines_, release);
+  ForEachLazyPipeline(host_depth_store_pipelines_, release);
   ResetDirectHostResolvePipelines(true);
   TileResolveShutdown();
-  for (size_t i = 0; i < rex::countof(host_depth_store_pipelines_); ++i) {
-    if (host_depth_store_pipelines_[i]) {
-      host_depth_store_pipelines_[i]->release();
-      host_depth_store_pipelines_[i] = nullptr;
-    }
-  }
+  utility_archive_.reset();  // Saves.
 }
 
 void MetalRenderTargetCache::MarkRenderPassDescriptorDirty() {
@@ -1823,11 +2013,11 @@ MTL::ComputePipelineState* MetalRenderTargetCache::GetResolvePipeline(
   size_t scaled_index = scaled ? 1u : 0u;
   if (IsResolveDirectHostRTFastCandidate(copy_shader)) {
     return resolve_fast_pipelines_[scaled_index][ResolveFastBppIndex(
-        copy_shader)][ResolveFastMsaaIndex(copy_shader)];
+        copy_shader)][ResolveFastMsaaIndex(copy_shader)].Get();
   }
   size_t full_dest_index = DirectHostResolveFullDestIndex(copy_shader);
   if (full_dest_index < kResolveFullDestCount) {
-    return resolve_full_pipelines_[scaled_index][full_dest_index];
+    return resolve_full_pipelines_[scaled_index][full_dest_index].Get();
   }
   return nullptr;
 }
@@ -4850,9 +5040,10 @@ void MetalRenderTargetCache::DumpRenderTargets(
         dump_pipeline =
             edram_dump_color_pipelines_[is_64bpp ? 1u : 0u]
                                        [dump_source_is_uint ? 1u : 0u]
-                                       [msaa_index];
+                                       [msaa_index]
+                                           .Get();
       } else {
-        dump_pipeline = edram_dump_depth_pipelines_[msaa_index];
+        dump_pipeline = edram_dump_depth_pipelines_[msaa_index].Get();
       }
     }
 
@@ -4965,8 +5156,10 @@ void MetalRenderTargetCache::DumpRenderTargets(
 
 uint32_t MetalRenderTargetCache::GetMinEdramDumpMaxThreadsPerThreadgroup()
     const {
+  // Only the dump pipelines built so far (the rest are built lazily).
   uint32_t min_tpg = 0;
-  auto consider = [&](MTL::ComputePipelineState* pipeline) {
+  auto consider = [&](const LazyComputePipeline& slot) {
+    MTL::ComputePipelineState* pipeline = slot.Peek();
     if (!pipeline) {
       return;
     }
@@ -4976,16 +5169,8 @@ uint32_t MetalRenderTargetCache::GetMinEdramDumpMaxThreadsPerThreadgroup()
       min_tpg = tpg;
     }
   };
-  for (const auto& by_bpp : edram_dump_color_pipelines_) {
-    for (const auto& by_src : by_bpp) {
-      for (MTL::ComputePipelineState* pipeline : by_src) {
-        consider(pipeline);
-      }
-    }
-  }
-  for (MTL::ComputePipelineState* pipeline : edram_dump_depth_pipelines_) {
-    consider(pipeline);
-  }
+  ForEachLazyPipeline(edram_dump_color_pipelines_, consider);
+  ForEachLazyPipeline(edram_dump_depth_pipelines_, consider);
   return min_tpg;
 }
 
@@ -7717,7 +7902,7 @@ bool MetalRenderTargetCache::EncodeSelfHostDepthStore(
   }
   size_t pipeline_index = size_t(dest_key.msaa_samples);
   if (pipeline_index >= rex::countof(host_depth_store_pipelines_) ||
-      !host_depth_store_pipelines_[pipeline_index]) {
+      !host_depth_store_pipelines_[pipeline_index].Get()) {
     REXLOG_ERROR(
         "MetalRenderTargetCache: missing host depth store pipeline for "
         "msaa={}",
@@ -7748,7 +7933,7 @@ bool MetalRenderTargetCache::EncodeSelfHostDepthStore(
       }
       SetEncoderLabel(depth_store_encoder, "XeniaHostDepthStoreEncoder");
       depth_store_encoder->setComputePipelineState(
-          host_depth_store_pipelines_[pipeline_index]);
+          host_depth_store_pipelines_[pipeline_index].Get());
       depth_store_encoder->setBuffer(edram_buffer_, 0, 1);
       depth_store_encoder->setTexture(depth_texture, 0);
       depth_store_encoder->useResource(edram_buffer_, MTL::ResourceUsageWrite);
@@ -11734,11 +11919,12 @@ void MetalRenderTargetCache::StartTransferPrewarm(
 }
 
 uint32_t MetalRenderTargetCache::XferPrewarmPending() {
-  // [shader-prep] transfer pipelines still queued or building.
+  // [shader-prep] transfer pipelines still queued or building, and the
+  // [utility-archive] background builds (so the archive is saved first).
+  uint32_t pending = utility_prewarm_.pending();
   XferPrewarm* state = xfer_prewarm_.get();
-  if (!state) return 0;
+  if (!state) return pending;
   std::lock_guard<std::mutex> lock(state->mutex);
-  uint32_t pending = 0;
   for (const XferPrewarm::Entry& e : state->entries) {
     pending += e.state == XferPrewarm::kPending || e.state == XferPrewarm::kBuilding;
   }
