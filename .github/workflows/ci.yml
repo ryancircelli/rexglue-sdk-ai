@@ -116,9 +116,9 @@ jobs:
 
       - name: Run core Catch2 unit test suites
         run: |
-          UNIT_TESTS=$(find out/build/mac-arm64 -type f -name unit_tests -path "*/Release/*" | head -n 1)
+          UNIT_TESTS=$(find out -type f -name unit_tests -path "*/Release/*" | head -n 1)
           if [ -z "$UNIT_TESTS" ]; then
-            echo "error: unit_tests binary not found under out/build/mac-arm64" >&2
+            echo "error: unit_tests binary not found under out/" >&2
             exit 1
           fi
           echo "Running Catch2 suites from $UNIT_TESTS"

@@ -52,7 +52,6 @@ add_executable(
   gpu/vblank_pacing_test.cpp
   gpu/shader_interpreter_test.cpp
   gpu/shader_translation_test.cpp
-  gpu/tessellation_glsl_test.cpp
   gpu/render_target_cache_test.cpp
   kernel/be_ptr_test.cpp
   kernel/exit_title_test.cpp
@@ -308,7 +307,6 @@ target_sources(
           ${PROJECT_SOURCE_DIR}/tests/code_image.cpp
           ${PROJECT_SOURCE_DIR}/tests/object_app.cpp
           ${PROJECT_SOURCE_DIR}/src/gpu/xenos/null/null_xenos_graphics_driver.cpp
-          ${PROJECT_SOURCE_DIR}/src/gpu/xenos/vulkan/tessellation_glsl.cpp
           $<TARGET_OBJECTS:rexglue-objects>
           $<TARGET_OBJECTS:rexcodegen-objects>
           $<TARGET_OBJECTS:rexkernel-objects>
@@ -363,7 +361,6 @@ target_link_libraries(
           xxHash::xxhash
           Catch2::Catch2WithMain
           SDL3::Headers
-          Vulkan::Headers
 )
 target_compile_definitions(
   unit_tests PRIVATE REX_BUILDING_KERNEL REX_BUILDING_XAM REX_BUILDING_APP REX_BUILDING_HID
@@ -377,9 +374,20 @@ if (APPLE)
 endif ()
 
 target_include_directories(
-  unit_tests SYSTEM PRIVATE $<TARGET_PROPERTY:SPIRV,INTERFACE_INCLUDE_DIRECTORIES>
-                            $<TARGET_PROPERTY:renderdoc,INTERFACE_INCLUDE_DIRECTORIES>
+  unit_tests SYSTEM PRIVATE $<TARGET_PROPERTY:renderdoc,INTERFACE_INCLUDE_DIRECTORIES>
 )
+if (REXGLUE_GPU_VULKAN)
+  target_sources(
+    unit_tests
+    PRIVATE gpu/tessellation_glsl_test.cpp
+            ${PROJECT_SOURCE_DIR}/src/gpu/xenos/vulkan/tessellation_glsl.cpp
+  )
+  target_link_libraries(unit_tests PRIVATE Vulkan::Headers)
+  target_include_directories(
+    unit_tests SYSTEM PRIVATE $<TARGET_PROPERTY:SPIRV,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_compile_definitions(unit_tests PRIVATE REX_TEST_HAS_VULKAN=1)
+endif ()
 
 rex_target_pch(unit_tests <rex_test.h>)
 
@@ -513,11 +521,13 @@ add_dependencies(
   rexxam
   rexxbdm
   rexgpu-xenos-null
-  rexgpu-xenos-vulkan
   rex-sample-console
   rex-sample-title
   rex-crash-test
 )
+if (REXGLUE_GPU_VULKAN)
+  add_dependencies(unit_tests rexgpu-xenos-vulkan)
+endif ()
 if (TARGET rexgpu-xenos-d3d12)
   add_dependencies(unit_tests rexgpu-xenos-d3d12)
 endif ()
@@ -820,6 +830,24 @@ if (APPLE AND REXGLUE_USE_METAL)
                         "-framework Metal" "-framework Foundation" "-framework QuartzCore")
   rexglue_link_host_allocator(metal_deferred_encoder_tests)
   add_test(NAME metal_deferred_encoder_tests COMMAND metal_deferred_encoder_tests)
+
+  # Native Xenos -> MSL translator optimizations & GPU bit-exact helper verification.
+  add_executable(
+    metal_msl_wave7_tests
+    gpu/metal_msl_wave7_test.mm
+    $<FILTER:$<TARGET_OBJECTS:rexgpu-xenos-metal>,EXCLUDE,rexglue_host_alloc_stub>
+  )
+  target_include_directories(metal_msl_wave7_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,INCLUDE_DIRECTORIES>)
+  target_compile_definitions(metal_msl_wave7_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_DEFINITIONS>)
+  target_compile_options(metal_msl_wave7_tests PRIVATE $<TARGET_PROPERTY:rexgpu-xenos-metal,COMPILE_OPTIONS>)
+  get_target_property(_msl_wave7_metal_libs rexgpu-xenos-metal LINK_LIBRARIES)
+  target_link_libraries(
+    metal_msl_wave7_tests PRIVATE ${_msl_wave7_metal_libs} Catch2::Catch2WithMain
+                                  "-framework Metal" "-framework Foundation"
+  )
+  rexglue_link_host_allocator(metal_msl_wave7_tests)
+  add_dependencies(metal_msl_wave7_tests rexgpu-xenos-metal)
+  add_test(NAME metal_msl_wave7_tests COMMAND metal_msl_wave7_tests)
 endif ()
 
 # GPU trace replay host (tools/gputest/replay): a headless app on the Metal driver with a placeholder title.

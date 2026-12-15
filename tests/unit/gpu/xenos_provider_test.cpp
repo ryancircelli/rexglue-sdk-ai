@@ -61,7 +61,10 @@ const rex::DriverRegistration* FindGraphics(rex::ModuleGroup& group, std::string
 }  // namespace
 
 REX_TEST_CASE("each provider registers its driver in family xenos", "[gpu][xenos]") {
-  std::vector<std::string_view> names = {"null", "vulkan"};
+  std::vector<std::string_view> names = {"null"};
+#if defined(REX_TEST_HAS_VULKAN)
+  names.push_back("vulkan");
+#endif
 #if REX_PLATFORM_WIN32
   names.push_back("d3d12");
 #endif

@@ -57,6 +57,31 @@ std::string U(uint32_t value) { return fmt::format("{}u", value); }
 
 const char kComp[] = {'x', 'y', 'z', 'w'};
 
+bool IsSimpleIdent(const std::string& s) {
+  if (s.empty()) {
+    return false;
+  }
+  for (unsigned char c : s) {
+    if (!std::isalnum(c) && c != '_') {
+      return false;
+    }
+  }
+  return true;
+}
+
+const char* FloatVecType(uint32_t count) {
+  switch (count) {
+    case 1:
+      return "float";
+    case 2:
+      return "float2";
+    case 3:
+      return "float3";
+    default:
+      return "float4";
+  }
+}
+
 std::string Mask(uint32_t mask) {
   std::string s;
   for (uint32_t i = 0; i < 4; ++i) {
@@ -65,14 +90,6 @@ std::string Mask(uint32_t mask) {
     }
   }
   return s;
-}
-
-// bool4 literal selecting the components in mask.
-std::string BoolMask(uint32_t mask) {
-  return fmt::format("bool4({}, {}, {}, {})", (mask & 1) ? "true" : "false",
-                     (mask & 2) ? "true" : "false",
-                     (mask & 4) ? "true" : "false",
-                     (mask & 8) ? "true" : "false");
 }
 
 // Top-level argument buffer slots (MetalCommandProcessor::GraphicsRootABSlot).
@@ -94,8 +111,18 @@ constexpr uint32_t kSlotCount = 32;
 
 }  // namespace
 
-std::string MslShaderTranslator::Operand::Vec() const {
-  std::string s = base + "." + std::string(swizzle, 4);
+std::string MslShaderTranslator::Operand::Masked(uint32_t mask) const {
+  std::string sw;
+  bool identity = (mask == 0b1111u);
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (mask & (1u << i)) {
+      sw += swizzle[i];
+      if (swizzle[i] != kComp[i]) {
+        identity = false;
+      }
+    }
+  }
+  std::string s = identity ? base : (base + "." + sw);
   if (abs) {
     s = "abs(" + s + ")";
   }
@@ -103,6 +130,10 @@ std::string MslShaderTranslator::Operand::Vec() const {
     s = "(-" + s + ")";
   }
   return s;
+}
+
+std::string MslShaderTranslator::Operand::Vec() const {
+  return Masked(0b1111u);
 }
 
 std::string MslShaderTranslator::Operand::Comp(uint32_t i) const {
@@ -133,6 +164,26 @@ void MslShaderTranslator::Reset() {
   uses_sample_mask_out_ = false;
   writes_depth_out_ = false;
   depth_out_less_equal_ = false;
+  vertex_pse_written_ = false;
+  uses_helper_frc_ = false;
+  uses_helper_weights_frc_ = false;
+  uses_helper_shared_load_ = false;
+  uses_helper_f32_to_f16_ = false;
+  uses_helper_shared_memexport_ = false;
+  uses_helper_bswap_ = false;
+  uses_helper_mul_ = false;
+  uses_helper_dp_ = false;
+  uses_helper_pwl_to_linear_ = false;
+  uses_helper_linear_to_pwl_ = false;
+  uses_helper_tex_post_ = false;
+  uses_local_ps_ = false;
+  uses_local_p0_ = false;
+  uses_local_a0_ = false;
+  uses_local_aL_ = false;
+  uses_local_grad_h_lod_ = false;
+  uses_local_grad_v_ = false;
+  uses_local_vfetch_ = false;
+  uses_local_smem_ = false;
   cf_exec_bool_constant_ = kBoolNone;
   cf_exec_bool_constant_condition_ = false;
   cf_exec_predicated_ = false;
@@ -452,13 +503,8 @@ void MslShaderTranslator::StartTranslation() {
     }
   }
 
-  // Internal state (zero-initialized like the DXBC system temps).
-  Line("float ps = 0.0f;");
-  Line("bool p0 = false;");
-  Line("int a0 = 0;");
-  Line("int xe_aL = 0;");
-  Line("float4 xe_grad_h_lod = float4(0.0f);");
-  Line("float4 xe_grad_v = float4(0.0f);");
+  // Internal color/depth outputs (state locals are emitted on demand in
+  // CompleteTranslation before the body).
   uint32_t writes_color = shader.writes_color_targets();
   for (uint32_t i = 0; i < 4; ++i) {
     if (writes_color & (1u << i)) {
@@ -499,6 +545,7 @@ void MslShaderTranslator::UpdateExecConditionals(
     cf_exec_bool_constant_ = bool_constant_index;
     cf_exec_bool_constant_condition_ = condition;
   } else if (type == ParsedExecInstruction::Type::kPredicated) {
+    uses_local_p0_ = true;
     Open(fmt::format("if ({}p0)", condition ? "" : "!"));
     cf_exec_predicated_ = true;
     cf_exec_predicate_condition_ = condition;
@@ -531,6 +578,7 @@ void MslShaderTranslator::UpdateInstructionPredication(bool predicated,
       cf_exec_predicate_condition_ == condition) {
     return;
   }
+  uses_local_p0_ = true;
   Open(fmt::format("if ({}p0)", condition ? "" : "!"));
   cf_instruction_predicate_if_open_ = true;
   cf_instruction_predicate_condition_ = condition;
@@ -718,6 +766,7 @@ void MslShaderTranslator::ProcessLoopStartInstruction(
   f.jump_depth = uint32_t(jump_skip_targets_.size());
   f.outer_flags = std::move(outer_flags);
   f.outer_guard_open = outer_guard_open;
+  uses_local_aL_ = true;
   std::string lc = fmt::format("xe_bool_loop[{}]", 8 + instr.loop_constant_index);
   Line("uint xe_lc{} = {} & 255u;", f.id, lc);
   Line("int xe_aL_saved{} = xe_aL;", f.id);
@@ -752,6 +801,7 @@ void MslShaderTranslator::ProcessLoopEndInstruction(
   loops_.pop_back();
   Line("xe_lc{} = xe_lc{} - 1u;", f.id, f.id);
   if (instr.is_predicated_break) {
+    uses_local_p0_ = true;
     Line("if (xe_lc{} == 0u || {}p0) {{ break; }}", f.id,
          instr.predicate_condition ? "" : "!");
   } else {
@@ -792,6 +842,7 @@ void MslShaderTranslator::ProcessJumpInstruction(
                           BoolConstant(instr.bool_constant_index));
       break;
     case ParsedJumpInstruction::Type::kPredicated:
+      uses_local_p0_ = true;
       taken = fmt::format("{}p0", instr.condition ? "" : "!");
       if (is_pixel_shader() && instr.target_address > current_cf_index_) {
         // Keep the whole quad on the same path so later derivatives are valid.
@@ -909,6 +960,7 @@ void MslShaderTranslator::ProcessVertexFetchInstruction(
   std::string fc0 = fmt::format("xe_fetch[{}]", fc * 2);
   std::string fc1 = fmt::format("xe_fetch[{}]", fc * 2 + 1);
   if (!instr.is_mini_fetch) {
+    uses_local_vfetch_ = true;
     if (instr.attributes.stride) {
       Operand index = LoadOperand(instr.operands[0]);
       std::string idx;
@@ -928,74 +980,50 @@ void MslShaderTranslator::ProcessVertexFetchInstruction(
     StoreResult(instr.result, "float4(0.0f)");
     return;
   }
-  // Load the needed words (bounds-checked against the buffer size, as the
-  // converter's code does).
+  // Load the needed words from the hoisted shared-memory buffer descriptor,
+  // bounds-checked against both the fetch buffer end and shared memory size.
+  uses_local_vfetch_ = true;
+  uses_local_smem_ = true;
+  uses_helper_shared_load_ = true;
+  uses_helper_bswap_ = true;
   std::string w = NewTemp("vw");
   Line("uint4 {} = uint4(0u);", w);
-  uint32_t first_word;
-  rex::bit_scan_forward(needed_words, &first_word);
   int32_t base_words = instr.attributes.offset;
-  Open(fmt::format("if ((xe_sys[{}] & {}) == 0u)",
-                   offsetof(SystemConstants, flags) / 4,
-                   U(DxbcShaderTranslator::kSysFlag_SharedMemoryIsUAV)));
-  for (uint32_t i = 0; i < 4; ++i) {
-    if (needed_words & (1u << i)) {
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-      Line("{}.{} = xe_shared_load(xe_srv0, uint(xe_vfetch_address + {}));",
-           w, kComp[i], (base_words + int32_t(i)) * 4);
-#else
-      Line("{}.{} = xe_shared_load(xe_tl.srv0, uint(xe_vfetch_address + {}));",
-           w, kComp[i], (base_words + int32_t(i)) * 4);
-#endif
-    }
-  }
-  Close();
-  Open("else");
-  for (uint32_t i = 0; i < 4; ++i) {
-    if (needed_words & (1u << i)) {
-#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
-      Line("{}.{} = xe_shared_load(xe_uav0, uint(xe_vfetch_address + {}));",
-           w, kComp[i], (base_words + int32_t(i)) * 4);
-#else
-      Line("{}.{} = xe_shared_load(xe_tl.uav0, uint(xe_vfetch_address + {}));",
-           w, kComp[i], (base_words + int32_t(i)) * 4);
-#endif
-    }
-  }
-  Close();
-  // Words at or past the end of the fetch buffer read as 0, like the hardware
-  // (the shared memory binding covers all of physical memory, so they would
-  // otherwise load unrelated guest data). Games rely on it: an overallocated
-  // draw expects the vertices it never wrote to collapse into degenerate
-  // primitives. Size in words is bits 2:25 of the second fetch constant word.
   std::string end = NewTemp("vend");
   Line("uint {} = (({} >> 2u) & 0xFFFFFFu) * 4u + ({} & {});", end, fc1, fc0,
        U(~uint32_t(3)));
   for (uint32_t i = 0; i < 4; ++i) {
     if (needed_words & (1u << i)) {
-      Line("if (uint(xe_vfetch_address + {}) >= {}) {}.{} = 0u;",
-           (base_words + int32_t(i)) * 4, end, w, kComp[i]);
+      int32_t byte_off = (base_words + int32_t(i)) * 4;
+      if (byte_off == 0) {
+        Line("{}.{} = xe_vload(xe_smem, uint(xe_vfetch_address), {});", w,
+             kComp[i], end);
+      } else {
+        Line("{}.{} = xe_vload(xe_smem, uint(xe_vfetch_address + {}), {});", w,
+             kComp[i], byte_off, end);
+      }
     }
   }
   // Endian swap.
-  std::string e = NewTemp("ve");
   std::string wm = Mask(needed_words);
-  Line("uint {} = {} & 3u;", e, fc1);
-  Open(fmt::format("if ({} == {}u || {} == {}u)", e,
-                   uint32_t(xenos::Endian128::k8in16), e,
-                   uint32_t(xenos::Endian128::k8in32)));
-  Line("{}.{} = (({}.{} & 0x00FF00FFu) * 256u) + (({}.{} >> 8u) & 0x00FF00FFu);",
-       w, wm, w, wm, w, wm);
-  Close();
-  Open(fmt::format("if ({} == {}u || {} == {}u)", e,
-                   uint32_t(xenos::Endian128::k8in32), e,
-                   uint32_t(xenos::Endian128::k16in32)));
-  Line("{}.{} = ({}.{} >> 16u) | ({}.{} << 16u);", w, wm, w, wm, w, wm);
-  Close();
+  if (needed_words == 0b1111u) {
+    Line("{} = xe_bswap({}, {} & 3u);", w, w, fc1);
+  } else {
+    Line("{}.{} = xe_bswap({}.{}, {} & 3u);", w, wm, w, wm, fc1);
+  }
   // Unpack.
   uint32_t format_count = uint32_t(
       xenos::GetVertexFormatComponentCount(instr.attributes.data_format));
   uint32_t used_format = used & ((1u << format_count) - 1);
+  // Fast path: 32-bit float formats with no exponent adjust need no temp unpack.
+  if (!instr.attributes.exp_adjust &&
+      (instr.attributes.data_format == xenos::VertexFormat::k_32_FLOAT ||
+       instr.attributes.data_format == xenos::VertexFormat::k_32_32_FLOAT ||
+       instr.attributes.data_format == xenos::VertexFormat::k_32_32_32_FLOAT ||
+       instr.attributes.data_format == xenos::VertexFormat::k_32_32_32_32_FLOAT)) {
+    StoreResult(instr.result, fmt::format("as_type<float4>({})", w));
+    return;
+  }
   std::string r = NewTemp("vr");
   Line("float4 {} = float4(0.0f);", r);
   uint32_t widths[4] = {}, offsets[4] = {};
@@ -1144,6 +1172,8 @@ void MslShaderTranslator::ExportToMemory(uint8_t export_eM) {
   if (!export_eM) {
     return;
   }
+  uses_helper_f32_to_f16_ = true;
+  uses_helper_shared_memexport_ = true;
   auto each = [&](const std::function<void(uint32_t)>& f) {
     for (uint32_t i = 0; i < 5; ++i) {
       if (export_eM & (1u << i)) f(i);
@@ -1521,8 +1551,6 @@ void MslShaderTranslator::StartVertexShader() {
     Line("float4 xe_o{} = float4(0.0f);", i);
   }
   Line("float4 xe_pos = float4(0.0f);");
-  Line("float4 xe_pse = float4(-1.0f, 0.0f, 0.0f, 0.0f);");
-  Line("int xe_vfetch_address = 0;");
   DeclareMemExport();
   if (domain_quad) {
     // DxbcShaderTranslator::StartDomainShader, kQuadDomainPatchIndexed:
@@ -1549,21 +1577,12 @@ void MslShaderTranslator::StartVertexShader() {
     }
   } else if (register_count() >= 1) {
     // DxbcShaderTranslator::StartVertexShader_LoadVertexIndex.
+    uses_helper_bswap_ = true;
     Line("uint xe_vi = xe_vertex_id - xe_base_vertex;");
     Line("uint xe_idx = xe_vi & ((xe_vi != {}) ? 0xFFFFFFFFu : 0u);",
          SysU(offsetof(SystemConstants, line_loop_closing_index)));
-    std::string endian = SysU(offsetof(SystemConstants, vertex_index_endian));
-    Open(fmt::format("if ({} == {}u || {} == {}u)", endian,
-                     uint32_t(xenos::Endian::k8in16), endian,
-                     uint32_t(xenos::Endian::k8in32)));
-    Line("xe_idx = ((xe_idx & 0x00FF00FFu) * 256u) + ((xe_idx >> 8u) & "
-         "0x00FF00FFu);");
-    Close();
-    Open(fmt::format("if ({} == {}u || {} == {}u)", endian,
-                     uint32_t(xenos::Endian::k8in32), endian,
-                     uint32_t(xenos::Endian::k16in32)));
-    Line("xe_idx = (xe_idx >> 16u) | (xe_idx << 16u);");
-    Close();
+    Line("xe_idx = xe_bswap(xe_idx, {});",
+         SysU(offsetof(SystemConstants, vertex_index_endian)));
     Line("xe_idx = (xe_idx + {}) & {};",
          SysU(offsetof(SystemConstants, vertex_index_offset)),
          U(xenos::kVertexIndexMask));
@@ -1572,12 +1591,6 @@ void MslShaderTranslator::StartVertexShader() {
          SysU(offsetof(SystemConstants, vertex_index_max)));
     Line("r0.x = float(xe_idx);");
   }
-  Line("float ps = 0.0f;");
-  Line("bool p0 = false;");
-  Line("int a0 = 0;");
-  Line("int xe_aL = 0;");
-  Line("float4 xe_grad_h_lod = float4(0.0f);");
-  Line("float4 xe_grad_v = float4(0.0f);");
   Open("do");
 }
 
@@ -1691,13 +1704,16 @@ MslShaderTranslator::Operand MslShaderTranslator::LoadOperand(
         if (!current_shader().constant_register_map().float_dynamic_addressing) {
           Fail("relative constant without dynamic addressing");
         }
-        result.base = fmt::format(
-            "xe_float[{} + {}]",
-            operand.storage_addressing_mode ==
-                    InstructionStorageAddressingMode::kLoopRelative
-                ? "xe_aL"
-                : "a0",
-            operand.storage_index);
+        const bool loop_rel = operand.storage_addressing_mode ==
+                              InstructionStorageAddressingMode::kLoopRelative;
+        if (loop_rel) {
+          uses_local_aL_ = true;
+        } else {
+          uses_local_a0_ = true;
+        }
+        result.base = fmt::format("xe_float[{} + {}]",
+                                  loop_rel ? "xe_aL" : "a0",
+                                  operand.storage_index);
         break;
       }
       uint32_t packed = current_shader()
@@ -1728,6 +1744,97 @@ MslShaderTranslator::Operand MslShaderTranslator::LoadOperand(
   return result;
 }
 
+bool MslShaderTranslator::ResolveResultTarget(const InstructionResult& result,
+                                              std::string& dest,
+                                              bool& scalar_dest,
+                                              bool& is_clamped) {
+  is_clamped = result.is_clamped;
+  scalar_dest = false;
+  switch (result.storage_target) {
+    case InstructionStorageTarget::kNone:
+      return false;
+    case InstructionStorageTarget::kRegister:
+      if (result.storage_addressing_mode !=
+          InstructionStorageAddressingMode::kAbsolute) {
+        Fail("relative result addressing");
+        return false;
+      }
+      if (result.storage_index >= register_count()) {
+        Fail("register out of range");
+        return false;
+      }
+      dest = fmt::format("r{}", result.storage_index);
+      return true;
+    case InstructionStorageTarget::kColor:
+      dest = fmt::format("xe_oc{}", result.storage_index);
+      return true;
+    case InstructionStorageTarget::kInterpolator: {
+      uint32_t mask = modification().vertex.interpolator_mask;
+      uint32_t bit = 1u << result.storage_index;
+      if (!(mask & bit)) {
+        return false;  // not needed by the pixel shader
+      }
+      dest = fmt::format("xe_o{}", rex::bit_count(mask & (bit - 1)));
+      return true;
+    }
+    case InstructionStorageTarget::kPosition:
+      dest = "xe_pos";
+      return true;
+    case InstructionStorageTarget::kExportAddress:
+      if (!current_shader().memexport_eM_written()) {
+        return false;
+      }
+      dest = "xe_eA";
+      return true;
+    case InstructionStorageTarget::kExportData:
+      dest = fmt::format("xe_eM{}", result.storage_index);
+      Line("xe_me_written |= {};", U(1u << result.storage_index));
+      return true;
+    case InstructionStorageTarget::kPointSizeEdgeFlagKillVertex:
+      dest = "xe_pse";
+      vertex_pse_written_ = true;
+      return true;
+    case InstructionStorageTarget::kDepth:
+      dest = "xe_odepth";
+      scalar_dest = true;
+      is_clamped = true;
+      return true;
+    default:
+      Fail("unsupported result target");
+      return false;
+  }
+}
+
+void MslShaderTranslator::StoreConstantComponents(const std::string& dest,
+                                                  uint32_t constant_mask,
+                                                  uint32_t constant_1_mask) {
+  if (!constant_mask) {
+    return;
+  }
+  uint32_t count = rex::bit_count(constant_mask);
+  if (count == 1) {
+    uint32_t i = 0;
+    rex::bit_scan_forward(constant_mask, &i);
+    Line("{}.{} = {};", dest, kComp[i], F(float((constant_1_mask >> i) & 1)));
+    return;
+  }
+  std::string lhs = (constant_mask == 0b1111u) ? dest : (dest + "." + Mask(constant_mask));
+  if ((constant_1_mask & constant_mask) == 0u) {
+    Line("{} = {}(0.0f);", lhs, FloatVecType(count));
+  } else if ((constant_1_mask & constant_mask) == constant_mask) {
+    Line("{} = {}(1.0f);", lhs, FloatVecType(count));
+  } else {
+    std::string vals;
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (constant_mask & (1u << i)) {
+        if (!vals.empty()) vals += ", ";
+        vals += ((constant_1_mask >> i) & 1u) ? "1.0f" : "0.0f";
+      }
+    }
+    Line("{} = {}({});", lhs, FloatVecType(count), vals);
+  }
+}
+
 // value4 is a float4 expression holding the result before the result swizzle.
 void MslShaderTranslator::StoreResult(const InstructionResult& result,
                                       const std::string& value4) {
@@ -1736,59 +1843,10 @@ void MslShaderTranslator::StoreResult(const InstructionResult& result,
     return;
   }
   std::string dest;
-  bool is_clamped = result.is_clamped;
+  bool is_clamped = false;
   bool scalar_dest = false;
-  switch (result.storage_target) {
-    case InstructionStorageTarget::kNone:
-      return;
-    case InstructionStorageTarget::kRegister:
-      if (result.storage_addressing_mode !=
-          InstructionStorageAddressingMode::kAbsolute) {
-        Fail("relative result addressing");
-        return;
-      }
-      if (result.storage_index >= register_count()) {
-        Fail("register out of range");
-        return;
-      }
-      dest = fmt::format("r{}", result.storage_index);
-      break;
-    case InstructionStorageTarget::kColor:
-      dest = fmt::format("xe_oc{}", result.storage_index);
-      break;
-    case InstructionStorageTarget::kInterpolator: {
-      uint32_t mask = modification().vertex.interpolator_mask;
-      uint32_t bit = 1u << result.storage_index;
-      if (!(mask & bit)) {
-        return;  // not needed by the pixel shader
-      }
-      dest = fmt::format("xe_o{}", rex::bit_count(mask & (bit - 1)));
-    } break;
-    case InstructionStorageTarget::kPosition:
-      dest = "xe_pos";
-      break;
-    case InstructionStorageTarget::kExportAddress:
-      if (!current_shader().memexport_eM_written()) {
-        return;
-      }
-      dest = "xe_eA";
-      break;
-    case InstructionStorageTarget::kExportData:
-      dest = fmt::format("xe_eM{}", result.storage_index);
-      Line("xe_me_written |= {};", U(1u << result.storage_index));
-      break;
-    case InstructionStorageTarget::kPointSizeEdgeFlagKillVertex:
-      dest = "xe_pse";
-      vertex_pse_written_ = true;
-      break;
-    case InstructionStorageTarget::kDepth:
-      dest = "xe_odepth";
-      scalar_dest = true;
-      is_clamped = true;
-      break;
-    default:
-      Fail("unsupported result target");
-      return;
+  if (!ResolveResultTarget(result, dest, scalar_dest, is_clamped)) {
+    return;
   }
   uint32_t constant_mask = 0, constant_1_mask = 0;
   std::string swizzle;
@@ -1813,23 +1871,148 @@ void MslShaderTranslator::StoreResult(const InstructionResult& result,
     if (constant_mask & 1) {
       Line("xe_odepth = {};", F(float(constant_1_mask & 1)));
     } else {
-      std::string v = fmt::format("({}).{}", value4, swizzle.substr(0, 1));
+      std::string v = IsSimpleIdent(value4)
+                          ? (value4 + "." + swizzle.substr(0, 1))
+                          : fmt::format("({}).{}", value4, swizzle.substr(0, 1));
       Line("xe_odepth = {};", is_clamped ? "fast::saturate(" + v + ")" : v);
     }
     return;
   }
   if (!written.empty()) {
-    std::string v = fmt::format("({}).{}", value4, swizzle);
+    std::string v;
+    if (swizzle == "xyzw") {
+      v = value4;
+    } else if (IsSimpleIdent(value4)) {
+      v = value4 + "." + swizzle;
+    } else {
+      v = fmt::format("({}).{}", value4, swizzle);
+    }
     if (is_clamped) {
       v = "fast::saturate(" + v + ")";
     }
-    Line("{}.{} = {};", dest, written, v);
-  }
-  for (uint32_t i = 0; i < 4; ++i) {
-    if (constant_mask & (1u << i)) {
-      Line("{}.{} = {};", dest, kComp[i], F(float((constant_1_mask >> i) & 1)));
+    if (written == "xyzw") {
+      Line("{} = {};", dest, v);
+    } else {
+      Line("{}.{} = {};", dest, written, v);
     }
   }
+  StoreConstantComponents(dest, constant_mask, constant_1_mask);
+  if (result.storage_target ==
+          InstructionStorageTarget::kPointSizeEdgeFlagKillVertex &&
+      (used_write_mask & 1)) {
+    Line("xe_pse.x = as_type<float>(min(max(as_type<int>({}), "
+         "as_type<int>(xe_pse.x)), as_type<int>({})));",
+         SysU(offsetof(SystemConstants, point_vertex_diameter_min)),
+         SysU(offsetof(SystemConstants, point_vertex_diameter_max)));
+  }
+}
+
+void MslShaderTranslator::StoreScalarResult(const InstructionResult& result,
+                                            const std::string& scalar_expr) {
+  uint32_t used_write_mask = result.GetUsedWriteMask();
+  if (!used_write_mask) {
+    return;
+  }
+  std::string dest;
+  bool is_clamped = false;
+  bool scalar_dest = false;
+  if (!ResolveResultTarget(result, dest, scalar_dest, is_clamped)) {
+    return;
+  }
+  uint32_t constant_mask = 0, constant_1_mask = 0;
+  std::string written;
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (!(used_write_mask & (1u << i))) {
+      continue;
+    }
+    SwizzleSource c = result.components[i];
+    if (c >= SwizzleSource::kX && c <= SwizzleSource::kW) {
+      written += kComp[i];
+    } else {
+      constant_mask |= 1u << i;
+      if (c == SwizzleSource::k1) {
+        constant_1_mask |= 1u << i;
+      }
+    }
+  }
+  if (scalar_dest) {
+    if (constant_mask & 1) {
+      Line("xe_odepth = {};", F(float(constant_1_mask & 1)));
+    } else {
+      Line("xe_odepth = {};",
+           is_clamped ? ("fast::saturate(" + scalar_expr + ")") : scalar_expr);
+    }
+    return;
+  }
+  if (!written.empty()) {
+    std::string v =
+        is_clamped ? ("fast::saturate(" + scalar_expr + ")") : scalar_expr;
+    if (written.size() == 1) {
+      Line("{}.{} = {};", dest, written, v);
+    } else if (written.size() == 4) {
+      Line("{} = float4({});", dest, v);
+    } else {
+      Line("{}.{} = {}({});", dest, written,
+           FloatVecType(uint32_t(written.size())), v);
+    }
+  }
+  StoreConstantComponents(dest, constant_mask, constant_1_mask);
+  if (result.storage_target ==
+          InstructionStorageTarget::kPointSizeEdgeFlagKillVertex &&
+      (used_write_mask & 1)) {
+    Line("xe_pse.x = as_type<float>(min(max(as_type<int>({}), "
+         "as_type<int>(xe_pse.x)), as_type<int>({})));",
+         SysU(offsetof(SystemConstants, point_vertex_diameter_min)),
+         SysU(offsetof(SystemConstants, point_vertex_diameter_max)));
+  }
+}
+
+void MslShaderTranslator::StoreMaskedResult(const InstructionResult& result,
+                                            uint32_t written_mask,
+                                            const std::string& value_expr) {
+  uint32_t used_write_mask = result.GetUsedWriteMask();
+  if (!used_write_mask) {
+    return;
+  }
+  std::string dest;
+  bool is_clamped = false;
+  bool scalar_dest = false;
+  if (!ResolveResultTarget(result, dest, scalar_dest, is_clamped)) {
+    return;
+  }
+  uint32_t constant_mask = 0, constant_1_mask = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (!(used_write_mask & (1u << i))) {
+      continue;
+    }
+    SwizzleSource c = result.components[i];
+    if (c < SwizzleSource::kX || c > SwizzleSource::kW) {
+      constant_mask |= 1u << i;
+      if (c == SwizzleSource::k1) {
+        constant_1_mask |= 1u << i;
+      }
+    }
+  }
+  if (scalar_dest) {
+    if (constant_mask & 1) {
+      Line("xe_odepth = {};", F(float(constant_1_mask & 1)));
+    } else {
+      Line("xe_odepth = {};",
+           is_clamped ? ("fast::saturate(" + value_expr + ")") : value_expr);
+    }
+    return;
+  }
+  if (written_mask) {
+    std::string lhs = (written_mask == 0b1111u)
+                          ? dest
+                          : (dest + "." + Mask(written_mask));
+    std::string v =
+        is_clamped ? ("fast::saturate(" + value_expr + ")") : value_expr;
+    if (lhs != v) {
+      Line("{} = {};", lhs, v);
+    }
+  }
+  StoreConstantComponents(dest, constant_mask, constant_1_mask);
   if (result.storage_target ==
           InstructionStorageTarget::kPointSizeEdgeFlagKillVertex &&
       (used_write_mask & 1)) {
@@ -1850,10 +2033,16 @@ void MslShaderTranslator::KillPixel(const std::string& condition) {
 
 void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
                                        std::string& result,
+                                       bool& result_is_scalar,
+                                       bool& stored_directly,
+                                       bool can_direct_store,
                                        bool& predicate_written) {
   predicate_written = false;
   result.clear();
-  uint32_t used = instr.vector_and_constant_result.GetUsedResultComponents();
+  result_is_scalar = false;
+  stored_directly = false;
+  const InstructionResult& vr = instr.vector_and_constant_result;
+  uint32_t used = vr.GetUsedResultComponents();
   if (!used && !GetAluVectorOpcodeInfo(instr.vector_opcode).changed_state) {
     return;
   }
@@ -1864,39 +2053,105 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
   for (uint32_t i = 0; i < operand_count; ++i) {
     op[i] = LoadOperand(instr.vector_operands[i]);
   }
-  std::string v = NewTemp("v");
-  Line("float4 {} = float4(0.0f);", v);
-  result = v;
   auto identical = [&]() {
     return instr.vector_operands[0].GetIdenticalComponents(
         instr.vector_operands[1]);
   };
+  auto emit_scalar_value = [&](const std::string& expr) {
+    if (!used) {
+      return;
+    }
+    if (can_direct_store) {
+      StoreScalarResult(vr, expr);
+      stored_directly = true;
+    } else {
+      std::string v = NewTemp("v");
+      Line("float {} = {};", v, expr);
+      result = v;
+      result_is_scalar = true;
+    }
+  };
+  // Check whether the result swizzle consumes the active result components in
+  // exact ascending order with no duplication (e.g. .zw <- .xy or .w <- .z),
+  // so the exact-width expression can be assigned directly without a temp.
+  uint32_t direct_written_mask = 0;
+  bool direct_vec = false;
+  if (can_direct_store && used) {
+    uint32_t wm = vr.GetUsedWriteMask();
+    std::string sw;
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (!(wm & (1u << i))) {
+        continue;
+      }
+      SwizzleSource c = vr.components[i];
+      if (c >= SwizzleSource::kX && c <= SwizzleSource::kW) {
+        sw += kComp[uint32_t(c)];
+        direct_written_mask |= 1u << i;
+      }
+    }
+    direct_vec = (sw == Mask(used));
+  }
+  auto emit_componentwise = [&](const std::string& expr) {
+    if (direct_vec) {
+      StoreMaskedResult(vr, direct_written_mask, expr);
+      stored_directly = true;
+    } else {
+      std::string v = NewTemp("v");
+      if (used == 0b1111u) {
+        Line("float4 {} = {};", v, expr);
+      } else {
+        Line("float4 {} = float4(0.0f);", v);
+        Line("{}.{} = {};", v, Mask(used), expr);
+      }
+      result = v;
+    }
+  };
   // Xenos multiplication: +-0 or denormal * anything = +0, on the components
   // in `different` (the DXBC translator's min(|a|, |b|) == 0 select).
-  auto mul0 = [&](const std::string& dst, uint32_t mask, uint32_t different,
-                  const std::string& a, const std::string& b) {
-    std::string m = Mask(mask);
-    Line("{}.{} = ({} * {}).{};", dst, m, a, b, m);
+  auto mul_expr = [&](uint32_t mask, uint32_t different) -> std::string {
+    std::string a = op[0].Masked(mask), b = op[1].Masked(mask);
     if (different & mask) {
-      std::string dm = Mask(different & mask);
-      Line("{}.{} = select({}.{}, float4(0.0f).{}, (fast::min(abs({}), "
-           "abs({})) == 0.0f).{});",
-           dst, dm, dst, dm, dm, a, b, dm);
+      uses_helper_mul_ = true;
+      return fmt::format("xe_mul({}, {})", a, b);
     }
+    return fmt::format("({} * {})", a, b);
   };
   switch (instr.vector_opcode) {
     case AluVectorOpcode::kAdd:
-      Line("{}.{} = ({} + {}).{};", v, Mask(used), op[0].Vec(), op[1].Vec(),
-           Mask(used));
+      emit_componentwise(
+          fmt::format("{} + {}", op[0].Masked(used), op[1].Masked(used)));
       break;
     case AluVectorOpcode::kMul:
     case AluVectorOpcode::kMad: {
       uint32_t different = used & ~identical();
       if (used) {
-        mul0(v, used, different, op[0].Vec(), op[1].Vec());
-        if (instr.vector_opcode == AluVectorOpcode::kMad) {
-          Line("{}.{} = ({} + {}).{};", v, Mask(used), v, op[2].Vec(),
-               Mask(used));
+        if ((different & used) == 0u || (different & used) == used) {
+          std::string prod = mul_expr(used, different);
+          if (instr.vector_opcode == AluVectorOpcode::kMad) {
+            emit_componentwise(
+                fmt::format("{} + {}", prod, op[2].Masked(used)));
+          } else {
+            emit_componentwise(prod);
+          }
+        } else {
+          // Mixed identical and differing lanes: split by lane group.
+          std::string v = NewTemp("v");
+          Line("float4 {} = float4(0.0f);", v);
+          uint32_t same = used & ~different;
+          Line("{}.{} = {} * {};", v, Mask(same), op[0].Masked(same),
+               op[1].Masked(same));
+          uses_helper_mul_ = true;
+          Line("{}.{} = xe_mul({}, {});", v, Mask(different),
+               op[0].Masked(different), op[1].Masked(different));
+          if (instr.vector_opcode == AluVectorOpcode::kMad) {
+            if (used == 0b1111u) {
+              Line("{} = {} + {};", v, v, op[2].Vec());
+            } else {
+              std::string m = Mask(used);
+              Line("{}.{} = {}.{} + {};", v, m, v, m, op[2].Masked(used));
+            }
+          }
+          result = v;
         }
       }
     } break;
@@ -1904,15 +2159,31 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
     case AluVectorOpcode::kMin: {
       uint32_t same = identical() & used;
       uint32_t different = used & ~same;
-      if (different) {
-        std::string m = Mask(different);
-        Line("{}.{} = select({}, {}, {} {} {}).{};", v, m, op[1].Vec(),
-             op[0].Vec(), op[0].Vec(),
-             instr.vector_opcode == AluVectorOpcode::kMin ? "<" : ">=",
-             op[1].Vec(), m);
-      }
-      if (same) {
-        Line("{}.{} = {}.{};", v, Mask(same), op[0].Vec(), Mask(same));
+      const char* cmp =
+          instr.vector_opcode == AluVectorOpcode::kMin ? "<" : ">=";
+      if (same == used) {
+        emit_componentwise(op[0].Masked(used));
+      } else if (different == used) {
+        std::string a = op[0].Masked(used), b = op[1].Masked(used);
+        if (rex::bit_count(used) == 1) {
+          emit_componentwise(fmt::format("({} {} {}) ? {} : {}", a, cmp, b, a, b));
+        } else {
+          emit_componentwise(
+              fmt::format("select({}, {}, {} {} {})", b, a, a, cmp, b));
+        }
+      } else {
+        std::string v = NewTemp("v");
+        Line("float4 {} = float4(0.0f);", v);
+        std::string a = op[0].Masked(different), b = op[1].Masked(different);
+        if (rex::bit_count(different) == 1) {
+          Line("{}.{} = ({} {} {}) ? {} : {};", v, Mask(different), a, cmp, b,
+               a, b);
+        } else {
+          Line("{}.{} = select({}, {}, {} {} {});", v, Mask(different), b, a, a,
+               cmp, b);
+        }
+        Line("{}.{} = {};", v, Mask(same), op[0].Masked(same));
+        result = v;
       }
     } break;
     case AluVectorOpcode::kSeq:
@@ -1920,7 +2191,7 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
     case AluVectorOpcode::kSge:
     case AluVectorOpcode::kSne: {
       const char* cmp = "==";
-      std::string a = op[0].Vec(), b = op[1].Vec();
+      std::string a = op[0].Masked(used), b = op[1].Masked(used);
       if (instr.vector_opcode == AluVectorOpcode::kSgt) {
         cmp = "<";
         std::swap(a, b);
@@ -1930,35 +2201,45 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
         cmp = "!=";
       }
       if (used) {
-        Line("{}.{} = select(float4(0.0f), float4(1.0f), {} {} {}).{};", v,
-             Mask(used), a, cmp, b, Mask(used));
+        uint32_t n = rex::bit_count(used);
+        if (n == 1) {
+          emit_componentwise(fmt::format("({} {} {}) ? 1.0f : 0.0f", a, cmp, b));
+        } else {
+          const char* ty = FloatVecType(n);
+          emit_componentwise(fmt::format("select({}(0.0f), {}(1.0f), {} {} {})",
+                                         ty, ty, a, cmp, b));
+        }
       }
     } break;
     case AluVectorOpcode::kFrc:
-      Line("{}.{} = xe_frc({}).{};", v, Mask(used), op[0].Vec(),
-           Mask(used));
+      uses_helper_frc_ = true;
+      emit_componentwise(fmt::format("xe_frc({})", op[0].Masked(used)));
       break;
     case AluVectorOpcode::kTrunc:
-      Line("{}.{} = fast::trunc({}).{};", v, Mask(used), op[0].Vec(),
-           Mask(used));
+      emit_componentwise(fmt::format("fast::trunc({})", op[0].Masked(used)));
       break;
     case AluVectorOpcode::kFloor:
-      Line("{}.{} = fast::floor({}).{};", v, Mask(used), op[0].Vec(),
-           Mask(used));
+      emit_componentwise(fmt::format("fast::floor({})", op[0].Masked(used)));
       break;
     case AluVectorOpcode::kCndEq:
     case AluVectorOpcode::kCndGe:
     case AluVectorOpcode::kCndGt: {
+      std::string c0 = op[0].Masked(used);
       std::string cond;
       if (instr.vector_opcode == AluVectorOpcode::kCndEq) {
-        cond = op[0].Vec() + " == 0.0f";
+        cond = c0 + " == 0.0f";
       } else if (instr.vector_opcode == AluVectorOpcode::kCndGe) {
-        cond = op[0].Vec() + " >= 0.0f";
+        cond = c0 + " >= 0.0f";
       } else {
-        cond = "0.0f < " + op[0].Vec();
+        cond = "0.0f < " + c0;
       }
-      Line("{}.{} = select({}, {}, {}).{};", v, Mask(used), op[2].Vec(),
-           op[1].Vec(), cond, Mask(used));
+      if (rex::bit_count(used) == 1) {
+        emit_componentwise(fmt::format("({}) ? {} : {}", cond,
+                                       op[1].Masked(used), op[2].Masked(used)));
+      } else {
+        emit_componentwise(fmt::format("select({}, {}, {})", op[2].Masked(used),
+                                       op[1].Masked(used), cond));
+      }
     } break;
     case AluVectorOpcode::kDp4:
     case AluVectorOpcode::kDp3:
@@ -1966,26 +2247,36 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
       uint32_t count = instr.vector_opcode == AluVectorOpcode::kDp2Add ? 2
                        : instr.vector_opcode == AluVectorOpcode::kDp3  ? 3
                                                                        : 4;
-      uint32_t different = ((1u << count) - 1) & ~identical();
-      for (uint32_t i = 0; i < count; ++i) {
-        std::string a = op[0].Comp(i), b = op[1].Comp(i);
-        std::string d = i ? v + ".y" : v + ".x";
-        Line("{} = {} * {};", d, a, b);
-        if (different & (1u << i)) {
-          Line("{} = (fast::min(abs({}), abs({})) == 0.0f) ? 0.0f : {};", d, a,
-               b, d);
-        }
-        if (i) {
-          Line("{}.x = {}.x + {}.y;", v, v, v);
-        }
+      uint32_t mask = (1u << count) - 1;
+      bool all_same = (identical() & mask) == mask;
+      uses_helper_dp_ = true;
+      if (!all_same) {
+        uses_helper_mul_ = true;
       }
-      if (count == 2) {
-        Line("{}.x = {}.x + {};", v, v, op[2].Comp(0));
+      std::string expr;
+      if (count == 4) {
+        expr = all_same
+                   ? fmt::format("xe_dp4_sq({})", op[0].Vec())
+                   : fmt::format("xe_dp4({}, {})", op[0].Vec(), op[1].Vec());
+      } else if (count == 3) {
+        expr = all_same
+                   ? fmt::format("xe_dp3_sq({})", op[0].Masked(0b0111u))
+                   : fmt::format("xe_dp3({}, {})", op[0].Masked(0b0111u),
+                                 op[1].Masked(0b0111u));
+      } else {
+        expr = all_same
+                   ? fmt::format("xe_dp2add_sq({}, {})", op[0].Masked(0b0011u),
+                                 op[2].Comp(0))
+                   : fmt::format("xe_dp2add({}, {}, {})", op[0].Masked(0b0011u),
+                                 op[1].Masked(0b0011u), op[2].Comp(0));
       }
-      Line("{} = {}.xxxx;", v, v);
+      emit_scalar_value(expr);
     } break;
     case AluVectorOpcode::kCube: {
       // op[0] is .z_xy: Z in 0, X in 2, Y in 3.
+      std::string v = NewTemp("v");
+      Line("float4 {} = float4(0.0f);", v);
+      result = v;
       std::string cx = op[0].Comp(2), cy = op[0].Comp(3), cz = op[0].Comp(0);
       std::string n = NewTemp("cn");
       Line("bool {};", n);
@@ -2023,9 +2314,7 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
                                      : op[0].swizzle[i] == 'z' ? 2
                                                                : 3));
       }
-      // The DXBC code selects from the swizzled operand by source component.
       Operand raw = op[0];
-      std::string first;
       std::vector<std::string> comps;
       for (uint32_t i = 0; i < 4; ++i) {
         if (remaining & (1u << i)) {
@@ -2035,17 +2324,18 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
           comps.push_back(s);
         }
       }
-      Line("{}.x = {};", v, comps[0]);
+      std::string expr = comps[0];
       for (size_t i = 1; i < comps.size(); ++i) {
-        Line("{}.x = fast::max({}.x, {});", v, v, comps[i]);
+        expr = fmt::format("fast::max({}, {})", expr, comps[i]);
       }
-      Line("{} = {}.xxxx;", v, v);
+      emit_scalar_value(expr);
     } break;
     case AluVectorOpcode::kSetpEqPush:
     case AluVectorOpcode::kSetpNePush:
     case AluVectorOpcode::kSetpGtPush:
     case AluVectorOpcode::kSetpGePush: {
       predicate_written = true;
+      uses_local_p0_ = true;
       std::string a0x = op[0].Comp(0), a0w = op[0].Comp(3);
       std::string b1x = op[1].Comp(0), b1w = op[1].Comp(3);
       auto cmp = [&](const std::string& s) {
@@ -2062,9 +2352,11 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
       };
       Line("p0 = ({} == 0.0f) && ({});", a0w, cmp(b1w));
       if (used) {
-        Line("{}.x = ((({} == 0.0f) && ({})) ? {} : {}) + {};", v, a0x,
+        std::string v = NewTemp("v");
+        Line("float {} = ((({} == 0.0f) && ({})) ? {} : {}) + {};", v, a0x,
              cmp(b1x), F(-1.0f), a0x, F(1.0f));
-        Line("{} = {}.xxxx;", v, v);
+        result = v;
+        result_is_scalar = true;
       }
     } break;
     case AluVectorOpcode::kKillEq:
@@ -2090,18 +2382,25 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
       Line("bool {} = {};", k, cond);
       KillPixel(k);
       if (used) {
-        Line("{} = float4({} ? 1.0f : 0.0f);", v, k);
+        std::string v = NewTemp("v");
+        Line("float {} = {} ? 1.0f : 0.0f;", v, k);
+        result = v;
+        result_is_scalar = true;
       }
     } break;
     case AluVectorOpcode::kDst: {
+      std::string v = NewTemp("v");
+      Line("float4 {} = float4(0.0f);", v);
+      result = v;
       if (used & 0b0001) {
         Line("{}.x = 1.0f;", v);
       }
       if (used & 0b0010) {
-        Line("{}.y = {} * {};", v, op[0].Comp(1), op[1].Comp(1));
-        if (!(identical() & 0b0010)) {
-          Line("{}.y = (fast::min(abs({}), abs({})) == 0.0f) ? 0.0f : {}.y;",
-               v, op[0].Comp(1), op[1].Comp(1), v);
+        if (identical() & 0b0010) {
+          Line("{}.y = {} * {};", v, op[0].Comp(1), op[1].Comp(1));
+        } else {
+          uses_helper_mul_ = true;
+          Line("{}.y = xe_mul({}, {});", v, op[0].Comp(1), op[1].Comp(1));
         }
       }
       if (used & 0b0100) {
@@ -2112,18 +2411,29 @@ void MslShaderTranslator::EmitVectorOp(const ParsedAluInstruction& instr,
       }
     } break;
     case AluVectorOpcode::kMaxA: {
+      uses_local_a0_ = true;
       Line("a0 = int(fast::min(fast::max(fast::floor({} + 0.5f), -256.0f), "
            "255.0f));",
            op[0].Comp(3));
       uint32_t same = identical() & used;
       uint32_t different = used & ~same;
-      if (different) {
-        std::string m = Mask(different);
-        Line("{}.{} = select({}, {}, {} >= {}).{};", v, m, op[1].Vec(),
-             op[0].Vec(), op[0].Vec(), op[1].Vec(), m);
-      }
-      if (same) {
-        Line("{}.{} = {}.{};", v, Mask(same), op[0].Vec(), Mask(same));
+      if (used) {
+        std::string v = NewTemp("v");
+        Line("float4 {} = float4(0.0f);", v);
+        if (different) {
+          std::string a = op[0].Masked(different), b = op[1].Masked(different);
+          if (rex::bit_count(different) == 1) {
+            Line("{}.{} = ({} >= {}) ? {} : {};", v, Mask(different), a, b, a,
+                 b);
+          } else {
+            Line("{}.{} = select({}, {}, {} >= {});", v, Mask(different), b, a,
+                 a, b);
+          }
+        }
+        if (same) {
+          Line("{}.{} = {};", v, Mask(same), op[0].Masked(same));
+        }
+        result = v;
       }
     } break;
     default:
@@ -2137,14 +2447,12 @@ void MslShaderTranslator::EmitScalarOp(const ParsedAluInstruction& instr,
   if (instr.scalar_opcode == AluScalarOpcode::kRetainPrev) {
     return;
   }
+  uses_local_ps_ = true;
   Operand ops[2];
   for (uint32_t i = 0; i < instr.scalar_operand_count; ++i) {
     ops[i] = LoadOperand(instr.scalar_operands[i]);
   }
   std::string a = ops[0].Comp(0), b = ops[0].Comp(1), c = ops[1].Comp(0);
-  auto zero_rule = [&](const std::string& x, const std::string& y) {
-    Line("ps = (fast::min(abs({}), abs({})) == 0.0f) ? 0.0f : ps;", x, y);
-  };
   switch (instr.scalar_opcode) {
     case AluScalarOpcode::kAdds:
       Line("ps = {} + {};", a, b);
@@ -2153,23 +2461,23 @@ void MslShaderTranslator::EmitScalarOp(const ParsedAluInstruction& instr,
       Line("ps = {} + ps;", a);
       break;
     case AluScalarOpcode::kMuls:
-      Line("ps = {} * {};", a, b);
       if (instr.scalar_operands[0].components[0] !=
           instr.scalar_operands[0].components[1]) {
-        zero_rule(a, b);
+        uses_helper_mul_ = true;
+        Line("ps = xe_mul({}, {});", a, b);
+      } else {
+        Line("ps = {} * {};", a, b);
       }
       break;
     case AluScalarOpcode::kMulsPrev:
     case AluScalarOpcode::kMulsPrev2: {
+      uses_helper_mul_ = true;
       if (instr.scalar_opcode == AluScalarOpcode::kMulsPrev2) {
         Open(fmt::format(
             "if (ps != {} && -abs(ps) >= {} && -abs({}) >= {} && 0.0f < {})",
             F(-FLT_MAX), F(-FLT_MAX), b, F(-FLT_MAX), b));
       }
-      std::string z = NewTemp("z");
-      Line("bool {} = fast::min(abs({}), abs(ps)) == 0.0f;", z, a);
-      Line("ps = {} * ps;", a);
-      Line("ps = {} ? 0.0f : ps;", z);
+      Line("ps = xe_mul({}, ps);", a);
       if (instr.scalar_opcode == AluScalarOpcode::kMulsPrev2) {
         Close();
         Open("else");
@@ -2201,6 +2509,7 @@ void MslShaderTranslator::EmitScalarOp(const ParsedAluInstruction& instr,
       Line("ps = ({} != 0.0f) ? 1.0f : 0.0f;", a);
       break;
     case AluScalarOpcode::kFrcs:
+      uses_helper_frc_ = true;
       Line("ps = xe_frc({});", a);
       break;
     case AluScalarOpcode::kTruncs:
@@ -2250,6 +2559,7 @@ void MslShaderTranslator::EmitScalarOp(const ParsedAluInstruction& instr,
       break;
     case AluScalarOpcode::kMaxAs:
     case AluScalarOpcode::kMaxAsf:
+      uses_local_a0_ = true;
       if (instr.scalar_opcode == AluScalarOpcode::kMaxAsf) {
         Line("a0 = int(fast::min(fast::max(fast::floor({}), -256.0f), 255.0f));",
              a);
@@ -2273,43 +2583,51 @@ void MslShaderTranslator::EmitScalarOp(const ParsedAluInstruction& instr,
       break;
     case AluScalarOpcode::kSetpEq:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("p0 = {} == 0.0f;", a);
       Line("ps = p0 ? 0.0f : 1.0f;");
       break;
     case AluScalarOpcode::kSetpNe:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("p0 = {} != 0.0f;", a);
       Line("ps = p0 ? 0.0f : 1.0f;");
       break;
     case AluScalarOpcode::kSetpGt:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("p0 = 0.0f < {};", a);
       Line("ps = p0 ? 0.0f : 1.0f;");
       break;
     case AluScalarOpcode::kSetpGe:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("p0 = {} >= 0.0f;", a);
       Line("ps = p0 ? 0.0f : 1.0f;");
       break;
     case AluScalarOpcode::kSetpInv:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("ps = ({} == 0.0f) ? 1.0f : {};", a, a);
       Line("p0 = {} == 1.0f;", a);
       Line("ps = p0 ? 0.0f : ps;");
       break;
     case AluScalarOpcode::kSetpPop:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("ps = {} + (-1.0f);", a);
       Line("p0 = 0.0f >= ps;");
       Line("ps = p0 ? 0.0f : ps;");
       break;
     case AluScalarOpcode::kSetpClr:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("ps = {};", F(FLT_MAX));
       Line("p0 = false;");
       break;
     case AluScalarOpcode::kSetpRstr:
       predicate_written = true;
+      uses_local_p0_ = true;
       Line("p0 = {} == 0.0f;", a);
       Line("ps = p0 ? 0.0f : {};", a);
       break;
@@ -2346,11 +2664,13 @@ void MslShaderTranslator::EmitScalarOp(const ParsedAluInstruction& instr,
       break;
     case AluScalarOpcode::kMulsc0:
     case AluScalarOpcode::kMulsc1:
-      Line("ps = {} * {};", a, c);
       if (!(instr.scalar_operands[0].GetIdenticalComponents(
                 instr.scalar_operands[1]) &
             0b0001)) {
-        zero_rule(a, c);
+        uses_helper_mul_ = true;
+        Line("ps = xe_mul({}, {});", a, c);
+      } else {
+        Line("ps = {} * {};", a, c);
       }
       break;
     case AluScalarOpcode::kAddsc0:
@@ -2378,17 +2698,48 @@ void MslShaderTranslator::ProcessAluInstruction(
     return;
   }
   UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition);
-  std::string vector_result;
-  bool pw_vector = false, pw_scalar = false;
-  EmitVectorOp(instr, vector_result, pw_vector);
-  EmitScalarOp(instr, pw_scalar);
-  if (!vector_result.empty()) {
-    StoreResult(instr.vector_and_constant_result, vector_result);
-  } else {
-    // Constant-only writes.
-    StoreResult(instr.vector_and_constant_result, "float4(0.0f)");
+  // Determine whether the vector op can write straight to its destination
+  // without a temporary (safe when the co-issued scalar op does not read the
+  // vector destination register).
+  bool can_direct_store = true;
+  if (instr.scalar_opcode != AluScalarOpcode::kRetainPrev &&
+      instr.vector_and_constant_result.storage_target ==
+          InstructionStorageTarget::kRegister) {
+    uint32_t dst_reg = instr.vector_and_constant_result.storage_index;
+    for (uint32_t i = 0; i < instr.scalar_operand_count; ++i) {
+      const InstructionOperand& sop = instr.scalar_operands[i];
+      if (sop.storage_source == InstructionStorageSource::kRegister &&
+          sop.storage_index == dst_reg) {
+        can_direct_store = false;
+        break;
+      }
+    }
   }
-  StoreResult(instr.scalar_result, "float4(ps)");
+  std::string vector_result;
+  bool vector_is_scalar = false;
+  bool stored_directly = false;
+  bool pw_vector = false, pw_scalar = false;
+  EmitVectorOp(instr, vector_result, vector_is_scalar, stored_directly,
+               can_direct_store, pw_vector);
+  EmitScalarOp(instr, pw_scalar);
+  if (!stored_directly) {
+    if (!vector_result.empty()) {
+      if (vector_is_scalar) {
+        StoreScalarResult(instr.vector_and_constant_result, vector_result);
+      } else {
+        StoreResult(instr.vector_and_constant_result, vector_result);
+      }
+    } else {
+      // Constant-only writes.
+      StoreScalarResult(instr.vector_and_constant_result, "0.0f");
+    }
+  }
+  if (instr.scalar_result.GetUsedWriteMask()) {
+    if (instr.scalar_result.GetUsedResultComponents()) {
+      uses_local_ps_ = true;
+    }
+    StoreScalarResult(instr.scalar_result, "ps");
+  }
   if (pw_vector || pw_scalar) {
     cf_exec_predicate_written_ = true;
     CloseInstructionPredication();
@@ -2439,59 +2790,24 @@ uint32_t MslShaderTranslator::FindSamplerBinding(
   return 0;
 }
 
-void MslShaderTranslator::PWLGammaToLinear(const std::string& value) {
-  // DxbcShaderTranslator::PWLGammaToLinear, not pre-saturated.
-  std::string s = NewTemp("gs"), o = NewTemp("go"), t = NewTemp("gt");
-  Line("float {}, {};", s, o);
-  Open(fmt::format("if ({} >= {})", value, F(96.0f / 255.0f)));
-  Line("bool {} = {} >= {};", t, value, F(192.0f / 255.0f));
-  Line("{} = {} ? {} : {};", s, t, F(8.0f / 1024.0f), F(4.0f / 1024.0f));
-  Line("{} = {} ? {} : {};", o, t, F(-1024.0f), F(-256.0f));
-  Close();
-  Open("else");
-  Line("bool {} = {} >= {};", t, value, F(64.0f / 255.0f));
-  Line("{} = {} ? {} : {};", s, t, F(2.0f / 1024.0f), F(1.0f / 1024.0f));
-  Line("{} = {} ? {} : {};", o, t, F(-64.0f), F(0.0f));
-  Close();
-  Line("{} = fast::saturate({});", value, value);
-  Line("{} = {} * {};", value, value, F(255.0f * 1024.0f));
-  Line("{} = fma({}, {}, {});", value, value, s, o);
-  Line("{} = fast::trunc({} * {});", s, value, s);
-  Line("{} = {} + {};", value, value, s);
-  Line("{} = {} * {};", value, value, F(1.0f / 1023.0f));
-}
-
-void MslShaderTranslator::PreSaturatedLinearToPWLGamma(
-    const std::string& value) {
-  std::string s = NewTemp("gs"), o = NewTemp("go"), t = NewTemp("gt");
-  Line("float {}, {};", s, o);
-  Open(fmt::format("if ({} >= {})", value, F(128.0f / 1023.0f)));
-  Line("bool {} = {} >= {};", t, value, F(512.0f / 1023.0f));
-  Line("{} = {} ? {} : {};", s, t, F(1023.0f / 8.0f), F(1023.0f / 4.0f));
-  Line("{} = {} ? {} : {};", o, t, F(128.0f / 255.0f), F(64.0f / 255.0f));
-  Close();
-  Open("else");
-  Line("bool {} = {} >= {};", t, value, F(64.0f / 1023.0f));
-  Line("{} = {} ? {} : {};", s, t, F(1023.0f / 2.0f), F(1023.0f));
-  Line("{} = {} ? {} : {};", o, t, F(32.0f / 255.0f), F(0.0f));
-  Close();
-  Line("{} = fast::trunc({} * {});", value, value, s);
-  Line("{} = fma({}, {}, {});", value, value, F(1.0f / 255.0f), o);
-}
-
 void MslShaderTranslator::ProcessTextureFetchInstruction(
     const ParsedTextureFetchInstruction& instr) {
   UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition);
 
   switch (instr.opcode) {
     case FetchOpcode::kSetTextureLOD:
+      uses_local_grad_h_lod_ = true;
       Line("xe_grad_h_lod.w = {};", LoadOperand(instr.operands[0]).Comp(0));
       return;
     case FetchOpcode::kSetTextureGradientsHorz:
-      Line("xe_grad_h_lod.xyz = {}.xyz;", LoadOperand(instr.operands[0]).Vec());
+      uses_local_grad_h_lod_ = true;
+      Line("xe_grad_h_lod.xyz = {};",
+           LoadOperand(instr.operands[0]).Masked(0b0111u));
       return;
     case FetchOpcode::kSetTextureGradientsVert:
-      Line("xe_grad_v.xyz = {}.xyz;", LoadOperand(instr.operands[0]).Vec());
+      uses_local_grad_v_ = true;
+      Line("xe_grad_v.xyz = {};",
+           LoadOperand(instr.operands[0]).Masked(0b0111u));
       return;
     default:
       break;
@@ -2567,6 +2883,7 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
   // fetch constant's dimension picks one at run time, as in the DXBC
   // translator (3D view and stacked 2D-array view are separate bindings).
   const bool dim_3d = instr.dimension == xenos::FetchOpDimension::k3DOrStacked;
+  const bool dim_2d = instr.dimension == xenos::FetchOpDimension::k2D;
 
   uint32_t tf = instr.operands[1].storage_index;
   bool use_computed_lod =
@@ -2674,29 +2991,36 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
   // Whether the texture bound to a 3D / stacked fetch is 3D (size .w in the
   // DXBC translator).
   std::string is_3d;
+  const bool compact_2d = dim_2d && !weights;
   if (size_needed) {
-    Line("float4 {} = float4(0.0f);", size);
-    if (dim_3d) {
-      is_3d = NewTemp("is3d");
-      Line("bool {} = extract_bits({}, 9, 2) == {}u;", is_3d, FetchWord(tf, 5),
-           uint32_t(xenos::DataDimension::k3D));
-      if (size_needed & 0b0111) {
-        std::string m = Mask(size_needed & 0b0111);
-        std::string w2 = FetchWord(tf, 2);
-        Line("{}.{} = float4(({} ? uint4(extract_bits({}, 0, 11), "
-             "extract_bits({}, 11, 11), extract_bits({}, 22, 10), 0u) : "
-             "uint4(extract_bits({}, 0, 13), extract_bits({}, 13, 13), "
-             "extract_bits({}, 26, 6), 0u)) + 1u).{};",
-             size, m, is_3d, w2, w2, w2, w2, w2, w2, m);
-      }
-    } else if (instr.dimension == xenos::FetchOpDimension::k1D) {
-      Line("uint {} = extract_bits({}, 0, 24);", w1d, FetchWord(tf, 2));
-      Line("{}.x = float({} + 1u);", size, w1d);
+    if (compact_2d) {
+      Line("float2 {} = float2(uint2(extract_bits({}, 0, 13), extract_bits({}, "
+           "13, 13)) + 1u);",
+           size, FetchWord(tf, 2), FetchWord(tf, 2));
     } else {
-      std::string m = Mask(size_needed);
-      Line("{}.{} = float4(uint4(extract_bits({}, 0, 13), extract_bits({}, "
-           "13, 13), 0u, 0u) + 1u).{};",
-           size, m, FetchWord(tf, 2), FetchWord(tf, 2), m);
+      Line("float4 {} = float4(0.0f);", size);
+      if (dim_3d) {
+        is_3d = NewTemp("is3d");
+        Line("bool {} = extract_bits({}, 9, 2) == {}u;", is_3d, FetchWord(tf, 5),
+             uint32_t(xenos::DataDimension::k3D));
+        if (size_needed & 0b0111) {
+          std::string m = Mask(size_needed & 0b0111);
+          std::string w2 = FetchWord(tf, 2);
+          Line("{}.{} = float4(({} ? uint4(extract_bits({}, 0, 11), "
+               "extract_bits({}, 11, 11), extract_bits({}, 22, 10), 0u) : "
+               "uint4(extract_bits({}, 0, 13), extract_bits({}, 13, 13), "
+               "extract_bits({}, 26, 6), 0u)) + 1u).{};",
+               size, m, is_3d, w2, w2, w2, w2, w2, w2, m);
+        }
+      } else if (instr.dimension == xenos::FetchOpDimension::k1D) {
+        Line("uint {} = extract_bits({}, 0, 24);", w1d, FetchWord(tf, 2));
+        Line("{}.x = float({} + 1u);", size, w1d);
+      } else {
+        std::string m = Mask(size_needed);
+        Line("{}.{} = float4(uint4(extract_bits({}, 0, 13), extract_bits({}, "
+             "13, 13), 0u, 0u) + 1u).{};",
+             size, m, FetchWord(tf, 2), FetchWord(tf, 2), m);
+      }
     }
   }
   uint32_t revert_scale_axes =
@@ -2706,6 +3030,7 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
           : 0;
 
   if (weights) {
+    uses_helper_weights_frc_ = true;
     Operand coord = LoadOperand(instr.operands[0]);
     std::string m = Mask(nonzero);
     uint32_t offsets_needed = offsets_not_zero & nonzero;
@@ -2729,21 +3054,25 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
     // shaders produce when they project with rcp(w) and w is 0.
     Line("{}.{} = xe_weights_frc({}).{};", res, m, c, m);
   } else {
-    // Signs.
+    // Signs: unpack all 4 channels in one vector shift-and-mask (unused
+    // channels masked to 0u so branch guards only reflect active channels).
     std::string signs = NewTemp("sg");
     size_t signs_offset = offsetof(SystemConstants, texture_swizzled_signs) +
                           sizeof(uint32_t) * (tf >> 2);
     uint32_t signs_shift = (tf & 3) * 8;
-    Line("uint4 {} = uint4(0u);", signs);
-    for (uint32_t i = 0; i < 4; ++i) {
-      if (nonzero & (1u << i)) {
-        Line("{}.{} = extract_bits({}, {}, 2);", signs, kComp[i],
-             SysU(signs_offset), signs_shift + 2 * i);
-      }
+    if (nonzero == 0b1111u) {
+      Line("uint4 {} = (uint4({}) >> uint4({}u, {}u, {}u, {}u)) & 3u;", signs,
+           SysU(signs_offset), signs_shift, signs_shift + 2, signs_shift + 4,
+           signs_shift + 6);
+    } else {
+      Line("uint4 {} = (uint4({}) >> uint4({}u, {}u, {}u, {}u)) & uint4({}u, {}u, {}u, {}u);",
+           signs, SysU(signs_offset), signs_shift, signs_shift + 2,
+           signs_shift + 4, signs_shift + 6,
+           (nonzero & 1u) ? 3u : 0u, (nonzero & 2u) ? 3u : 0u,
+           (nonzero & 4u) ? 3u : 0u, (nonzero & 8u) ? 3u : 0u);
     }
     // Coordinates.
     std::string coord = NewTemp("tc");
-    Line("float4 {} = float4(0.0f);", coord);
     Operand co = LoadOperand(instr.operands[0]);
     uint32_t normalized = instr.dimension == xenos::FetchOpDimension::k1D
                               ? 0b0001
@@ -2756,143 +3085,229 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         "(({} & {}) != 0u)",
         SysU(offsetof(SystemConstants, textures_resolution_scaled)),
         U(uint32_t(1) << tf));
-    if (instr.attributes.unnormalized_coordinates) {
-      if (with_offsets) {
-        if (with_scaled) {
-          std::string m = Mask(with_scaled);
-          Open(fmt::format("if {}", scaled_cond));
-          Line("{}.{} = ({} + float4({}, {}, 0.0f, 0.0f)).{};", coord, m,
-               co.Vec(), F(offsets[0] / config_.draw_resolution_scale_x),
-               F(offsets[1] / config_.draw_resolution_scale_y), m);
-          Close();
-          Open("else");
-          Line("{}.{} = ({} + {}).{};", coord, m, co.Vec(), offsets_src, m);
-          Close();
-        }
-        if (with_unscaled) {
-          std::string m = Mask(with_unscaled);
-          Line("{}.{} = ({} + {}).{};", coord, m, co.Vec(), offsets_src, m);
-        }
-        if (without_offsets) {
-          std::string m = Mask(without_offsets);
-          Line("{}.{} = {}.{};", coord, m, co.Vec(), m);
-        }
-        std::string m = Mask(normalized & 0b011);
-        Line("{}.{} = ({} / {}).{};", coord, m, coord, size, m);
-        if (dim_3d) {
-          // Normalize Z if 3D.
-          Open(fmt::format("if ({})", is_3d));
-          Line("{}.z = {}.z / {}.z;", coord, coord, size);
-          Close();
+    if (compact_2d) {
+      std::string off2 = fmt::format("float2({}, {})", F(offsets[0]), F(offsets[1]));
+      if (instr.attributes.unnormalized_coordinates) {
+        if (!with_offsets) {
+          Line("float2 {} = {} / {};", coord, co.Masked(0b0011u), size);
+        } else if (with_offsets == 0b0011u && !with_scaled) {
+          Line("float2 {} = ({} + {}) / {};", coord, co.Masked(0b0011u), off2,
+               size);
+        } else {
+          Line("float2 {} = float2(0.0f);", coord);
+          if (with_scaled) {
+            std::string m = Mask(with_scaled);
+            Open(fmt::format("if {}", scaled_cond));
+            Line("{}.{} = ({} + float2({}, {}).{}).{};", coord, m,
+                 co.Masked(with_scaled),
+                 F(offsets[0] / config_.draw_resolution_scale_x),
+                 F(offsets[1] / config_.draw_resolution_scale_y), m,
+                 (with_scaled == 0b0011u ? "xy" : "x"));
+            Close();
+            Open("else");
+            Line("{}.{} = {} + {}.{};", coord, m, co.Masked(with_scaled), off2,
+                 m);
+            Close();
+          }
+          if (with_unscaled) {
+            std::string m = Mask(with_unscaled);
+            Line("{}.{} = {} + {}.{};", coord, m, co.Masked(with_unscaled),
+                 off2, m);
+          }
+          if (without_offsets) {
+            std::string m = Mask(without_offsets);
+            Line("{}.{} = {};", coord, m, co.Masked(without_offsets));
+          }
+          Line("{} = {} / {};", coord, coord, size);
         }
       } else {
-        std::string m = Mask(normalized);
-        Line("{}.{} = ({} / {}).{};", coord, m, co.Vec(), size, m);
-        if (dim_3d) {
-          // Keep Z unnormalized if stacked.
-          Line("{}.z = {} ? {}.z : {};", coord, is_3d, coord, co.Comp(2));
+        if (!with_offsets) {
+          Line("float2 {} = {};", coord, co.Masked(0b0011u));
+        } else if (with_offsets == 0b0011u && !with_scaled) {
+          Line("float2 {} = {} + ({} / {});", coord, co.Masked(0b0011u), off2,
+               size);
+        } else {
+          Line("float2 {} = float2(0.0f);", coord);
+          if (with_offsets == 0b0011u) {
+            Line("{} = {} / {};", coord, off2, size);
+          } else {
+            std::string m = Mask(with_offsets);
+            Line("{}.{} = ({} / {}).{};", coord, m, off2, size, m);
+          }
+          if (with_scaled) {
+            if (with_scaled == 0b0011u) {
+              Open(fmt::format("if {}", scaled_cond));
+              Line("{} = fma({}, float2({}, {}), {});", coord, coord,
+                   F(1.0f / config_.draw_resolution_scale_x),
+                   F(1.0f / config_.draw_resolution_scale_y),
+                   co.Masked(0b0011u));
+              Close();
+              Open("else");
+              Line("{} = {} + {};", coord, co.Masked(0b0011u), coord);
+              Close();
+            } else {
+              std::string ms = Mask(with_scaled);
+              Open(fmt::format("if {}", scaled_cond));
+              Line("{}.{} = fma({}.{}, float2({}, {}).{}, {});", coord, ms,
+                   coord, ms, F(1.0f / config_.draw_resolution_scale_x),
+                   F(1.0f / config_.draw_resolution_scale_y), ms,
+                   co.Masked(with_scaled));
+              Close();
+              Open("else");
+              Line("{}.{} = {} + {}.{};", coord, ms, co.Masked(with_scaled),
+                   coord, ms);
+              Close();
+            }
+          }
+          if (with_unscaled) {
+            std::string mu = Mask(with_unscaled);
+            Line("{}.{} = {} + {}.{};", coord, mu, co.Masked(with_unscaled),
+                 coord, mu);
+          }
+          if (without_offsets) {
+            std::string mw = Mask(without_offsets);
+            Line("{}.{} = {};", coord, mw, co.Masked(without_offsets));
+          }
         }
       }
     } else {
-      if (with_offsets) {
-        std::string m = Mask(with_offsets);
-        Line("{}.{} = ({} / {}).{};", coord, m, offsets_src, size, m);
-        if (with_scaled) {
-          std::string ms = Mask(with_scaled);
-          Open(fmt::format("if {}", scaled_cond));
-          Line("{}.{} = fma({}, float4({}, {}, 1.0f, 1.0f), {}).{};", coord,
-               ms, coord, F(1.0f / config_.draw_resolution_scale_x),
-               F(1.0f / config_.draw_resolution_scale_y), co.Vec(), ms);
+      Line("float4 {} = float4(0.0f);", coord);
+      if (instr.attributes.unnormalized_coordinates) {
+        if (with_offsets) {
+          if (with_scaled) {
+            std::string m = Mask(with_scaled);
+            Open(fmt::format("if {}", scaled_cond));
+            Line("{}.{} = ({} + float4({}, {}, 0.0f, 0.0f)).{};", coord, m,
+                 co.Vec(), F(offsets[0] / config_.draw_resolution_scale_x),
+                 F(offsets[1] / config_.draw_resolution_scale_y), m);
+            Close();
+            Open("else");
+            Line("{}.{} = ({} + {}).{};", coord, m, co.Vec(), offsets_src, m);
+            Close();
+          }
+          if (with_unscaled) {
+            std::string m = Mask(with_unscaled);
+            Line("{}.{} = ({} + {}).{};", coord, m, co.Vec(), offsets_src, m);
+          }
+          if (without_offsets) {
+            std::string m = Mask(without_offsets);
+            Line("{}.{} = {};", coord, m, co.Masked(without_offsets));
+          }
+          std::string m = Mask(normalized & 0b011);
+          Line("{}.{} = ({} / {}).{};", coord, m, coord, size, m);
+          if (dim_3d) {
+            // Normalize Z if 3D.
+            Open(fmt::format("if ({})", is_3d));
+            Line("{}.z = {}.z / {}.z;", coord, coord, size);
+            Close();
+          }
+        } else {
+          std::string m = Mask(normalized);
+          Line("{}.{} = ({} / {}).{};", coord, m, co.Vec(), size, m);
+          if (dim_3d) {
+            // Keep Z unnormalized if stacked.
+            Line("{}.z = {} ? {}.z : {};", coord, is_3d, coord, co.Comp(2));
+          }
+        }
+      } else {
+        if (with_offsets) {
+          std::string m = Mask(with_offsets);
+          Line("{}.{} = ({} / {}).{};", coord, m, offsets_src, size, m);
+          if (with_scaled) {
+            std::string ms = Mask(with_scaled);
+            Open(fmt::format("if {}", scaled_cond));
+            Line("{}.{} = fma({}, float4({}, {}, 1.0f, 1.0f), {}).{};", coord,
+                 ms, coord, F(1.0f / config_.draw_resolution_scale_x),
+                 F(1.0f / config_.draw_resolution_scale_y), co.Vec(), ms);
+            Close();
+            Open("else");
+            Line("{}.{} = ({} + {}).{};", coord, ms, co.Vec(), coord, ms);
+            Close();
+          }
+          if (with_unscaled) {
+            std::string mu = Mask(with_unscaled);
+            Line("{}.{} = ({} + {}).{};", coord, mu, co.Vec(), coord, mu);
+          }
+        }
+        if (without_offsets & 0b011) {
+          std::string m = Mask(without_offsets & 0b011);
+          Line("{}.{} = {};", coord, m, co.Masked(without_offsets & 0b011));
+        }
+        if (dim_3d) {
+          if (with_offsets & 0b100) {
+            // Denormalize and offset Z if stacked (re-applying the offset not
+            // to lose precision to the division).
+            Open(fmt::format("if (!{})", is_3d));
+            Line("{}.z = fma({}, {}.z, {});", coord, co.Comp(2), size,
+                 F(offsets[2]));
+            Close();
+          } else {
+            // Denormalize Z if stacked, keep it normalized if 3D.
+            Line("{}.z = {} * {}.z;", coord, co.Comp(2), size);
+            Line("{}.z = {} ? {} : {}.z;", coord, is_3d, co.Comp(2), coord);
+          }
+        }
+      }
+      switch (instr.dimension) {
+        case xenos::FetchOpDimension::k1D: {
+          uses_helper_frc_ = true;
+          Open(fmt::format("if (extract_bits({}, 9, 2) == {}u)",
+                           FetchWord(tf, 5),
+                           uint32_t(xenos::DataDimension::k1D)));
+          Open(fmt::format("if ({} >= {}u)", w1d,
+                           xenos::kTexture2DCubeMaxWidthHeight));
+          Line("{}.w = float({} + 1u);", coord, w1d);
+          Line("{}.y = {}.x * {}.w;", coord, coord, coord);
+          Line("{}.z = {}.y / {};", coord, coord,
+               F(float(xenos::kTexture2DCubeMaxWidthHeight)));
+          Line("{}.w = fast::floor({}.z);", coord, coord);
+          Line("{}.x = xe_frc({}.z);", coord, coord);
+          Line("{}.z = float({} + 1u);", coord, w1d);
+          Line("{}.z = {}.z / {};", coord, coord,
+               F(float(xenos::kTexture2DCubeMaxWidthHeight)));
+          Line("{}.z = fast::ceil({}.z);", coord, coord);
+          Line("{}.y = {}.w / {}.z;", coord, coord, coord);
+          Line("{}.z = 0.0f;", coord);
           Close();
           Open("else");
-          Line("{}.{} = ({} + {}).{};", coord, ms, co.Vec(), coord, ms);
+          Line("{}.yz = float2(0.0f);", coord);
           Close();
-        }
-        if (with_unscaled) {
-          std::string mu = Mask(with_unscaled);
-          Line("{}.{} = ({} + {}).{};", coord, mu, co.Vec(), coord, mu);
-        }
-      }
-      if (without_offsets & 0b011) {
-        std::string m = Mask(without_offsets & 0b011);
-        Line("{}.{} = {}.{};", coord, m, co.Vec(), m);
-      }
-      if (dim_3d) {
-        if (with_offsets & 0b100) {
-          // Denormalize and offset Z if stacked (re-applying the offset not
-          // to lose precision to the division).
-          Open(fmt::format("if (!{})", is_3d));
-          Line("{}.z = fma({}, {}.z, {});", coord, co.Comp(2), size,
-               F(offsets[2]));
           Close();
-        } else {
-          // Denormalize Z if stacked, keep it normalized if 3D.
-          Line("{}.z = {} * {}.z;", coord, co.Comp(2), size);
-          Line("{}.z = {} ? {} : {}.z;", coord, is_3d, co.Comp(2), coord);
-        }
+          Open("else");
+          Line("{}.yz = float2(0.0f);", coord);
+          Close();
+        } break;
+        case xenos::FetchOpDimension::kCube: {
+          Line("{}.xy = fma({}.xy, float2({}), float2({}));", coord, coord,
+               F(2.0f), F(-3.0f));
+          std::string face = NewTemp("face");
+          if (offsets[2]) {
+            Line("uint {} = uint({} + {});", face, co.Comp(2), F(offsets[2]));
+          } else {
+            Line("uint {} = uint({});", face, co.Comp(2));
+          }
+          Line("{} = min({}, 5u);", face, face);
+          std::string axis = NewTemp("ax"), negf = NewTemp("ng");
+          Line("uint {} = extract_bits({}, 1, 2);", axis, face);
+          Line("bool {} = extract_bits({}, 0, 1) != 0u;", negf, face);
+          Open(fmt::format("if ({} == 0u)", axis));
+          Line("{}.y = -{}.y;", coord, coord);
+          Line("{}.z = {} ? {}.x : -{}.x;", coord, negf, coord, coord);
+          Line("{}.x = {} ? {} : {};", coord, negf, F(-1.0f), F(1.0f));
+          Close();
+          Open(fmt::format("else if ({} == 1u)", axis));
+          Line("{}.z = {} ? -{}.y : {}.y;", coord, negf, coord, coord);
+          Line("{}.y = {} ? {} : {};", coord, negf, F(-1.0f), F(1.0f));
+          Close();
+          Open("else");
+          Line("{}.x = {} ? -{}.x : {}.x;", coord, negf, coord, coord);
+          Line("{}.y = -{}.y;", coord, coord);
+          Line("{}.z = {} ? {} : {};", coord, negf, F(-1.0f), F(1.0f));
+          Close();
+        } break;
+        default:
+          break;
       }
-    }
-    switch (instr.dimension) {
-      case xenos::FetchOpDimension::k1D: {
-        Open(fmt::format("if (extract_bits({}, 9, 2) == {}u)",
-                         FetchWord(tf, 5),
-                         uint32_t(xenos::DataDimension::k1D)));
-        Open(fmt::format("if ({} >= {}u)", w1d,
-                         xenos::kTexture2DCubeMaxWidthHeight));
-        Line("{}.w = float({} + 1u);", coord, w1d);
-        Line("{}.y = {}.x * {}.w;", coord, coord, coord);
-        Line("{}.z = {}.y / {};", coord, coord,
-             F(float(xenos::kTexture2DCubeMaxWidthHeight)));
-        Line("{}.w = fast::floor({}.z);", coord, coord);
-        Line("{}.x = xe_frc({}.z);", coord, coord);
-        Line("{}.z = float({} + 1u);", coord, w1d);
-        Line("{}.z = {}.z / {};", coord, coord,
-             F(float(xenos::kTexture2DCubeMaxWidthHeight)));
-        Line("{}.z = fast::ceil({}.z);", coord, coord);
-        Line("{}.y = {}.w / {}.z;", coord, coord, coord);
-        Line("{}.z = 0.0f;", coord);
-        Close();
-        Open("else");
-        Line("{}.yz = float2(0.0f);", coord);
-        Close();
-        Close();
-        Open("else");
-        Line("{}.yz = float2(0.0f);", coord);
-        Close();
-      } break;
-      case xenos::FetchOpDimension::k2D:
-        Line("{}.z = 0.0f;", coord);
-        break;
-      case xenos::FetchOpDimension::kCube: {
-        Line("{}.xy = fma({}.xy, float2({}), float2({}));", coord, coord,
-             F(2.0f), F(-3.0f));
-        std::string face = NewTemp("face");
-        if (offsets[2]) {
-          Line("uint {} = uint({} + {});", face, co.Comp(2), F(offsets[2]));
-        } else {
-          Line("uint {} = uint({});", face, co.Comp(2));
-        }
-        Line("{} = min({}, 5u);", face, face);
-        std::string axis = NewTemp("ax"), negf = NewTemp("ng");
-        Line("uint {} = extract_bits({}, 1, 2);", axis, face);
-        Line("bool {} = extract_bits({}, 0, 1) != 0u;", negf, face);
-        Open(fmt::format("if ({} == 0u)", axis));
-        Line("{}.y = -{}.y;", coord, coord);
-        Line("{}.z = {} ? {}.x : -{}.x;", coord, negf, coord, coord);
-        Line("{}.x = {} ? {} : {};", coord, negf, F(-1.0f), F(1.0f));
-        Close();
-        Open(fmt::format("else if ({} == 1u)", axis));
-        Line("{}.z = {} ? -{}.y : {}.y;", coord, negf, coord, coord);
-        Line("{}.y = {} ? {} : {};", coord, negf, F(-1.0f), F(1.0f));
-        Close();
-        Open("else");
-        Line("{}.x = {} ? -{}.x : {}.x;", coord, negf, coord, coord);
-        Line("{}.y = -{}.y;", coord, coord);
-        Line("{}.z = {} ? {} : {};", coord, negf, F(-1.0f), F(1.0f));
-        Close();
-      } break;
-      default:
-        break;
     }
 
     // LOD / gradients.
@@ -2903,52 +3318,75 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
     uint32_t grad_count = 0;
     if (instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap) {
       have_lod = true;
-      Line("float {} = float(extract_bits(as_type<int>({}), 12, 10));", lod,
-           FetchWord(tf, 4));
+      std::string raw_lod = fmt::format(
+          "float(extract_bits(as_type<int>({}), 12, 10))", FetchWord(tf, 4));
+      std::string lod_expr;
       if (instr.attributes.use_register_lod) {
-        Line("{} = fma({}, {}, xe_grad_h_lod.w);", lod, lod, F(1.0f / 32.0f));
+        uses_local_grad_h_lod_ = true;
+        lod_expr = fmt::format("fma({}, {}, xe_grad_h_lod.w)", raw_lod,
+                               F(1.0f / 32.0f));
         if (instr.attributes.lod_bias) {
-          Line("{} = {} + {};", lod, lod, F(instr.attributes.lod_bias));
+          lod_expr = fmt::format("({} + {})", lod_expr,
+                                 F(instr.attributes.lod_bias));
         }
+      } else if (instr.attributes.lod_bias) {
+        lod_expr = fmt::format("fma({}, {}, {})", raw_lod, F(1.0f / 32.0f),
+                               F(instr.attributes.lod_bias));
       } else {
-        if (instr.attributes.lod_bias) {
-          Line("{} = fma({}, {}, {});", lod, lod, F(1.0f / 32.0f),
-               F(instr.attributes.lod_bias));
-        } else {
-          Line("{} = {} * {};", lod, lod, F(1.0f / 32.0f));
-        }
+        lod_expr = fmt::format("({} * {})", raw_lod, F(1.0f / 32.0f));
       }
       if (use_computed_lod && !cube_implicit_lod) {
         have_grad = true;
         grad_count =
             (instr.dimension == xenos::FetchOpDimension::kCube || dim_3d) ? 3
                                                                           : 2;
-        std::string gm = Mask((1u << grad_count) - 1);
-        Line("{} = fast::exp2({});", lod, lod);
-        Line("float4 {} = float4(0.0f), {} = float4(0.0f);", gh, gv);
-        if (instr.attributes.use_register_gradients &&
-            instr.dimension != xenos::FetchOpDimension::k1D) {
-          Line("{}.{} = (xe_grad_h_lod * {}).{};", gh, gm, lod, gm);
-          Line("{}.{} = (xe_grad_v * {}).{};", gv, gm, lod, gm);
-          if (instr.attributes.unnormalized_coordinates &&
-              instr.dimension != xenos::FetchOpDimension::kCube) {
-            if (dim_3d) {
-              Line("{}.xy = ({} / {}).xy;", gh, gh, size);
-              Line("{}.xy = ({} / {}).xy;", gv, gv, size);
-              // Normalize Z of the gradients for the 3D texture.
-              Open(fmt::format("if ({})", is_3d));
-              Line("{}.z = {}.z / {}.z;", gh, gh, size);
-              Line("{}.z = {}.z / {}.z;", gv, gv, size);
-              Close();
+        Line("float {} = fast::exp2({});", lod, lod_expr);
+        if (compact_2d) {
+          if (instr.attributes.use_register_gradients) {
+            uses_local_grad_h_lod_ = true;
+            uses_local_grad_v_ = true;
+            if (instr.attributes.unnormalized_coordinates) {
+              Line("float2 {} = (xe_grad_h_lod.xy * {}) / {};", gh, lod, size);
+              Line("float2 {} = (xe_grad_v.xy * {}) / {};", gv, lod, size);
             } else {
-              Line("{}.{} = ({} / {}).{};", gh, gm, gh, size, gm);
-              Line("{}.{} = ({} / {}).{};", gv, gm, gv, size, gm);
+              Line("float2 {} = xe_grad_h_lod.xy * {};", gh, lod);
+              Line("float2 {} = xe_grad_v.xy * {};", gv, lod);
             }
+          } else {
+            Line("float2 {} = dfdx({}) * {};", gh, coord, lod);
+            Line("float2 {} = dfdy({}) * {};", gv, coord, lod);
           }
         } else {
-          Line("{}.{} = (dfdx({}) * {}).{};", gh, gm, coord, lod, gm);
-          Line("{}.{} = (dfdy({}) * {}).{};", gv, gm, coord, lod, gm);
+          std::string gm = Mask((1u << grad_count) - 1);
+          Line("float4 {} = float4(0.0f), {} = float4(0.0f);", gh, gv);
+          if (instr.attributes.use_register_gradients &&
+              instr.dimension != xenos::FetchOpDimension::k1D) {
+            uses_local_grad_h_lod_ = true;
+            uses_local_grad_v_ = true;
+            Line("{}.{} = xe_grad_h_lod.{} * {};", gh, gm, gm, lod);
+            Line("{}.{} = xe_grad_v.{} * {};", gv, gm, gm, lod);
+            if (instr.attributes.unnormalized_coordinates &&
+                instr.dimension != xenos::FetchOpDimension::kCube) {
+              if (dim_3d) {
+                Line("{}.xy = {}.xy / {}.xy;", gh, gh, size);
+                Line("{}.xy = {}.xy / {}.xy;", gv, gv, size);
+                // Normalize Z of the gradients for the 3D texture.
+                Open(fmt::format("if ({})", is_3d));
+                Line("{}.z = {}.z / {}.z;", gh, gh, size);
+                Line("{}.z = {}.z / {}.z;", gv, gv, size);
+                Close();
+              } else {
+                Line("{}.{} = {}.{} / {}.{};", gh, gm, gh, gm, size, gm);
+                Line("{}.{} = {}.{} / {}.{};", gv, gm, gv, gm, size, gm);
+              }
+            }
+          } else {
+            Line("{}.{} = dfdx({}.{}) * {};", gh, gm, coord, gm, lod);
+            Line("{}.{} = dfdy({}.{}) * {};", gv, gm, coord, gm, lod);
+          }
         }
+      } else {
+        Line("float {} = {};", lod, lod_expr);
       }
     }
     std::string lod_src = have_lod ? lod : "0.0f";
@@ -2970,19 +3408,17 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
          uint32_t(xenos::TextureSign::kSigned));
     uint32_t first;
     rex::bit_scan_forward(nonzero, &first);
+    const bool single_channel = (nonzero == (1u << first));
     std::string all_signed = fmt::format("{}.{}", is_signed, kComp[first]);
     std::string any_signed = all_signed;
-    if (nonzero != (1u << first)) {
-      std::string comps;
-      for (uint32_t i = 0; i < 4; ++i) {
-        if (nonzero & (1u << i)) comps += kComp[i];
-      }
-      if (comps.size() >= 2) {
+    if (!single_channel) {
+      if (nonzero == 0b1111u) {
+        all_signed = fmt::format("all({})", is_signed);
+        any_signed = fmt::format("any({})", is_signed);
+      } else {
+        std::string comps = Mask(nonzero);
         all_signed = fmt::format("all({}.{})", is_signed, comps);
         any_signed = fmt::format("any({}.{})", is_signed, comps);
-        if (comps.size() == 2 || comps.size() == 3 || comps.size() == 4) {
-          // all()/any() accept bool2/3/4.
-        }
       }
     }
     uint32_t tex_u = FindTextureBinding(tf, instr.dimension, false);
@@ -3014,6 +3450,10 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       std::string t = fmt::format("xe_tl.t2d[xe_desc[{}]].t", desc_index);
 #endif
       if (have_grad) {
+        if (compact_2d) {
+          return fmt::format("{}.sample({}, {}, 0u, gradient2d({}, {}))", t,
+                             smp_name, xy, gh, gv);
+        }
         return fmt::format(
             "{}.sample({}, {}, 0u, gradient2d({}.xy, {}.xy))", t, smp_name,
             xy, gh, gv);
@@ -3021,24 +3461,6 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       return fmt::format("{}.sample({}, {}, 0u, level({}))", t, smp_name, xy,
                          lod_src);
     };
-    // Guest-texel footprint of offset fetches at scaled resolution
-    // (MslTranslatorConfig::effects_footprint). Taps placed one guest texel
-    // apart on a texture with `scale` (2 or 3) host texels per guest texel
-    // must each cover their guest texel, or the kernel has holes between the
-    // taps. Along every axis with a nonzero texel offset:
-    // - bilinear fetches (the game's sampler): at 2x the sample moves to the
-    //   host-texel corner on the kernel-centre side of the tap (floor for
-    //   positive offsets, ceil for negative), which the filter turns into the
-    //   2-texel box; taps already on a corner (2:1 downsampling) stay put and
-    //   a symmetric kernel stays centred. At 3x two samples at +-2/3 host
-    //   texel around the tap, together the 3-texel box;
-    // - point fetches on a clamp-to-edge texture: the guest texel the point
-    //   sample falls in, averaged exactly by a bilinear sampler at its centre
-    //   (one sample at 2x, two at +-2/3 at 3x): the 1x texel value of the
-    //   box-downsampled image;
-    // - other point fetches keep one host texel.
-    // At 2x this costs no extra sample: only the coordinate and the sampler
-    // change.
     uint32_t fp_axes = 0;
     if (config_.effects_footprint &&
         !config_.draw_resolution_scaled_texture_offsets && is_pixel_shader() &&
@@ -3061,9 +3483,6 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
     std::vector<std::string> fp_xy;
     std::string fp_base, fp_smp, fp_any;
     if (fp_axes) {
-      // Colour data only: depth formats (shadow maps the game compares
-      // itself) and the single-channel formats it stores depth in keep the
-      // point sample of the texel, as a 1x depth texel is.
       std::string fmt_v = NewTemp("fpf");
       Line("uint {} = extract_bits({}, 0, 6);", fmt_v, FetchWord(tf, 1));
       std::string on = NewTemp("fpon");
@@ -3074,8 +3493,6 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
            uint32_t(xenos::TextureFormat::k_16), fmt_v,
            uint32_t(xenos::TextureFormat::k_16_FLOAT), fmt_v,
            uint32_t(xenos::TextureFormat::k_32_FLOAT));
-      // Linear when both the magnification and the minification filter are
-      // (the instruction's own, or the fetch constant's).
       auto filter = [&](xenos::TextureFilter f, uint32_t shift) {
         return f == xenos::TextureFilter::kUseFetchConst
                    ? fmt::format("extract_bits({}, {}, 2)", FetchWord(tf, 3),
@@ -3088,15 +3505,12 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
            uint32_t(xenos::TextureFilter::kLinear),
            filter(instr.attributes.min_filter, 21),
            uint32_t(xenos::TextureFilter::kLinear));
-      // Point on clamp-to-edge in both directions (fetch constant clamp_x,
-      // clamp_y), which the in-shader bilinear sampler reproduces.
       std::string cell = NewTemp("fpcell");
       Line("bool {} = {} && !{} && extract_bits({}, 10, 3) == {}u && "
            "extract_bits({}, 13, 3) == {}u;",
            cell, on, lin, FetchWord(tf, 0),
            uint32_t(xenos::ClampMode::kClampToEdge), FetchWord(tf, 0),
            uint32_t(xenos::ClampMode::kClampToEdge));
-      // Host texels per normalized unit along each footprint axis.
       std::string fph = NewTemp("fph");
       Line("float2 {} = float2({}, {});", fph,
            (fp_axes & 1) ? fmt::format("{}.x * {}", size, F(float(fp_scale[0])))
@@ -3104,7 +3518,7 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
            (fp_axes & 2) ? fmt::format("{}.y * {}", size, F(float(fp_scale[1])))
                          : std::string("1.0f"));
       fp_base = NewTemp("fpb");
-      Line("float2 {} = {}.xy * {};", fp_base, coord, fph);
+      Line("float2 {} = {} * {};", fp_base, coord, fph);
       Open(fmt::format("if ({})", lin));
       for (uint32_t a = 0; a < 2; ++a) {
         if (!(fp_axes & (1u << a)) || fp_scale[a] != 2) continue;
@@ -3127,9 +3541,8 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
              fp_base, c, F(1.0f / n), F(n));
       }
       Close();
-      // Untouched draws keep the exact original coordinate.
-      Line("{} = ({} || {}) ? {} / {} : {}.xy;", fp_base, lin, cell, fp_base,
-           fph, coord);
+      Line("{} = ({} || {}) ? {} / {} : {};", fp_base, lin, cell, fp_base, fph,
+           coord);
       std::string lin_smp = NewTemp("fpls");
       Line("constexpr sampler {}(coord::normalized, address::clamp_to_edge, "
            "filter::linear, mip_filter::nearest);",
@@ -3137,7 +3550,6 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       fp_smp = NewTemp("fps");
       Line("sampler {} = {} ? {} : {};", fp_smp, cell, lin_smp, smp_v);
       fp_any = fmt::format("({} || {})", lin, cell);
-      // Sample offsets in host texels: one sample at 2x, +-2/3 at 3x.
       std::vector<float> d[2];
       for (uint32_t a = 0; a < 2; ++a) {
         if ((fp_axes & (1u << a)) && fp_scale[a] == 3) {
@@ -3161,7 +3573,8 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
                           const std::vector<std::string>* xys,
                           const std::string& smp_name) -> std::string {
       if (!xys) {
-        return sample_at(desc_index, coord + ".xy", smp_name);
+        return sample_at(desc_index, compact_2d ? coord : (coord + ".xy"),
+                         smp_name);
       }
       if (xys->size() == 1) {
         return sample_at(desc_index, xys->front(), smp_name);
@@ -3175,14 +3588,31 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
     };
     auto emit_samples = [&](const std::vector<std::string>* xys,
                             const std::string& smp_name) {
-      Open(fmt::format("if (!({}))", all_signed));
-      Line("{}.{} = {}.{};", res, m, sample_avg(tex_u, xys, smp_name), m);
-      Close();
-      Open(fmt::format("if ({})", any_signed));
-      std::string st = NewTemp("st");
-      Line("float4 {} = {};", st, sample_avg(tex_s, xys, smp_name));
-      Line("{}.{} = select({}, {}, {}).{};", res, m, res, st, is_signed, m);
-      Close();
+      std::string su = sample_avg(tex_u, xys, smp_name);
+      std::string ss = sample_avg(tex_s, xys, smp_name);
+      if (single_channel) {
+        Open(fmt::format("if (!{})", all_signed));
+        Line("{}.{} = {}.{};", res, m, su, m);
+        Close();
+        Open("else");
+        Line("{}.{} = {}.{};", res, m, ss, m);
+        Close();
+      } else {
+        Open(fmt::format("if (!{})", all_signed));
+        if (nonzero == 0b1111u) {
+          Line("{} = {};", res, su);
+        } else {
+          Line("{}.{} = {}.{};", res, m, su, m);
+        }
+        Close();
+        Open(fmt::format("if ({})", any_signed));
+        if (nonzero == 0b1111u) {
+          Line("{} = select({}, {}, {});", res, res, ss, is_signed);
+        } else {
+          Line("{}.{} = select({}, {}, {}).{};", res, m, res, ss, is_signed, m);
+        }
+        Close();
+      }
     };
     if (dim_3d) {
       // Lerp factor between two stacked layers (DxbcShaderTranslator: linear
@@ -3201,6 +3631,7 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         Open(fmt::format("if (!{})", is_3d));
       };
       auto layer_lerp_linear = [&]() {
+        uses_helper_frc_ = true;
         // Subtract 0.5 for linear filtering and keep the lerp factor; the
         // layer is floored when sampling.
         Line("{}.z = {}.z + {};", coord, coord, F(-0.5f));
@@ -3208,12 +3639,9 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       };
       if (have_grad && (vol_mag_fc || vol_min_fc || vol_mag_lin != vol_min_lin)) {
         begin_layer_lerp();
-        // Minifying along layers if the Z derivative is > 1 (NaN is
-        // magnifying).
         std::string mf = NewTemp("lmf");
         Line("float {} = max({}.z, {}.z);", mf, gh, gv);
         if (!a.unnormalized_coordinates) {
-          // Denormalize the gradient.
           Line("{} = {} * {}.z;", mf, mf, size);
         }
         std::string minif = NewTemp("lmin");
@@ -3230,18 +3658,14 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
           Line("uint {} = {} ? {} : {};", lin, minif, min, mag);
           Open(fmt::format("if ({} != 0u)", lin));
         } else if (vol_mag_lin) {
-          // Magnification linear, minification point.
           Open(fmt::format("if (!{})", minif));
         } else {
-          // Minification linear, magnification point.
           Open(fmt::format("if ({})", minif));
         }
         layer_lerp_linear();
         Close();
         Close();
       } else if (vol_mag_fc || vol_mag_lin) {
-        // No gradients (LOD 0 is magnification), or the same filter for
-        // magnification and minification. The LOD is within the layers.
         begin_layer_lerp();
         if (vol_mag_fc) {
           Open(fmt::format("if (({} & 1u) != 0u)", FetchWord(tf, 4)));
@@ -3253,18 +3677,35 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
         Close();
       }
 
-      // Unsigned and signed samples of one view into `dst`, as emit_samples.
       auto emit_view = [&](const std::string& dst, uint32_t desc_u,
                            uint32_t desc_s,
                            auto&& sample) {
-        Open(fmt::format("if (!({}))", all_signed));
-        Line("{}.{} = {}.{};", dst, m, sample(desc_u), m);
-        Close();
-        Open(fmt::format("if ({})", any_signed));
-        std::string st = NewTemp("st");
-        Line("float4 {} = {};", st, sample(desc_s));
-        Line("{}.{} = select({}, {}, {}).{};", dst, m, dst, st, is_signed, m);
-        Close();
+        std::string su = sample(desc_u);
+        std::string ss = sample(desc_s);
+        if (single_channel) {
+          Open(fmt::format("if (!{})", all_signed));
+          Line("{}.{} = {}.{};", dst, m, su, m);
+          Close();
+          Open("else");
+          Line("{}.{} = {}.{};", dst, m, ss, m);
+          Close();
+        } else {
+          Open(fmt::format("if (!{})", all_signed));
+          if (nonzero == 0b1111u) {
+            Line("{} = {};", dst, su);
+          } else {
+            Line("{}.{} = {}.{};", dst, m, su, m);
+          }
+          Close();
+          Open(fmt::format("if ({})", any_signed));
+          if (nonzero == 0b1111u) {
+            Line("{} = select({}, {}, {});", dst, dst, ss, is_signed);
+          } else {
+            Line("{}.{} = select({}, {}, {}).{};", dst, m, dst, ss, is_signed,
+                 m);
+          }
+          Close();
+        }
       };
 
       // 3D texture.
@@ -3288,9 +3729,6 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       Open("else");
       uint32_t stk_u = FindTextureBinding(tf, xenos::FetchOpDimension::k2D, false);
       uint32_t stk_s = FindTextureBinding(tf, xenos::FetchOpDimension::k2D, true);
-      // Floor the layer (Direct3D rounds to nearest even, the Xbox 360
-      // addresses layers like 3D texture slices); with linear filtering 0.5
-      // was subtracted above.
       Line("{}.z = fast::floor({}.z);", coord, coord);
       auto stacked_sample = [&](uint32_t desc) {
 #if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
@@ -3298,7 +3736,6 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
 #else
         std::string t = fmt::format("xe_tl.t2d[xe_desc[{}]].t", desc);
 #endif
-        // Out-of-range layers clamp to the array, as in Direct3D.
         std::string layer = fmt::format(
             "uint(clamp({}.z, 0.0f, float({}.get_array_size() - 1u)))", coord,
             t);
@@ -3311,23 +3748,24 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       };
       emit_view(res, stk_u, stk_s, stacked_sample);
       if (!layer_lerp.empty()) {
-        // If the lerp factor is not zero (or NaN), interpolate towards the
-        // next layer.
         Open(fmt::format("if ({} != 0.0f)", layer_lerp));
         Line("{}.z = {}.z + {};", coord, coord, F(1.0f));
         std::string lv = NewTemp("lv");
         Line("float4 {} = float4(0.0f);", lv);
         emit_view(lv, stk_u, stk_s, stacked_sample);
-        Line("{}.{} = ({} - {}).{};", lv, m, lv, res, m);
-        Line("{}.{} = fma({}, float4({}), {}).{};", res, m, lv, layer_lerp, res,
-             m);
+        if (nonzero == 0b1111u) {
+          Line("{} = fma({} - {}, float4({}), {});", res, lv, res, layer_lerp,
+               res);
+        } else {
+          Line("{}.{} = fma({}.{} - {}.{}, {}({}), {}.{});", res, m, lv, m, res,
+               m, FloatVecType(uint32_t(m.size())), layer_lerp, res, m);
+        }
         Close();
       }
       Close();
     } else if (!fp_axes) {
       emit_samples(nullptr, smp_v);
     } else if (fp_xy.size() == 1) {
-      // 2x: the moved coordinate (or the original one) and its sampler.
       emit_samples(&fp_xy, fp_smp);
     } else {
       Open(fmt::format("if ({})", fp_any));
@@ -3338,74 +3776,12 @@ void MslShaderTranslator::ProcessTextureFetchInstruction(
       Close();
     }
 
-    // Bias / gamma by sign.
-    for (uint32_t i = 0; i < 4; ++i) {
-      if (!(nonzero & (1u << i))) continue;
-      std::string comp = fmt::format("{}.{}", res, kComp[i]);
-      Open(fmt::format("if ({}.{} == {}u)", signs, kComp[i],
-                       uint32_t(xenos::TextureSign::kUnsignedBiased)));
-      Line("{} = fma({}, {}, {});", comp, comp, F(2.0f), F(-1.0f));
-      Close();
-      Open(fmt::format("else if ({}.{} == {}u)", signs, kComp[i],
-                       uint32_t(xenos::TextureSign::kGamma)));
-      PWLGammaToLinear(comp);
-      Close();
-    }
-  }
-
-  if (instr.opcode == FetchOpcode::kTextureFetch) {
-    // Integer fetches reinterpret normalized host views in integer units.
-    Open(fmt::format("if (({} & 1u) != 0u)", FetchWord(tf, 3)));
-    std::string format = NewTemp("integer_format");
-    std::string scale = NewTemp("integer_scale");
-    Line("uint {} = {} & 63u;", format, FetchWord(tf, 1));
-    // 16-bit unsigned formats (BO2 5.11 luminance) and 8-bit-component formats
-    // (k_8, k_8_8_8_8, k_8_A, k_8_B, k_8_8, k_8_8_8_8_A: Fallout 3 copies the
-    // resolved depth bytes through an integer 8888 fetch).
-    Line("float {} = ({} == 24u || {} == 25u || {} == 26u) ? 65535.0f : "
-         "(({} == 2u || {} == 6u || {} == 8u || {} == 9u || {} == 10u || {} == 14u) ? 255.0f : 1.0f);",
-         scale, format, format, format, format, format, format, format, format, format);
-    for (uint32_t i = 0; i < 4; ++i) {
-      if (!(nonzero & (1u << i)))
-        continue;
-      Open(fmt::format(
-          "if (extract_bits({}, {}, 2) == {}u)",
-          SysU(offsetof(SystemConstants, texture_swizzled_signs) + sizeof(uint32_t) * (tf >> 2)),
-          (tf & 3) * 8 + 2 * i, uint32_t(xenos::TextureSign::kUnsigned)));
-      Line("{}.{} *= {};", res, kComp[i], scale);
-      Close();
-    }
-    Close();
-    // Normalized num_format: unsigned components of fixed formats with up to
-    // 16-bit components are rounded to 16 fractional bits, as the texture unit
-    // returns them (Xenia-canary TextureCache::GetIntegerScaleBits; FH1/FH2
-    // SSAO masks compare filtered samples at that precision).
-    Open("else");
-    std::string qf = NewTemp("qf");
-    Line("uint {} = {} & 63u;", qf, FetchWord(tf, 1));
-    // Bit per TextureFormat: FormatInfo::fixed with no component over 16 bits.
-    Open(fmt::format("if (((({} < 32u) ? 0x0723E7FCu : 0x5DC60000u) >> ({} & "
-                     "31u)) & 1u)",
-                     qf, qf));
-    for (uint32_t i = 0; i < 4; ++i) {
-      if (!(nonzero & (1u << i))) continue;
-      Open(fmt::format(
-          "if (extract_bits({}, {}, 2) == {}u)",
-          SysU(offsetof(SystemConstants, texture_swizzled_signs) +
-               sizeof(uint32_t) * (tf >> 2)),
-          (tf & 3) * 8 + 2 * i, uint32_t(xenos::TextureSign::kUnsigned)));
-      Line("{}.{} = rint({}.{} * 65536.0f) * (1.0f / 65536.0f);", res,
-           kComp[i], res, kComp[i]);
-      Close();
-    }
-    Close();
-    Close();
-    std::string e = NewTemp("ea");
-    Line("float {} = as_type<float>(extract_bits(as_type<int>({}), 13, 6) * "
-         "{} + as_type<int>(1.0f));",
-         e, FetchWord(tf, 3), int32_t(1) << 23);
-    std::string m = Mask(nonzero);
-    Line("{}.{} = ({} * {}).{};", res, m, res, e, m);
+    // Bias, PWL gamma-to-linear, integer-format scaling, 16-bit fixed-format
+    // quantization, and exponent adjustment.
+    uses_helper_pwl_to_linear_ = true;
+    uses_helper_tex_post_ = true;
+    Line("{} = xe_tex_post({}, {}, {}, {});", res, res, signs,
+         FetchWord(tf, 1), FetchWord(tf, 3));
   }
   StoreResult(instr.result, res);
   (void)used_result_components;
@@ -3538,14 +3914,12 @@ void MslShaderTranslator::CompletePixelShader() {
     Line("{} = {} * {};", c, c,
          SysF(offsetof(SystemConstants, color_exp_bias) + sizeof(float) * i));
     if (config_.gamma_render_target_as_unorm8) {
+      uses_helper_linear_to_pwl_ = true;
       Open(fmt::format(
           "if ((xe_sys[{}] & {}) != 0u)", flags_dword,
           U(uint32_t(DxbcShaderTranslator::kSysFlag_ConvertColor0ToGamma)
             << i)));
-      Line("{}.xyz = fast::saturate({}.xyz);", c, c);
-      for (uint32_t j = 0; j < 3; ++j) {
-        PreSaturatedLinearToPWLGamma(fmt::format("{}.{}", c, kComp[j]));
-      }
+      Line("{}.xyz = xe_linear_to_pwl3(fast::saturate({}.xyz));", c, c);
       Close();
     }
     if (i == 0) {
@@ -3726,21 +4100,99 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
 
   const Shader& shader = current_shader();
   Modification m = modification();
+  const bool is_domain_vs =
+      is_vertex_shader() &&
+      IsNativeDomainType(m.vertex.host_vertex_shader_type);
+  if (is_domain_vs) {
+    uses_helper_bswap_ = true;
+  }
   std::string s;
   s += "// Fable II native Xenos->MSL translation (metal_msl_translator.cc)\n";
   s += "#pragma METAL fp math_mode(safe)\n";
   s += "#pragma METAL fp contract(off)\n";
   s += "#include <metal_stdlib>\nusing namespace metal;\n";
-  // DXBC frc as the converter's code computes it: x - floor(x) (NaN for
-  // +-Infinity). MSL fract() compiled from source returns 0 there.
-  s += "template <typename T> static inline T xe_frc(T x) { return x - "
-       "fast::floor(x); }\n";
-  // getWeights lerp factors: non-finite coordinates give 0 (a saturated
-  // fixed-point coordinate has no fraction); finite ones are unchanged.
-  // Bit tests, not isnan, so fast math cannot drop the guard.
-  s += "static inline float4 xe_weights_frc(float4 x) { "
-       "x = select(x, float4(0.0f), (as_type<uint4>(x) & 0x7FFFFFFFu) >= 0x7F800000u); "
-       "return x - floor(x); }\n";
+  if (uses_helper_frc_) {
+    // DXBC frc as the converter's code computes it: x - floor(x) (NaN for
+    // +-Infinity). MSL fract() compiled from source returns 0 there.
+    s += "template <typename T> static inline T xe_frc(T x) { return x - "
+         "fast::floor(x); }\n";
+  }
+  if (uses_helper_weights_frc_) {
+    // getWeights lerp factors: non-finite coordinates give 0 (a saturated
+    // fixed-point coordinate has no fraction); finite ones are unchanged.
+    // Bit tests, not isnan, so fast math cannot drop the guard.
+    s += "static inline float4 xe_weights_frc(float4 x) { "
+         "x = select(x, float4(0.0f), (as_type<uint4>(x) & 0x7FFFFFFFu) >= 0x7F800000u); "
+         "return x - floor(x); }\n";
+  }
+  if (uses_helper_mul_ || uses_helper_dp_) {
+    // Xenos Shader Model 3 multiplication: +-0 or denormal * anything = +0.
+    s += "template <typename T> static inline T xe_mul(T a, T b) { "
+         "return select(a * b, T(0.0f), fast::min(abs(a), abs(b)) == 0.0f); }\n";
+  }
+  if (uses_helper_dp_) {
+    s += "static inline float xe_dp4(float4 a, float4 b) { float4 p = xe_mul(a, b); return ((p.x + p.y) + p.z) + p.w; }\n";
+    s += "static inline float xe_dp4_sq(float4 a) { float4 p = a * a; return ((p.x + p.y) + p.z) + p.w; }\n";
+    s += "static inline float xe_dp3(float3 a, float3 b) { float3 p = xe_mul(a, b); return (p.x + p.y) + p.z; }\n";
+    s += "static inline float xe_dp3_sq(float3 a) { float3 p = a * a; return (p.x + p.y) + p.z; }\n";
+    s += "static inline float xe_dp2add(float2 a, float2 b, float c) { float2 p = xe_mul(a, b); return (p.x + p.y) + c; }\n";
+    s += "static inline float xe_dp2add_sq(float2 a, float c) { float2 p = a * a; return (p.x + p.y) + c; }\n";
+  }
+  if (uses_helper_bswap_) {
+    s += "template <typename T> static inline T xe_bswap(T v, uint e) { "
+         "if (e == 1u || e == 2u) { v = ((v & 0x00FF00FFu) * 256u) + ((v >> 8u) & 0x00FF00FFu); } "
+         "if (e == 2u || e == 3u) { v = (v >> 16u) | (v << 16u); } return v; }\n";
+  }
+  if (uses_helper_pwl_to_linear_) {
+    s += fmt::format(
+        "static inline float4 xe_pwl_to_linear4(float4 v) {{\n"
+        "  bool4 hi = v >= {0};\n"
+        "  bool4 gt = v >= select(float4({1}), float4({2}), hi);\n"
+        "  float4 s = select(select(float4({3}), float4({4}), gt), select(float4({5}), float4({6}), gt), hi);\n"
+        "  float4 o = select(select(float4(0.0f), float4({7}), gt), select(float4({8}), float4({9}), gt), hi);\n"
+        "  v = fast::saturate(v) * {10};\n"
+        "  v = fma(v, s, o);\n"
+        "  v = v + fast::trunc(v * s);\n"
+        "  return v * {11};\n"
+        "}}\n",
+        F(96.0f / 255.0f), F(64.0f / 255.0f), F(192.0f / 255.0f),
+        F(1.0f / 1024.0f), F(2.0f / 1024.0f), F(4.0f / 1024.0f),
+        F(8.0f / 1024.0f), F(-64.0f), F(-256.0f), F(-1024.0f),
+        F(255.0f * 1024.0f), F(1.0f / 1023.0f));
+  }
+  if (uses_helper_tex_post_) {
+    s += "static inline float4 xe_tex_post(float4 v, uint4 sg, uint f1, uint f3) {\n"
+         "  if (any(sg >= 2u)) {\n"
+         "    v = select(v, fma(v, 2.0f, -1.0f), sg == 2u);\n"
+         "    if (any(sg == 3u)) { v = select(v, xe_pwl_to_linear4(v), sg == 3u); }\n"
+         "  }\n"
+         "  uint fmt = f1 & 63u;\n"
+         "  if ((f3 & 1u) != 0u) {\n"
+         "    uint m = fmt & 31u;\n"
+         "    float sc = (fmt < 32u) ? (((0x07000000u >> m) & 1u) ? 65535.0f : (((0x4744u >> m) & 1u) ? 255.0f : 1.0f)) : 1.0f;\n"
+         "    v = select(v, v * sc, sg == 0u);\n"
+         "  } else if ((((fmt < 32u) ? 0x0723E7FCu : 0x5DC60000u) >> (fmt & 31u)) & 1u) {\n"
+         "    float4 q = rint(v * 65536.0f) * (1.0f / 65536.0f);\n"
+         "    v = select(v, q, sg == 0u);\n"
+         "  }\n"
+         "  float ea = as_type<float>((uint(extract_bits(as_type<int>(f3), 13, 6)) << 23u) + 0x3F800000u);\n"
+         "  return v * ea;\n"
+         "}\n";
+  }
+  if (uses_helper_linear_to_pwl_) {
+    s += fmt::format(
+        "static inline float3 xe_linear_to_pwl3(float3 v) {{\n"
+        "  bool3 hi = v >= {0};\n"
+        "  bool3 gt = v >= select(float3({1}), float3({2}), hi);\n"
+        "  float3 s = select(select(float3({3}), float3({4}), gt), select(float3({5}), float3({6}), gt), hi);\n"
+        "  float3 o = select(select(float3(0.0f), float3({7}), gt), select(float3({8}), float3({9}), gt), hi);\n"
+        "  return fma(fast::trunc(v * s), {10}, o);\n"
+        "}}\n",
+        F(128.0f / 1023.0f), F(64.0f / 1023.0f), F(512.0f / 1023.0f),
+        F(1023.0f), F(1023.0f / 2.0f), F(1023.0f / 4.0f), F(1023.0f / 8.0f),
+        F(32.0f / 255.0f), F(64.0f / 255.0f), F(128.0f / 255.0f),
+        F(1.0f / 255.0f));
+  }
   s += "struct XeTex2DA { uint64_t va; texture2d_array<float> t; uint64_t meta; };\n";
   s += "struct XeTex3D { uint64_t va; texture3d<float> t; uint64_t meta; };\n";
   s += "struct XeTexCube { uint64_t va; texturecube<float> t; uint64_t meta; };\n";
@@ -3823,35 +4275,43 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
     }
   }
   s += "};\n";
-  // Bounds-checked dword load from the shared memory (out of range reads 0,
-  // like the converter's code).
-  s += "static inline uint xe_shared_load(constant XeBuf* b, uint byte_address) "
-       "{ uint i = byte_address >> 2u; return (i < (uint(b[0].size) >> 2u)) ? "
-       "b[0].va[i] : 0u; }\n";
-  // DXBC f32tof16 as the converter's code computes it: round toward zero
-  // (MSL's half() conversion rounds to nearest even).
-  s += "static inline uint4 xe_f32_to_f16(float4 x) { uint4 f = as_type<uint4>(x); "
-       "uint4 sg = (f >> 16u) & 0x8000u; uint4 a = f & 0x7FFFFFFFu; uint4 e = a >> 23u; "
-       "uint4 m = (a & 0x7FFFFFu) | 0x800000u; "
-       "uint4 nrm = ((e - 112u) << 10u) | ((a >> 13u) & 0x3FFu); "
-       "uint4 den = m >> min(126u - e, 31u); "
-       "uint4 r = select(select(nrm, den, e < 113u), 0u, e < 103u); "
-       "r = select(r, uint4(0x7BFFu), e >= 143u && a < 0x7F800000u); "
-       "r = select(r, uint4(0x7C00u), a == 0x7F800000u); "
-       "r = select(r, 0x7C00u | 0x200u | ((a >> 13u) & 0x3FFu), a > 0x7F800000u); "
-       "return sg | r; }\n";
-  // Memory export (bounds-checked like the loads; out of range is dropped).
-  s += "static inline void xe_shared_store(constant XeBuf* b, uint byte_address, "
-       "uint v) { uint i = byte_address >> 2u; if (i < (uint(b[0].size) >> 2u)) "
-       "b[0].va[i] = v; }\n";
-  s += "static inline void xe_shared_and(constant XeBuf* b, uint byte_address, uint "
-       "v) { uint i = byte_address >> 2u; if (i < (uint(b[0].size) >> 2u)) "
-       "atomic_fetch_and_explicit((device atomic_uint*)(b[0].va + i), v, "
-       "memory_order_relaxed); }\n";
-  s += "static inline void xe_shared_or(constant XeBuf* b, uint byte_address, uint "
-       "v) { uint i = byte_address >> 2u; if (i < (uint(b[0].size) >> 2u)) "
-       "atomic_fetch_or_explicit((device atomic_uint*)(b[0].va + i), v, "
-       "memory_order_relaxed); }\n";
+  if (uses_helper_shared_load_) {
+    // Bounds-checked dword load from the shared memory (out of range reads 0,
+    // like the converter's code).
+    s += "static inline uint xe_shared_load(constant XeBuf* b, uint byte_address) "
+         "{ uint i = byte_address >> 2u; return (i < (uint(b[0].size) >> 2u)) ? "
+         "b[0].va[i] : 0u; }\n";
+    s += "static inline uint xe_vload(constant XeBuf* b, uint addr, uint end) "
+         "{ return (addr < end) ? xe_shared_load(b, addr) : 0u; }\n";
+  }
+  if (uses_helper_f32_to_f16_) {
+    // DXBC f32tof16 as the converter's code computes it: round toward zero
+    // (MSL's half() conversion rounds to nearest even).
+    s += "static inline uint4 xe_f32_to_f16(float4 x) { uint4 f = as_type<uint4>(x); "
+         "uint4 sg = (f >> 16u) & 0x8000u; uint4 a = f & 0x7FFFFFFFu; uint4 e = a >> 23u; "
+         "uint4 m = (a & 0x7FFFFFu) | 0x800000u; "
+         "uint4 nrm = ((e - 112u) << 10u) | ((a >> 13u) & 0x3FFu); "
+         "uint4 den = m >> min(126u - e, 31u); "
+         "uint4 r = select(select(nrm, den, e < 113u), 0u, e < 103u); "
+         "r = select(r, uint4(0x7BFFu), e >= 143u && a < 0x7F800000u); "
+         "r = select(r, uint4(0x7C00u), a == 0x7F800000u); "
+         "r = select(r, 0x7C00u | 0x200u | ((a >> 13u) & 0x3FFu), a > 0x7F800000u); "
+         "return sg | r; }\n";
+  }
+  if (uses_helper_shared_memexport_) {
+    // Memory export (bounds-checked like the loads; out of range is dropped).
+    s += "static inline void xe_shared_store(constant XeBuf* b, uint byte_address, "
+         "uint v) { uint i = byte_address >> 2u; if (i < (uint(b[0].size) >> 2u)) "
+         "b[0].va[i] = v; }\n";
+    s += "static inline void xe_shared_and(constant XeBuf* b, uint byte_address, uint "
+         "v) { uint i = byte_address >> 2u; if (i < (uint(b[0].size) >> 2u)) "
+         "atomic_fetch_and_explicit((device atomic_uint*)(b[0].va + i), v, "
+         "memory_order_relaxed); }\n";
+    s += "static inline void xe_shared_or(constant XeBuf* b, uint byte_address, uint "
+         "v) { uint i = byte_address >> 2u; if (i < (uint(b[0].size) >> 2u)) "
+         "atomic_fetch_or_explicit((device atomic_uint*)(b[0].va + i), v, "
+         "memory_order_relaxed); }\n";
+  }
 #if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
   // iOS Simulator does not support nested argument buffer pointers; bind the 6 descriptor tables directly.
   constexpr const char* kSimHeapEntryParams =
@@ -3941,16 +4401,8 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
         std::string endian = fmt::format(
             "xe_tl.sys[{}]", offsetof(SystemConstants, vertex_index_endian) / 4);
         s += fmt::format(
-            "  if (xe_td.indexed != 0u && ({} == {}u || {} == {}u)) {{ xe_pi = "
-            "((xe_pi & 0x00FF00FFu) * 256u) + ((xe_pi >> 8u) & 0x00FF00FFu); "
-            "}}\n",
-            endian, uint32_t(xenos::Endian::k8in16), endian,
-            uint32_t(xenos::Endian::k8in32));
-        s += fmt::format(
-            "  if (xe_td.indexed != 0u && ({} == {}u || {} == {}u)) {{ xe_pi = "
-            "(xe_pi >> 16u) | (xe_pi << 16u); }}\n",
-            endian, uint32_t(xenos::Endian::k8in32), endian,
-            uint32_t(xenos::Endian::k16in32));
+            "  if (xe_td.indexed != 0u) {{ xe_pi = xe_bswap(xe_pi, {}); }}\n",
+            endian);
       }
       s += fmt::format(
           "  xe_pi = (xe_pi + xe_tl.sys[{}]) & 0x00FFFFFFu;\n",
@@ -4002,6 +4454,34 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
     for (uint32_t t : declared_flag_targets_) {
       s += fmt::format("  bool xe_j{} = false;\n", t);
     }
+    if (uses_local_smem_) {
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+      s += fmt::format(
+          "  constant XeBuf* xe_smem = ((xe_sys[{}] & {}) == 0u) ? xe_srv0 : xe_uav0;\n",
+          offsetof(SystemConstants, flags) / 4,
+          U(DxbcShaderTranslator::kSysFlag_SharedMemoryIsUAV));
+#else
+      s += fmt::format(
+          "  constant XeBuf* xe_smem = ((xe_sys[{}] & {}) == 0u) ? xe_tl.srv0 : xe_tl.uav0;\n",
+          offsetof(SystemConstants, flags) / 4,
+          U(DxbcShaderTranslator::kSysFlag_SharedMemoryIsUAV));
+#endif
+    }
+    if (uses_local_vfetch_) {
+      s += "  int xe_vfetch_address = 0;\n";
+    }
+    if (vertex_pse_written_ ||
+        (shader.writes_point_size_edge_flag_kill_vertex() & 0b100) ||
+        ((config_.points_mesh || config_.expand_points) &&
+         m.vertex.output_point_size)) {
+      s += "  float4 xe_pse = float4(-1.0f, 0.0f, 0.0f, 0.0f);\n";
+    }
+    if (uses_local_ps_) s += "  float ps = 0.0f;\n";
+    if (uses_local_p0_) s += "  bool p0 = false;\n";
+    if (uses_local_a0_) s += "  int a0 = 0;\n";
+    if (uses_local_aL_) s += "  int xe_aL = 0;\n";
+    if (uses_local_grad_h_lod_) s += "  float4 xe_grad_h_lod = float4(0.0f);\n";
+    if (uses_local_grad_v_) s += "  float4 xe_grad_v = float4(0.0f);\n";
     s += "  XeVOut xe_out;\n";
     s += body_;
     s += "  return xe_out;\n}\n";
@@ -4173,6 +4653,12 @@ std::vector<uint8_t> MslShaderTranslator::CompleteTranslation() {
   for (uint32_t t : declared_flag_targets_) {
     s += fmt::format("  bool xe_j{} = false;\n", t);
   }
+  if (uses_local_ps_) s += "  float ps = 0.0f;\n";
+  if (uses_local_p0_) s += "  bool p0 = false;\n";
+  if (uses_local_a0_) s += "  int a0 = 0;\n";
+  if (uses_local_aL_) s += "  int xe_aL = 0;\n";
+  if (uses_local_grad_h_lod_) s += "  float4 xe_grad_h_lod = float4(0.0f);\n";
+  if (uses_local_grad_v_) s += "  float4 xe_grad_v = float4(0.0f);\n";
   if (any_out) {
     s += "  XeOut xe_out;\n";
   }

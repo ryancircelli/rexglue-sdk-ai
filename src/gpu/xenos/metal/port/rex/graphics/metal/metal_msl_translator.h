@@ -129,7 +129,7 @@ class MslShaderTranslator : public ShaderTranslator {
                                  const std::vector<MslBakedDword>& baked);
 
   // Version of the emitted code; part of any cache key.
-  static constexpr uint32_t kVersion = 2;
+  static constexpr uint32_t kVersion = 3;
 
  protected:
   void Reset() override;
@@ -167,6 +167,7 @@ class MslShaderTranslator : public ShaderTranslator {
     bool abs = false;
     bool neg = false;
     std::string Vec() const;
+    std::string Masked(uint32_t mask) const;
     std::string Comp(uint32_t i) const;
   };
 
@@ -190,7 +191,15 @@ class MslShaderTranslator : public ShaderTranslator {
   std::string BoolConstant(uint32_t index) const;
 
   Operand LoadOperand(const InstructionOperand& operand);
+  bool ResolveResultTarget(const InstructionResult& result, std::string& dest,
+                           bool& scalar_dest, bool& is_clamped);
+  void StoreConstantComponents(const std::string& dest, uint32_t constant_mask,
+                               uint32_t constant_1_mask);
   void StoreResult(const InstructionResult& result, const std::string& value4);
+  void StoreScalarResult(const InstructionResult& result,
+                         const std::string& scalar_expr);
+  void StoreMaskedResult(const InstructionResult& result, uint32_t written_mask,
+                         const std::string& value_expr);
 
   // Control flow (mirrors DxbcShaderTranslator).
   void UpdateExecConditionals(ParsedExecInstruction::Type type,
@@ -200,12 +209,10 @@ class MslShaderTranslator : public ShaderTranslator {
   void CloseInstructionPredication();
 
   void EmitVectorOp(const ParsedAluInstruction& instr, std::string& result,
-                    bool& predicate_written);
+                    bool& result_is_scalar, bool& stored_directly,
+                    bool can_direct_store, bool& predicate_written);
   void EmitScalarOp(const ParsedAluInstruction& instr, bool& predicate_written);
   void KillPixel(const std::string& condition);
-
-  void PWLGammaToLinear(const std::string& value);
-  void PreSaturatedLinearToPWLGamma(const std::string& value);
 
   void CompletePixelShader();
   void DeclareMemExport();
@@ -244,6 +251,27 @@ class MslShaderTranslator : public ShaderTranslator {
   bool uses_sample_mask_out_ = false;
   bool writes_depth_out_ = false;
   bool depth_out_less_equal_ = false;
+
+  // On-demand MSL helper functions and local state declarations.
+  bool uses_helper_frc_ = false;
+  bool uses_helper_weights_frc_ = false;
+  bool uses_helper_shared_load_ = false;
+  bool uses_helper_f32_to_f16_ = false;
+  bool uses_helper_shared_memexport_ = false;
+  bool uses_helper_bswap_ = false;
+  bool uses_helper_mul_ = false;
+  bool uses_helper_dp_ = false;
+  bool uses_helper_pwl_to_linear_ = false;
+  bool uses_helper_linear_to_pwl_ = false;
+  bool uses_helper_tex_post_ = false;
+  bool uses_local_ps_ = false;
+  bool uses_local_p0_ = false;
+  bool uses_local_a0_ = false;
+  bool uses_local_aL_ = false;
+  bool uses_local_grad_h_lod_ = false;
+  bool uses_local_grad_v_ = false;
+  bool uses_local_vfetch_ = false;
+  bool uses_local_smem_ = false;
 
   // Exec / instruction predication state (as in the DXBC translator).
   static constexpr uint32_t kBoolNone = UINT32_MAX;
