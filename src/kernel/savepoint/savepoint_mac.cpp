@@ -25,7 +25,6 @@
 #include <vector>
 
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <mach/semaphore.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
@@ -36,6 +35,7 @@
 #include <rex/kernel/object/kernel_thread.h>
 #include <rex/kernel/thread_state.h>
 #include <rex/logging/log_category.h>
+#include <rex/ui/ios_host_surface_c.h>
 #include <rex/memory/virtual_memory.h>
 #include <rex/xam/content_manager.h>
 
@@ -112,13 +112,14 @@ void CollectRegionsImpl(BaseHeap* heap, u32 space, const u8* membase, std::vecto
         const u8* page = membase + addr + offset;
         bool readable = true;
         for (size_t host_offset = 0; host_offset < page_size; host_offset += host_page_size) {
-          mach_vm_address_t region = reinterpret_cast<mach_vm_address_t>(page + host_offset);
-          const mach_vm_address_t target = region;
-          mach_vm_size_t region_size = 0;
+          // vm_region_64, not mach_vm_region: the iOS SDK refuses <mach/mach_vm.h>; both are 64-bit on arm64.
+          vm_address_t region = reinterpret_cast<vm_address_t>(page + host_offset);
+          const vm_address_t target = region;
+          vm_size_t region_size = 0;
           vm_region_basic_info_data_64_t region_info{};
           mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
           mach_port_t object = MACH_PORT_NULL;
-          const kern_return_t result = mach_vm_region(
+          const kern_return_t result = vm_region_64(
               mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
               reinterpret_cast<vm_region_info_t>(&region_info), &count, &object);
           if (object != MACH_PORT_NULL) {
@@ -586,6 +587,25 @@ void AtSafePoint(u32 frame) {
   std::string path;
   u64 request;
   if (!TakeRequest(frame, op, path, request)) return;
+  const auto finish = [request](std::string reply) {
+    {
+      std::lock_guard lock(g_mutex);
+      if (request != g_request) return;
+      g_reply = std::move(reply);
+      g_done = true;
+      g_requested.store(false, std::memory_order_release);
+    }
+    g_cv.notify_all();
+  };
+  // A save or load ends the open Metal command buffer, whose commit waits for the foreground:
+  // refuse instead of holding the caller until the app comes back.
+  if (rex_ios_is_backgrounded()) {
+    if (g_armed) {
+      g_armed = 0;
+      ReleaseVdSwapSafePoint();
+    }
+    return finish("error the app is in the background (save before rex_ios_set_backgrounded(true))");
+  }
   // A save first lets the title's render thread reach its next VdSwap while this thread (the
   // command processor) keeps running: a frame that waits in game code for the GPU (ring space, a
   // fence) cannot get there while the capture holds the command processor, and was then saved
@@ -618,14 +638,7 @@ void AtSafePoint(u32 frame) {
   } else {
     reply = LoadInProcess(path.empty() ? own : path, frame);
   }
-  {
-    std::lock_guard lock(g_mutex);
-    if (request != g_request) return;
-    g_reply = reply;
-    g_done = true;
-    g_requested.store(false, std::memory_order_release);
-  }
-  g_cv.notify_all();
+  finish(std::move(reply));
 }
 
 std::string Control(std::string_view op, u32 timeout_ms) {

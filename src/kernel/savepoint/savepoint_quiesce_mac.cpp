@@ -140,12 +140,18 @@ bool BuildUuid(u8 out[16]) {
     out[k] ^= uuid[k];
   }
   const auto dir = std::filesystem::path(_dyld_get_image_name(0)).parent_path();
+  std::vector<std::filesystem::path> binaries;
   std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    const std::string file = entry.path().filename().string();
-    if (!file.ends_with(".dylib")) {
-      continue;
+  // An iOS app keeps its libraries in Frameworks/, as .dylib files or .framework bundles.
+  for (const auto& folder : {dir, dir / "Frameworks"}) {
+    for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+      const auto& path = entry.path();
+      if (path.extension() == ".dylib") binaries.push_back(path);
+      if (path.extension() == ".framework") binaries.push_back(path / path.stem());
     }
+  }
+  for (const auto& binary : binaries) {
+    const std::string file = binary.filename().string();
     // Host-only driver/support dylibs never hold recompiled guest code or appear on quiesced
     // guest stacks; excluding them lets dylib-swap A/B GPU/UI/APU/HID changes against golden
     // savepoints without weakening guest-code build matching.
@@ -156,7 +162,7 @@ bool BuildUuid(u8 out[16]) {
       continue;
     }
     std::vector<u8> head(64 * 1024);
-    FILE* f = std::fopen(entry.path().c_str(), "rb");
+    FILE* f = std::fopen(binary.c_str(), "rb");
     if (!f) {
       continue;
     }

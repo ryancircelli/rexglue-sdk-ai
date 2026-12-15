@@ -29,11 +29,11 @@ bool LoadAtLaunch(const std::string&) {
 }
 
 std::string Check(const std::string&) {
-  return "save points are not in this engine build (macOS only)";
+  return "save points are not in this engine build (Apple only)";
 }
 
 std::string Control(std::string_view, u32) {
-  return "error savepoint is not in this engine build (macOS only)";
+  return "error savepoint is not in this engine build (Apple only)";
 }
 
 }  // namespace rex::kernel::savepoint
@@ -47,6 +47,6 @@ extern "C" REX_KERNEL_API void rex_savepoint_call(const char* operation, const c
   if (out) {
     *out = operation && std::string_view(operation) == "check"
                ? "save points are not in this engine build"
-               : "error savepoint is not in this engine build (macOS only)";
+               : "error savepoint is not in this engine build (Apple only)";
   }
 }

@@ -158,8 +158,8 @@ set(REXKERNEL_SOURCES
     xam/xam_stub.cpp
 )
 
-# Save points park threads and rewrite host stacks with Mach calls: macOS arm64 only.
-if (APPLE AND NOT IOS)
+# Save points park threads and rewrite host stacks with Mach calls: Apple arm64 (macOS and iOS).
+if (APPLE)
   list(
     APPEND
     REXKERNEL_SOURCES

@@ -10,13 +10,11 @@
 #include <rex/kernel/savepoint_c.h>
 
 #include <atomic>
-#if defined(__APPLE__)
-#include <TargetConditionals.h>
-#endif
 #include <cstring>
 #include <string>
 
 #include <rex/kernel/savepoint.h>
+#include <rex/ui/ios_host_surface_c.h>
 
 #include "kernel/title_state.h"
 
@@ -34,7 +32,7 @@ void SetError(char* buf, size_t cap, const std::string& message) {
 }  // namespace
 
 extern "C" int rex_savepoint_is_available(void) {
-#if defined(__APPLE__) && !TARGET_OS_IPHONE  // save points are macOS only
+#if defined(__APPLE__)  // save points are Apple only (macOS and iOS)
   return rex::kernel::TitleState::GetActive() != nullptr ? 1 : 0;
 #else
   return 0;
@@ -50,6 +48,11 @@ extern "C" int rex_savepoint_capture(const char* path_utf8, char* err_buf, size_
   if (!rex_savepoint_is_available()) {
     SetError(err_buf, err_cap, "no title is running");
     return -2;
+  }
+  // The capture commits Metal work, which waits for the foreground: refuse rather than block.
+  if (rex_ios_is_backgrounded()) {
+    SetError(err_buf, err_cap, "the app is in the background (save before rex_ios_set_backgrounded(true))");
+    return -5;
   }
   if (g_capturing.exchange(true)) {
     SetError(err_buf, err_cap, "a capture is already running");
