@@ -41,6 +41,7 @@
 #include "rex/graphics/shaders/bytecode/metal/apply_gamma_table_cs.h"
 #include "rex/ui/metal/metal_provider.h"
 #include "rex/ui/metal/metal_spatial_scaler.h"
+#include <rex/ui/fps_telemetry_c.h>
 #include "rex/ui/shaders/bytecode/metal/guest_output_bilinear_dither_ps.h"
 #include "rex/ui/shaders/bytecode/metal/guest_output_bilinear_ps.h"
 #include "rex/ui/shaders/bytecode/metal/guest_output_triangle_strip_rect_vs.h"
@@ -115,6 +116,48 @@ bool TestDrawableOverride(uint32_t& width, uint32_t& height) {
 // Filter used for the last presented guest output: 0 none yet, 1 bilinear, 2 MetalFX spatial.
 // One relaxed store per present; read by the F9 FPS counter (fable2_present_filter below).
 std::atomic<int> g_present_filter{0};
+
+// Live FPS for the launcher HUD (fps_telemetry_c.h). Written only by the paint thread; a reset from
+// another thread just raises this flag, so the paint thread's counters are never touched concurrently.
+std::atomic<bool> g_fps_reset_pending{true};
+
+void ResetFpsTelemetry() {
+  g_fps_reset_pending.store(true, std::memory_order_release);
+  rex_runtime_reset_fps();
+}
+
+// One call per present. guest_submission identifies the guest frame shown (0 for a generated frame).
+void ReportPresentedFrame(uint64_t guest_submission, bool frame_gen, bool upscale) {
+  using Clock = std::chrono::steady_clock;
+  static Clock::time_point window_start;
+  static uint64_t last_submission, presents, guest_frames;
+  static RexFpsTelemetry telemetry;
+  const Clock::time_point present_time = Clock::now();
+  if (g_fps_reset_pending.exchange(false, std::memory_order_acq_rel)) {
+    window_start = present_time;
+    last_submission = presents = guest_frames = 0;
+    telemetry = RexFpsTelemetry{};
+  }
+  ++telemetry.frame_count;
+  ++presents;
+  if (guest_submission && guest_submission != last_submission) {
+    last_submission = guest_submission;
+    ++guest_frames;
+  }
+  const double seconds = std::chrono::duration<double>(present_time - window_start).count();
+  if (seconds >= 0.5) {
+    // Half-second windows blended halfway into the previous rate: steady digits that still follow a change within ~1 s.
+    auto smooth = [](float previous, double rate) { return float(previous > 0 ? (previous + rate) * 0.5 : rate); };
+    telemetry.display_fps = smooth(telemetry.display_fps, presents / seconds);
+    telemetry.game_fps = smooth(telemetry.game_fps, guest_frames / seconds);
+    telemetry.frame_time_ms = telemetry.game_fps > 0 ? 1000.0f / telemetry.game_fps : 0.0f;
+    window_start = present_time;
+    presents = guest_frames = 0;
+  }
+  telemetry.frame_gen_active = frame_gen;
+  telemetry.upscale_active = upscale;
+  rex_runtime_report_fps(&telemetry);
+}
 }  // namespace
 
 namespace rex {
@@ -222,6 +265,7 @@ bool MetalPresenter::Initialize() {
 }
 
 void MetalPresenter::Shutdown() {
+  ResetFpsTelemetry();
   CloseFrameCaptures();
   CloseScreenCaptures();
   frame_interp::StopPresentThread();
@@ -1142,6 +1186,8 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
       metal::frame_log::Record("present_submit", measured_frame_id);
     }
     [command_buffer commit];
+    ReportPresentedFrame(fi_generated ? 0 : fi_await_submission, true,
+                         g_present_filter.load(std::memory_order_relaxed) == 2);
     frame_interp::SubmitPresent((__bridge void*)metal_layer_, (__bridge void*)command_queue_,
                                 (__bridge void*)drawable_texture, fi_generated, fi_generated ? 0.0 : fi_ready,
                                 fi_generated ? 0 : measured_frame_id,
@@ -1199,6 +1245,7 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
   }
   [command_buffer presentDrawable:drawable];
   [command_buffer commit];
+  ReportPresentedFrame(fi_await_submission, false, g_present_filter.load(std::memory_order_relaxed) == 2);
 
   return PaintResult::kPresented;
   };
@@ -1448,6 +1495,7 @@ MetalPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
 }
 
 void MetalPresenter::DriverDisconnectPaintingFromSurface() {
+  ResetFpsTelemetry();
   if (fi_layer_on_) {
     // Frame generation: queued presents target this layer; drop them and the history.
     frame_interp::StopPresentThread();
