@@ -3078,6 +3078,8 @@ bool LowerOne(uint32_t w, uint32_t pc, Lowered& out, std::vector<Lowered>& extra
   const uint32_t sd = GprSlot(d), sa = GprSlot(a), sb = GprSlot(b);
   if (LowerMemory(w, out, fwd, ffwd))
     return true;
+  // LowerMemory claims frD for FP loads up front; mtfsf and mffs must not inherit that claim.
+  out.ffwd_out = kFwdUnknown;
   // VMX and VMX128 handlers read and write VRs, VSCR and CR6 only.
   if (Op(w) == 4 || Op(w) == 5 || Op(w) == 6)
     out.fwd_out = kFwdKeep;

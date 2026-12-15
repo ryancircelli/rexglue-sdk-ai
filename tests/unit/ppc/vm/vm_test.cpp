@@ -789,6 +789,34 @@ void SetupFusionEdges(GuestMemory& m, PPCContext& c) {
 
 }  // namespace
 
+TEST_CASE("mtfsf and mffs do not leave a stale FPR forward for the next store", "[ppc_vm]") {
+  // mtfsf with L set has 16 in the frD field position; mffs writes frD without forwarding it.
+  constexpr uint32_t kMtfsfL = 63u << 26 | 1u << 25 | 7u << 17 | 1u << 16 | 2u << 11 | 711u << 1;
+  constexpr uint32_t kMffsF16 = 63u << 26 | 16u << 21 | 583u << 1;
+  for (const bool fuse : {false, true}) {
+    GuestMemory mem;
+    ppcasm::Asm a(kCode);
+    a.lis(4, kData >> 16);
+    a.lfd(22, 0, 4);  // ffwd now holds f22
+    a.Emit(kMtfsfL);
+    a.stfs(16, 8, 4);
+    a.lfd(22, 0, 4);
+    a.Emit(kMffsF16);
+    a.stfs(16, 12, 4);
+    a.blr();
+    a.Place(mem.base);
+    mem.Put32(kData, 0x3FF00000);  // f22 = 1.0: a stale forward would store 0x3F800000
+    PPCContext ctx;
+    ResetContext(ctx);
+    ctx.f16.f64 = -2147483648.0;
+    Vm vm(VmOptions{.fuse = fuse});
+    REQUIRE(vm.Call(ctx, mem.base, kCode));
+    INFO("fuse " << fuse);
+    CHECK(mem.Get32(kData + 8) == 0xCF000000u);
+    CHECK(mem.Get32(kData + 12) == rex::ppc::DoubleToSingle(ctx.f16.f64));
+  }
+}
+
 TEST_CASE("Superinstructions match unfused lowering on aliasing and control flow edges",
           "[ppc_vm]") {
   GuestMemory mem[2];
