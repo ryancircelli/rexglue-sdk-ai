@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -33,6 +34,8 @@ GlobalIOSHostSurfaceStore& Store() {
 struct GlobalIOSLifecycleStore {
   std::mutex mutex;
   std::atomic<bool> shutdown_requested{false};
+  std::atomic<bool> backgrounded{false};
+  std::condition_variable foreground_cv;  // signalled on resume and on shutdown request
   void (*shutdown_handler)(rex::i32) = nullptr;
   std::string pending_relaunch_module;
   std::string pending_relaunch_args;
@@ -151,6 +154,7 @@ REX_IOS_HOST_SURFACE_C_API void rex_ios_request_shutdown(void) {
     store.pending_relaunch_args.clear();
     handler = store.shutdown_handler;
   }
+  store.foreground_cv.notify_all();
   rex::ClearIncomingLaunch();
   (void)rex::TakeLaunchRequest();
 #if !defined(_WIN32)
@@ -164,6 +168,36 @@ REX_IOS_HOST_SURFACE_C_API void rex_ios_request_shutdown(void) {
 
 REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_is_shutdown_requested(void) {
   return LifecycleStore().shutdown_requested.load(std::memory_order_acquire) ? 1u : 0u;
+}
+
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_backgrounded(bool backgrounded) {
+  auto& store = LifecycleStore();
+  {
+    // Store under the mutex so a waiter cannot miss the wake between its check and its wait.
+    std::lock_guard lock(store.mutex);
+    store.backgrounded.store(backgrounded, std::memory_order_release);
+  }
+  if (!backgrounded) {
+    store.foreground_cv.notify_all();
+  }
+}
+
+REX_IOS_HOST_SURFACE_C_API bool rex_ios_is_backgrounded(void) {
+  return LifecycleStore().backgrounded.load(std::memory_order_acquire);
+}
+
+REX_IOS_HOST_SURFACE_C_API bool rex_ios_wait_while_backgrounded(void) {
+  auto& store = LifecycleStore();
+  const auto paused = [&store] {
+    return store.backgrounded.load(std::memory_order_acquire) &&
+           !store.shutdown_requested.load(std::memory_order_acquire);
+  };
+  if (!paused()) {
+    return false;
+  }
+  std::unique_lock lock(store.mutex);
+  store.foreground_cv.wait(lock, [&] { return !paused(); });
+  return true;
 }
 
 REX_IOS_HOST_SURFACE_C_API void rex_ios_set_pending_relaunch(const char* target_module,

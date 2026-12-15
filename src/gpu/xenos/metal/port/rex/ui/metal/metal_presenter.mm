@@ -49,10 +49,10 @@
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
-#include <rex/ui/ios_host_surface_c.h>
 #else
 #import <Cocoa/Cocoa.h>
 #endif
+#include <rex/ui/ios_host_surface_c.h>
 #include "gpu/xenos/host/surface.h"
 
 #import <Foundation/Foundation.h>
@@ -780,6 +780,11 @@ Presenter::PaintResult MetalPresenter::DriverPaintAndPresent(bool execute_ui_dra
 
   if (!command_queue_) {
     REXLOG_WARN("Metal DriverPaintAndPresent called without command queue");
+    return PaintResult::kNotPresented;
+  }
+
+  // iOS rejects command buffers committed in the background; this is the UI thread, so skip rather than wait.
+  if (rex_ios_is_backgrounded()) {
     return PaintResult::kNotPresented;
   }
 

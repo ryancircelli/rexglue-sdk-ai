@@ -7,6 +7,7 @@
 #ifndef REX_UI_IOS_HOST_SURFACE_C_H_
 #define REX_UI_IOS_HOST_SURFACE_C_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -106,6 +107,25 @@ REX_IOS_HOST_SURFACE_C_API uint8_t rex_ios_take_pending_relaunch(char* out_modul
  * game dylibs that do not call rex::SetGameRegistrar() themselves. Pass NULL to clear.
  */
 REX_IOS_HOST_SURFACE_C_API void rex_ios_set_game_registrar(void* fn);
+
+/**
+ * Tells the engine whether the iOS host app is in the background (call with true from
+ * willResignActive / didEnterBackground and false from didBecomeActive). iOS rejects Metal
+ * command buffers committed while backgrounded, so GPU threads pause their commits until
+ * this is cleared. Any thread. Defaults to false.
+ */
+REX_IOS_HOST_SURFACE_C_API void rex_ios_set_backgrounded(bool backgrounded);
+
+/** Returns true while the host has marked the app as backgrounded. */
+REX_IOS_HOST_SURFACE_C_API bool rex_ios_is_backgrounded(void);
+
+/**
+ * Blocks the calling GPU thread while the app is backgrounded. Returns at once when the app
+ * is foreground, on rex_ios_set_backgrounded(false), or once rex_ios_request_shutdown() has
+ * been called, so exit never deadlocks. Never call it from the main thread: the main thread
+ * delivers the resume. Returns true if it waited.
+ */
+REX_IOS_HOST_SURFACE_C_API bool rex_ios_wait_while_backgrounded(void);
 
 #ifdef __cplusplus
 }

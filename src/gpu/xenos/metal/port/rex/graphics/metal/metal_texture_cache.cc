@@ -15,6 +15,7 @@
 #include "rex/graphics/metal/metal_pass_merge.h"
 #include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/graphics/metal/metal_startup_parallel.h"
+#include <rex/ui/ios_host_surface_c.h>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -3561,6 +3562,7 @@ bool MetalTextureCache::TryGpuLoadTexture(Texture& texture, bool load_base,
     if (is_standalone()) {
       command_processor_->CommitStandaloneAndWait(cmd);
     } else {
+      rex_ios_wait_while_backgrounded();
       cmd->commit();
       hitch::Scope hitch_sync_scope(hitch::kSync);
       cmd->waitUntilCompleted();

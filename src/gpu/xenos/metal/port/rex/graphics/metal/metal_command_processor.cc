@@ -1,4 +1,5 @@
 #include <rex/platform/thread.h>
+#include <rex/ui/ios_host_surface_c.h>
 #include <rex/graphics/swap_hook.h>
 #include "rex/graphics/metal/metal_frame_log.h"
 #include "rex/graphics/metal/metal_readiness.h"
@@ -2458,6 +2459,7 @@ void MetalCommandProcessor::FlushCommandBufferAndWait(uint64_t timeout_ns,
                                                  wait_value);
     }
     EncodeMainCommandBufferEnd();
+    rex_ios_wait_while_backgrounded();
     current_command_buffer_->commit();
     const uint64_t trace_wait_start = gpu_time_trace::Now();
     if (wait_shared_event_) {
@@ -2487,6 +2489,7 @@ void MetalCommandProcessor::FlushCommandBufferAndWait(uint64_t timeout_ns,
         wait_value = ++wait_shared_event_value_;
         sync_cmd->encodeSignalEvent(wait_shared_event_, wait_value);
       }
+      rex_ios_wait_while_backgrounded();
       sync_cmd->commit();
       const uint64_t trace_wait_start = gpu_time_trace::Now();
       if (wait_shared_event_) {
@@ -3134,6 +3137,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   // Submit and wait for command buffer
   if (current_command_buffer_) {
     EncodeMainCommandBufferEnd();
+    rex_ios_wait_while_backgrounded();
     current_command_buffer_->commit();
     current_command_buffer_->release();
     current_command_buffer_ = nullptr;
@@ -13405,6 +13409,7 @@ void MetalCommandProcessor::CommitStandaloneAsync(MTL::CommandBuffer* cmd) {
   cmd->addCompletedHandler(^(MTL::CommandBuffer* completed_cmd) {
     completed_cmd->release();
   });
+  rex_ios_wait_while_backgrounded();
   cmd->commit();
 }
 
@@ -13412,6 +13417,7 @@ void MetalCommandProcessor::CommitStandaloneAndWait(MTL::CommandBuffer* cmd) {
   if (!cmd) {
     return;
   }
+  rex_ios_wait_while_backgrounded();
   cmd->commit();
   const uint64_t trace_wait_start = gpu_time_trace::Now();
   hitch::Scope hitch_scope(hitch::kSync);
@@ -14896,6 +14902,7 @@ void MetalCommandProcessor::EndCommandBuffer() {
 
   if (current_command_buffer_) {
     EncodeMainCommandBufferEnd();
+    rex_ios_wait_while_backgrounded();
     current_command_buffer_->commit();
     current_command_buffer_->release();
     current_command_buffer_ = nullptr;

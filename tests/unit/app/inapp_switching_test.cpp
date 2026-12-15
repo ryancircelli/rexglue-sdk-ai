@@ -15,12 +15,14 @@
 #include "kernel/title_image.h"
 #include "ui/ui_harness.h"
 #include "xam/xam_state.h"
+#include "base/app_state.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -364,4 +366,38 @@ TEST_CASE("C-ABI rex_ios_set_game_registrar binds and clears GameRegistrar",
   CHECK(rex::GetGameRegistrar() == &RegisterAlphaGame);
   rex_ios_set_game_registrar(nullptr);
   CHECK(rex::GetGameRegistrar() == nullptr);
+}
+
+TEST_CASE("C-ABI rex_ios_set_backgrounded pauses GPU waiters until resume or shutdown",
+          "[app][base][inapp_switching][ios]") {
+  using namespace std::chrono_literals;
+  rex::detail::ResetIOSShutdownState();
+  rex_ios_set_backgrounded(false);
+  CHECK_FALSE(rex_ios_is_backgrounded());
+  CHECK_FALSE(rex_ios_wait_while_backgrounded());  // foreground: no wait
+
+  // Resume wakes a waiter.
+  rex_ios_set_backgrounded(true);
+  CHECK(rex_ios_is_backgrounded());
+  auto waiter = std::async(std::launch::async, [] { return rex_ios_wait_while_backgrounded(); });
+  CHECK(waiter.wait_for(100ms) == std::future_status::timeout);
+  rex_ios_set_backgrounded(false);
+  REQUIRE(waiter.wait_for(5s) == std::future_status::ready);
+  CHECK(waiter.get());
+  CHECK_FALSE(rex_ios_is_backgrounded());
+
+  // A shutdown request wakes a waiter while still backgrounded, and later waits do not block.
+  rex_ios_set_backgrounded(true);
+  auto exiting = std::async(std::launch::async, [] { return rex_ios_wait_while_backgrounded(); });
+  CHECK(exiting.wait_for(100ms) == std::future_status::timeout);
+  rex_ios_request_shutdown();
+  const bool woke = exiting.wait_for(5s) == std::future_status::ready;
+  rex_ios_set_backgrounded(false);  // unblocks the future's destructor if the check failed
+  REQUIRE(woke);
+  CHECK(exiting.get());
+  rex_ios_set_backgrounded(true);
+  CHECK_FALSE(rex_ios_wait_while_backgrounded());
+
+  rex_ios_set_backgrounded(false);
+  rex::detail::ResetIOSShutdownState();
 }
