@@ -58,6 +58,7 @@ bool EndsStraightRun(const ppc_insn& insn) {
 }
 
 constexpr std::string_view kReleaseFence = "\tstd::atomic_thread_fence(std::memory_order_release);\n";
+constexpr std::string_view kAcquireFence = "\tstd::atomic_thread_fence(std::memory_order_acquire);\n";
 
 }  // namespace
 
@@ -419,6 +420,8 @@ struct SpinInsn {
   u32 word = 0;
   bool is_barrier = false;
   bool is_load = false;
+  bool is_store = false;
+  bool is_const_def = false;
   bool is_xform_load = false;
   bool is_reserve_load = false;
   bool is_pure_ctr_branch = false;
@@ -435,6 +438,10 @@ struct SpinInsn {
  * under non-volatile guest memory so LLVM can never hoist a shared-memory spin-wait load out of
  * a call-free, barrier-free loop or sink a preceding store past it.
  *
+ * Also identifies exit points of provably pure cross-thread spin-wait loops (store-free,
+ * barrier-free cycles whose loads all address loop-invariant or constant-materialized non-stack
+ * memory) so `load_order_acquire_fences` can emit a single acquire fence on loop exit.
+ *
  * A back-edge `B -> H` is skipped only when one of the following holds soundly:
  *  1. Every path from `H` to `B` crosses a host/guest call, midasm hook, barrier, or atomic CAS.
  *  2. The barrier-free cycle `S` contains zero guest memory loads (e.g. `memset` / `dcbz`).
@@ -444,8 +451,12 @@ struct SpinInsn {
  *     other writes to that GPR in `S` (e.g. `memcpy`, `strlen`, streaming loops).
  */
 void ComputeSpinBarrierLabels(const FunctionNode& node, const EmitContext& ctx,
-                              std::unordered_set<u32>& out_barriers) {
+                              std::unordered_set<u32>& out_barriers,
+                              std::unordered_set<u32>& out_spin_exit_after_branch,
+                              std::unordered_set<u32>& out_spin_exit_labels) {
   out_barriers.clear();
+  out_spin_exit_after_branch.clear();
+  out_spin_exit_labels.clear();
 
   std::vector<SpinInsn> insns;
   size_t total_words = 0;
@@ -567,17 +578,52 @@ void ComputeSpinBarrierLabels(const FunctionNode& node, const EmitContext& ctx,
               si.load_ra = static_cast<u8>((word >> 16) & 31u);
               si.load_rb = static_cast<u8>((word >> 11) & 31u);
               break;
+            case 135:  // stvebx
+            case 149:  // stdx
+            case 151:  // stwx
+            case 167:  // stvehx
+            case 181:  // stdux
+            case 183:  // stwux
+            case 199:  // stvewx
+            case 215:  // stbx
+            case 231:  // stvx
+            case 247:  // stbux
+            case 407:  // sthx
+            case 439:  // sthux
+            case 487:  // stvxl
+            case 661:  // stswx
+            case 662:  // stwbrx
+            case 663:  // stfsx
+            case 695:  // stfsux
+            case 725:  // stswi
+            case 727:  // stfdx
+            case 759:  // stfdux
+            case 918:  // sthbrx
+            case 983:  // stfiwx
+            case 1014: // dcbz
+              si.is_store = true;
+              break;
             default:
               break;
           }
         }
-      } else if (op == 14) {  // addi
+      } else if (op == 14) {  // addi / li
         const u32 rt = (word >> 21) & 31u;
         const u32 ra = (word >> 16) & 31u;
         const i16 simm = static_cast<i16>(word & 0xFFFFu);
-        if (rt != 0 && rt == ra && simm != 0) {
+        if (ra == 0) {
+          si.is_const_def = true;
+        } else if (rt != 0 && rt == ra && simm != 0) {
           si.self_update_reg = static_cast<u8>(rt);
         }
+      } else if (op == 15) {  // addis / lis
+        const u32 ra = (word >> 16) & 31u;
+        if (ra == 0) {
+          si.is_const_def = true;
+        }
+      } else if (op == 36 || op == 37 || op == 38 || op == 39 || op == 44 || op == 45 ||
+                 op == 47 || op == 52 || op == 53 || op == 54 || op == 55 || op == 62) {
+        si.is_store = true;
       } else if (op == 32 || op == 33 || op == 34 || op == 35 || op == 40 || op == 41 ||
                  op == 42 || op == 43 || op == 46 || op == 48 || op == 49 || op == 50 ||
                  op == 51) {
@@ -609,6 +655,13 @@ void ComputeSpinBarrierLabels(const FunctionNode& node, const EmitContext& ctx,
             si.is_xform_load = true;
             si.load_ra = static_cast<u8>((word >> 16) & 31u);
             si.load_rb = static_cast<u8>((word >> 11) & 31u);
+            break;
+          case PPC_INST_STVX128:
+          case PPC_INST_STVXL128:
+          case PPC_INST_STVLX128:
+          case PPC_INST_STVRX128:
+          case PPC_INST_STVEWX128:
+            si.is_store = true;
             break;
           default:
             break;
@@ -817,6 +870,57 @@ void ComputeSpinBarrierLabels(const FunctionNode& node, const EmitContext& ctx,
 
     if (!all_loads_varying) {
       out_barriers.insert(h_addr);
+
+      // Pure spin-wait loop detection for consumer acquire fences: store-free, barrier-free cycle
+      // where every load reads a loop-invariant (or constant-materialized) address and at least
+      // one load is non-stack. Such a loop can only terminate when another thread writes that word.
+      bool has_store = false;
+      bool has_non_stack_load = false;
+      u32 non_const_defs = 0;
+      for (size_t u : cycle_nodes) {
+        const SpinInsn& si = insns[u];
+        if (si.is_store) {
+          has_store = true;
+          break;
+        }
+        if (!si.is_const_def) {
+          non_const_defs |= rex::codegen::detail::GetRegisterEffects(
+                                rex::codegen::detail::DecodeInstruction(si.addr, si.word))
+                                .gpr_def;
+        }
+      }
+      if (!has_store) {
+        bool all_loads_invariant = true;
+        for (size_t u : cycle_nodes) {
+          const SpinInsn& si = insns[u];
+          if (!si.is_load)
+            continue;
+          if (si.load_ra != 1) {
+            has_non_stack_load = true;
+          }
+          const bool ra_written = si.load_ra != 0 && ((non_const_defs >> si.load_ra) & 1u) != 0;
+          const bool rb_written =
+              si.is_xform_load && si.load_rb != 0 && ((non_const_defs >> si.load_rb) & 1u) != 0;
+          if (ra_written || rb_written) {
+            all_loads_invariant = false;
+            break;
+          }
+        }
+        if (has_non_stack_load && all_loads_invariant) {
+          for (size_t u : cycle_nodes) {
+            const SpinInsn& si = insns[u];
+            if (si.falls_through && u + 1 < n && insns[u + 1].addr == si.addr + 4 &&
+                !bwd_seen[u + 1]) {
+              out_spin_exit_after_branch.insert(si.addr);
+            }
+            if (si.branch_target) {
+              if (const auto to = find_idx(*si.branch_target); to && !bwd_seen[*to]) {
+                out_spin_exit_labels.insert(insns[*to].addr);
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -859,6 +963,8 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
     std::unordered_set<size_t> labels;
     std::unordered_set<u32> unknown_labels;
     std::unordered_set<u32> spin_barrier_labels;
+    std::unordered_set<u32> spin_exit_after_branch;
+    std::unordered_set<u32> spin_exit_labels;
     std::string body;
     std::unordered_set<size_t> emitted_labels;
     std::unordered_map<u32, CSRState> pending_entries;
@@ -873,9 +979,13 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
   auto& labels = scratch.labels;
   auto& unknown_labels = scratch.unknown_labels;
   auto& spin_barrier_labels = scratch.spin_barrier_labels;
+  auto& spin_exit_after_branch = scratch.spin_exit_after_branch;
+  auto& spin_exit_labels = scratch.spin_exit_labels;
   labels.clear();
   unknown_labels.clear();
   spin_barrier_labels.clear();
+  spin_exit_after_branch.clear();
+  spin_exit_labels.clear();
   bool has_backward_branch = false;
 
   for (const auto& block : GetBlocks()) {
@@ -1017,8 +1127,10 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
     }
   }
 
-  if (ctx.config.non_volatile_memory && has_backward_branch) {
-    ComputeSpinBarrierLabels(*this, ctx, spin_barrier_labels);
+  if ((ctx.config.non_volatile_memory || ctx.config.load_order_acquire_fences) &&
+      has_backward_branch) {
+    ComputeSpinBarrierLabels(*this, ctx, spin_barrier_labels, spin_exit_after_branch,
+                             spin_exit_labels);
   }
 
   const MMIOClassification mmio = ClassifyFunctionMMIO(*this, ctx);
@@ -1159,6 +1271,145 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         counter_bumped[rd] = bump;
       }
     };
+    // config.load_order_acquire_fences: in a straight run, track non-stack word loads (lwz/lwa/ld)
+    // and CR fields set by comparing two distinct words from the same base register (ring head vs
+    // tail, write count vs read count, write ptr vs read ptr). On a conditional branch testing that
+    // CR field, emit an acquire fence so weakly ordered hosts (ARM64) cannot hoist payload loads
+    // above the synchronization check.
+    const auto insert_acquire_fence = [&](size_t at) {
+      if (body.compare(at, kAcquireFence.size(), kAcquireFence) != 0) {
+        body.insert(at, kAcquireFence);
+      }
+    };
+    const auto append_acquire_fence = [&] {
+      if (!body.ends_with(kAcquireFence)) {
+        body.append(kAcquireFence);
+      }
+    };
+    std::array<CounterSource, 32> acq_loaded{};
+    std::array<bool, 32> acq_pair_diff{};
+    std::array<bool, 8> acq_cr_pair{};
+    const auto acq_reset = [&] {
+      acq_loaded.fill({});
+      acq_pair_diff.fill(false);
+      acq_cr_pair.fill(false);
+    };
+    const auto is_same_base_pair = [&](u32 ra, u32 rb) {
+      const auto& a = acq_loaded[ra & 31];
+      const auto& b = acq_loaded[rb & 31];
+      return a.base != 0 && a.base == b.base && a.disp != b.disp;
+    };
+    const auto acquire_step = [&](const ppc_insn& in, u32 address, const u32* word, size_t at) {
+      const int in_id = ResolveID(in);
+      if (in_id == PPC_INST_SYNC || in_id == PPC_INST_LWSYNC || in_id == PPC_INST_EIEIO ||
+          in_id == PPC_INST_ISYNC) {
+        acq_reset();
+        return;
+      }
+      switch (in_id) {
+        case PPC_INST_BEQ:
+        case PPC_INST_BNE:
+        case PPC_INST_BLT:
+        case PPC_INST_BGE:
+        case PPC_INST_BGT:
+        case PPC_INST_BLE:
+          if (acq_cr_pair[in.operands[0] & 7]) {
+            if (in.operands[1] <= address) {
+              append_acquire_fence();
+            } else {
+              insert_acquire_fence(at);
+            }
+          }
+          acq_reset();
+          return;
+        case PPC_INST_BEQLR:
+        case PPC_INST_BNELR:
+        case PPC_INST_BLTLR:
+        case PPC_INST_BGELR:
+        case PPC_INST_BGTLR:
+        case PPC_INST_BLELR:
+          if (acq_cr_pair[in.operands[0] & 7]) {
+            append_acquire_fence();
+          }
+          acq_reset();
+          return;
+        case PPC_INST_BNECTR:
+          if (acq_cr_pair[in.operands[0] & 7]) {
+            insert_acquire_fence(at);
+          }
+          acq_reset();
+          return;
+        default:
+          break;
+      }
+      if (EndsStraightRun(in)) {
+        acq_reset();
+        return;
+      }
+
+      const std::string_view name = in.opcode->name;
+      bool new_pair_diff = false;
+      CounterSource mr_src{};
+      if (in_id == PPC_INST_CMPW || in_id == PPC_INST_CMPLW || in_id == PPC_INST_CMPD ||
+          in_id == PPC_INST_CMPLD) {
+        acq_cr_pair[in.operands[0] & 7] = is_same_base_pair(in.operands[1], in.operands[2]);
+      } else if (in_id == PPC_INST_CMPWI || in_id == PPC_INST_CMPLWI || in_id == PPC_INST_CMPDI ||
+                 in_id == PPC_INST_CMPLDI) {
+        acq_cr_pair[in.operands[0] & 7] =
+            (in.operands[2] == 0 && acq_pair_diff[in.operands[1] & 31]);
+      } else if (in_id == PPC_INST_SUBF || in_id == PPC_INST_SUBFC || in_id == PPC_INST_XOR) {
+        new_pair_diff = is_same_base_pair(in.operands[1], in.operands[2]);
+        if (name.ends_with('.')) {
+          acq_cr_pair[0] = new_pair_diff;
+        }
+      } else if (in_id == PPC_INST_FCMPU || in_id == PPC_INST_FCMPO) {
+        acq_cr_pair[in.operands[0] & 7] = false;
+      } else if (name.ends_with('.')) {
+        acq_cr_pair[0] = false;
+      } else if (name == "mtcrf" || name == "mtocrf" || name == "mcrf" || name == "mcrxr" ||
+                 name.starts_with("cr")) {
+        acq_cr_pair.fill(false);
+      }
+
+      if (name == "mr") {
+        mr_src = acq_loaded[in.operands[1] & 31];
+      } else if (in_id == PPC_INST_OR && in.operands[1] == in.operands[2]) {
+        mr_src = acq_loaded[in.operands[1] & 31];
+      }
+
+      const u32 defs = rex::codegen::detail::GetRegisterEffects(
+                           rex::codegen::detail::DecodeInstruction(address, memory::load<be_u32>(word)))
+                           .gpr_def;
+      if (defs != 0) {
+        for (u32 r = 0; r < 32; ++r) {
+          const bool written = (defs >> r) & 1;
+          if (written || (acq_loaded[r].base && ((defs >> acq_loaded[r].base) & 1))) {
+            acq_loaded[r] = {};
+          }
+          if (written) {
+            acq_pair_diff[r] = false;
+          }
+        }
+      }
+
+      const u32 rd = in.operands[0] & 31;
+      if ((name == "lwz" || name == "lwa" || name == "ld") && in.operands[2] != 0 &&
+          in.operands[2] != 1 && in.operands[2] != rd) {
+        acq_loaded[rd] = {in.operands[2], in.operands[1]};
+      } else if (mr_src.base != 0 && mr_src.base != rd) {
+        acq_loaded[rd] = mr_src;
+      } else if (new_pair_diff) {
+        acq_pair_diff[rd] = true;
+      }
+
+      if ((name == "stw" || name == "std") && in.operands[2] != 0) {
+        for (u32 r = 0; r < 32; ++r) {
+          if (acq_loaded[r].base == in.operands[2] && acq_loaded[r].disp == in.operands[1]) {
+            acq_loaded[r] = {};
+          }
+        }
+      }
+    };
 
     for (const auto& block : GetBlocks()) {
       if (restart) {
@@ -1169,6 +1420,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
       forwarding.Invalidate();
       order_reset();
       counter_reset();
+      acq_reset();
       auto block_end = block.GetEnd();
       auto* data = reinterpret_cast<const u32*>(ctx.binary.Translate(block.base));
       if (!data) {
@@ -1184,8 +1436,11 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
       while (block_base < block_end && !restart) {
         if (labels.find(block_base) != labels.end() && emitted_labels.insert(block_base).second) {
           EmitPrintln(body, "loc_{:X}:", block_base);
-          if (spin_barrier_labels.contains(block_base)) {
+          if (ctx.config.non_volatile_memory && spin_barrier_labels.contains(block_base)) {
             EmitPrintln(body, "\tREX_SPIN_BARRIER();");
+          }
+          if (ctx.config.load_order_acquire_fences && spin_exit_labels.contains(block_base)) {
+            append_acquire_fence();
           }
           CSRState entry = CSRState::kUnknown;
           if (!unknown_labels.contains(block_base)) {
@@ -1209,6 +1464,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
           forwarding.Invalidate();
           order_reset();
           counter_reset();
+          acq_reset();
         }
         const size_t text_mark = body.size();
 
@@ -1361,6 +1617,19 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
             counter_step(insn, block_base, data, text_mark);
             if (consumed == 2) {
               counter_step(next_insn, block_base + 4, data + 1, text_mark);
+            }
+          }
+        }
+        if (ctx.config.load_order_acquire_fences) {
+          if (insn.opcode == nullptr) {
+            acq_reset();
+          } else {
+            acquire_step(insn, block_base, data, text_mark);
+            if (consumed == 2) {
+              acquire_step(next_insn, block_base + 4, data + 1, text_mark);
+            }
+            if (spin_exit_after_branch.contains(block_base + 4 * (consumed - 1))) {
+              append_acquire_fence();
             }
           }
         }

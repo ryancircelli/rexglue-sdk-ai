@@ -367,6 +367,7 @@ u32 NtYieldExecution_entry() {
   KernelThread::WriteKernelTime();
   rex::platform::MaybeYield();
   NoteGuestPoll();
+  KernelThread::CheckStop();
   return X_STATUS_SUCCESS;
 }
 
@@ -473,7 +474,9 @@ u32 KeSetEvent(u32 event_address, [[maybe_unused]] u32 increment, [[maybe_unused
     return 0;
   }
 
-  return ev->Set();
+  const u32 previous_state = ev->Set();
+  WakeGuestPolls();
+  return previous_state;
 }
 
 u32 KeSetEvent_entry(GuestPtrT<X_KEVENT> event_ptr, u32 increment, u32 wait) {
@@ -508,7 +511,9 @@ u32 KePulseEvent_entry(GuestPtrT<X_KEVENT> event_ptr, [[maybe_unused]] u32 incre
     return 0;
   }
 
-  return ev->Pulse();
+  const u32 previous_state = ev->Pulse();
+  WakeGuestPolls();
+  return previous_state;
 }
 
 u32 KeResetEvent_entry(GuestPtrT<X_KEVENT> event_ptr) {
@@ -554,6 +559,7 @@ u32 NtSetEvent(u32 handle, be_u32* previous_state_ptr) {
   auto ev = kernel::GetCurrent().GetObjectTable().Get<EventObject>(handle);
   if (ev) {
     i32 was_signaled = ev->Set();
+    WakeGuestPolls();
     if (previous_state_ptr) {
       *previous_state_ptr = static_cast<u32>(was_signaled);
     }
@@ -574,6 +580,7 @@ u32 NtPulseEvent_entry(u32 handle, MappedU32 previous_state_ptr) {
   auto ev = kernel::GetCurrent().GetObjectTable().Get<EventObject>(handle);
   if (ev) {
     i32 was_signaled = ev->Pulse();
+    WakeGuestPolls();
     if (previous_state_ptr) {
       *previous_state_ptr = static_cast<u32>(was_signaled);
     }
@@ -626,7 +633,9 @@ u32 KeReleaseSemaphore(u32 semaphore_address, [[maybe_unused]] u32 increment, u3
   }
 
   i32 previous_count = 0;
-  [[maybe_unused]] bool success = sem->Release(static_cast<i32>(adjustment), &previous_count);
+  if (sem->Release(static_cast<i32>(adjustment), &previous_count)) {
+    WakeGuestPolls();
+  }
   return static_cast<u32>(previous_count);
 }
 
@@ -684,7 +693,9 @@ u32 NtReleaseSemaphore_entry(u32 sem_handle, u32 release_count, MappedU32 previo
   auto sem = kernel::GetCurrent().GetObjectTable().Get<SemaphoreObject>(sem_handle);
   if (sem) {
     bool success = sem->Release(static_cast<i32>(release_count), &previous_count);
-    if (!success) {
+    if (success) {
+      WakeGuestPolls();
+    } else {
       result = X_STATUS_SEMAPHORE_LIMIT_EXCEEDED;
     }
   } else {
@@ -737,6 +748,9 @@ u32 NtReleaseMutant_entry(u32 mutant_handle, u32 unknown) {
   auto mutant = kernel::GetCurrent().GetObjectTable().Get<MutantObject>(mutant_handle);
   if (mutant) {
     result = mutant->Release(abandon);
+    if (XSUCCEEDED(result)) {
+      WakeGuestPolls();
+    }
   } else {
     result = X_STATUS_INVALID_HANDLE;
   }
@@ -772,6 +786,7 @@ u32 KeReleaseMutant_entry(GuestPtrT<X_KMUTANT> mutant, [[maybe_unused]] u32 incr
   if (XFAILED(status)) {
     return status;
   }
+  WakeGuestPolls();
   if (abandoned) {
     mutant->header.signal_state = 1;
     mutant->abandoned = 1;

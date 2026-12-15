@@ -254,6 +254,14 @@ struct RecompilerConfig {
    * sees the stores before it (NFSMW's deferred-job ring at 0x82909650 crashed without it).
    */
   bool store_order_counter_fences = true;
+  /**
+   * TOML key `load_order_acquire_fences`, default true. Consumer-side acquire fences pairing with
+   * producer counter/flag publishes on weakly ordered hosts (ARM64), where control dependencies do
+   * not order subsequent payload loads: emits `std::atomic_thread_fence(std::memory_order_acquire)`
+   * on conditional branches comparing two distinct non-stack words from the same base object (ring
+   * head/tail or write/read counters) and on exits of pure loop-invariant spin-wait loops.
+   */
+  bool load_order_acquire_fences = true;
   bool generate_exception_handlers = false;
   /**
    * TOML key `auto_detect_fiber_shims`, default true. When true, analysis scans discovered

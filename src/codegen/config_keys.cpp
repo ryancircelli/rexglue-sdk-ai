@@ -50,6 +50,7 @@ constexpr std::array kBinaryKeys = {
     KeySpec{"inline_millicode", Type::kBoolean},
     KeySpec{"store_order_fences", Type::kBoolean},
     KeySpec{"store_order_counter_fences", Type::kBoolean},
+    KeySpec{"load_order_acquire_fences", Type::kBoolean},
     KeySpec{"generate_exception_handlers", Type::kBoolean},
     KeySpec{"auto_detect_fiber_shims", Type::kBoolean},
     KeySpec{"is_dll", Type::kBoolean},

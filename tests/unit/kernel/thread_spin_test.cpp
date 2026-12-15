@@ -3,6 +3,7 @@
 #include "rex_test.h"
 
 #include "base/app_harness.h"
+#include "kernel/kernel_fixture.h"
 #include "kernel/thread_spin.h"
 
 #include <rex/kernel/mods.h>
@@ -265,4 +266,219 @@ REX_TEST_CASE("TryReplaceGuestAsset inspects big-endian guest headers and dumps 
   std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   CHECK(content == "GSC_DATA");
   std::filesystem::remove_all(dump_dir, ec);
+}
+
+namespace {
+
+struct SpinSettingsGuard {
+  std::string orig_backoff;
+  std::string orig_threshold;
+  std::string orig_gap;
+  std::string orig_step;
+  std::string orig_max;
+
+  static std::string ReadText(std::string_view key) {
+    auto found = REX_SETTINGS().Find(key);
+    return found ? (*found)->GetText() : std::string{};
+  }
+
+  SpinSettingsGuard(bool backoff, rex::u32 threshold, rex::u32 gap_us, rex::u32 step_us,
+                    rex::u32 max_us)
+      : orig_backoff(ReadText("spin_wait.backoff")),
+        orig_threshold(ReadText("spin_wait.threshold")),
+        orig_gap(ReadText("spin_wait.gap_us")),
+        orig_step(ReadText("spin_wait.step_us")),
+        orig_max(ReadText("spin_wait.max_us")) {
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.backoff", backoff ? "true" : "false"));
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.threshold", std::to_string(threshold)));
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.gap_us", std::to_string(gap_us)));
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.step_us", std::to_string(step_us)));
+    REQUIRE(REX_SETTINGS().SetText("spin_wait.max_us", std::to_string(max_us)));
+  }
+
+  ~SpinSettingsGuard() {
+    if (!orig_backoff.empty()) (void)REX_SETTINGS().SetText("spin_wait.backoff", orig_backoff);
+    if (!orig_threshold.empty()) (void)REX_SETTINGS().SetText("spin_wait.threshold", orig_threshold);
+    if (!orig_gap.empty()) (void)REX_SETTINGS().SetText("spin_wait.gap_us", orig_gap);
+    if (!orig_step.empty()) (void)REX_SETTINGS().SetText("spin_wait.step_us", orig_step);
+    if (!orig_max.empty()) (void)REX_SETTINGS().SetText("spin_wait.max_us", orig_max);
+  }
+};
+
+}  // namespace
+
+REX_TEST_CASE("Spinning NtYieldExecution worker backs off and cuts yield rate sharply",
+              "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  using rex::test::Caller;
+  using rex::test::KernelFixture;
+
+  KernelFixture fixture;
+  rex::u64 unthrottled = 0;
+  rex::u64 throttled = 0;
+
+  fixture.RunOnGuestThread([&](Caller& c) {
+    {
+      SpinSettingsGuard off(false, 8, 200, 20, 500);
+      rex::kernel::ResetThreadSpinState();
+      const auto deadline = steady_clock::now() + milliseconds(25);
+      while (steady_clock::now() < deadline) {
+        c.Kernel("NtYieldExecution");
+        ++unthrottled;
+      }
+    }
+    {
+      SpinSettingsGuard on(true, 8, 200, 20, 500);
+      rex::kernel::ResetThreadSpinState();
+      const auto deadline = steady_clock::now() + milliseconds(25);
+      while (steady_clock::now() < deadline) {
+        c.Kernel("NtYieldExecution");
+        ++throttled;
+      }
+    }
+  });
+
+  INFO("unthrottled=" << unthrottled << " throttled=" << throttled);
+  CHECK(unthrottled > throttled * 10);
+  CHECK(throttled < 500);
+}
+
+REX_TEST_CASE("Occasional NtYieldExecution separated by real work pays zero backoff delay",
+              "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  using rex::test::Caller;
+  using rex::test::KernelFixture;
+
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    // Huge 10-50 ms backoff penalty if the detector falsely classifies this thread as spinning.
+    SpinSettingsGuard guard(true, 4, 200, 10000, 50000);
+    rex::kernel::ResetThreadSpinState();
+    for (int i = 0; i < 10; ++i) {
+      std::this_thread::sleep_for(milliseconds(1));
+      const auto t0 = steady_clock::now();
+      c.Kernel("NtYieldExecution");
+      const auto dt = duration_cast<microseconds>(steady_clock::now() - t0).count();
+      INFO("iter=" << i << " dt_us=" << dt);
+      CHECK(dt < 5000);
+    }
+  });
+}
+
+REX_TEST_CASE(
+    "Backed-off NtYieldExecution worker wakes promptly on KeSetEvent, KeReleaseSemaphore, "
+    "KePulseEvent, and NtReleaseMutant",
+    "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  using rex::test::Caller;
+  using rex::test::KernelFixture;
+
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    // Long 500 ms sleep cap: any missed wakeup from kernel sync signals fails the < 100 ms check.
+    SpinSettingsGuard guard(true, 4, 500, 50000, 500000);
+
+    const rex::u32 ev = c.Alloc(0x10);
+    c.Kernel("KeInitializeEvent", {ev, 0, 0});
+    const rex::u32 sem = c.Alloc(0x18);
+    c.Kernel("KeInitializeSemaphore", {sem, 0, 16});
+    const rex::u32 mutant_handle_out = c.Alloc(4);
+    REQUIRE(c.Kernel("NtCreateMutant", {mutant_handle_out, 0, 1}) == 0);
+    const rex::u32 mutant_handle = c.Load32(mutant_handle_out);
+
+    auto run_wake_check = [&](const char* label, auto signal_fn) {
+      INFO("sync_signal=" << label);
+      auto yields = std::make_shared<std::atomic<int>>(0);
+      auto work_ready = std::make_shared<std::atomic<bool>>(false);
+      auto worker_done = std::make_shared<std::atomic<bool>>(false);
+
+      const rex::u32 worker = c.Spawn([yields, work_ready, worker_done](Caller& o) {
+        rex::kernel::ResetThreadSpinState();
+        while (!work_ready->load(std::memory_order_acquire)) {
+          yields->fetch_add(1, std::memory_order_release);
+          o.Kernel("NtYieldExecution");
+        }
+        worker_done->store(true, std::memory_order_release);
+      });
+
+      // Wait until the worker crosses the threshold (4) and enters the long park.
+      const auto wait_park_deadline = steady_clock::now() + milliseconds(200);
+      while (yields->load(std::memory_order_acquire) < 6 &&
+             steady_clock::now() < wait_park_deadline) {
+        std::this_thread::sleep_for(microseconds(200));
+      }
+      REQUIRE(yields->load(std::memory_order_acquire) >= 5);
+      std::this_thread::sleep_for(milliseconds(10));
+
+      const auto t0 = steady_clock::now();
+      work_ready->store(true, std::memory_order_release);
+      signal_fn();
+
+      const auto wake_deadline = steady_clock::now() + milliseconds(200);
+      while (!worker_done->load(std::memory_order_acquire) && steady_clock::now() < wake_deadline) {
+        std::this_thread::yield();
+      }
+      const auto wake_ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+      INFO("wake_ms=" << wake_ms);
+      CHECK(worker_done->load(std::memory_order_acquire));
+      CHECK(wake_ms < 100);
+
+      CHECK(c.Kernel("NtWaitForSingleObjectEx", {worker, 1, 0, c.AllocQuad(-50000000)}) == 0);
+      c.Kernel("NtClose", {worker});
+    };
+
+    run_wake_check("KeSetEvent", [&] { c.Kernel("KeSetEvent", {ev, 0, 0}); });
+    run_wake_check("KeReleaseSemaphore", [&] { c.Kernel("KeReleaseSemaphore", {sem, 0, 1, 0}); });
+    run_wake_check("KePulseEvent", [&] { c.Kernel("KePulseEvent", {ev, 0, 0}); });
+    run_wake_check("NtReleaseMutant", [&] {
+      CHECK(c.Kernel("NtReleaseMutant", {mutant_handle, 0}) == 0);
+    });
+
+    c.Kernel("NtClose", {mutant_handle});
+  });
+}
+
+REX_TEST_CASE("Backed-off NtYieldExecution worker wakes on short sleep cap without sync signal",
+              "[kernel][thread_spin]") {
+  using namespace std::chrono;
+  using rex::test::Caller;
+  using rex::test::KernelFixture;
+
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    SpinSettingsGuard guard(true, 4, 200, 50, 250);
+    auto yields = std::make_shared<std::atomic<int>>(0);
+    auto work_ready = std::make_shared<std::atomic<bool>>(false);
+    auto worker_done = std::make_shared<std::atomic<bool>>(false);
+
+    const rex::u32 worker = c.Spawn([yields, work_ready, worker_done](Caller& o) {
+      rex::kernel::ResetThreadSpinState();
+      while (!work_ready->load(std::memory_order_acquire)) {
+        yields->fetch_add(1, std::memory_order_release);
+        o.Kernel("NtYieldExecution");
+      }
+      worker_done->store(true, std::memory_order_release);
+    });
+
+    const auto wait_deadline = steady_clock::now() + milliseconds(200);
+    while (yields->load(std::memory_order_acquire) < 10 && steady_clock::now() < wait_deadline) {
+      std::this_thread::sleep_for(microseconds(200));
+    }
+    REQUIRE(yields->load(std::memory_order_acquire) >= 10);
+
+    const auto t0 = steady_clock::now();
+    work_ready->store(true, std::memory_order_release);
+    // No kernel sync signal: worker must still wake promptly when the 250 us cap expires.
+    const auto wake_deadline = steady_clock::now() + milliseconds(200);
+    while (!worker_done->load(std::memory_order_acquire) && steady_clock::now() < wake_deadline) {
+      std::this_thread::yield();
+    }
+    const auto wake_ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    INFO("cap_wake_ms=" << wake_ms);
+    CHECK(worker_done->load(std::memory_order_acquire));
+    CHECK(wake_ms < 50);
+
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {worker, 1, 0, c.AllocQuad(-50000000)}) == 0);
+    c.Kernel("NtClose", {worker});
+  });
 }

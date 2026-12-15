@@ -174,6 +174,7 @@ REX_TEST_CASE("Wave 1 codegen optimizations default on and can be opted out in T
   CHECK(defaults.config.fpcr_sticky_ftz);
   CHECK(defaults.config.non_volatile_memory);
   CHECK(defaults.config.inline_millicode);
+  CHECK(defaults.config.load_order_acquire_fences);
   CHECK_FALSE(defaults.config.skip_lr);
   CHECK_FALSE(defaults.config.non_volatile_registers_as_local_variables);
 #if defined(REX_PHYSICAL_OFFSET_IN_CODE) && REX_PHYSICAL_OFFSET_IN_CODE
@@ -186,7 +187,7 @@ REX_TEST_CASE("Wave 1 codegen optimizations default on and can be opted out in T
       "cr_as_local = false\nctr_as_local = false\nxer_as_local = false\n"
       "reserved_as_local = false\nnon_argument_as_local = false\nskip_msr = false\n"
       "forward_stack_stores = false\nfpcr_sticky_ftz = false\nno_phys_alias = false\n"
-      "non_volatile_memory = false\ninline_millicode = false\n");
+      "non_volatile_memory = false\ninline_millicode = false\nload_order_acquire_fences = false\n");
   CHECK(opt_out.ok);
   CHECK(opt_out.config.load_warnings.empty());
   CHECK_FALSE(opt_out.config.cr_registers_as_local_variables);
@@ -200,4 +201,5 @@ REX_TEST_CASE("Wave 1 codegen optimizations default on and can be opted out in T
   CHECK_FALSE(opt_out.config.no_phys_alias);
   CHECK_FALSE(opt_out.config.non_volatile_memory);
   CHECK_FALSE(opt_out.config.inline_millicode);
+  CHECK_FALSE(opt_out.config.load_order_acquire_fences);
 }

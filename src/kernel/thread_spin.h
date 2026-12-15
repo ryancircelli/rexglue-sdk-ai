@@ -21,10 +21,10 @@ namespace rex::kernel {
 /** The detector's state machine, free of clocks and sleeps so it can be tested. One per thread. */
 struct SpinTracker {
   struct Config {
-    u32 gap_ns = 200000;   /**< Two polls closer than this (without our sleeps) are one spin. */
-    u32 threshold = 32;    /**< Polls in a spin before the first backoff. */
-    u32 step_us = 10;      /**< Each further poll sleeps this much longer than the last ... */
-    u32 max_sleep_us = 200; /**< ... up to this. */
+    u32 gap_ns = 200000;    /**< Two polls closer than this (without our sleeps) are one spin. */
+    u32 threshold = 12;     /**< Polls in a spin before the first backoff. */
+    u32 step_us = 10;       /**< Each further poll sleeps this much longer than the last ... */
+    u32 max_sleep_us = 500; /**< ... up to this. */
   };
   u64 last_end_ns = 0; /**< When the previous poll returned, after any sleep of ours. */
   u32 run = 0;         /**< Polls in the current spin. */
@@ -50,14 +50,22 @@ class PollPark {
   alignas(std::atomic_ref<u64>::required_alignment) u64 generation_ = 0;
 };
 
-/** Wake guest poll hooks after publishing a thread stop request. */
+/**
+ * Wake guest threads parked in spin-wait backoff (NtYieldExecution, zero-timeout waits/delays,
+ * or rex_guest_poll). Skips OS wake syscalls when no thread is parked.
+ */
 void WakeGuestPolls();
 
 /**
- * Called by the guest's poll paths. Cheap when spin_wait.backoff is off; sleeps the calling thread
- * when the detector says it is spinning.
+ * Called by the guest's poll paths (NtYieldExecution, zero-timeout waits, zero delays). Cheap
+ * when spin_wait.backoff is off or the thread is not spinning; adaptively parks on the shared
+ * PollPark when the detector says the thread is spinning, waking promptly on WakeGuestPolls() or
+ * when the bounded sleep cap expires.
  */
 void NoteGuestPoll();
+
+/** Resets the calling thread's spin-wait tracker state (for deterministic unit tests). */
+void ResetThreadSpinState();
 
 }  // namespace rex::kernel
 

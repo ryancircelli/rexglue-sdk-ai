@@ -18,6 +18,7 @@
 #include <rex/platform/thread.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
+#include <rex/thread_audio.h>
 
 #include "kernel/categories.h"
 
@@ -38,14 +39,14 @@ class SpinWaitSettings final : public SettingOwner {
               "Guest threads that poll back to back (NtYieldExecution, zero-timeout waits and "
               "delays) sleep a short, growing time after spin_wait.threshold polls, so a spinning "
               "thread leaves its core to the ones that have work");
-  REX_SETTING(u32, threshold, 32, "Polls in a row before a spinning guest thread starts to sleep",
+  REX_SETTING(u32, threshold, 12, "Polls in a row before a spinning guest thread starts to sleep",
               Range{1, 1000000});
   REX_SETTING(u32, gap_us, 200,
               "Two polls closer together than this are one spin; a longer gap of other work ends it",
               Range{1, 1000000});
   REX_SETTING(u32, step_us, 10, "Each poll in a spin sleeps this much longer than the last",
               Range{1, 1000000});
-  REX_SETTING(u32, max_us, 200, "The longest a spinning guest thread sleeps in one poll",
+  REX_SETTING(u32, max_us, 500, "The longest a spinning guest thread sleeps in one poll",
               Range{1, 1000000});
   REX_SETTING(bool, guest_hooks, true,
               "Honour the game's declared poll and work-posted sites (manifest hooks rex_guest_poll and "
@@ -64,10 +65,16 @@ SpinWaitSettings& GetSpinWaitSettings() {
   return settings;
 }
 
+struct ThreadPollState {
+  SpinTracker tracker;
+  u64 last_generation = 0;
+  bool has_generation = false;
+};
+
 std::atomic<u64> g_polls{0}, g_backoffs{0}, g_slept_us{0}, g_kicks{0}, g_wakes{0};
 PollPark g_park;
 std::atomic<u64> g_last_log_ns{0};
-thread_local SpinTracker t_tracker;
+thread_local ThreadPollState t_poll;
 
 u64 NowNs() {
   return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -140,7 +147,10 @@ bool PollPark::Kick() {
 }
 
 void WakeGuestPolls() {
-  g_park.Kick();
+  g_kicks.fetch_add(1, std::memory_order_relaxed);
+  if (g_park.Kick()) {
+    g_wakes.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 u32 SpinTracker::OnPoll(u64 now_ns, const Config& c) {
@@ -154,7 +164,7 @@ u32 SpinTracker::OnPoll(u64 now_ns, const Config& c) {
   return static_cast<u32>(std::min<u64>(sleep, c.max_sleep_us));
 }
 
-static void NotePoll(bool from_hook, u64 seen = 0) {
+static void NotePoll() {
   auto& s = GetSpinWaitSettings();
   if (!s.backoff.Get()) return;
   SpinTracker::Config c;
@@ -163,15 +173,18 @@ static void NotePoll(bool from_hook, u64 seen = 0) {
   c.step_us = s.step_us.Get();
   c.max_sleep_us = s.max_us.Get();
   g_polls.fetch_add(1, std::memory_order_relaxed);
-  const u32 us = t_tracker.OnPoll(NowNs(), c);
+  const u64 now = NowNs();
+  const u32 us = t_poll.tracker.OnPoll(now, c);
   if (us) {
+    const u64 seen = t_poll.has_generation ? t_poll.last_generation : g_park.generation();
     g_backoffs.fetch_add(1, std::memory_order_relaxed);
     g_slept_us.fetch_add(us, std::memory_order_relaxed);
-    if (from_hook) {
+    {
+      rex::thread::GuestWaitScope in_wait;
       g_park.Park(us, seen);
-    } else {
-      rex::platform::SleepFor(std::chrono::microseconds(us));
     }
+    t_poll.last_generation = g_park.generation();
+    t_poll.has_generation = true;
     const u64 after = NowNs();
     u64 last = g_last_log_ns.load(std::memory_order_relaxed);
     if (after - last > 30'000'000'000ull && g_last_log_ns.compare_exchange_strong(last, after)) {
@@ -179,14 +192,24 @@ static void NotePoll(bool from_hook, u64 seen = 0) {
                    g_polls.load(), g_backoffs.load(), g_slept_us.load() / 1000, g_kicks.load(),
                    g_wakes.load());
     }
-    t_tracker.OnReturn(after);
+    t_poll.tracker.OnReturn(after);
   } else {
-    t_tracker.OnReturn(NowNs());
+    if (t_poll.tracker.run >= c.threshold) {
+      t_poll.last_generation = g_park.generation();
+      t_poll.has_generation = true;
+    } else {
+      t_poll.has_generation = false;
+    }
+    t_poll.tracker.OnReturn(now);
   }
 }
 
 void NoteGuestPoll() {
-  NotePoll(false);
+  NotePoll();
+}
+
+void ResetThreadSpinState() {
+  t_poll = ThreadPollState{};
 }
 
 }  // namespace rex::kernel
@@ -195,13 +218,9 @@ void NoteGuestPoll() {
 // complete a suspended poll call by resuming the guest at the instruction after the call.
 void rex_guest_poll() {
   using namespace rex::kernel;
-  const u64 generation = g_park.generation();
   KernelThread::CheckStop();
   if (GetSpinWaitSettings().guest_hooks.Get()) {
-    thread_local u64 previous_generation = generation;
-    const u64 seen = previous_generation;
-    previous_generation = generation;
-    NotePoll(true, seen);
+    NotePoll();
     KernelThread::CheckStop();
   }
 }
@@ -209,10 +228,7 @@ void rex_guest_poll() {
 void rex_guest_work_posted() {
   using namespace rex::kernel;
   if (!GetSpinWaitSettings().guest_hooks.Get()) return;
-  g_kicks.fetch_add(1, std::memory_order_relaxed);
-  if (g_park.Kick()) {
-    g_wakes.fetch_add(1, std::memory_order_relaxed);
-  }
+  WakeGuestPolls();
 }
 
 void rex_guest_acquire_fence() {
