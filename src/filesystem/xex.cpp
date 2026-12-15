@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 #include <rex/logging/log_category.h>
@@ -80,45 +81,83 @@ template <typename T>
   return Err<T>(ErrorCategory::kFormat, std::move(message));
 }
 
+// FindOptHeader has already proved that the header's declared size (its first word) lies inside the
+// XEX header. This only accepts it when it also declares the `min_size` bytes the caller reads.
+template <typename T>
+const T* SizedOptHeader(const IXEXImage& image, kernel::XEXHeaderKey key, size_t min_size) {
+  const T* header = image.GetOptHeader<T>(key);
+  if (header && *reinterpret_cast<const be_u32*>(header) < min_size) {
+    return nullptr;
+  }
+  return header;
+}
+
+constexpr size_t kFileFormatBaseSize = offsetof(kernel::XEXOptFileFormatInfo, compression_info);
+constexpr size_t kFileFormatNormalSize = sizeof(kernel::XEXOptFileFormatInfo);
+// Bytes of the delta descriptor before its first header delta, and the least a delta record needs.
+constexpr size_t kPatchInfoOffset = offsetof(kernel::XEXOptDeltaPatchDescriptor, info);
+constexpr size_t kPatchDescriptorMinSize = kPatchInfoOffset + 12;
+
 }  // namespace
+
+std::optional<u32> ReadBE32(std::span<const u8> bytes, size_t offset) {
+  if (offset > bytes.size() || bytes.size() - offset < 4) {
+    return std::nullopt;
+  }
+  const u8* p = bytes.data() + offset;
+  return (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]} << 8) | u32{p[3]};
+}
+
+std::optional<u32> OptHeaderCount(std::span<const u8> header) {
+  constexpr size_t kCountOffset = offsetof(kernel::XEXHeader, header_count);
+  const auto count = ReadBE32(header, kCountOffset);
+  if (!count || kHeaderTableOffset + u64{*count} * sizeof(kernel::XEXOptHeader) > header.size()) {
+    return std::nullopt;
+  }
+  return count;
+}
 
 std::optional<XEXOptHeaderEntry> FindOptHeaderEntry(std::span<const u8> header,
                                                     kernel::XEXHeaderKey key) {
-  if (header.size() < kHeaderTableOffset) {
+  const auto count = OptHeaderCount(header);
+  if (!count) {
     return std::nullopt;
   }
-  const auto* parsed = reinterpret_cast<const kernel::XEXHeader*>(header.data());
-  const u32 count = parsed->header_count;
-  if (kHeaderTableOffset + u64{count} * sizeof(kernel::XEXOptHeader) > header.size()) {
-    return std::nullopt;
-  }
-  for (u32 i = 0; i < count; ++i) {
-    if (parsed->headers[i].key == key) {
-      return XEXOptHeaderEntry{i, parsed->headers[i].value};
+  for (u32 i = 0; i < *count; ++i) {
+    const size_t entry = kHeaderTableOffset + size_t{i} * sizeof(kernel::XEXOptHeader);
+    // The table fits the header, so both words are readable.
+    if (*ReadBE32(header, entry) == static_cast<u32>(key)) {
+      return XEXOptHeaderEntry{i, *ReadBE32(header, entry + 4)};
     }
   }
   return std::nullopt;
 }
 
+bool PatchSourceDigestMatches(std::span<const u8> base_rsa_signature,
+                              std::span<const u8> digest_source) {
+  const auto digest = SHA1Digest(base_rsa_signature);
+  return digest_source.size() == digest.size() &&
+         std::memcmp(digest.data(), digest_source.data(), digest.size()) == 0;
+}
+
 Result<XEXImage> XEXImage::Parse(std::span<const u8> file) {
-  if (file.size() < kHeaderTableOffset) {
+  const auto magic = ReadBE32(file, offsetof(kernel::XEXHeader, magic));
+  if (!magic) {
     return FormatError<XEXImage>("XEX file is smaller than its header");
   }
-  const auto* header = reinterpret_cast<const kernel::XEXHeader*>(file.data());
-  const u32 magic = header->magic;
-  if (magic != kXEX1Magic && magic != kXEX2Magic) {
+  if (*magic != kXEX1Magic && *magic != kXEX2Magic) {
     return FormatError<XEXImage>("Not an XEX file");
   }
-  const u32 header_size = header->header_size;
-  if (header_size < kHeaderTableOffset || header_size > file.size()) {
+  const auto header_size = ReadBE32(file, offsetof(kernel::XEXHeader, header_size));
+  if (!header_size || *header_size < kHeaderTableOffset || *header_size > file.size()) {
     return FormatError<XEXImage>("XEX header size is out of range");
   }
   XEXImage image;
-  image.xex1_ = magic == kXEX1Magic;
-  image.header_.assign(file.begin(), file.begin() + header_size);
+  image.xex1_ = *magic == kXEX1Magic;
+  image.header_.assign(file.begin(), file.begin() + *header_size);
   REX_TRY_VOID(image.ReadHeader());
   if (image.IsPatch()) {
-    image.patch_data_.assign(file.begin() + header_size, file.end());
+    image.patch_data_.assign(file.begin() + *header_size, file.end());
   }
   return image;
 }
@@ -142,12 +181,10 @@ const void* XEXImage::FindOptHeader(kernel::XEXHeaderKey key) const {
     case 0x01:
       return &GetHeader().headers[entry->index].value;
     case 0xFF: {
-      if (u64{entry->value} + 4 > header_.size()) {
-        return nullptr;
-      }
-      const u32 size = *reinterpret_cast<const be_u32*>(header_.data() + entry->value);
-      return size >= 4 && u64{entry->value} + size <= header_.size() ? header_.data() + entry->value
-                                                                     : nullptr;
+      const auto size = ReadBE32(header_, entry->value);
+      return size && *size >= 4 && u64{entry->value} + *size <= header_.size()
+                 ? header_.data() + entry->value
+                 : nullptr;
     }
     default:
       return u64{entry->value} + static_cast<u64>(key & 0xFF) * 4 <= header_.size()
@@ -212,8 +249,7 @@ u32 XEXImage::GetImageSize() const {
 }
 
 Result<void> XEXImage::ReadHeader() {
-  const u32 count = GetHeader().header_count;
-  if (kHeaderTableOffset + u64{count} * sizeof(kernel::XEXOptHeader) > header_.size()) {
+  if (!OptHeaderCount(header_)) {
     return FormatError<void>("XEX optional header table is out of range");
   }
   REX_TRY_VOID(ReadSecurityInfo());
@@ -242,6 +278,15 @@ Result<void> XEXImage::ReadSecurityInfo() {
       const u32 value = info.page_descriptors[i].value;
       security_.pages.push_back({static_cast<kernel::XEXSectionType>(value & 0xF), value >> 4});
     }
+    // GetImageSize sums the page runs into a u32, so a table that wraps it is not a real image.
+    const u64 page_size = (security_.image_flags & kernel::kXEXImagePageSize4KB) ? 0x1000 : 0x10000;
+    u64 total = 0;
+    for (const auto& range : security_.pages) {
+      total += range.page_count * page_size;
+    }
+    if (total > UINT32_MAX) {
+      return FormatError<void>("XEX page descriptors describe an image larger than 4 GB");
+    }
     return Ok();
   };
   const u8* base = header_.data() + offset;
@@ -259,8 +304,8 @@ Result<void> XEXImage::ReadImports() {
     return Ok();
   }
   const auto* base = reinterpret_cast<const u8*>(libraries);
-  const u32 total = libraries->size;
-  if (base + total > header_.data() + header_.size() || total < 12) {
+  const u32 total = libraries->size;  // FindOptHeader proved these bytes lie inside the header.
+  if (total < 12) {
     return FormatError<void>("XEX import libraries are out of range");
   }
   const u32 table_size = libraries->string_table.size;
@@ -316,7 +361,8 @@ Result<void> XEXImage::Decode(std::span<const u8> file, std::span<u8> image) {
   if (IsPatch()) {
     return FormatError<void>("An XEX patch has no image to decode");
   }
-  const auto* format = GetOptHeader<kernel::XEXOptFileFormatInfo>(kernel::kXEXHeaderFileFormatInfo);
+  const auto* format = SizedOptHeader<kernel::XEXOptFileFormatInfo>(
+      *this, kernel::kXEXHeaderFileFormatInfo, kFileFormatBaseSize);
   if (!format) {
     return FormatError<void>("XEX has no file format header");
   }
@@ -359,14 +405,9 @@ Result<void> XEXImage::DecodeWith(const kernel::XEXOptFileFormatInfo& format,
       return Ok();
     }
     case kernel::kXEXCompressionBasic: {
-      if (format.info_size < 8) {
-        return FormatError<void>("XEX basic compression table is out of range");
-      }
-      const u32 block_count = (format.info_size - 8) / 8;
+      // info_size is inside the header (FindOptHeader) and the table is sized from it.
+      const u32 block_count = (format.info_size - kFileFormatBaseSize) / 8;
       const auto* blocks = format.compression_info.basic.blocks;
-      if (reinterpret_cast<const u8*>(blocks + block_count) > header_.data() + header_.size()) {
-        return FormatError<void>("XEX basic compression table is out of range");
-      }
       CBCDecryptor decryptor(session_key_);
       size_t in = 0;
       size_t out = 0;
@@ -387,6 +428,9 @@ Result<void> XEXImage::DecodeWith(const kernel::XEXOptFileFormatInfo& format,
       return Ok();
     }
     case kernel::kXEXCompressionNormal: {
+      if (format.info_size < kFileFormatNormalSize) {
+        return FormatError<void>("XEX normal compression info is out of range");
+      }
       std::vector<u8> plain;
       std::span<const u8> input = data;
       if (encrypted) {
@@ -467,21 +511,21 @@ Result<XEXImage> XEXImage::ApplyHeaderDeltaTo(const XEXImage& patch) const {
   if (!patch.IsPatch()) {
     return FormatError<XEXImage>("XEX is not a patch");
   }
-  const auto* descriptor = patch.GetOptHeader<kernel::XEXOptDeltaPatchDescriptor>(
-      kernel::kXEXHeaderDeltaPatchDescriptor);
-  const auto* format =
-      patch.GetOptHeader<kernel::XEXOptFileFormatInfo>(kernel::kXEXHeaderFileFormatInfo);
+  const auto* descriptor = SizedOptHeader<kernel::XEXOptDeltaPatchDescriptor>(
+      patch, kernel::kXEXHeaderDeltaPatchDescriptor, kPatchDescriptorMinSize);
+  const auto* format = SizedOptHeader<kernel::XEXOptFileFormatInfo>(
+      patch, kernel::kXEXHeaderFileFormatInfo, kFileFormatNormalSize);
   if (!descriptor || !format) {
     return FormatError<XEXImage>("XEX patch has no delta descriptor");
-  }
-  if (std::memcmp(SHA1Digest(security_.rsa_signature).data(), descriptor->digest_source, 20) != 0) {
-    REXFS_WARN("XEX patch source hash does not match the base XEX signature hash");
   }
   const u32 size = static_cast<u32>(header_.size());
   const u32 source_offset = descriptor->delta_headers_source_offset;
   const u32 source_size = descriptor->delta_headers_source_size;
   const u32 target_offset = descriptor->delta_headers_target_offset;
   const u32 target_headers = descriptor->size_of_target_headers;
+  if (target_headers < kHeaderTableOffset) {
+    return FormatError<XEXImage>("XEX header patch target is smaller than an XEX header");
+  }
   if (source_offset > size) {
     return FormatError<XEXImage>("XEX header patch source is outside the base XEX header");
   }
@@ -494,7 +538,7 @@ Result<XEXImage> XEXImage::ApplyHeaderDeltaTo(const XEXImage& patch) const {
   if (source_size > target_headers - target_offset) {
     return FormatError<XEXImage>("XEX header patch target is too small");
   }
-  const u32 target_size = target_headers ? target_headers : target_offset + source_size;
+  const u32 target_size = target_headers;
 
   XEXImage out = Clone();
   if (target_size > out.header_.size()) {
@@ -508,15 +552,9 @@ Result<XEXImage> XEXImage::ApplyHeaderDeltaTo(const XEXImage& patch) const {
     std::fill(out.header_.begin() + target_size, out.header_.end(), u8{0});
   }
   const auto* info = reinterpret_cast<const u8*>(&descriptor->info);
-  // Every header delta record, not just the first: the descriptor's size covers them all.
-  constexpr u32 kInfoOffset = offsetof(kernel::XEXOptDeltaPatchDescriptor, info);
-  if (descriptor->size < kInfoOffset + 12) {
-    return FormatError<XEXImage>("XEX patch has no usable delta descriptor");
-  }
-  const size_t info_size = size_t{descriptor->size} - kInfoOffset;
-  if (info + info_size > patch.header_.data() + patch.header_.size()) {
-    return FormatError<XEXImage>("XEX header patch is out of range");
-  }
+  // Every header delta record, not just the first: the descriptor's size covers them all, and
+  // FindOptHeader has already proved they lie inside the patch header.
+  const size_t info_size = size_t{descriptor->size} - kPatchInfoOffset;
   if (const int code = detail::LZXApplyDelta(
           {info, info_size}, format->compression_info.normal.window_size, out.header_)) {
     return Err<XEXImage>(ErrorCategory::kCompression, "XEX header patch failed", code);
@@ -527,21 +565,35 @@ Result<XEXImage> XEXImage::ApplyHeaderDeltaTo(const XEXImage& patch) const {
   REX_TRY_VOID(out.ReadHeader());
   out.previous_session_key_ = session_key_;
   out.session_key_ = DecryptKey(MasterKey(key_), out.security_.aes_key);
+  if (!PatchSourceDigestMatches(security_.rsa_signature, descriptor->digest_source)) {
+    // Some bases carry a different signature than the one the patch was cut against, yet the
+    // patch's image key still decrypts to the base key. The key is the binding ApplyImageDelta
+    // enforces, so only a mismatch in both is worth a warning.
+    if (out.PatchImageKeyMatchesBase(*descriptor)) {
+      REXFS_DEBUG("XEX patch source digest differs from the base signature, image key matches");
+    } else {
+      REXFS_WARN("XEX patch matches neither the base XEX signature digest nor its image key");
+    }
+  }
   return out;
+}
+
+bool XEXImage::PatchImageKeyMatchesBase(const kernel::XEXOptDeltaPatchDescriptor& d) const {
+  return DecryptKey(session_key_, std::span<const u8, 16>(d.image_key_source, 16)) ==
+         previous_session_key_;
 }
 
 Result<void> XEXImage::ApplyImageDelta(const IXEXImage& patch_image, std::span<u8> image) const {
   const auto& patch = static_cast<const XEXImage&>(patch_image);
-  const auto* descriptor = patch.GetOptHeader<kernel::XEXOptDeltaPatchDescriptor>(
-      kernel::kXEXHeaderDeltaPatchDescriptor);
-  const auto* format =
-      patch.GetOptHeader<kernel::XEXOptFileFormatInfo>(kernel::kXEXHeaderFileFormatInfo);
+  const auto* descriptor = SizedOptHeader<kernel::XEXOptDeltaPatchDescriptor>(
+      patch, kernel::kXEXHeaderDeltaPatchDescriptor, kPatchDescriptorMinSize);
+  const auto* format = SizedOptHeader<kernel::XEXOptFileFormatInfo>(
+      patch, kernel::kXEXHeaderFileFormatInfo, kFileFormatNormalSize);
   if (!descriptor || !format) {
     return FormatError<void>("XEX patch has no delta descriptor");
   }
   const Key patch_key = DecryptKey(session_key_, patch.security_.aes_key);
-  if (DecryptKey(session_key_, std::span<const u8, 16>(descriptor->image_key_source, 16)) !=
-      previous_session_key_) {
+  if (!PatchImageKeyMatchesBase(*descriptor)) {
     return Err(ErrorCategory::kCrypto, "XEX patch image key does not match the base XEX");
   }
 

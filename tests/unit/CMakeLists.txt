@@ -151,6 +151,7 @@ add_executable(
   filesystem/providers_test.cpp
   filesystem/rename_test.cpp
   filesystem/wildcard_test.cpp
+  filesystem/xex_image_test.cpp
   app/app_test.cpp
   app/game_defaults_test.cpp
   app/inapp_switching_test.cpp

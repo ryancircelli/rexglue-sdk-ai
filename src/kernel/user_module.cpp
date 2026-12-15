@@ -10,6 +10,7 @@
  */
 
 #include <cstring>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -51,6 +52,9 @@ X_STATUS LoadXEXContinue(TitleRuntime& runtime, ModuleObject& module) {
   const auto& image = module.GetXEX()->GetImage();
   const auto header = image.GetHeaderBytes();
   module.user.guest_xex_header = memory->SystemHeapAlloc(static_cast<u32>(header.size()));
+  if (!module.user.guest_xex_header) {
+    return X_STATUS_NO_MEMORY;
+  }
 
   u8* xex_header_ptr = memory->TranslateVirtual(module.user.guest_xex_header);
   std::memcpy(xex_header_ptr, header.data(), header.size());
@@ -69,6 +73,34 @@ X_STATUS LoadXEXContinue(TitleRuntime& runtime, ModuleObject& module) {
   ldr_data->entry_point = module.user.entry_point;
   ldr_data->load_count = 1;
 
+  return X_STATUS_SUCCESS;
+}
+
+// Resolves an optional header to a guest address. `header_bytes` is every byte of the header the
+// lookup may read, so a lying header_size can never send it past the real header.
+X_STATUS FindGuestOptHeader(const GuestAddressSpace* memory, const XEXHeader* header,
+                            std::span<const u8> header_bytes, XEXHeaderKey key,
+                            u32* out_header_guest_ptr) {
+  const KernelServices* services = GetKernelServices();
+  if (!services) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  const auto entry = services->file_system->FindXEXOptHeader(header_bytes, key);
+  if (!entry) {
+    *out_header_guest_ptr = 0;
+    return X_STATUS_NOT_FOUND;
+  }
+  switch (key & 0xFF) {
+    case 0x00:
+      *out_header_guest_ptr = entry->value;
+      break;
+    case 0x01:
+      *out_header_guest_ptr = memory->HostToGuestVirtual(&header->headers[entry->index].value);
+      break;
+    default:
+      *out_header_guest_ptr = memory->HostToGuestVirtual(header) + entry->value;
+      break;
+  }
   return X_STATUS_SUCCESS;
 }
 
@@ -256,6 +288,12 @@ X_STATUS ModuleObject::GetOptHeaderGuestAddress(XEXHeaderKey key, u32* out_guest
   if (!header) {
     return X_STATUS_UNSUCCESSFUL;
   }
+  // For a loaded XEX the guest copy is the image's header byte for byte, so its length is known
+  // host side. Modules without a host image fall back to the size the guest header declares.
+  if (const XEXModule* xex = GetXEX()) {
+    return FindGuestOptHeader(memory, header, xex->GetImage().GetHeaderBytes(), key,
+                              out_guest_address);
+  }
   return GetOptHeader(memory, header, key, out_guest_address);
 }
 
@@ -263,28 +301,10 @@ X_STATUS ModuleObject::GetOptHeader(const kernel::GuestAddressSpace* memory,
                                     const XEXHeader* header, XEXHeaderKey key,
                                     u32* out_header_guest_ptr) {
   REX_ASSERT(out_header_guest_ptr != nullptr);
-  const KernelServices* services = GetKernelServices();
-  if (!services) {
-    return X_STATUS_UNSUCCESSFUL;
-  }
-  const auto entry = services->file_system->FindXEXOptHeader(
-      std::span(reinterpret_cast<const u8*>(header), header->header_size), key);
-  if (!entry) {
-    *out_header_guest_ptr = 0;
-    return X_STATUS_NOT_FOUND;
-  }
-  switch (key & 0xFF) {
-    case 0x00:
-      *out_header_guest_ptr = entry->value;
-      break;
-    case 0x01:
-      *out_header_guest_ptr = memory->HostToGuestVirtual(&header->headers[entry->index].value);
-      break;
-    default:
-      *out_header_guest_ptr = memory->HostToGuestVirtual(header) + entry->value;
-      break;
-  }
-  return X_STATUS_SUCCESS;
+  // A bare guest pointer has no host side length, so the header's own size is all there is.
+  return FindGuestOptHeader(
+      memory, header, std::span(reinterpret_cast<const u8*>(header), header->header_size), key,
+      out_header_guest_ptr);
 }
 
 }  // namespace rex::kernel

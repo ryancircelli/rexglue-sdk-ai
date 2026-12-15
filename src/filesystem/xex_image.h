@@ -25,6 +25,12 @@
 
 namespace rex::filesystem {
 
+/** Reads a big endian u32, or nothing when the four bytes are not all inside `bytes`. */
+std::optional<u32> ReadBE32(std::span<const u8> bytes, size_t offset);
+
+/** Returns the optional header count of a raw XEX header, or nothing when the table runs past it. */
+std::optional<u32> OptHeaderCount(std::span<const u8> header);
+
 /**
  * Finds an optional header entry in a raw XEX header.
  *
@@ -33,6 +39,15 @@ namespace rex::filesystem {
  */
 std::optional<XEXOptHeaderEntry> FindOptHeaderEntry(std::span<const u8> header,
                                                     kernel::XEXHeaderKey key);
+
+/**
+ * Tells whether a patch was cut against a base XEX, by its source digest.
+ *
+ * @param base_rsa_signature The 0x100 byte signature in the base XEX security info.
+ * @param digest_source The 0x14 byte source digest from the patch descriptor.
+ */
+[[nodiscard]] bool PatchSourceDigestMatches(std::span<const u8> base_rsa_signature,
+                                            std::span<const u8> digest_source);
 
 /**
  * Parses the PE headers of a decoded image.
@@ -78,6 +93,8 @@ class XEXImage final : public IXEXImage, public MoveOnly {
   [[nodiscard]] Result<void> ReadImports();
   [[nodiscard]] Result<void> DecodeWith(const kernel::XEXOptFileFormatInfo& format,
                                         std::span<const u8> data, std::span<u8> image) const;
+  /** Tells whether the patch descriptor's image key decrypts to the base image key. */
+  [[nodiscard]] bool PatchImageKeyMatchesBase(const kernel::XEXOptDeltaPatchDescriptor& d) const;
   XEXImage Clone() const;
   [[nodiscard]] Result<XEXImage> ApplyHeaderDeltaTo(const XEXImage& patch) const;
 
