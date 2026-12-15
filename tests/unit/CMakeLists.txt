@@ -7,6 +7,8 @@ add_executable(
   hid/xam_input_error_test.cpp
   apu/audio_system_test.cpp
   apu/sdl3_audio_test.cpp
+  apu/coreaudio_audio_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/apu/coreaudio/coreaudio_audio_system.cpp
   hid/input_system_test.cpp
   hid/pad_claims_test.cpp
   hid/input_record_test.cpp
@@ -511,6 +513,9 @@ add_dependencies(
 )
 if (TARGET rexgpu-xenos-d3d12)
   add_dependencies(unit_tests rexgpu-xenos-d3d12)
+endif ()
+if (TARGET rexapu-coreaudio)
+  add_dependencies(unit_tests rexapu-coreaudio)
 endif ()
 target_compile_definitions(unit_tests PRIVATE REX_GPU_XENOS_STATIC)
 

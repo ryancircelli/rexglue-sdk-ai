@@ -12,9 +12,11 @@
 
 #include <span>
 #include <string>
+#include <string_view>
 
 #include <rex/apu/audio_driver.h>
 #include <rex/platform.h>
+#include <rex/platform/process.h>
 #include <rex/module.h>
 #include <rex/result.h>
 #include <rex/setting.h>
@@ -42,8 +44,11 @@ class REX_APU_API AudioSettings final : public SettingOwner {
  public:
   AudioSettings();
 
-  REX_SETTING(std::string, driver, "sdl3",
-              "Audio driver, none for silence in an app that does not require audio", kStartupOnly);
+  REX_SETTING(std::string, driver, "auto",
+              "Audio driver: auto (coreaudio on Apple, sdl3 elsewhere; REX_APU_DRIVER overrides "
+              "auto), coreaudio, sdl3 (or sdl), or none for silence in an app that does not "
+              "require audio",
+              kStartupOnly);
   REX_SETTING(bool, mute, false, "Mute the audio output");
   REX_SETTING(bool, mute_unfocused, false, "Mute while the window does not have focus");
   REX_SETTING(f64, gain, 1.0, "Output gain, 1 is unity", Range{0.0, 4.0});
@@ -66,6 +71,22 @@ class REX_APU_API AudioSettings final : public SettingOwner {
               "audio feeder thread before running the next render callback; 0 disables",
               Range{0, 50000});
 };
+
+/**
+ * Turns apu.driver into the driver names to load. "auto" takes REX_APU_DRIVER when set, else
+ * coreaudio on Apple platforms and sdl3 elsewhere; "sdl" is sdl3. An explicit value wins over the
+ * environment, so a tool that asks for none stays silent.
+ */
+inline std::string ResolveAudioDriver(std::string_view setting) {
+  std::string name(setting);
+  if (name.empty() || name == "auto") {
+    name = rex::platform::GetEnvironmentValue("REX_APU_DRIVER").value_or("auto");
+    if (name.empty() || name == "auto") {
+      name = REX_PLATFORM_MAC ? "coreaudio" : "sdl3";
+    }
+  }
+  return name == "sdl" ? "sdl3" : name;
+}
 
 /**
  * Mixes the open streams. For every period the device asks for, the mix takes one frame from every

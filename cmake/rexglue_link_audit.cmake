@@ -18,6 +18,7 @@ set(REXGLUE_ABOVE_CORE_TARGETS
     rexgpu-xenos-d3d12
     rexcodegen
     rexapu-sdl3
+    rexapu-coreaudio
     rexhid-sdl3
     rexhid-xinput
 )
@@ -197,6 +198,7 @@ function (rexglue_audit_host_service_links)
       "rexui=rexbase"
       "rexxbdm=rexbase|rexppc|simde"
       "rexapu-sdl3=rexbase|SDL3::SDL3"
+      "rexapu-coreaudio=rexbase|-framework AudioToolbox|-framework CoreAudio|-framework AVFoundation|-framework Foundation"
       "rexhid-sdl3=rexbase|SDL3::SDL3"
       "rexhid-xinput=rexbase"
       "${ui_sdl3_allowed}"

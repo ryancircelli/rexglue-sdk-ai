@@ -22,3 +22,6 @@ rex_target_pch(rexapu-objects)
 rexglue_add_version_resource(rexapu DESCRIPTION "ReXGlue audio")
 
 add_subdirectory(sdl3)
+if (APPLE)
+  add_subdirectory(coreaudio)
+endif ()

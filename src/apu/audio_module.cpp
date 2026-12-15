@@ -48,8 +48,8 @@ void AudioModule::Disconnect() {
 }
 
 Result<void> AudioModule::Init() {
-  auto selected =
-      SelectDrivers(*factory_, DriverType::kAudio, system_->GetSettings().driver.Get(), *context_);
+  auto selected = SelectDrivers(*factory_, DriverType::kAudio,
+                                ResolveAudioDriver(system_->GetSettings().driver.Get()), *context_);
   if (selected) {
     drivers_ = std::move(*selected);
   } else {

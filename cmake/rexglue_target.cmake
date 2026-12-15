@@ -358,6 +358,7 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
       rexgpu-xenos-metal
       rexgpu-xenos-d3d12
       rexapu-sdl3
+      rexapu-coreaudio
       rexhid-sdl3
       rexhid-script
       rexui-sdl3
@@ -377,6 +378,7 @@ function (_rexglue_get_staged_modules out_targets out_aliases)
       rex::gpu-xenos-metal
       rex::gpu-xenos-d3d12
       rex::apu-sdl3
+      rex::apu-coreaudio
       rex::hid-sdl3
       rex::hid-script
       rex::ui-sdl3

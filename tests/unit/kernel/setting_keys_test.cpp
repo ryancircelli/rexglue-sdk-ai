@@ -33,7 +33,7 @@ constexpr Expected kSettings[] = {
     {"app.user_root", "{app.root}/user"},
     {"app.cache_root", ""},
     {"app.single_instance", ""},
-    {"apu.driver", "sdl3"},
+    {"apu.driver", "auto"},
     {"apu.mute", "false"},
     {"apu.mute_unfocused", "false"},
     {"apu.gain", "1"},
