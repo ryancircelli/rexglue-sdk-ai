@@ -90,3 +90,15 @@ REX_TEST_CASE("A hook after an indirect jump keeps the call and return form",
   CHECK_FALSE(Has(tree, "REX_TAIL_INDIRECT_FUNC("));
   CHECK(Has(tree, "REX_CALL_INDIRECT_FUNC("));
 }
+
+REX_TEST_CASE("Indirect dispatch macros outline misses through DispatchIndirectMiss",
+              "[codegen][tailcall]") {
+  const std::array<u32, 3> words = {kMtctrR3, kBctr, kBlr};
+  const rex::test::PDataEntry pdata[] = {{Address(0), 2}, {Address(kCalleeIndex), 1}};
+  rex::test::TempFolder folder;
+  const auto result =
+      rex::test::GenerateFromImage(folder, rex::test::BuildCodeImage(words, pdata), {});
+  REQUIRE(result);
+  const auto tree = rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
+  CHECK(Has(tree, "DispatchIndirectMiss(ctx, base)"));
+}

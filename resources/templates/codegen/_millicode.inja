@@ -46,8 +46,10 @@ REX_ALWAYS_INLINE void StoreRawU64(u8* p, u64 v) noexcept {
 #endif
 }
 
+namespace detail {
+
 template <u32 First>
-REX_ALWAYS_INLINE void SaveGprLr(PPCContext& REX_RESTRICT ctx, u8* base, u32 lr_val) noexcept {
+REX_ALWAYS_INLINE void SaveGprLrBody(PPCContext& REX_RESTRICT ctx, u8* base, u32 lr_val) noexcept {
   static_assert(First >= 13 && First <= 31);
   constexpr u32 kCount = 32u - First;
   u8* const p = REX_STACK_ADDR(ctx.r1.u32 - 8u * (33u - First));
@@ -74,8 +76,13 @@ REX_ALWAYS_INLINE void SaveGprLr(PPCContext& REX_RESTRICT ctx, u8* base, u32 lr_
 }
 
 template <u32 First>
-REX_ALWAYS_INLINE void RestGprLr(PPCContext& REX_RESTRICT ctx, u8* base,
-                                 PPCRegister& r12) noexcept {
+REX_NOINLINE inline void SaveGprLrOutlined(PPCContext& REX_RESTRICT ctx, u8* base,
+                                           u32 lr_val) noexcept {
+  SaveGprLrBody<First>(ctx, base, lr_val);
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE u32 RestGprLrBody(PPCContext& REX_RESTRICT ctx, u8* base) noexcept {
   static_assert(First >= 13 && First <= 31);
   constexpr u32 kCount = 32u - First;
   const u8* const p = REX_STACK_ADDR(ctx.r1.u32 - 8u * (33u - First));
@@ -98,14 +105,20 @@ REX_ALWAYS_INLINE void RestGprLr(PPCContext& REX_RESTRICT ctx, u8* base,
   if constexpr (First <= 29) ctx.r29.u64 = LoadRawU64(p + 8u * (29u - First));
   if constexpr (First <= 30) ctx.r30.u64 = LoadRawU64(p + 8u * (30u - First));
   ctx.r31.u64 = LoadRawU64(p + 8u * (31u - First));
-  r12.u64 = LoadRawU32(p + 8u * kCount);
+  const u32 lr = LoadRawU32(p + 8u * kCount);
 #if !defined(REX_CONFIG_SKIP_LR)
-  ctx.lr = r12.u64;
+  ctx.lr = lr;
 #endif
+  return lr;
 }
 
 template <u32 First>
-REX_ALWAYS_INLINE void SaveFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+REX_NOINLINE inline u32 RestGprLrOutlined(PPCContext& REX_RESTRICT ctx, u8* base) noexcept {
+  return RestGprLrBody<First>(ctx, base);
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void SaveFprBody(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
   static_assert(First >= 14 && First <= 31);
   u8* const p = REX_RAW_ADDR(r12_val - 8u * (32u - First));
   if constexpr (First <= 14) StoreRawU64(p + 8u * (14u - First), ctx.f14.u64);
@@ -129,7 +142,13 @@ REX_ALWAYS_INLINE void SaveFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_v
 }
 
 template <u32 First>
-REX_ALWAYS_INLINE void RestFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+REX_NOINLINE inline void SaveFprOutlined(PPCContext& REX_RESTRICT ctx, u8* base,
+                                         u32 r12_val) noexcept {
+  SaveFprBody<First>(ctx, base, r12_val);
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void RestFprBody(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
   static_assert(First >= 14 && First <= 31);
   const u8* const p = REX_RAW_ADDR(r12_val - 8u * (32u - First));
   if constexpr (First <= 14) ctx.f14.u64 = LoadRawU64(p + 8u * (14u - First));
@@ -152,8 +171,14 @@ REX_ALWAYS_INLINE void RestFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_v
   ctx.f31.u64 = LoadRawU64(p + 8u * (31u - First));
 }
 
+template <u32 First>
+REX_NOINLINE inline void RestFprOutlined(PPCContext& REX_RESTRICT ctx, u8* base,
+                                         u32 r12_val) noexcept {
+  RestFprBody<First>(ctx, base, r12_val);
+}
+
 template <u32 First, u32 End>
-REX_ALWAYS_INLINE void SaveVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+REX_ALWAYS_INLINE void SaveVmxBody(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
   static_assert((First >= 14 && End == 32) || (First >= 64 && End == 128));
   constexpr u32 kCount = End - First;
   u8* const p = REX_RAW_ADDR((r12_val & ~0xFu) - 16u * kCount);
@@ -172,7 +197,13 @@ REX_ALWAYS_INLINE void SaveVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_v
 }
 
 template <u32 First, u32 End>
-REX_ALWAYS_INLINE void RestVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+REX_NOINLINE inline void SaveVmxOutlined(PPCContext& REX_RESTRICT ctx, u8* base,
+                                         u32 r12_val) noexcept {
+  SaveVmxBody<First, End>(ctx, base, r12_val);
+}
+
+template <u32 First, u32 End>
+REX_ALWAYS_INLINE void RestVmxBody(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
   static_assert((First >= 14 && End == 32) || (First >= 64 && End == 128));
   constexpr u32 kCount = End - First;
   const u8* const p = REX_RAW_ADDR((r12_val & ~0xFu) - 16u * kCount);
@@ -187,6 +218,69 @@ REX_ALWAYS_INLINE void RestVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_v
         reinterpret_cast<simde__m128i*>(regs[i].u8),
         ::rex::ppc::simd::ToGuestByteOrder(
             simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(p + 16u * i))));
+  }
+}
+
+template <u32 First, u32 End>
+REX_NOINLINE inline void RestVmxOutlined(PPCContext& REX_RESTRICT ctx, u8* base,
+                                         u32 r12_val) noexcept {
+  RestVmxBody<First, End>(ctx, base, r12_val);
+}
+
+}  // namespace detail
+
+template <u32 First>
+REX_ALWAYS_INLINE void SaveGprLr(PPCContext& REX_RESTRICT ctx, u8* base, u32 lr_val) noexcept {
+  if constexpr (32u - First > 4u) {
+    detail::SaveGprLrOutlined<First>(ctx, base, lr_val);
+  } else {
+    detail::SaveGprLrBody<First>(ctx, base, lr_val);
+  }
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void RestGprLr(PPCContext& REX_RESTRICT ctx, u8* base,
+                                 PPCRegister& r12) noexcept {
+  if constexpr (32u - First > 4u) {
+    r12.u64 = detail::RestGprLrOutlined<First>(ctx, base);
+  } else {
+    r12.u64 = detail::RestGprLrBody<First>(ctx, base);
+  }
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void SaveFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  if constexpr (32u - First > 4u) {
+    detail::SaveFprOutlined<First>(ctx, base, r12_val);
+  } else {
+    detail::SaveFprBody<First>(ctx, base, r12_val);
+  }
+}
+
+template <u32 First>
+REX_ALWAYS_INLINE void RestFpr(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  if constexpr (32u - First > 4u) {
+    detail::RestFprOutlined<First>(ctx, base, r12_val);
+  } else {
+    detail::RestFprBody<First>(ctx, base, r12_val);
+  }
+}
+
+template <u32 First, u32 End>
+REX_ALWAYS_INLINE void SaveVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  if constexpr (End - First > 2u) {
+    detail::SaveVmxOutlined<First, End>(ctx, base, r12_val);
+  } else {
+    detail::SaveVmxBody<First, End>(ctx, base, r12_val);
+  }
+}
+
+template <u32 First, u32 End>
+REX_ALWAYS_INLINE void RestVmx(PPCContext& REX_RESTRICT ctx, u8* base, u32 r12_val) noexcept {
+  if constexpr (End - First > 2u) {
+    detail::RestVmxOutlined<First, End>(ctx, base, r12_val);
+  } else {
+    detail::RestVmxBody<First, End>(ctx, base, r12_val);
   }
 }
 

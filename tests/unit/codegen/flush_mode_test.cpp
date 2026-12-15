@@ -12,13 +12,23 @@
 #include "temp_folder.h"
 #include "ppc_words.h"
 
+#include <array>
+#include <bit>
+#include <climits>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <rex/ppc/context.h>
+#include <rex/ppc/fpu.h>
+#include <rex/ppc/vmx.h>
 
 #include "codegen/codegen_context.h"
 #include "codegen/codegen_writer.h"
@@ -179,4 +189,191 @@ REX_TEST_CASE("sticky FTZ loads and stores singles without flushing their bits",
   CHECK(Count(code, "DisableFlushMode") == 0);
   CHECK(Count(code, "= rex::ppc::SingleToDouble(") == 1);
   CHECK(Count(code, "= rex::ppc::DoubleToSingle(") == 1);
+}
+
+REX_TEST_CASE("SingleToDouble and DoubleToSingle preserve exact bits under FTZ across rounding modes",
+              "[codegen][fpu][ppc]") {
+  struct RestoreCSR {
+    u32 saved = rex::ppc::FPSCRPlatform::GetCSR();
+    ~RestoreCSR() { rex::ppc::FPSCRPlatform::SetCSR(saved); }
+  } restore;
+
+  rex::ppc::FPSCRRegister fpscr{};
+  fpscr.csr = fpscr.GetCSR();
+
+  for (const bool ftz : {false, true}) {
+    fpscr.SetFlushMode(ftz);
+    fpscr.StoreToHost(rex::ppc::kRoundNearest);
+
+    // Exhaustive edge patterns: zero, signed zero, denormals, +/-FLT_MIN boundary, normals, inf.
+    const u32 patterns[] = {
+        0x00000000u, 0x80000000u, 0x00000001u, 0x00000019u, 0x000000FFu, 0x00012345u,
+        0x007FFFFEu, 0x007FFFFFu, 0x80000001u, 0x8000002Au, 0x807FFFFFu, 0x00800000u,
+        0x80800000u, 0x00800001u, 0x80800001u, 0x3F800000u, 0xBF800000u, 0x7F7FFFFFu,
+        0xFF7FFFFFu, 0x7F800000u, 0xFF800000u,
+    };
+    for (const u32 bits : patterns) {
+      const volatile u32 in = bits;
+      const f64 widened = rex::ppc::SingleToDouble(in);
+      CHECK(rex::ppc::DoubleToSingle(widened) == bits);
+    }
+
+    // Carry from largest denormal into smallest normal under RNE vs RTZ.
+    const volatile f64 just_below_min = 0x1p-126 - 0x1p-151;
+    CHECK(rex::ppc::DoubleToSingle(just_below_min) == 0x00800000u);
+    CHECK(rex::ppc::DoubleToSingle(-just_below_min) == 0x80800000u);
+
+    // Halfway rounding to even.
+    const volatile f64 one_and_half = 0x1p-149 * 1.5;
+    const volatile f64 two_and_half = 0x1p-149 * 2.5;
+    const volatile f64 neg_half = -0x1p-150;
+    CHECK(rex::ppc::DoubleToSingle(one_and_half) == 2u);
+    CHECK(rex::ppc::DoubleToSingle(two_and_half) == 2u);
+    CHECK(rex::ppc::DoubleToSingle(neg_half) == 0x80000000u);
+
+    // Directed rounding modes including tiny double subnormal under host FTZ.
+    const volatile f64 tiny_pos_sub = std::bit_cast<f64>(u64{1});
+    const volatile f64 tiny_neg_sub = std::bit_cast<f64>(u64{0x8000000000000001ull});
+
+    fpscr.StoreToHost(rex::ppc::kRoundTowardZero);
+    CHECK(rex::ppc::DoubleToSingle(just_below_min) == 0x007FFFFFu);
+    CHECK(rex::ppc::DoubleToSingle(tiny_pos_sub) == 0x00000000u);
+    CHECK(rex::ppc::DoubleToSingle(tiny_neg_sub) == 0x80000000u);
+
+    fpscr.StoreToHost(rex::ppc::kRoundUp);
+    CHECK(rex::ppc::DoubleToSingle(just_below_min) == 0x00800000u);
+    CHECK(rex::ppc::DoubleToSingle(tiny_pos_sub) == 0x00000001u);
+    CHECK(rex::ppc::DoubleToSingle(tiny_neg_sub) == 0x80000000u);
+
+    fpscr.StoreToHost(rex::ppc::kRoundDown);
+    CHECK(rex::ppc::DoubleToSingle(-just_below_min) == 0x80800000u);
+    CHECK(rex::ppc::DoubleToSingle(tiny_pos_sub) == 0x00000000u);
+    CHECK(rex::ppc::DoubleToSingle(tiny_neg_sub) == 0x80000001u);
+  }
+}
+
+REX_TEST_CASE("FloatToInt helpers and quiet CRRegister::Compare match PPC semantics",
+              "[codegen][fpu][ppc]") {
+  const f64 qnan = std::numeric_limits<f64>::quiet_NaN();
+  const f64 inf = std::numeric_limits<f64>::infinity();
+
+  CHECK(rex::ppc::FloatToInt32Trunc(0.0) == 0);
+  CHECK(rex::ppc::FloatToInt32Trunc(-3.9) == -3);
+  CHECK(rex::ppc::FloatToInt32Trunc(3.9) == 3);
+  CHECK(rex::ppc::FloatToInt32Trunc(1e20) == INT_MAX);
+  CHECK(rex::ppc::FloatToInt32Trunc(-1e20) == INT_MIN);
+  CHECK(rex::ppc::FloatToInt32Trunc(inf) == INT_MAX);
+  CHECK(rex::ppc::FloatToInt32Trunc(-inf) == INT_MIN);
+  CHECK(rex::ppc::FloatToInt32Trunc(qnan) == static_cast<i64>(INT_MIN));
+
+  CHECK(rex::ppc::FloatToInt32(-0.5) == -1);
+  CHECK(rex::ppc::FloatToInt32(0.5) == 1);
+  CHECK(rex::ppc::FloatToInt32(1e20) == INT_MAX);
+  CHECK(rex::ppc::FloatToInt32(-1e20) == INT_MIN);
+  CHECK(rex::ppc::FloatToInt32(qnan) == static_cast<i64>(INT_MIN));
+
+  CHECK(rex::ppc::FloatToInt64Trunc(-3.9) == -3);
+  CHECK(rex::ppc::FloatToInt64Trunc(0x1p63) == LLONG_MAX);
+  CHECK(rex::ppc::FloatToInt64Trunc(-0x1p63) == LLONG_MIN);
+  CHECK(rex::ppc::FloatToInt64Trunc(qnan) == static_cast<i64>(0x8000000000000000ULL));
+
+  CHECK(rex::ppc::FloatToInt64(-0.5) == -1);
+  CHECK(rex::ppc::FloatToInt64(0.5) == 1);
+  CHECK(rex::ppc::FloatToInt64(0x1p63) == LLONG_MAX);
+  CHECK(rex::ppc::FloatToInt64(qnan) == static_cast<i64>(0x8000000000000000ULL));
+
+  rex::ppc::CRRegister cr{};
+  cr.Compare(1.0, 2.0);
+  CHECK((cr.lt == 1 && cr.gt == 0 && cr.eq == 0 && cr.un == 0));
+  cr.Compare(2.0, 1.0);
+  CHECK((cr.lt == 0 && cr.gt == 1 && cr.eq == 0 && cr.un == 0));
+  cr.Compare(-0.0, 0.0);
+  CHECK((cr.lt == 0 && cr.gt == 0 && cr.eq == 1 && cr.un == 0));
+  cr.Compare(qnan, 1.0);
+  CHECK((cr.lt == 0 && cr.gt == 0 && cr.eq == 0 && cr.un == 1));
+  cr.Compare(1.0, qnan);
+  CHECK((cr.lt == 0 && cr.gt == 0 && cr.eq == 0 && cr.un == 1));
+  cr.Compare(qnan, qnan);
+  CHECK((cr.lt == 0 && cr.gt == 0 && cr.eq == 0 && cr.un == 1));
+
+  // Verify codegen emits the compact helpers for fctid/fctidz/fctiw/fctiwz/fsel.
+  constexpr u32 kFctid = 0xFC20165C;   // fctid f1, f2
+  constexpr u32 kFctidz = 0xFC20165E;  // fctidz f1, f2
+  constexpr u32 kFctiw = 0xFC20101C;   // fctiw f1, f2
+  constexpr u32 kFctiwz = 0xFC20101E;  // fctiwz f1, f2
+  constexpr u32 kFsel = 0xFC2220EE;    // fsel f1, f2, f3, f4
+  const std::string code =
+      EmitFunction("compact_fp", {kFctid, kFctidz, kFctiw, kFctiwz, kFsel, kBlr}, true);
+  CHECK(Count(code, "rex::ppc::FloatToInt64(") == 1);
+  CHECK(Count(code, "rex::ppc::FloatToInt64Trunc(") == 1);
+  CHECK(Count(code, "rex::ppc::FloatToInt32(") == 1);
+  CHECK(Count(code, "rex::ppc::FloatToInt32Trunc(") == 1);
+  CHECK(Count(code, "std::isgreaterequal(") == 1);
+}
+
+REX_TEST_CASE("VMX compact NEON helpers match PPC bit-for-bit on edge inputs",
+              "[codegen][fpu][ppc]") {
+  // ConvertSaturate<u32, f32> (vctuxs): NaN->0, neg->0, >=2^32->UINT_MAX, normal->trunc.
+  alignas(16) const float f_in[4] = {
+      std::numeric_limits<float>::quiet_NaN(), -5.5f, 4294967296.0f, 3000000000.0f};
+  alignas(16) u32 u_out[4]{};
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(u_out),
+                       rex::ppc::simd::ConvertSaturate<u32, f32>(simde_mm_load_ps(f_in)));
+  CHECK(u_out[0] == 0u);
+  CHECK(u_out[1] == 0u);
+  CHECK(u_out[2] == 0xFFFFFFFFu);
+  CHECK(u_out[3] == 3000000000u);
+
+  // ConvertSaturate<i32, f32> (vctsxs): NaN->0, overflow->INT_MAX/INT_MIN, normal->trunc.
+  alignas(16) const float s_in[4] = {
+      std::numeric_limits<float>::quiet_NaN(), -1e20f, 1e20f, -42.75f};
+  alignas(16) i32 s_out[4]{};
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(s_out),
+                       rex::ppc::simd::ConvertSaturate<i32, f32>(simde_mm_load_ps(s_in)));
+  CHECK(s_out[0] == 0);
+  CHECK(s_out[1] == INT_MIN);
+  CHECK(s_out[2] == INT_MAX);
+  CHECK(s_out[3] == -42);
+
+  // Convert<f32, u32> (vcfux): high-bit unsigned integers > INT_MAX.
+  alignas(16) const u32 u2f_in[4] = {0u, 1u, 0x80000000u, 0xFFFFFF00u};
+  alignas(16) float u2f_out[4]{};
+  simde_mm_store_ps(u2f_out, rex::ppc::simd::Convert<f32, u32>(
+                                 simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(u2f_in))));
+  CHECK(u2f_out[0] == 0.0f);
+  CHECK(u2f_out[1] == 1.0f);
+  CHECK(u2f_out[2] == 2147483648.0f);
+  CHECK(u2f_out[3] == 4294967040.0f);
+
+  // PermuteBytes (vperm): verify indices 0..15 read a[15-i], 16..31 read b[15-(i-16)], high bits ignored.
+  alignas(16) u8 a[16], b[16], c[16], p[16];
+  for (u8 i = 0; i < 16; ++i) {
+    a[i] = static_cast<u8>(0x10 + i);
+    b[i] = static_cast<u8>(0x80 + i);
+    c[i] = static_cast<u8>(0xE0 | ((i * 3) & 0x1F));
+  }
+  simde_mm_store_si128(
+      reinterpret_cast<simde__m128i*>(p),
+      rex::ppc::simd::PermuteBytes(simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(a)),
+                                   simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(b)),
+                                   simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(c))));
+  for (u8 i = 0; i < 16; ++i) {
+    const u8 sel = c[i] & 0x1F;
+    const u8 expected = (sel < 16) ? a[15 - sel] : b[15 - (sel - 16)];
+    CHECK(p[i] == expected);
+  }
+
+  // ShiftRightLanes<u16> with shift=16 (used by vrlh when sh==0).
+  alignas(16) const u16 sh_a[8] = {0xFFFF, 0x8001, 0x1234, 0x00FF, 0xAAAA, 0x5555, 0x0001, 0x7FFF};
+  alignas(16) const u16 sh_c[8] = {16, 1, 4, 8, 15, 0, 16, 12};
+  alignas(16) u16 sh_out[8]{};
+  simde_mm_store_si128(
+      reinterpret_cast<simde__m128i*>(sh_out),
+      rex::ppc::simd::ShiftRightLanes<u16>(
+          simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(sh_a)),
+          simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(sh_c))));
+  for (int i = 0; i < 8; ++i) {
+    const u16 expected = (sh_c[i] >= 16) ? u16{0} : static_cast<u16>(sh_a[i] >> sh_c[i]);
+    CHECK(sh_out[i] == expected);
+  }
 }

@@ -12,7 +12,9 @@
 // difference is minimized to the first diverging unit and reported.
 //
 //   ppc_diff_fuzz --work DIR [--seed N] [--single N] [--multi N] [--game-single N]
-//                 [--game-multi N] [--jobs N] [--findings FILE]
+//                 [--game-multi N] [--fp-edge N] [--vmx-edge N] [--loops N]
+//                 [--game-fp-edge N] [--game-vmx-edge N] [--game-loops N]
+//                 [--jobs N] [--findings FILE]
 //   ppc_diff_fuzz --emit-corpus DIR [--seed N] [--corpus-cases N]
 
 // SPDX-License-Identifier: BSD-3-Clause
@@ -86,11 +88,38 @@ constexpr uint32_t kBlPlaceholder = 0x48000003;  // bla 0, patched to bl helper 
 uint32_t Li(uint32_t d, int32_t v) {
   return 14u << 26 | d << 21 | (static_cast<uint32_t>(v) & 0xFFFF);
 }
+uint32_t Addi(uint32_t d, uint32_t a, int32_t v) {
+  return 14u << 26 | d << 21 | a << 16 | (static_cast<uint32_t>(v) & 0xFFFF);
+}
 uint32_t Lis(uint32_t d, uint32_t v) {
   return 15u << 26 | d << 21 | (v & 0xFFFF);
 }
 uint32_t Ori(uint32_t a, uint32_t s, uint32_t v) {
   return 24u << 26 | s << 21 | a << 16 | (v & 0xFFFF);
+}
+uint32_t Cmpwi(uint32_t bf, uint32_t a, int32_t v) {
+  return 11u << 26 | (bf & 7u) << 23 | a << 16 | (static_cast<uint32_t>(v) & 0xFFFF);
+}
+uint32_t Lwz(uint32_t d, int32_t disp, uint32_t a) {
+  return 32u << 26 | d << 21 | a << 16 | (static_cast<uint32_t>(disp) & 0xFFFF);
+}
+uint32_t Stw(uint32_t s, int32_t disp, uint32_t a) {
+  return 36u << 26 | s << 21 | a << 16 | (static_cast<uint32_t>(disp) & 0xFFFF);
+}
+uint32_t Lfs(uint32_t d, int32_t disp, uint32_t a) {
+  return 48u << 26 | d << 21 | a << 16 | (static_cast<uint32_t>(disp) & 0xFFFF);
+}
+uint32_t Lfd(uint32_t d, int32_t disp, uint32_t a) {
+  return 50u << 26 | d << 21 | a << 16 | (static_cast<uint32_t>(disp) & 0xFFFF);
+}
+uint32_t Stfs(uint32_t s, int32_t disp, uint32_t a) {
+  return 52u << 26 | s << 21 | a << 16 | (static_cast<uint32_t>(disp) & 0xFFFF);
+}
+uint32_t Add(uint32_t d, uint32_t a, uint32_t b) {
+  return 31u << 26 | d << 21 | a << 16 | b << 11 | 266u << 1;
+}
+uint32_t Xor(uint32_t a, uint32_t s, uint32_t b) {
+  return 31u << 26 | s << 21 | a << 16 | b << 11 | 316u << 1;
 }
 uint32_t Mtspr(uint32_t spr, uint32_t s) {
   return 31u << 26 | s << 21 | (spr & 0x1F) << 16 | (spr >> 5) << 11 | 467u << 1;
@@ -101,8 +130,20 @@ uint32_t Mtcrf(uint32_t mask, uint32_t s) {
 uint32_t Fmr(uint32_t d, uint32_t b) {
   return 63u << 26 | d << 21 | b << 11 | 72u << 1;
 }
+uint32_t Fcmpu(uint32_t bf, uint32_t a, uint32_t b) {
+  return 63u << 26 | (bf & 7u) << 23 | a << 16 | b << 11;
+}
+uint32_t Mtfsf(uint32_t fm, uint32_t b) {
+  return 63u << 26 | (fm & 0xFFu) << 17 | (b & 31u) << 11 | 711u << 1;
+}
+uint32_t Vaddfp(uint32_t d, uint32_t a, uint32_t b) {
+  return 4u << 26 | (d & 31u) << 21 | (a & 31u) << 16 | (b & 31u) << 11 | 10u;
+}
 uint32_t Bc(uint32_t bo, uint32_t bi, int32_t disp) {
   return 16u << 26 | bo << 21 | bi << 16 | (static_cast<uint32_t>(disp) & 0xFFFC);
+}
+uint32_t B(int32_t disp) {
+  return 18u << 26 | (static_cast<uint32_t>(disp) & 0x03FFFFFC);
 }
 
 std::string Disasm(uint32_t word, uint32_t pc = 0) {
@@ -287,7 +328,9 @@ std::vector<uint32_t> MainWords(const Case& c) {
 struct Options {
   bool game = false;    // ABI clean: no v32-v63 operands, no calls
   bool no_ctr = false;  // loop bodies
+  uint32_t forbidden_gprs = (1u << 1) | (1u << 13);
   const std::set<std::string>* exclude = nullptr;
+  const std::vector<std::string>* only_names = nullptr;
 };
 
 uint32_t g_data_pointer = kDataPointer;  // --alias-stack points memory ops at the stack instead
@@ -299,19 +342,25 @@ bool Skip(const Options& o, const std::string& name) {
          (!g_only.empty() && !g_only.contains(name));
 }
 
-bool GprOk(uint32_t r) {
-  return r != 1 && r != 13;
+bool GprOk(uint32_t r, const Options& o) {
+  return r < 32 && ((o.forbidden_gprs >> r) & 1u) == 0;
 }
 
-/** A random register op word whose GPR operands avoid r1 and r13. */
+/** A random register op word whose GPR operands avoid r1, r13, and any forbidden_gprs. */
 std::optional<Unit> RegOp(Rng& rng, const Pool& pool, const Options& o) {
+  const auto& names = o.only_names ? *o.only_names : pool.reg_names;
+  if (names.empty())
+    return std::nullopt;
   for (int attempt = 0; attempt < 4096; ++attempt) {
-    const std::string& name = pool.reg_names[rng.Below(pool.reg_names.size())];
+    const std::string& name = names[rng.Below(names.size())];
     if (Skip(o, name))
       continue;
     if (o.no_ctr && (name == "mtctr" || name == "mfctr"))
       continue;
-    const auto& list = pool.reg_by_name.at(name);
+    auto by_it = pool.reg_by_name.find(name);
+    if (by_it == pool.reg_by_name.end())
+      continue;
+    const auto& list = by_it->second;
     const Op& op = pool.ops[list[rng.Below(list.size())]];
     for (int t = 0; t < 64; ++t) {
       const uint32_t word =
@@ -322,7 +371,7 @@ std::optional<Unit> RegOp(Rng& rng, const Pool& pool, const Options& o) {
       bool ok = true;
       for (unsigned k = 0; k < 8 && op.entry->operands[k]; ++k) {
         const int cls = OperandRegisterClass(op.entry, k);
-        if ((cls == 1 || cls == 2) && !GprOk(insn.operands[k]))
+        if ((cls == 1 || cls == 2) && !GprOk(insn.operands[k], o))
           ok = false;
         if (cls == 4 && o.game && insn.operands[k] >= 32 && insn.operands[k] < 64)
           ok = false;
@@ -335,10 +384,11 @@ std::optional<Unit> RegOp(Rng& rng, const Pool& pool, const Options& o) {
   return std::nullopt;
 }
 
-uint32_t PickGpr(Rng& rng, std::initializer_list<uint32_t> avoid) {
+uint32_t PickGpr(Rng& rng, std::initializer_list<uint32_t> avoid,
+                 uint32_t forbidden = (1u << 1) | (1u << 13)) {
   for (;;) {
     const uint32_t r = rng.Below(32);
-    if (r == 0 || !GprOk(r))
+    if (r == 0 || ((forbidden >> r) & 1u) != 0)
       continue;
     if (std::find(avoid.begin(), avoid.end(), r) != avoid.end())
       continue;
@@ -348,11 +398,17 @@ uint32_t PickGpr(Rng& rng, std::initializer_list<uint32_t> avoid) {
 
 /** A load or store with its address set up: the base register points into scratch memory. */
 std::optional<Unit> MemOp(Rng& rng, const Pool& pool, const Options& o, bool stack) {
+  const auto& names = o.only_names ? *o.only_names : pool.mem_names;
+  if (names.empty())
+    return std::nullopt;
   for (int attempt = 0; attempt < 4096; ++attempt) {
-    const std::string& name = pool.mem_names[rng.Below(pool.mem_names.size())];
+    const std::string& name = names[rng.Below(names.size())];
     if (Skip(o, name))
       continue;
-    const auto& list = pool.mem_by_name.at(name);
+    auto by_it = pool.mem_by_name.find(name);
+    if (by_it == pool.mem_by_name.end())
+      continue;
+    const auto& list = by_it->second;
     const Op& op = pool.ops[list[rng.Below(list.size())]];
     const bool x_form = op.primary == 31 || op.primary == 4;
     const bool ds_form = op.primary == 58 || op.primary == 62;
@@ -362,12 +418,12 @@ std::optional<Unit> MemOp(Rng& rng, const Pool& pool, const Options& o, bool sta
     for (int t = 0; t < 64; ++t) {
       uint32_t word = static_cast<uint32_t>(op.entry->opcode | (rng.Next() & ~op.entry->mask));
       const uint32_t rt = (word >> 21) & 31;
-      const uint32_t base = stack ? 1 : PickGpr(rng, {});
+      const uint32_t base = stack ? 1 : PickGpr(rng, {}, o.forbidden_gprs);
       uint32_t index = 0;
       std::vector<uint32_t> setup;
       word = (word & ~(31u << 16)) | base << 16;
       if (x_form) {
-        index = PickGpr(rng, {base});
+        index = PickGpr(rng, {base}, o.forbidden_gprs);
         if (rng.Chance(10))
           index = 0;
         word = (word & ~(31u << 11)) | index << 11;
@@ -395,10 +451,10 @@ std::optional<Unit> MemOp(Rng& rng, const Pool& pool, const Options& o, bool sta
       ppc_insn insn;
       if (DecodeEntry(word, insn) != op.entry || !rex::ppc::vm::Vm::CanLower(word))
         continue;
-      // A GPR target must not be r1 or r13, and update forms need RT != RA.
+      // A GPR target must not be r1, r13, or forbidden, and update forms need RT != RA.
       const bool gpr_target = OperandRegisterClass(op.entry, 0) == 1;
       if (gpr_target && (op.kind == Kind::kLoad || multiple)) {
-        if (!GprOk(rt) || (op.update && rt == base) || (x_form && rt == index && op.update))
+        if (!GprOk(rt, o) || (op.update && rt == base) || (x_form && rt == index && op.update))
           continue;
         if (multiple && (rt < 14 || base >= rt || (x_form && index >= rt)))
           continue;
@@ -407,8 +463,10 @@ std::optional<Unit> MemOp(Rng& rng, const Pool& pool, const Options& o, bool sta
         continue;
       bool ok = true;
       for (unsigned k = 0; k < 8 && op.entry->operands[k]; ++k) {
-        if (OperandRegisterClass(op.entry, k) == 4 && o.game && insn.operands[k] >= 32 &&
-            insn.operands[k] < 64)
+        const int cls = OperandRegisterClass(op.entry, k);
+        if ((cls == 1 || cls == 2) && !GprOk(insn.operands[k], o) && !(stack && insn.operands[k] == 1))
+          ok = false;
+        if (cls == 4 && o.game && insn.operands[k] >= 32 && insn.operands[k] < 64)
           ok = false;
       }
       if (!ok)
@@ -545,6 +603,347 @@ Case MakeCase(Rng& rng, const Pool& pool, Profile profile, bool single, uint32_t
   }
   if (helper && calls == 0)
     c.units.push_back(Unit{{kBlPlaceholder}, "call", 0, 0});
+  return c;
+}
+
+const std::vector<std::string>& FpEdgeRegNames() {
+  static const std::vector<std::string> kNames = {
+      "fcmpu",  "fcmpo",  "fctiw",  "fctiw.",  "fctiwz", "fctiwz.",
+      "fctid",  "fctid.", "fctidz", "fctidz.", "fsel",   "fsel.",
+      "fmadds", "fmadds.",
+  };
+  return kNames;
+}
+
+const std::vector<std::string>& FpEdgeMemNames() {
+  static const std::vector<std::string> kNames = {
+      "lfs", "lfsu", "lfsx", "lfsux", "stfs", "stfsu", "stfsx", "stfsux",
+  };
+  return kNames;
+}
+
+const std::vector<std::string>& VmxEdgeRegNames() {
+  static const std::vector<std::string> kNames = {
+      // Averages (signed and unsigned, byte/half/word)
+      "vavguw", "vavgub", "vavguh", "vavgsw", "vavgsb", "vavgsh",
+      // Permutes (VMX and VMX128)
+      "vperm", "vperm128", "vpermwi128",
+      // Compares (integer signed/unsigned and float, non-recording and recording)
+      "vcmpgtub", "vcmpgtub.", "vcmpgtuh", "vcmpgtuh.", "vcmpgtuw", "vcmpgtuw.", "vcmpgtsb",
+      "vcmpgtsb.", "vcmpgtsh", "vcmpgtsh.", "vcmpgtsw", "vcmpgtsw.", "vcmpgtfp", "vcmpgtfp.",
+      "vcmpgtfp128", "vcmpgtfp128.",
+      // Float-to-int and int-to-float conversions (VMX and VMX128)
+      "vctsxs", "vctuxs", "vcfpsxws128", "vcfpuxws128", "vcfux", "vcfsx", "vcuxwfp128",
+      "vcsxwfp128",
+      // Shifts and rotates (byte/half/word/vector/octet, VMX and VMX128)
+      "vsl", "vslb", "vslh", "vslw", "vslw128", "vslo", "vslo128", "vsldoi", "vsldoi128", "vsr",
+      "vsrb", "vsrh", "vsrw", "vsrw128", "vsrab", "vsrah", "vsraw", "vsraw128", "vsro", "vsro128",
+      "vrlh", "vrlw", "vrlw128",
+      // Multiply-sum and VMX128 3D/4D dot products
+      "vmsummbm", "vmsumshm", "vmsumshs", "vmsumubm", "vmsumuhm", "vmsumuhs", "vmsum3fp128",
+      "vmsum4fp128",
+      // Saturating integer add/sub (exercises NEON AnyLaneDiffers)
+      "vaddubs", "vadduhs", "vadduws", "vaddsbs", "vaddshs", "vaddsws", "vsububs", "vsubuhs",
+      "vsubuws", "vsubsbs", "vsubshs", "vsubsws",
+  };
+  return kNames;
+}
+
+Unit MtfsfRoundUnit(Rng& rng, const Options& o, uint32_t new_rn) {
+  const uint32_t r_base = PickGpr(rng, {}, o.forbidden_gprs);
+  const uint32_t r_val = PickGpr(rng, {r_base}, o.forbidden_gprs);
+  const uint32_t f_tmp = o.game ? (1u + rng.Below(31)) : rng.Below(32);
+  Unit u;
+  u.label = "mtfsf";
+  u.words = {
+      Lis(r_base, g_data_pointer >> 16),
+      Ori(r_base, r_base, g_data_pointer & 0xFFFF),
+      Li(r_val, 0),
+      Stw(r_val, 0, r_base),
+      Li(r_val, static_cast<int32_t>(new_rn & 3u)),
+      Stw(r_val, 4, r_base),
+      Lfd(f_tmp, 0, r_base),
+      Mtfsf(0xFFu, f_tmp),
+  };
+  u.core = u.words.back();
+  u.core_index = u.words.size() - 1;
+  return u;
+}
+
+/**
+ * Generates an FP edge-value case across all 4 FPSCR rounding modes targeting lfs/stfs/fcmpu/
+ * fcmpo/fctiw/fctiwz/fctid/fctidz/fsel/fmadds, including sticky-FTZ entry in the game profile.
+ */
+Case MakeFpEdgeCase(Rng& rng, const Pool& pool, Profile profile, uint32_t address,
+                    const std::set<std::string>* exclude, uint32_t rounding_mode, bool nj_mode,
+                    const std::string* force_mnemonic = nullptr) {
+  Case c;
+  c.address = address;
+  c.seed = MakeFpEdgeSeed(rng.Next(), rounding_mode, nj_mode);
+  c.profile = profile;
+  c.origin = "fp-edge";
+  Options o;
+  o.game = profile == Profile::kGame;
+  o.exclude = exclude;
+  if (o.game) {
+    c.units.push_back(Prologue(rng));
+    // In game profile with VSCR[NJ]=1, a preceding VMX FP op activates sticky FTZ before scalar
+    // lfs/stfs/fcmp/fcti/fsel, directly exercising SingleToDouble/DoubleToSingle denormal paths.
+    if (nj_mode && rng.Chance(65)) {
+      const uint32_t vd = rng.Below(32);
+      const uint32_t va = rng.Below(32);
+      const uint32_t vb = rng.Below(32);
+      const uint32_t w = Vaddfp(vd, va, vb);
+      c.units.push_back(Unit{{w}, "vaddfp", w, 0});
+    }
+  }
+  if (force_mnemonic) {
+    std::vector<std::string> one = {*force_mnemonic};
+    Options single_o = o;
+    single_o.only_names = &one;
+    if (pool.mem_by_name.contains(*force_mnemonic)) {
+      if (auto u = MemOp(rng, pool, single_o, false)) {
+        c.units.push_back(std::move(*u));
+        return c;
+      }
+    } else if (pool.reg_by_name.contains(*force_mnemonic)) {
+      if (auto u = RegOp(rng, pool, single_o)) {
+        c.units.push_back(std::move(*u));
+        return c;
+      }
+    }
+  }
+  Options reg_o = o;
+  reg_o.only_names = &FpEdgeRegNames();
+  Options mem_o = o;
+  mem_o.only_names = &FpEdgeMemNames();
+
+  const bool chain = rng.Chance(40);
+  const size_t ops = chain ? (3 + rng.Below(5)) : 1;
+  for (size_t i = 0; i < ops; ++i) {
+    if (chain && i == ops / 2 && rng.Chance(50) && !Skip(o, "mtfsf")) {
+      c.units.push_back(MtfsfRoundUnit(rng, o, (rounding_mode + 1u + rng.Below(3)) & 3u));
+    }
+    std::optional<Unit> u;
+    if (rng.Chance(42))
+      u = MemOp(rng, pool, mem_o, false);
+    if (!u)
+      u = RegOp(rng, pool, reg_o);
+    if (!u)
+      u = MemOp(rng, pool, mem_o, false);
+    if (u)
+      c.units.push_back(std::move(*u));
+  }
+  return c;
+}
+
+/**
+ * Generates a VMX128 edge-value case targeting vavg*, vperm*, vcmpgt*, vctsxs/vctuxs, vsl*, vsr*,
+ * vmsum* / 3D-4D dot products, and saturating integer vector ops with boundary lane values.
+ */
+Case MakeVmxEdgeCase(Rng& rng, const Pool& pool, Profile profile, uint32_t address,
+                     const std::set<std::string>* exclude,
+                     const std::string* force_mnemonic = nullptr) {
+  Case c;
+  c.address = address;
+  c.seed = MakeVmxEdgeSeed(rng.Next());
+  c.profile = profile;
+  c.origin = "vmx-edge";
+  Options o;
+  o.game = profile == Profile::kGame;
+  o.exclude = exclude;
+  if (o.game)
+    c.units.push_back(Prologue(rng));
+  if (force_mnemonic && pool.reg_by_name.contains(*force_mnemonic)) {
+    std::vector<std::string> one = {*force_mnemonic};
+    Options single_o = o;
+    single_o.only_names = &one;
+    if (auto u = RegOp(rng, pool, single_o)) {
+      c.units.push_back(std::move(*u));
+      return c;
+    }
+  }
+  o.only_names = &VmxEdgeRegNames();
+  const bool chain = rng.Chance(40);
+  const size_t ops = chain ? (3 + rng.Below(5)) : 1;
+  for (size_t i = 0; i < ops; ++i) {
+    if (auto u = RegOp(rng, pool, o))
+      c.units.push_back(std::move(*u));
+  }
+  return c;
+}
+
+/**
+ * Generates a structured bounded multi-block loop (mtctr + bdnz) with forward/backward branches
+ * and strided scratch memory loads/stores.
+ */
+Case MakeMultiBlockLoopCase(Rng& rng, const Pool& pool, Profile profile, uint32_t address,
+                            const std::set<std::string>* exclude, int pattern_override = -1) {
+  Case c;
+  c.address = address;
+  c.seed = MakeLoopSeed(rng.Next());
+  c.profile = profile;
+  c.origin = "loop";
+  Options o;
+  o.game = profile == Profile::kGame;
+  o.exclude = exclude;
+  if (o.game)
+    c.units.push_back(Prologue(rng));
+
+  const uint32_t ptr = PickGpr(rng, {}, o.forbidden_gprs);
+  const uint32_t acc = PickGpr(rng, {ptr}, o.forbidden_gprs);
+  const uint32_t tmp = PickGpr(rng, {ptr, acc}, o.forbidden_gprs);
+  const uint32_t cnt = PickGpr(rng, {ptr, acc, tmp}, o.forbidden_gprs);
+  const uint32_t fp_a = o.game ? (1u + rng.Below(15)) : rng.Below(16);
+  const uint32_t fp_b = 16u + rng.Below(16);
+
+  Options body = o;
+  body.no_ctr = true;
+  body.forbidden_gprs |= (1u << ptr) | (1u << acc);
+
+  const int32_t stride = rng.Below(2) ? 4 : 8;
+  const uint32_t base_addr = g_data_pointer - 0x200 + 16u * rng.Below(16);
+  const int32_t iters = rng.Range(2, 10);
+  const uint32_t pattern = pattern_override >= 0 ? static_cast<uint32_t>(pattern_override % 3)
+                                                 : rng.Below(3);
+
+  auto emit_body_ops = [&](std::vector<uint32_t>& w, size_t n, size_t max_words) {
+    for (size_t i = 0; i < n && w.size() + 6 < max_words; ++i) {
+      auto u = rng.Chance(22) ? MemOp(rng, pool, body, false) : RegOp(rng, pool, body);
+      if (u && w.size() + u->words.size() < max_words)
+        w.insert(w.end(), u->words.begin(), u->words.end());
+    }
+  };
+
+  auto patch_bc = [](std::vector<uint32_t>& w, size_t at, uint32_t bo, uint32_t bi, size_t target) {
+    const int32_t disp = 4 * (static_cast<int32_t>(target) - static_cast<int32_t>(at));
+    w[at] = Bc(bo, bi, disp);
+  };
+  auto patch_b = [](std::vector<uint32_t>& w, size_t at, size_t target) {
+    const int32_t disp = 4 * (static_cast<int32_t>(target) - static_cast<int32_t>(at));
+    w[at] = B(disp);
+  };
+
+  Unit u;
+  auto& w = u.words;
+  w.push_back(Lis(ptr, base_addr >> 16));
+  w.push_back(Ori(ptr, ptr, base_addr & 0xFFFF));
+
+  if (pattern == 0) {
+    // Pattern 0: Diamond-in-loop (header -> cond forward -> then/else -> merge -> bdnz back).
+    u.label = "loop-diamond";
+    w.push_back(Li(cnt, iters));
+    w.push_back(Mtspr(9, cnt));
+    const size_t header = w.size();
+    const bool fp_cmp = rng.Chance(40);
+    if (fp_cmp) {
+      w.push_back(Lfs(fp_a, 0, ptr));
+      w.push_back(Fcmpu(0, fp_a, fp_b));
+    } else {
+      w.push_back(Lwz(tmp, 0, ptr));
+      w.push_back(Cmpwi(0, tmp, rng.Range(-16, 16)));
+    }
+    const uint32_t bo = rng.Below(2) ? 12u : 4u;
+    const uint32_t bi = rng.Below(3);
+    const size_t br_else = w.size();
+    w.push_back(0);  // patched to bc -> else_block
+
+    // then_block
+    emit_body_ops(w, 1 + rng.Below(3), 50);
+    w.push_back(Add(acc, acc, tmp));
+    if (fp_cmp)
+      w.push_back(Stfs(fp_a, 0, ptr));
+    else
+      w.push_back(Stw(acc, 0, ptr));
+    const size_t br_merge = w.size();
+    w.push_back(0);  // patched to b -> merge_block
+
+    // else_block
+    const size_t else_block = w.size();
+    emit_body_ops(w, 1 + rng.Below(3), 76);
+    w.push_back(Xor(acc, acc, tmp));
+    if (fp_cmp)
+      w.push_back(Stfs(fp_b, 0, ptr));
+    else
+      w.push_back(Stw(tmp, 0, ptr));
+
+    // merge_block
+    const size_t merge_block = w.size();
+    emit_body_ops(w, 1, 86);
+    w.push_back(Addi(ptr, ptr, stride));
+    const int32_t back = 4 * (static_cast<int32_t>(header) - static_cast<int32_t>(w.size()));
+    w.push_back(Bc(16, 0, back));
+
+    patch_bc(w, br_else, bo, bi, else_block);
+    patch_b(w, br_merge, merge_block);
+  } else if (pattern == 1) {
+    // Pattern 1: Loop with conditional forward early-break AND conditional forward continue.
+    u.label = "loop-break";
+    w.push_back(Li(cnt, iters));
+    w.push_back(Mtspr(9, cnt));
+    const size_t header = w.size();
+    w.push_back(Lwz(tmp, 0, ptr));
+    w.push_back(Add(acc, acc, tmp));
+    w.push_back(Cmpwi(0, tmp, rng.Range(-8, 8)));
+    const size_t br_break = w.size();
+    w.push_back(0);  // patched to bc -> after_loop
+    w.push_back(Cmpwi(1, acc, rng.Range(-32, 32)));
+    const size_t br_cont = w.size();
+    w.push_back(0);  // patched to bc -> latch
+
+    emit_body_ops(w, 2 + rng.Below(3), 76);
+    w.push_back(Stw(acc, 0, ptr));
+
+    const size_t latch = w.size();
+    w.push_back(Addi(ptr, ptr, stride));
+    const int32_t back = 4 * (static_cast<int32_t>(header) - static_cast<int32_t>(w.size()));
+    w.push_back(Bc(16, 0, back));
+
+    const size_t after_loop = w.size();
+    emit_body_ops(w, 1 + rng.Below(2), 92);
+
+    patch_bc(w, br_break, 12u, 2u, after_loop);             // beq cr0, after_loop
+    patch_bc(w, br_cont, rng.Below(2) ? 12u : 4u, 4u, latch);  // blt/bge cr1, latch
+  } else {
+    // Pattern 2: Two sequential loops (producer writes buffer, consumer reads & reduces).
+    u.label = "loop-pipeline";
+    const int32_t n = rng.Range(2, 7);
+    // Stage 1: producer
+    w.push_back(Li(cnt, n));
+    w.push_back(Mtspr(9, cnt));
+    const size_t h1 = w.size();
+    w.push_back(Lwz(tmp, 0, ptr));
+    w.push_back(Cmpwi(0, tmp, 0));
+    const size_t sk1 = w.size();
+    w.push_back(0);  // patched to skip transform
+    emit_body_ops(w, 1 + rng.Below(2), 42);
+    w.push_back(Xor(tmp, tmp, acc));
+    const size_t join1 = w.size();
+    w.push_back(Stw(tmp, 0x100, ptr));
+    w.push_back(Addi(ptr, ptr, stride));
+    w.push_back(Bc(16, 0, 4 * (static_cast<int32_t>(h1) - static_cast<int32_t>(w.size()))));
+    patch_bc(w, sk1, rng.Below(2) ? 12u : 4u, rng.Below(3), join1);
+
+    // Stage 2: consumer reads [base+0x100, ...) and reduces
+    w.push_back(Lis(ptr, base_addr >> 16));
+    w.push_back(Ori(ptr, ptr, base_addr & 0xFFFF));
+    w.push_back(Li(cnt, n));
+    w.push_back(Mtspr(9, cnt));
+    const size_t h2 = w.size();
+    w.push_back(Lwz(tmp, 0x100, ptr));
+    w.push_back(Add(acc, acc, tmp));
+    w.push_back(Cmpwi(0, acc, 0));
+    const size_t sk2 = w.size();
+    w.push_back(0);
+    emit_body_ops(w, 1 + rng.Below(2), 84);
+    const size_t join2 = w.size();
+    w.push_back(Stw(acc, 0, ptr));
+    w.push_back(Addi(ptr, ptr, stride));
+    w.push_back(Bc(16, 0, 4 * (static_cast<int32_t>(h2) - static_cast<int32_t>(w.size()))));
+    patch_bc(w, sk2, rng.Below(2) ? 12u : 4u, rng.Below(3), join2);
+  }
+
+  c.units.push_back(std::move(u));
   return c;
 }
 
@@ -984,8 +1383,12 @@ std::string StateInputs(const State& s, uint32_t word) {
     if (!line.empty() && seen.insert(line).second)
       text += "    " + line + "\n";
   }
-  text += std::format("    cr=0x{:08X} xer.so/ov/ca={}/{}/{} ctr={:016X} vscr.nj={} sat={}\n",
-                      c.GetCR(), c.xer.so, c.xer.ov, c.xer.ca, c.ctr.u64, c.vscr.nj, c.vscr.sat);
+  const uint32_t rn = PPCFPSCRRegister::Platform::kHostToGuest
+      [(c.fpscr.csr & PPCFPSCRRegister::kRoundMaskVal) >> PPCFPSCRRegister::kRoundShift];
+  const uint32_t fz = (c.fpscr.csr & PPCFPSCRRegister::kFlushMask) != 0 ? 1u : 0u;
+  text += std::format(
+      "    cr=0x{:08X} xer.so/ov/ca={}/{}/{} ctr={:016X} vscr.nj={} sat={} fpscr.rn={} fz={}\n",
+      c.GetCR(), c.xer.so, c.xer.ov, c.xer.ca, c.ctr.u64, c.vscr.nj, c.vscr.sat, rn, fz);
   return text;
 }
 
@@ -1046,6 +1449,53 @@ int EmitCorpus(const fs::path& dir, uint64_t seed, size_t count) {
         MakeCase(rng, pool, p, single, address, p == Profile::kGame ? &kExcludeGame : &kExclude));
     address += kSlotBytes;
   }
+  // Deterministic edge-case & multi-block loop replay corpus guarding FP edge values (all 4 FPSCR
+  // rounding modes + sticky FTZ), VMX128 edge values (every target mnemonic), and all 3 structured
+  // counted multi-block loop patterns.
+  {
+    std::vector<std::string> fp_all;
+    for (const auto& n : FpEdgeMemNames())
+      if (pool.mem_by_name.contains(n) && !kExclude.contains(n))
+        fp_all.push_back(n);
+    for (const auto& n : FpEdgeRegNames())
+      if (pool.reg_by_name.contains(n) && !kExclude.contains(n))
+        fp_all.push_back(n);
+    for (size_t i = 0; i < fp_all.size(); ++i) {
+      for (uint32_t rn = 0; rn < 4; ++rn) {
+        cases.push_back(MakeFpEdgeCase(rng, pool, Profile::kExact, address, &kExclude, rn,
+                                       ((i + rn) & 1u) != 0, &fp_all[i]));
+        address += kSlotBytes;
+      }
+    }
+    for (size_t i = 0; i < 20; ++i) {
+      const Profile p = (i < 8) ? Profile::kExact : Profile::kGame;
+      cases.push_back(MakeFpEdgeCase(rng, pool, p, address,
+                                     p == Profile::kGame ? &kExcludeGame : &kExclude,
+                                     static_cast<uint32_t>(i & 3u), ((i >> 2) & 1u) != 0));
+      address += kSlotBytes;
+    }
+  }
+  {
+    for (const auto& n : VmxEdgeRegNames()) {
+      if (!pool.reg_by_name.contains(n) || kExclude.contains(n))
+        continue;
+      cases.push_back(MakeVmxEdgeCase(rng, pool, Profile::kExact, address, &kExclude, &n));
+      address += kSlotBytes;
+    }
+    for (size_t i = 0; i < 20; ++i) {
+      const Profile p = (i < 8) ? Profile::kExact : Profile::kGame;
+      cases.push_back(MakeVmxEdgeCase(rng, pool, p, address,
+                                      p == Profile::kGame ? &kExcludeGame : &kExclude));
+      address += kSlotBytes;
+    }
+  }
+  for (size_t i = 0; i < 60; ++i) {
+    const Profile p = (i % 4 == 3) ? Profile::kGame : Profile::kExact;
+    cases.push_back(MakeMultiBlockLoopCase(rng, pool, p, address,
+                                           p == Profile::kGame ? &kExcludeGame : &kExclude,
+                                           static_cast<int>(i % 3)));
+    address += kSlotBytes;
+  }
   fs::create_directories(dir);
   std::string decl, body, table, words;
   size_t word_at = 0;
@@ -1097,6 +1547,8 @@ int EmitCorpus(const fs::path& dir, uint64_t seed, size_t count) {
 int main(int argc, char** argv) {
   uint64_t seed = 0xBA067;
   size_t n_single = 3000, n_multi = 1500, n_game_single = 500, n_game_multi = 500;
+  size_t n_fp_edge = 0, n_vmx_edge = 0, n_loops = 0;
+  size_t n_game_fp_edge = 0, n_game_vmx_edge = 0, n_game_loops = 0;
   unsigned jobs = 4;
   fs::path work = "ppc_diff_fuzz_work";
   fs::path findings_path;
@@ -1116,6 +1568,18 @@ int main(int argc, char** argv) {
       n_game_single = std::stoul(next());
     else if (a == "--game-multi")
       n_game_multi = std::stoul(next());
+    else if (a == "--fp-edge")
+      n_fp_edge = std::stoul(next());
+    else if (a == "--vmx-edge")
+      n_vmx_edge = std::stoul(next());
+    else if (a == "--loops")
+      n_loops = std::stoul(next());
+    else if (a == "--game-fp-edge")
+      n_game_fp_edge = std::stoul(next());
+    else if (a == "--game-vmx-edge")
+      n_game_vmx_edge = std::stoul(next());
+    else if (a == "--game-loops")
+      n_game_loops = std::stoul(next());
     else if (a == "--jobs")
       jobs = static_cast<unsigned>(std::stoul(next()));
     else if (a == "--work")
@@ -1173,6 +1637,20 @@ int main(int argc, char** argv) {
   add(n_multi, Profile::kExact, false);
   add(n_game_single, Profile::kGame, true);
   add(n_game_multi, Profile::kGame, false);
+  for (size_t i = 0; i < n_fp_edge; ++i)
+    cases.push_back(MakeFpEdgeCase(rng, pool, Profile::kExact, runner.Slot(), nullptr,
+                                   static_cast<uint32_t>(i & 3u), ((i >> 2) & 1u) != 0));
+  for (size_t i = 0; i < n_vmx_edge; ++i)
+    cases.push_back(MakeVmxEdgeCase(rng, pool, Profile::kExact, runner.Slot(), nullptr));
+  for (size_t i = 0; i < n_loops; ++i)
+    cases.push_back(MakeMultiBlockLoopCase(rng, pool, Profile::kExact, runner.Slot(), nullptr));
+  for (size_t i = 0; i < n_game_fp_edge; ++i)
+    cases.push_back(MakeFpEdgeCase(rng, pool, Profile::kGame, runner.Slot(), nullptr,
+                                   static_cast<uint32_t>(i & 3u), ((i >> 2) & 1u) != 0));
+  for (size_t i = 0; i < n_game_vmx_edge; ++i)
+    cases.push_back(MakeVmxEdgeCase(rng, pool, Profile::kGame, runner.Slot(), nullptr));
+  for (size_t i = 0; i < n_game_loops; ++i)
+    cases.push_back(MakeMultiBlockLoopCase(rng, pool, Profile::kGame, runner.Slot(), nullptr));
   Coverage cov;
   for (const auto& c : cases)
     cov.Add(c);
@@ -1204,10 +1682,15 @@ int main(int argc, char** argv) {
     const Result& r = results[i];
     if (!r.Mismatch())
       continue;
-    // Keep minimization bounded: a few cases per kind of difference.
-    const std::string fault_key = r.aot_fault.substr(0, 60) + "|" + DiffKey(r) +
+    // Keep minimization bounded: a few cases per kind of difference and origin/mnemonic hint.
+    std::string hint = r.c->origin;
+    if (r.c->units.size() == 1)
+      hint += ":" + r.c->units[0].label;
+    else if (r.c->units.size() == 2 && r.c->units[0].label == "prologue")
+      hint += ":" + r.c->units[1].label;
+    const std::string fault_key = hint + "|" + r.aot_fault.substr(0, 60) + "|" + DiffKey(r) +
                                   (r.c->profile == Profile::kGame ? "|game" : "|exact");
-    if (++per_key[fault_key] > 6 || ++per_profile[static_cast<int>(r.c->profile)] > 300)
+    if (++per_key[fault_key] > 6 || ++per_profile[static_cast<int>(r.c->profile)] > 400)
       continue;
     ++minimized;
     const Case& c = *r.c;
@@ -1305,9 +1788,11 @@ int main(int argc, char** argv) {
   std::ofstream o(findings_path);
   o << "# ppc_diff_fuzz findings\n\n";
   o << std::format(
-      "seed 0x{:X}, {} functions ({} exact single, {} exact multi, {} game single, {} "
-      "game multi), {} guest instructions, {} units, {} distinct core mnemonics\n\n",
-      seed, cov.functions, n_single, n_multi, n_game_single, n_game_multi, cov.words, cov.units,
+      "seed 0x{:X}, {} functions ({} exact single, {} exact multi, {} game single, {} game multi, "
+      "{} exact fp-edge, {} exact vmx-edge, {} exact loops, {} game fp-edge, {} game vmx-edge, "
+      "{} game loops), {} guest instructions, {} units, {} distinct core mnemonics\n\n",
+      seed, cov.functions, n_single, n_multi, n_game_single, n_game_multi, n_fp_edge, n_vmx_edge,
+      n_loops, n_game_fp_edge, n_game_vmx_edge, n_game_loops, cov.words, cov.units,
       cov.core_by_name.size());
   o << std::format(
       "opcode pool: {} Xenon entries, {} lowered forms, {} register op names, {} memory "

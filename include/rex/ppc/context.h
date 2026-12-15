@@ -182,10 +182,10 @@ struct CRRegister {
 
   /** Sets lt, gt and eq from a floating point comparison, and un when either operand is NaN. */
   void Compare(f64 left, f64 right) noexcept {
-    un = std::isnan(left) || std::isnan(right);
-    lt = !un && (left < right);
-    gt = !un && (left > right);
-    eq = !un && (left == right);
+    lt = std::isless(left, right);
+    gt = std::isgreater(left, right);
+    eq = (left == right);
+    un = std::isunordered(left, right);
   }
 
   /**
@@ -763,6 +763,16 @@ namespace detail {
  * @param ctx The register file the hook was given.
  * @param name The hook, for the log.
  */
+/**
+ * Out-of-line cold miss handler for indirect guest calls and tail branches.
+ *
+ * Keeping the ResolveFunction fallback out of line lets indirect tail-branch thunks remain
+ * frameless leaf functions with zero stack spills and compact unwind records.
+ */
+REX_NOINLINE REX_COLD inline void DispatchIndirectMiss(PPCContext& REX_RESTRICT ctx, u8* base) {
+  REX_MUSTTAIL return ResolveFunction(ctx.last_indirect_target)(ctx, base);
+}
+
 #ifndef NDEBUG
 REX_PPC_API void CheckHookContext(const PPCContext& ctx, const char* name);
 #else

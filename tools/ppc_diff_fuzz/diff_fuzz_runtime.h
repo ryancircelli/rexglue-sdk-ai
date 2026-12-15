@@ -70,6 +70,33 @@ using AotFn = void (*)(PPCContext& ctx, uint8_t* base);
 /** Fills registers and scratch memory from a seed, biased toward edge values. */
 void InitState(uint64_t seed, State& state);
 
+/**
+ * Seed tags encoded in the top 16 bits of a case seed so InitState can select a targeted
+ * edge-value distribution while plain seeds keep the general distribution.
+ */
+inline constexpr uint64_t kSeedTagMask = 0xFFFF000000000000ull;
+inline constexpr uint64_t kSeedTagFpEdge = 0xF9E0000000000000ull;
+inline constexpr uint64_t kSeedTagVmxEdge = 0xF9E1000000000000ull;
+inline constexpr uint64_t kSeedTagLoop = 0xF9E2000000000000ull;
+inline constexpr uint64_t kSeedPayloadMask = 0x0000FFFFFFFFFFFFull;
+
+/** Builds an FP edge-value seed with explicit FPSCR rounding mode (0..3) and VSCR NJ (0..1). */
+inline constexpr uint64_t MakeFpEdgeSeed(uint64_t raw_seed, uint32_t rounding_mode,
+                                         bool nj_mode) noexcept {
+  return kSeedTagFpEdge | (static_cast<uint64_t>(rounding_mode & 3u) << 46) |
+         (static_cast<uint64_t>(nj_mode ? 1u : 0u) << 45) | (raw_seed & 0x00001FFFFFFFFFFFull);
+}
+
+/** Builds a VMX128 edge-value seed. */
+inline constexpr uint64_t MakeVmxEdgeSeed(uint64_t raw_seed) noexcept {
+  return kSeedTagVmxEdge | (raw_seed & kSeedPayloadMask);
+}
+
+/** Builds a structured multi-block loop seed. */
+inline constexpr uint64_t MakeLoopSeed(uint64_t raw_seed) noexcept {
+  return kSeedTagLoop | (raw_seed & kSeedPayloadMask);
+}
+
 /** Runs recompiled code. Returns false if it faulted (the fault is caught). */
 bool RunAot(AotFn fn, const State& in, GuestMemory& memory, State& out);
 /** Runs the VM on code already placed at pc. Returns false on a fault or unlowered instruction. */

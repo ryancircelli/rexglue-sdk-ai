@@ -63,12 +63,34 @@ REX_PPC_API std::jmp_buf& GetJumpBuffer(u32 address);
 #if defined(__clang__) || defined(__GNUC__)
 #define REX_RESTRICT __restrict__
 #define REX_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define REX_NOINLINE __attribute__((noinline))
+#define REX_COLD __attribute__((cold))
+#define REX_CONST_FN __attribute__((const))
 #elif defined(_MSC_VER)
 #define REX_RESTRICT __restrict
 #define REX_ALWAYS_INLINE __forceinline
+#define REX_NOINLINE __declspec(noinline)
+#define REX_COLD
+#define REX_CONST_FN
 #else
 #define REX_RESTRICT
 #define REX_ALWAYS_INLINE inline
+#define REX_NOINLINE
+#define REX_COLD
+#define REX_CONST_FN
+#endif
+
+/**
+ * Preserves caller-saved registers across tiny out-of-line AOT helpers on Clang AArch64 so
+ * callers avoid spilling live registers across cold/compact helper calls.
+ */
+#if defined(__clang__) && (defined(__aarch64__) || defined(_M_ARM64)) && defined(__has_attribute)
+#if __has_attribute(preserve_all)
+#define REX_PRESERVE_ALL __attribute__((preserve_all))
+#endif
+#endif
+#ifndef REX_PRESERVE_ALL
+#define REX_PRESERVE_ALL
 #endif
 
 /**

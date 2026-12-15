@@ -13,6 +13,7 @@
 
 #include <array>
 #include <bit>
+#include <climits>
 #include <cmath>
 #include <simde/x86/sse4.1.h>
 #include <simde/x86/fma.h>
@@ -23,6 +24,7 @@
 #include <arm_neon.h>
 #endif
 
+#include <rex/ppc/recompiled_code.h>
 #include <rex/types.h>
 
 namespace rex::ppc {
@@ -348,6 +350,19 @@ inline constexpr u64 kQNaN64 = 0x7FF8000000000000ull;
   return std::bit_cast<f64>(static_cast<u64>(exponent) << 52 | (base & kMantissa64));
 }
 
+namespace detail {
+
+[[nodiscard]] REX_NOINLINE REX_COLD REX_CONST_FN REX_PRESERVE_ALL inline f64 SingleToDoubleSlow(
+    u32 bits) noexcept {
+  if ((bits & 0x7F800000u) == 0) [[likely]] {
+    const f64 magnitude = static_cast<f64>(bits & 0x007FFFFFu) * 0x1p-149;
+    return (bits & kSign32) != 0 ? -magnitude : magnitude;
+  }
+  return static_cast<f64>(std::bit_cast<f32>(bits));
+}
+
+}  // namespace detail
+
 /**
  * Widens the single precision bits lfs loads to a double.
  *
@@ -356,9 +371,10 @@ inline constexpr u64 kQNaN64 = 0x7FF8000000000000ull;
  * relies on that.
  */
 [[nodiscard]] inline f64 SingleToDouble(u32 bits) noexcept {
-  if ((bits & 0x7F800000u) == 0 && (bits & 0x007FFFFFu) != 0) [[unlikely]] {
-    const f64 magnitude = static_cast<f64>(bits & 0x007FFFFFu) * 0x1p-149;
-    return (bits & kSign32) != 0 ? -magnitude : magnitude;
+  // Unsigned range check: abs_bits in [1, 0x00800000] covers all single denormals (plus +/-FLT_MIN,
+  // which SingleToDoubleSlow handles directly), keeping +/-0.0 and all normals inline.
+  if (((bits & 0x7FFFFFFFu) - 1u) < 0x00800000u) [[unlikely]] {
+    return detail::SingleToDoubleSlow(bits);
   }
   return static_cast<f64>(std::bit_cast<f32>(bits));
 }
@@ -367,15 +383,96 @@ inline constexpr u64 kQNaN64 = 0x7FF8000000000000ull;
  * Narrows a double to the single precision bits stfs stores, rounding in the host rounding mode.
  *
  * A result below the smallest normal single keeps its denormal bits even while the host flushes
- * denormals to zero, as on the guest FPU.
+ * denormals to zero, as on the guest FPU. Kept out-of-line with preserve_all on AArch64 so every
+ * stfs call site stays compact (2 instructions instead of ~20) without register spills.
  */
-[[nodiscard]] inline u32 DoubleToSingle(f64 x) noexcept {
-  if (std::fabs(x) < 0x1p-126 && x != 0) [[unlikely]] {
-    // Rounds in steps of the smallest denormal; a carry into bit 23 gives the smallest normal.
-    const f64 steps = std::nearbyint(x * 0x1p149);
-    return (std::signbit(x) ? kSign32 : 0u) | static_cast<u32>(std::fabs(steps));
+[[nodiscard]] REX_NOINLINE REX_PRESERVE_ALL inline u32 DoubleToSingle(f64 x) noexcept {
+  const u32 bits = std::bit_cast<u32>(static_cast<f32>(x));
+  if ((bits & 0x7FFFFFFFu) == 0) [[unlikely]] {
+    const u64 bits64 = std::bit_cast<u64>(x);
+    const u32 sign = static_cast<u32>(bits64 >> 32) & kSign32;
+    if ((bits64 << 1) != 0) [[unlikely]] {
+      // Rounds in steps of the smallest denormal; a carry into bit 23 gives the smallest normal.
+      // If x is a double subnormal flushed to 0 by host FZ on scaling, keep its nonzero sign so
+      // directed rounding modes (RP/RM) still round away from zero to the smallest single denormal.
+      f64 scaled = x * 0x1p149;
+      if (scaled == 0.0) [[unlikely]] {
+        scaled = sign != 0 ? -0x1p-100 : 0x1p-100;
+      }
+      const f64 steps = std::nearbyint(scaled);
+      return sign | static_cast<u32>(std::fabs(steps));
+    }
+    return sign;
   }
-  return std::bit_cast<u32>(static_cast<f32>(x));
+  return bits;
+}
+
+/** Converts a double to a saturated signed 64-bit integer with nearest-tie-away rounding (fctid). */
+[[nodiscard]] inline i64 FloatToInt64(f64 value) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  i64 result;
+  __asm__("fcvtas %x0, %d1" : "=r"(result) : "w"(value));
+  return std::isunordered(value, value) ? static_cast<i64>(0x8000000000000000ULL) : result;
+#else
+  if (std::isunordered(value, value)) {
+    return static_cast<i64>(0x8000000000000000ULL);
+  }
+  if (value >= 0x1p63) {
+    return LLONG_MAX;
+  }
+  return simde_mm_cvtsd_si64(simde_mm_load_sd(&value));
+#endif
+}
+
+/** Converts a double to a saturated signed 64-bit integer toward zero (fctidz). */
+[[nodiscard]] inline i64 FloatToInt64Trunc(f64 value) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  i64 result;
+  __asm__("fcvtzs %x0, %d1" : "=r"(result) : "w"(value));
+  return std::isunordered(value, value) ? static_cast<i64>(0x8000000000000000ULL) : result;
+#else
+  if (std::isunordered(value, value)) {
+    return static_cast<i64>(0x8000000000000000ULL);
+  }
+  if (value >= 0x1p63) {
+    return LLONG_MAX;
+  }
+  return simde_mm_cvttsd_si64(simde_mm_load_sd(&value));
+#endif
+}
+
+/** Converts a double to a saturated signed 32-bit integer with nearest-tie-away rounding (fctiw). */
+[[nodiscard]] inline i64 FloatToInt32(f64 value) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  i32 result;
+  __asm__("fcvtas %w0, %d1" : "=r"(result) : "w"(value));
+  return std::isunordered(value, value) ? static_cast<i64>(INT_MIN) : static_cast<i64>(result);
+#else
+  if (std::isunordered(value, value)) {
+    return static_cast<i64>(INT_MIN);
+  }
+  if (value >= f64(INT_MAX)) {
+    return INT_MAX;
+  }
+  return simde_mm_cvtsd_si32(simde_mm_load_sd(&value));
+#endif
+}
+
+/** Converts a double to a saturated signed 32-bit integer toward zero (fctiwz). */
+[[nodiscard]] inline i64 FloatToInt32Trunc(f64 value) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  i32 result;
+  __asm__("fcvtzs %w0, %d1" : "=r"(result) : "w"(value));
+  return std::isunordered(value, value) ? static_cast<i64>(INT_MIN) : static_cast<i64>(result);
+#else
+  if (std::isunordered(value, value)) {
+    return static_cast<i64>(INT_MIN);
+  }
+  if (value >= f64(INT_MAX)) {
+    return INT_MAX;
+  }
+  return simde_mm_cvttsd_si32(simde_mm_load_sd(&value));
+#endif
 }
 
 namespace simd {
@@ -759,7 +856,7 @@ inline u32 ScaleDenormal(u32 bits) noexcept {
  * @return The results with the special lanes replaced.
  */
 template <u32 (*Rule)(u32), bool (*Needs)(u32)>
-inline simde__m128 ReplaceLanes(simde__m128 v, simde__m128 fast) noexcept {
+REX_NOINLINE REX_COLD inline simde__m128 ReplaceLanes(simde__m128 v, simde__m128 fast) noexcept {
   alignas(16) std::array<u32, 4> in;
   alignas(16) std::array<u32, 4> out;
   simde_mm_store_si128(reinterpret_cast<simde__m128i*>(in.data()), simde_mm_castps_si128(v));
@@ -994,8 +1091,9 @@ inline u32 FinishDot(i64 sum, bool majority_negative, i32 lowest) noexcept {
  * @return The result bits.
  */
 template <u32 Terms>
-inline u32 DotProductReference(const std::array<u32, Terms>& a, const std::array<u32, Terms>& b,
-                               bool flush = true) noexcept {
+REX_NOINLINE REX_COLD inline u32 DotProductReference(const std::array<u32, Terms>& a,
+                                                     const std::array<u32, Terms>& b,
+                                                     bool flush = true) noexcept {
   bool any_nan = false;
   bool any_invalid = false;
   u32 infinities = 0;
@@ -1313,8 +1411,8 @@ inline simde__m128 MultiplyAddHalf(simde__m128 a, simde__m128 b, simde__m128 c,
  * @param flush True for VSCR NJ set, which flushes denormal operands and results to a zero.
  */
 template <bool Negate>
-inline simde__m128 MultiplyAddFull(simde__m128 a, simde__m128 b, simde__m128 c,
-                                   bool flush) noexcept {
+REX_NOINLINE REX_COLD inline simde__m128 MultiplyAddFull(simde__m128 a, simde__m128 b,
+                                                         simde__m128 c, bool flush) noexcept {
   const auto bits_a = simde_mm_castps_si128(a);
   const auto bits_b = simde_mm_castps_si128(b);
   const auto bits_c = simde_mm_castps_si128(c);

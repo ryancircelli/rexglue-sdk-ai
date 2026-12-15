@@ -53,44 +53,32 @@ bool Build<PPC_INST_FCFID>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_FCTID>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? i64(0x8000000000000000ULL) : "
-      "({1}.f64 >= 0x1p63) ? LLONG_MAX : "
-      "simde_mm_cvtsd_si64(simde_mm_load_sd(&{1}.f64));",
-      ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
+  ctx.Println("\t{}.s64 = rex::ppc::FloatToInt64({}.f64);", ctx.F(ctx.insn.operands[0]),
+              ctx.F(ctx.insn.operands[1]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_FCTIDZ>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? i64(0x8000000000000000ULL) : "
-      "({1}.f64 >= 0x1p63) ? LLONG_MAX : "
-      "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
-      ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
+  ctx.Println("\t{}.s64 = rex::ppc::FloatToInt64Trunc({}.f64);", ctx.F(ctx.insn.operands[0]),
+              ctx.F(ctx.insn.operands[1]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_FCTIW>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? i64(INT_MIN) : "
-      "({1}.f64 >= f64(INT_MAX)) ? INT_MAX : "
-      "simde_mm_cvtsd_si32(simde_mm_load_sd(&{1}.f64));",
-      ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
+  ctx.Println("\t{}.s64 = rex::ppc::FloatToInt32({}.f64);", ctx.F(ctx.insn.operands[0]),
+              ctx.F(ctx.insn.operands[1]));
   return true;
 }
 
 template <>
 bool Build<PPC_INST_FCTIWZ>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? i64(INT_MIN) : "
-      "({1}.f64 >= f64(INT_MAX)) ? INT_MAX : "
-      "simde_mm_cvttsd_si32(simde_mm_load_sd(&{1}.f64));",
-      ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]));
+  ctx.Println("\t{}.s64 = rex::ppc::FloatToInt32Trunc({}.f64);", ctx.F(ctx.insn.operands[0]),
+              ctx.F(ctx.insn.operands[1]));
   return true;
 }
 
@@ -296,9 +284,9 @@ bool Build<PPC_INST_FSQRTS>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_FSEL>(BuilderContext& ctx) {
   ctx.EmitSetFlushMode(false);
-  ctx.Println("\t{}.f64 = {}.f64 >= 0.0 ? {}.f64 : {}.f64;", ctx.F(ctx.insn.operands[0]),
-              ctx.F(ctx.insn.operands[1]), ctx.F(ctx.insn.operands[2]),
-              ctx.F(ctx.insn.operands[3]));
+  ctx.Println("\t{}.f64 = std::isgreaterequal({}.f64, 0.0) ? {}.f64 : {}.f64;",
+              ctx.F(ctx.insn.operands[0]), ctx.F(ctx.insn.operands[1]),
+              ctx.F(ctx.insn.operands[2]), ctx.F(ctx.insn.operands[3]));
   return true;
 }
 

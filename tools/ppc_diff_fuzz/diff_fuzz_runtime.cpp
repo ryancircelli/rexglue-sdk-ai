@@ -157,6 +157,146 @@ uint32_t EdgeFloatBits(Rng& rng) {
   }
 }
 
+uint32_t FpEdgeFloatBits(Rng& rng) {
+  static constexpr uint32_t kStrictEdges[] = {
+      // Signed zeros
+      0x00000000u, 0x80000000u,
+      // Single-precision denormals (min, small, mid, max, positive and negative)
+      0x00000001u, 0x00000002u, 0x00000003u, 0x000000FFu, 0x003FFFFFu, 0x00400000u, 0x007FFFFEu,
+      0x007FFFFFu, 0x80000001u, 0x80000002u, 0x800000FFu, 0x803FFFFFu, 0x80400000u, 0x807FFFFEu,
+      0x807FFFFFu,
+      // +/-FLT_MIN, +/-FLT_MAX, +/-Inf
+      0x00800000u, 0x80800000u, 0x00800001u, 0x80800001u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F7FFFFEu,
+      0xFF7FFFFEu, 0x7F800000u, 0xFF800000u,
+      // Quiet and signaling NaNs (positive and negative, varied payloads)
+      0x7FC00000u, 0xFFC00000u, 0x7FC00001u, 0xFFC00001u, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x7F800001u,
+      0xFF800001u, 0x7FA00000u, 0xFFA00000u, 0x7FBFFFFFu, 0xFFBFFFFFu,
+      // Ties, unit magnitudes, and int conversion boundaries
+      0x3F000000u, 0xBF000000u, 0x3F800000u, 0xBF800000u, 0x3FC00000u, 0xBFC00000u, 0x40000000u,
+      0xC0000000u, 0x40200000u, 0xC0200000u, 0x40600000u, 0xC0600000u, 0x4EFFFFFFu, 0xCEFFFFFFu,
+      0x4F000000u, 0xCF000000u, 0x4F7FFFFFu, 0x4F800000u, 0x5F000000u, 0xDF000000u,
+  };
+  switch (rng.Below(4)) {
+    case 0:
+    case 1:
+      return kStrictEdges[rng.Below(std::size(kStrictEdges))];
+    case 2: {
+      // Random single denormal across the full [0x00000001, 0x007FFFFF] / negative range.
+      const uint32_t sign = rng.Below(2) << 31;
+      const uint32_t frac = 1u + rng.Below(0x007FFFFFu);
+      return sign | frac;
+    }
+    default: {
+      // Random quiet or signaling NaN payload or small signed rational.
+      if (rng.Chance(40)) {
+        const uint32_t sign = rng.Below(2) << 31;
+        const uint32_t quiet = rng.Below(2) << 22;
+        const uint32_t payload = 1u + rng.Below(0x003FFFFFu);
+        return sign | 0x7F800000u | quiet | payload;
+      }
+      return EdgeFloatBits(rng);
+    }
+  }
+}
+
+uint64_t FpEdgeDoubleBits(Rng& rng) {
+  static constexpr uint64_t kDoubleEdges[] = {
+      // Signed zeros
+      0x0000000000000000ull, 0x8000000000000000ull,
+      // Double subnormals (positive/negative, min and max)
+      0x0000000000000001ull, 0x8000000000000001ull, 0x000FFFFFFFFFFFFFull, 0x800FFFFFFFFFFFFFull,
+      // Double normal minimum
+      0x0010000000000000ull, 0x8010000000000000ull,
+      // Single-denormal rounding boundaries in double:
+      // 2^-151, 2^-150 (half smallest f32 denorm), 2^-150 + eps, 2^-149, 1.5*2^-149
+      0x3680000000000000ull, 0xB680000000000000ull, 0x3690000000000000ull, 0xB690000000000000ull,
+      0x3690000000000001ull, 0xB690000000000001ull, 0x36A0000000000000ull, 0xB6A0000000000000ull,
+      0x36A8000000000000ull, 0xB6A8000000000000ull,
+      // Max f32 denormal (0x007FFFFF), halfway to FLT_MIN, and +/-FLT_MIN (2^-126)
+      0x380FFFFFC0000000ull, 0xB80FFFFFC0000000ull, 0x380FFFFFE0000000ull, 0xB80FFFFFE0000000ull,
+      0x3810000000000000ull, 0xB810000000000000ull,
+      // +/-FLT_MAX and halfway-to-Inf float overflow boundary
+      0x47EFFFFFE0000000ull, 0xC7EFFFFFE0000000ull, 0x47EFFFFFF0000000ull, 0xC7EFFFFFF0000000ull,
+      0x47F0000000000000ull, 0xC7F0000000000000ull,
+      // +/-Inf, quiet NaNs, signaling NaNs
+      0x7FF0000000000000ull, 0xFFF0000000000000ull, 0x7FF8000000000000ull, 0xFFF8000000000000ull,
+      0x7FF8000000000001ull, 0xFFF8000000000001ull, 0x7FF0000000000001ull, 0xFFF0000000000001ull,
+      0x7FF4000000000000ull, 0xFFF4000000000000ull,
+  };
+  static constexpr double kNumericEdges[] = {
+      0.25,        -0.25,       0.5,         -0.5,         0.75,        -0.75,
+      1.0,         -1.0,        1.5,         -1.5,         2.0,         -2.0,
+      2.5,         -2.5,        3.5,         -3.5,         4.5,         -4.5,
+      2147483646.5, 2147483647.0, 2147483647.5, 2147483648.0, 2147483648.5,
+      -2147483647.5, -2147483648.0, -2147483648.5, -2147483649.0,
+      9223372036854774784.0, 9223372036854775808.0, -9223372036854775808.0,
+      -9223372036854777856.0, 1e20, -1e20, 1e300, -1e300,
+  };
+  switch (rng.Below(4)) {
+    case 0:
+      return kDoubleEdges[rng.Below(std::size(kDoubleEdges))];
+    case 1:
+      return std::bit_cast<uint64_t>(kNumericEdges[rng.Below(std::size(kNumericEdges))]);
+    case 2: {
+      // Exact single-precision edge value widened to double (preserving denormals).
+      const uint32_t bits = FpEdgeFloatBits(rng);
+      if ((bits & 0x7F800000u) == 0 && (bits & 0x007FFFFFu) != 0) {
+        const double mag = static_cast<double>(bits & 0x007FFFFFu) * 0x1p-149;
+        return std::bit_cast<uint64_t>((bits & 0x80000000u) != 0 ? -mag : mag);
+      }
+      return std::bit_cast<uint64_t>(static_cast<double>(std::bit_cast<float>(bits)));
+    }
+    default:
+      return std::bit_cast<uint64_t>(EdgeDouble(rng));
+  }
+}
+
+void FillVmxEdgeReg(Rng& rng, PPCVRegister& v) {
+  static constexpr uint8_t kByteEdges[] = {
+      0x00, 0x01, 0x02, 0x07, 0x08, 0x0F, 0x10, 0x1F, 0x20, 0x7E, 0x7F, 0x80, 0x81, 0xFE, 0xFF,
+  };
+  static constexpr uint16_t kHalfEdges[] = {
+      0x0000, 0x0001, 0x0007, 0x000F, 0x0010, 0x007F, 0x0080, 0x00FF,
+      0x7FFE, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF,
+  };
+  static constexpr uint32_t kWordEdges[] = {
+      0x00000000u, 0x00000001u, 0x00000007u, 0x0000000Fu, 0x0000001Fu, 0x00000020u,
+      0x0000007Fu, 0x00000080u, 0x000000FFu, 0x00007FFFu, 0x00008000u, 0x0000FFFFu,
+      0x7FFFFFFEu, 0x7FFFFFFFu, 0x80000000u, 0x80000001u, 0xFFFFFFFEu, 0xFFFFFFFFu,
+  };
+  switch (rng.Below(6)) {
+    case 0:
+      for (int i = 0; i < 16; ++i)
+        v.u8[i] = kByteEdges[rng.Below(std::size(kByteEdges))];
+      break;
+    case 1:
+      for (int i = 0; i < 8; ++i)
+        v.u16[i] = kHalfEdges[rng.Below(std::size(kHalfEdges))];
+      break;
+    case 2:
+      for (int i = 0; i < 4; ++i)
+        v.u32[i] = kWordEdges[rng.Below(std::size(kWordEdges))];
+      break;
+    case 3:
+      for (int i = 0; i < 4; ++i)
+        v.u32[i] = FpEdgeFloatBits(rng);
+      break;
+    case 4: {
+      // Uniform replicated lane boundary so all lanes hit identical extremes together.
+      const uint32_t w = rng.Below(2) ? kWordEdges[rng.Below(std::size(kWordEdges))]
+                                      : FpEdgeFloatBits(rng);
+      for (int i = 0; i < 4; ++i)
+        v.u32[i] = w;
+      break;
+    }
+    default:
+      // Permute and shift-count stress: 0..31 plus high-bit / out-of-range masks.
+      for (int i = 0; i < 16; ++i)
+        v.u8[i] = static_cast<uint8_t>(rng.Below(32) | (rng.Chance(40) ? 0xE0u : 0u));
+      break;
+  }
+}
+
 // The register arrays below index from r0, r4, f0 and v0.
 static_assert(offsetof(PPCContext, r2) - offsetof(PPCContext, r0) == 2 * sizeof(PPCRegister));
 static_assert(offsetof(PPCContext, r31) - offsetof(PPCContext, r4) == 27 * sizeof(PPCRegister));
@@ -272,7 +412,16 @@ void GuestMemory::PutCode(uint32_t address, const uint32_t* words, size_t count)
 }
 
 void InitState(uint64_t seed, State& state) {
-  Rng rng{seed * 0x2545F4914F6CDD1Dull + 0x1234567};
+  const uint64_t tag = seed & kSeedTagMask;
+  const bool fp_edge = tag == kSeedTagFpEdge;
+  const bool vmx_edge = tag == kSeedTagVmxEdge;
+  const bool loop_edge = tag == kSeedTagLoop;
+  const uint64_t raw = fp_edge ? (seed & 0x00001FFFFFFFFFFFull)
+                               : (vmx_edge || loop_edge) ? (seed & kSeedPayloadMask) : seed;
+  Rng rng{raw * 0x2545F4914F6CDD1Dull +
+          (fp_edge ? 0x9E3779B97F4A7C15ull
+                   : vmx_edge ? 0x517CC1B727220A95ull
+                              : loop_edge ? 0xD1B54A32D192ED03ull : 0x1234567ull)};
   std::memset(static_cast<void*>(&state.ctx), 0, sizeof(PPCContext));
   new (&state.ctx) PPCContext();
   PPCContext& c = state.ctx;
@@ -280,15 +429,26 @@ void InitState(uint64_t seed, State& state) {
     Gpr(c, i).u64 = EdgeGpr(rng);
   c.r1.u64 = kStackPointer;
   c.r13.u64 = 0x00007000;
-  for (int i = 0; i < 32; ++i)
-    (&c.f0)[i].f64 = EdgeDouble(rng);
+  for (int i = 0; i < 32; ++i) {
+    if (fp_edge || (loop_edge && rng.Chance(60)))
+      (&c.f0)[i].u64 = FpEdgeDoubleBits(rng);
+    else
+      (&c.f0)[i].f64 = EdgeDouble(rng);
+  }
   for (int i = 0; i < 128; ++i) {
     PPCVRegister& v = (&c.v0)[i];
-    const uint32_t kind = rng.Below(4);
-    for (int lane = 0; lane < 4; ++lane) {
-      v.u32[lane] = kind == 0   ? static_cast<uint32_t>(rng.Next())
-                    : kind == 1 ? static_cast<uint32_t>(EdgeGpr(rng))
-                                : EdgeFloatBits(rng);
+    if (vmx_edge || (loop_edge && rng.Chance(60))) {
+      FillVmxEdgeReg(rng, v);
+    } else if (fp_edge) {
+      for (int lane = 0; lane < 4; ++lane)
+        v.u32[lane] = FpEdgeFloatBits(rng);
+    } else {
+      const uint32_t kind = rng.Below(4);
+      for (int lane = 0; lane < 4; ++lane) {
+        v.u32[lane] = kind == 0   ? static_cast<uint32_t>(rng.Next())
+                      : kind == 1 ? static_cast<uint32_t>(EdgeGpr(rng))
+                                  : EdgeFloatBits(rng);
+      }
     }
   }
   for (int i = 0; i < 8; ++i)
@@ -298,29 +458,57 @@ void InitState(uint64_t seed, State& state) {
   c.xer.ca = rng.Below(2);
   c.ctr.u64 = rng.Chance(50) ? rng.Below(8) : EdgeGpr(rng);
   c.reserved.u64 = 0;
-  c.vscr.nj = rng.Below(2);
+  c.vscr.nj = fp_edge ? static_cast<uint32_t>((seed >> 45) & 1u) : rng.Below(2);
   c.vscr.sat = rng.Below(2);
-  c.fpscr.csr = CanonicalCsr();
+  if (fp_edge) {
+    const uint32_t rn = static_cast<uint32_t>((seed >> 46) & 3u);
+    c.fpscr.csr =
+        (CanonicalCsr() & ~static_cast<uint32_t>(PPCFPSCRRegister::kRoundMaskVal)) |
+        static_cast<uint32_t>(PPCFPSCRRegister::Platform::kGuestToHost[rn]);
+  } else {
+    c.fpscr.csr = CanonicalCsr();
+  }
   c.lr = rex::ppc::vm::kVmExitAddress;  // what Vm::Call installs, so mflr reads the same
 
-  for (uint32_t off = 0; off < kScratchSize; off += 8) {
-    uint64_t v;
-    switch (rng.Below(4)) {
-      case 0:
-        v = std::bit_cast<uint64_t>(EdgeDouble(rng));
-        break;
-      case 1:
-        v = (static_cast<uint64_t>(EdgeFloatBits(rng)) << 32) | EdgeFloatBits(rng);
-        break;
-      case 2:
-        v = EdgeGpr(rng);
-        break;
-      default:
-        v = rng.Next();
-        break;
+  if (fp_edge) {
+    for (uint32_t off = 0; off < kScratchSize; off += 8) {
+      uint64_t v = rng.Chance(80)
+                       ? ((static_cast<uint64_t>(FpEdgeFloatBits(rng)) << 32) |
+                          FpEdgeFloatBits(rng))
+                       : FpEdgeDoubleBits(rng);
+      v = std::byteswap(v);
+      std::memcpy(state.scratch + off, &v, 8);
     }
-    v = std::byteswap(v);
-    std::memcpy(state.scratch + off, &v, 8);
+  } else if (vmx_edge) {
+    for (uint32_t off = 0; off < kScratchSize; off += 16) {
+      PPCVRegister vr;
+      FillVmxEdgeReg(rng, vr);
+      for (int lane = 0; lane < 4; ++lane) {
+        const uint32_t be = std::byteswap(vr.u32[3 - lane]);
+        std::memcpy(state.scratch + off + 4 * lane, &be, 4);
+      }
+    }
+  } else {
+    for (uint32_t off = 0; off < kScratchSize; off += 8) {
+      uint64_t v;
+      switch (rng.Below(4)) {
+        case 0:
+          v = loop_edge ? FpEdgeDoubleBits(rng) : std::bit_cast<uint64_t>(EdgeDouble(rng));
+          break;
+        case 1:
+          v = (static_cast<uint64_t>(loop_edge ? FpEdgeFloatBits(rng) : EdgeFloatBits(rng)) << 32) |
+              (loop_edge ? FpEdgeFloatBits(rng) : EdgeFloatBits(rng));
+          break;
+        case 2:
+          v = EdgeGpr(rng);
+          break;
+        default:
+          v = rng.Next();
+          break;
+      }
+      v = std::byteswap(v);
+      std::memcpy(state.scratch + off, &v, 8);
+    }
   }
 }
 

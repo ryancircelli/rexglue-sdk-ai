@@ -137,25 +137,37 @@ simde__m128i Average(simde__m128i a, simde__m128i b);
 /** Averages signed 8 bit lanes, rounding toward positive infinity. */
 template <>
 inline simde__m128i Average<i8>(simde__m128i a, simde__m128i b) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_s8(vrhaddq_s8(vreinterpretq_s8_s64(a), vreinterpretq_s8_s64(b)));
+#else
   simde__m128i c = simde_mm_set1_epi8(static_cast<char>(128));
   return simde_mm_xor_si128(c,
                             simde_mm_avg_epu8(simde_mm_xor_si128(c, a), simde_mm_xor_si128(c, b)));
+#endif
 }
 
 /** Averages signed 16 bit lanes. */
 template <>
 inline simde__m128i Average<i16>(simde__m128i a, simde__m128i b) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_s16(vrhaddq_s16(vreinterpretq_s16_s64(a), vreinterpretq_s16_s64(b)));
+#else
   simde__m128i c = simde_mm_set1_epi16(static_cast<short>(32768));
   return simde_mm_xor_si128(c,
                             simde_mm_avg_epu16(simde_mm_xor_si128(c, a), simde_mm_xor_si128(c, b)));
+#endif
 }
 
 /** Averages signed 32 bit lanes. */
 template <>
 inline simde__m128i Average<i32>(simde__m128i a, simde__m128i b) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_s32(vrhaddq_s32(vreinterpretq_s32_s64(a), vreinterpretq_s32_s64(b)));
+#else
   simde__m128i sum = simde_mm_add_epi32(simde_mm_srai_epi32(a, 1), simde_mm_srai_epi32(b, 1));
   return simde_mm_add_epi32(sum,
                             simde_mm_and_si128(simde_mm_or_si128(a, b), simde_mm_set1_epi32(1)));
+#endif
 }
 
 /** Averages unsigned 32 bit lanes, rounding up: (a + b + 1) >> 1 without overflow. */
@@ -177,6 +189,9 @@ VectorOf<To> Convert(VectorOf<From> src);
 /** Converts unsigned 32 bit integers to floats. */
 template <>
 inline simde__m128 Convert<f32, u32>(simde__m128i src1) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vcvtq_f32_u32(vreinterpretq_u32_s64(src1));
+#else
   simde__m128i xmm1 = simde_mm_add_epi32(src1, simde_mm_set1_epi32(127));
   simde__m128i xmm0 = simde_mm_slli_epi32(src1, 31 - 8);
   xmm0 = simde_mm_srli_epi32(xmm0, 31);
@@ -185,13 +200,21 @@ inline simde__m128 Convert<f32, u32>(simde__m128i src1) {
   xmm0 = simde_mm_add_epi32(xmm0, simde_mm_set1_epi32(0x4F800000));
   simde__m128 xmm2 = simde_mm_cvtepi32_ps(src1);
   return simde_mm_blendv_ps(xmm2, simde_mm_castsi128_ps(xmm0), simde_mm_castsi128_ps(src1));
+#endif
 }
 
 inline simde__m128i PermuteBytes(simde__m128i a, simde__m128i b, simde__m128i c) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  const uint8x16x2_t tbl = {{vreinterpretq_u8_s64(a), vreinterpretq_u8_s64(b)}};
+  const uint8x16_t idx =
+      veorq_u8(vandq_u8(vreinterpretq_u8_s64(c), vdupq_n_u8(0x1F)), vdupq_n_u8(0x0F));
+  return vreinterpretq_s64_u8(vqtbl2q_u8(tbl, idx));
+#else
   simde__m128i d = simde_mm_set1_epi8(0xF);
   simde__m128i e = simde_mm_sub_epi8(d, simde_mm_and_si128(c, d));
   return simde_mm_blendv_epi8(simde_mm_shuffle_epi8(a, e), simde_mm_shuffle_epi8(b, e),
                               simde_mm_slli_epi32(c, 3));
+#endif
 }
 
 /**
@@ -209,8 +232,12 @@ simde__m128i CompareGreater(simde__m128i a, simde__m128i b);
  */
 template <>
 inline simde__m128i CompareGreater<u8>(simde__m128i a, simde__m128i b) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u8(vcgtq_u8(vreinterpretq_u8_s64(a), vreinterpretq_u8_s64(b)));
+#else
   simde__m128i c = simde_mm_set1_epi8(static_cast<char>(128));
   return simde_mm_cmpgt_epi8(simde_mm_xor_si128(a, c), simde_mm_xor_si128(b, c));
+#endif
 }
 
 /**
@@ -220,8 +247,12 @@ inline simde__m128i CompareGreater<u8>(simde__m128i a, simde__m128i b) {
  */
 template <>
 inline simde__m128i CompareGreater<u16>(simde__m128i a, simde__m128i b) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u16(vcgtq_u16(vreinterpretq_u16_s64(a), vreinterpretq_u16_s64(b)));
+#else
   simde__m128i c = simde_mm_set1_epi16(static_cast<short>(32768));
   return simde_mm_cmpgt_epi16(simde_mm_xor_si128(a, c), simde_mm_xor_si128(b, c));
+#endif
 }
 
 /** Converts the lanes of a vector to another lane type with saturation. */
@@ -231,6 +262,9 @@ VectorOf<To> ConvertSaturate(VectorOf<From> src);
 /** Converts floats to signed fixed point words with saturation (vctsxs). */
 template <>
 inline simde__m128i ConvertSaturate<i32, f32>(simde__m128 src1) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_s32(vcvtq_s32_f32(src1));
+#else
   simde__m128 xmm2 = simde_mm_cmpunord_ps(src1, src1);
   simde__m128i xmm0 = simde_mm_cvttps_epi32(src1);
   simde__m128i xmm1 = simde_mm_cmpeq_epi32(xmm0, simde_mm_set1_epi32(INT_MIN));
@@ -239,6 +273,7 @@ inline simde__m128i ConvertSaturate<i32, f32>(simde__m128 src1) {
                                         simde_mm_castsi128_ps(simde_mm_set1_epi32(INT_MAX)),
                                         simde_mm_castsi128_ps(xmm1));
   return simde_mm_andnot_si128(simde_mm_castps_si128(xmm2), simde_mm_castps_si128(dest));
+#endif
 }
 
 /**
@@ -250,6 +285,9 @@ inline simde__m128i ConvertSaturate<i32, f32>(simde__m128 src1) {
  */
 template <>
 inline simde__m128i ConvertSaturate<u32, f32>(simde__m128 src1) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u32(vcvtq_u32_f32(src1));
+#else
   simde__m128 nan_mask = simde_mm_cmpunord_ps(src1, src1);
   simde__m128 neg_mask = simde_mm_cmplt_ps(src1, simde_mm_setzero_ps());
   simde__m128 max_val = simde_mm_set1_ps(4294967295.0f);
@@ -274,6 +312,7 @@ inline simde__m128i ConvertSaturate<u32, f32>(simde__m128 src1) {
       simde_mm_and_si128(simde_mm_castps_si128(overflow_mask), simde_mm_set1_epi32(-1)));
 
   return result;
+#endif
 }
 
 /**
@@ -349,6 +388,10 @@ simde__m128i ShiftLeftLanes(simde__m128i a, simde__m128i count);
 /** Shifts 16 bit lanes left by per lane counts. */
 template <>
 inline simde__m128i ShiftLeftLanes<u16>(simde__m128i a, simde__m128i count) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u16(
+      vshlq_u16(vreinterpretq_u16_s64(a), vreinterpretq_s16_s64(count)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
@@ -360,6 +403,7 @@ inline simde__m128i ShiftLeftLanes<u16>(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask16);
   r_hi = simde_mm_and_si128(r_hi, mask16);
   return simde_mm_packus_epi32(r_lo, r_hi);
+#endif
 }
 
 /**
@@ -371,6 +415,10 @@ simde__m128i ShiftRightLanes(simde__m128i a, simde__m128i count);
 /** Shifts 16 bit lanes right logically by per lane counts. */
 template <>
 inline simde__m128i ShiftRightLanes<u16>(simde__m128i a, simde__m128i count) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u16(
+      vshlq_u16(vreinterpretq_u16_s64(a), vnegq_s16(vreinterpretq_s16_s64(count))));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
@@ -379,11 +427,16 @@ inline simde__m128i ShiftRightLanes<u16>(simde__m128i a, simde__m128i count) {
   simde__m128i r_lo = simde_mm_srlv_epi32(a_lo, s_lo);
   simde__m128i r_hi = simde_mm_srlv_epi32(a_hi, s_hi);
   return simde_mm_packus_epi32(r_lo, r_hi);
+#endif
 }
 
 /** Shifts 16 bit lanes right arithmetically by per lane counts. */
 template <>
 inline simde__m128i ShiftRightLanes<i16>(simde__m128i a, simde__m128i count) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_s16(
+      vshlq_s16(vreinterpretq_s16_s64(a), vnegq_s16(vreinterpretq_s16_s64(count))));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_srai_epi32(simde_mm_unpacklo_epi16(a, a), 16);
   simde__m128i a_hi = simde_mm_srai_epi32(simde_mm_unpackhi_epi16(a, a), 16);
@@ -392,11 +445,16 @@ inline simde__m128i ShiftRightLanes<i16>(simde__m128i a, simde__m128i count) {
   simde__m128i r_lo = simde_mm_srav_epi32(a_lo, s_lo);
   simde__m128i r_hi = simde_mm_srav_epi32(a_hi, s_hi);
   return simde_mm_packs_epi32(r_lo, r_hi);
+#endif
 }
 
 /** Shifts 8 bit lanes left by per lane counts. */
 template <>
 inline simde__m128i ShiftLeftLanes<u8>(simde__m128i a, simde__m128i count) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vreinterpretq_s64_u8(
+      vshlq_u8(vreinterpretq_u8_s64(a), vreinterpretq_s8_s64(count)));
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi8(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi8(a, zero);
@@ -408,6 +466,7 @@ inline simde__m128i ShiftLeftLanes<u8>(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask8);
   r_hi = simde_mm_and_si128(r_hi, mask8);
   return simde_mm_packus_epi16(r_lo, r_hi);
+#endif
 }
 
 /** Reverses the 16 bytes of a vector register into guest byte order. */
@@ -517,7 +576,11 @@ template <bool Signed>
   const auto above = simde_mm_cmpge_ps(scaled, simde_mm_set1_ps(Signed ? 0x1p31f : 0x1p32f));
   const auto below = Signed ? simde_mm_cmplt_ps(scaled, simde_mm_set1_ps(-0x1p31f))
                             : simde_mm_cmple_ps(scaled, simde_mm_set1_ps(-1.0f));
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vmaxvq_u32(vreinterpretq_u32_f32(simde_mm_or_ps(above, below))) != 0;
+#else
   return simde_mm_movemask_ps(simde_mm_or_ps(above, below)) != 0;
+#endif
 }
 
 namespace detail {
@@ -530,7 +593,11 @@ namespace detail {
  * @return True when at least one lane differs.
  */
 inline bool AnyLaneDiffers(simde__m128i wrapped, simde__m128i saturated) {
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+  return vminvq_u8(vceqq_u8(vreinterpretq_u8_s64(wrapped), vreinterpretq_u8_s64(saturated))) == 0;
+#else
   return simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(wrapped, saturated)) != 0xFFFF;
+#endif
 }
 
 }  // namespace detail
