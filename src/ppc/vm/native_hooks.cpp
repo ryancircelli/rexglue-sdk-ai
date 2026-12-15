@@ -99,6 +99,12 @@ bool RunMemcpy(PPCContext& c, uint8_t* base) {
     std::memcpy(Host(base, dst), Host(base, src), n);
   return true;
 }
+// The older layout in a build whose three exits from the prefetching 128 byte loop read b .+0.
+// They are reached only when source + count wraps past zero (a source below about 1 KiB), so a
+// source below 64 KiB runs the title's own routine, those branches included.
+bool RunMemcpyLowSourceGuest(PPCContext& c, uint8_t* base) {
+  return c.r4.u32 >= 0x10000 && RunMemcpy(c, base);
+}
 void EnterMemcpy(PPCContext& c, uint8_t* base) {  // std r3,-8(r1)
   Store64(base, c.r1.u32 - 8, c.r3.u64);
 }
@@ -243,6 +249,7 @@ void EnterStrchr(PPCContext& c, uint8_t* base) {  // lbz r6,0(r3)
 constexpr NativeHook kDefaultHooks[] = {
     {"memcpy", 290, 0xF861FFF8, 0xEE0EAEB1E0584297, &RunMemcpy, &EnterMemcpy},
     {"memcpy", 264, 0xF861FFF8, 0x96FB4040C0FBDA6F, &RunMemcpy, &EnterMemcpy},  // older XDK
+    {"memcpy", 264, 0xF861FFF8, 0xA7EAD6E565BDE9F2, &RunMemcpyLowSourceGuest, &EnterMemcpy},
     {"memcpy_small", 42, 0x38050001, 0x81CB7E1479311598, &RunMemcpySmall, &EnterAddiR0R5},
     {"memset", 40, 0x38050001, 0x54D201DC8A21DABA, &RunMemset, &EnterAddiR0R5},
     {"wcslen", 9, 0x7C6B1B78, 0xC8CF84F32328841D, &RunWcslen, &EnterMrR11R3},

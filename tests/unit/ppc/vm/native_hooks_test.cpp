@@ -81,6 +81,12 @@ void PlaceCaller(GuestMemory& mem) {
   a.Place(mem.base);
 }
 
+/** A copy of h that always declines, so every call applies enter and runs the guest body. */
+NativeHook Declining(NativeHook h) {
+  h.run = [](PPCContext&, uint8_t*) { return false; };
+  return h;
+}
+
 /** The default hook named name with its fingerprint moved to the body assembled in a. */
 NativeHook HookFor(const char* name, const ppcasm::Asm& a, const GuestMemory& mem) {
   for (NativeHook h : DefaultNativeHooks())
@@ -216,6 +222,39 @@ TEST_CASE("Native memcpy and memset match the guest routines, fallbacks included
   }
 }
 
+TEST_CASE("The memcpy layout with dead loop exits leaves low sources to the guest", "[ppc_vm]") {
+  GuestMemory mem;
+  ppcasm::Asm a(kCode);
+  SyntheticMemcpy(a);
+  a.Place(mem.base);
+  PlaceCaller(mem);
+  NativeHook h{};
+  for (const NativeHook& d : DefaultNativeHooks())
+    if (d.fnv == 0xA7EAD6E565BDE9F2ull)
+      h = d;
+  REQUIRE(h.run);
+  h.first = mem.Get32(kCode);
+  h.fnv = NativeHookFingerprint(mem.base, kCode, h.words = (a.pc() - kCode) / 4);
+  Vm vm;
+  REQUIRE(InstallNativeHooks(vm, mem.base, kCode, a.pc(), {&h, 1}) == 1);
+  for (const uint32_t src : {0x2000u, 0xFFF0u, 0x10000u, kData + 0x10000}) {
+    INFO("source " << std::hex << src);
+    for (uint32_t j = 0; j < 256; ++j)
+      mem.base[src + j] = static_cast<uint8_t>(j * 7 + src);
+    PPCContext c;
+    Rng rng{3};
+    ResetContext(c, rng);
+    c.r3.u64 = kData;
+    c.r4.u64 = src;
+    c.r5.u64 = 256;
+    const uint64_t before = Fallbacks("memcpy");
+    REQUIRE(vm.Call(c, mem.base, kCaller));
+    CHECK(c.r3.u64 == kData);
+    CHECK(std::memcmp(mem.base + kData, mem.base + src, 256) == 0);
+    CHECK(Fallbacks("memcpy") - before == (src < 0x10000 ? 1u : 0u));
+  }
+}
+
 TEST_CASE("Native string routines return what the XDK routines return", "[ppc_vm]") {
   GuestMemory mem;
   // The string routines never run their guest body, so any body can carry their fingerprint.
@@ -279,7 +318,8 @@ TEST_CASE("Native string routines return what the XDK routines return", "[ppc_vm
 
 // Bit exactness against the real routines: REX_VM_NATIVE_HOOK_BODIES names a folder of .bin files,
 // each the raw bytes of one routine taken from a title (never committed). Each file must match a
-// default hook; every case then runs once natively and once as guest code.
+// default hook; every case then runs once natively and once as guest code, and again with every
+// call declined, which checks each hook's enter.
 TEST_CASE("Native hooks match the title's own routines", "[ppc_vm]") {
   const char* dir = std::getenv("REX_VM_NATIVE_HOOK_BODIES");
   if (!dir)
@@ -296,72 +336,91 @@ TEST_CASE("Native hooks match the title's own routines", "[ppc_vm]") {
     PlaceCaller(hooked_mem);
     PlaceCaller(plain_mem);
     const uint32_t end = kCode + static_cast<uint32_t>(body.size());
-    Vm hooked, plain;
-    REQUIRE(InstallNativeHooks(hooked, hooked_mem.base, kCode, end) == 1);
-    ++files;
-    std::string name;
+    const NativeHook* hook = nullptr;
     for (const NativeHook& h : DefaultNativeHooks())
       if (h.words * 4 == body.size() &&
           NativeHookFingerprint(plain_mem.base, kCode, h.words) == h.fnv)
-        name = h.name;
+        hook = &h;
+    INFO(entry.path().filename().string());
+    REQUIRE(hook);
+    ++files;
+    const std::string name = hook->name;
     const bool copy = name.starts_with("memcpy"), fill = name == "memset";
     const bool wide = name == "wcslen";
-    Rng rng{0xC0FFEEu + static_cast<uint32_t>(files)};
-    uint64_t guest_ns = 0, native_ns = 0;
-    for (int i = 0; i < 4000; ++i) {
-      INFO(entry.path().filename().string() << " (" << name << ") case " << i);
-      // Data: mostly short strings of letters around the case boundaries, NULs, high bytes.
-      static constexpr char kAlphabet[] = "aAbBzZ@[`{09 \x7F\x80\xFF";
-      for (uint32_t j = 0; j < kDataSize; ++j) {
-        const uint32_t r = rng.Next();
-        hooked_mem.base[kData + j] = r % 23 == 0      ? 0
-                                     : (copy || fill) ? static_cast<uint8_t>(r >> 8)
-                                                      : kAlphabet[(r >> 8) % 17];
+    // Natively, then with every call declined: enter plus the title's body must give the same.
+    for (bool decline : {false, true}) {
+      const NativeHook use = decline ? Declining(*hook) : *hook;
+      Vm hooked, plain;
+      REQUIRE(InstallNativeHooks(hooked, hooked_mem.base, kCode, end, {&use, 1}) == 1);
+      Rng rng{0xC0FFEEu + static_cast<uint32_t>(files) + (decline ? 0x100u : 0u)};
+      uint64_t guest_ns = 0, native_ns = 0;
+      // Low memory as a copy source, so memcpy layouts that decline low sources are exercised.
+      constexpr uint32_t kLow = 0x1000, kLowSize = 0x6000;
+      for (int i = 0; i < 4000; ++i) {
+        INFO(entry.path().filename().string()
+             << " (" << name << ") case " << i << (decline ? " declined" : ""));
+        // Data: mostly short strings of letters around the case boundaries, NULs, high bytes.
+        static constexpr char kAlphabet[] = "aAbBzZ@[`{09 \x7F\x80\xFF";
+        for (uint32_t j = 0; j < kDataSize; ++j) {
+          const uint32_t r = rng.Next();
+          hooked_mem.base[kData + j] = r % 23 == 0      ? 0
+                                       : (copy || fill) ? static_cast<uint8_t>(r >> 8)
+                                                        : kAlphabet[(r >> 8) % 17];
+        }
+        if (!copy && !fill && i % 3 == 0)  // equal prefixes for the compares
+          std::memcpy(hooked_mem.base + kData + 0x10000, hooked_mem.base + kData, 0x8000);
+        std::memcpy(plain_mem.base + kData, hooked_mem.base + kData, kDataSize);
+        if (copy)
+          for (uint32_t j = 0; j < kLowSize; j += 4) {
+            hooked_mem.Put32(kLow + j, rng.Next());
+            plain_mem.Put32(kLow + j, hooked_mem.Get32(kLow + j));
+          }
+        std::memset(hooked_mem.base + kStack - 64, 0xCD, 64);
+        std::memset(plain_mem.base + kStack - 64, 0xCD, 64);
+
+        PPCContext h_ctx, p_ctx;
+        ResetContext(h_ctx, rng);
+        const uint32_t mode = rng.Next() % 10;
+        h_ctx.r3.u64 = kData + rng.Next() % 0x8000;
+        h_ctx.r4.u64 = copy && mode < 3
+                           ? h_ctx.r3.u64 + static_cast<int32_t>(rng.Next() % 300) - 150
+                       : copy && mode == 3   ? kLow + rng.Next() % 0x3000  // a low source
+                       : !copy && i % 3 == 0 ? h_ctx.r3.u64 + 0x10000      // the equal prefix copy
+                                             : kData + 0x10000 + rng.Next() % 0x8000;
+        if (wide)
+          h_ctx.r3.u64 &= ~uint64_t{1};
+        if (name == "strchr")
+          h_ctx.r4.u64 = mode < 4   ? kAlphabet[rng.Next() % 17]
+                         : mode < 6 ? 0
+                                    : uint64_t{rng.Next()} << 32 | rng.Next();
+        else if (fill)
+          h_ctx.r4.u64 = uint64_t{rng.Next()} << 32 | rng.Next();
+        h_ctx.r5.u64 = copy && mode == 3 ? rng.Next() % 0x3000
+                       : mode < 7        ? rng.Next() % 700
+                                         : rng.Next() % 0x4000;
+        if (mode == 9)  // high word garbage: the 32 and 64 bit tests of the count disagree
+          h_ctx.r5.u64 |= uint64_t{rng.Next()} << 32;
+        if (mode == 8 && !copy && !fill)
+          h_ctx.r3.u64 |= uint64_t{rng.Next()} << 32;  // pointers are used as 32 bit addresses
+        CopyContext(p_ctx, h_ctx);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE(plain.Call(p_ctx, plain_mem.base, i % 2 ? kCaller : kCode));
+        const auto t1 = std::chrono::steady_clock::now();
+        REQUIRE(hooked.Call(h_ctx, hooked_mem.base, i % 2 ? kCaller : kCode));
+        const auto t2 = std::chrono::steady_clock::now();
+        guest_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        native_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
+
+        const std::string diff = AbiDiff(h_ctx, p_ctx);
+        INFO(diff << " r3 " << std::hex << h_ctx.r3.u64 << " vs " << p_ctx.r3.u64);
+        REQUIRE(diff.empty());
+        REQUIRE(std::memcmp(hooked_mem.base + kData, plain_mem.base + kData, kDataSize) == 0);
+        REQUIRE(std::memcmp(hooked_mem.base + kStack - 64, plain_mem.base + kStack - 64, 64) == 0);
       }
-      if (!copy && !fill && i % 3 == 0)  // equal prefixes for the compares
-        std::memcpy(hooked_mem.base + kData + 0x10000, hooked_mem.base + kData, 0x8000);
-      std::memcpy(plain_mem.base + kData, hooked_mem.base + kData, kDataSize);
-      std::memset(hooked_mem.base + kStack - 64, 0xCD, 64);
-      std::memset(plain_mem.base + kStack - 64, 0xCD, 64);
-
-      PPCContext h_ctx, p_ctx;
-      ResetContext(h_ctx, rng);
-      const uint32_t mode = rng.Next() % 10;
-      h_ctx.r3.u64 = kData + rng.Next() % 0x8000;
-      h_ctx.r4.u64 = copy && mode < 3 ? h_ctx.r3.u64 + static_cast<int32_t>(rng.Next() % 300) - 150
-                     : !copy && i % 3 == 0 ? h_ctx.r3.u64 + 0x10000  // the equal prefix copy
-                                           : kData + 0x10000 + rng.Next() % 0x8000;
-      if (wide)
-        h_ctx.r3.u64 &= ~uint64_t{1};
-      if (name == "strchr")
-        h_ctx.r4.u64 = mode < 4   ? kAlphabet[rng.Next() % 17]
-                       : mode < 6 ? 0
-                                  : uint64_t{rng.Next()} << 32 | rng.Next();
-      else if (fill)
-        h_ctx.r4.u64 = uint64_t{rng.Next()} << 32 | rng.Next();
-      h_ctx.r5.u64 = mode < 7 ? rng.Next() % 700 : rng.Next() % 0x4000;
-      if (mode == 9)  // high word garbage: the 32 and 64 bit tests of the count disagree
-        h_ctx.r5.u64 |= uint64_t{rng.Next()} << 32;
-      if (mode == 8 && !copy && !fill)
-        h_ctx.r3.u64 |= uint64_t{rng.Next()} << 32;  // pointers are used as 32 bit addresses
-      CopyContext(p_ctx, h_ctx);
-
-      const auto t0 = std::chrono::steady_clock::now();
-      REQUIRE(plain.Call(p_ctx, plain_mem.base, i % 2 ? kCaller : kCode));
-      const auto t1 = std::chrono::steady_clock::now();
-      REQUIRE(hooked.Call(h_ctx, hooked_mem.base, i % 2 ? kCaller : kCode));
-      const auto t2 = std::chrono::steady_clock::now();
-      guest_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
-      native_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-
-      const std::string diff = AbiDiff(h_ctx, p_ctx);
-      INFO(diff << " r3 " << std::hex << h_ctx.r3.u64 << " vs " << p_ctx.r3.u64);
-      REQUIRE(diff.empty());
-      REQUIRE(std::memcmp(hooked_mem.base + kData, plain_mem.base + kData, kDataSize) == 0);
-      REQUIRE(std::memcmp(hooked_mem.base + kStack - 64, plain_mem.base + kStack - 64, 64) == 0);
+      std::printf("native hook %-14s 4000 cases bit exact%s, guest %.0f us, native %.0f us\n",
+                  name.c_str(), decline ? " (declined)" : "", guest_ns / 1e3, native_ns / 1e3);
     }
-    std::printf("native hook %-14s 4000 cases bit exact, guest %.0f us, native %.0f us\n",
-                name.c_str(), guest_ns / 1e3, native_ns / 1e3);
   }
   CHECK(files > 0);
 }
