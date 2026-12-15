@@ -267,6 +267,19 @@ class UserProfile {
   REX_XAM_API static std::string SanitizeName(std::string_view name);
 
   /**
+   * Returns the gamertag of a local profile. A custom player 1 gamertag comes from `gamertag`, else the
+   * REX_USER_GAMERTAG environment variable; it is trimmed and sanitized with SanitizeName. Player 1 falls
+   * back to "User". Players 2 to 4 keep a name changed in `slot_name`; left at the default ("Player N") or
+   * empty, they follow a custom gamertag as "<Gamertag> (N)" within 15 characters.
+   *
+   * @param user_index The controller slot, 0 to 3.
+   * @param gamertag The xam.gamertag setting, empty when unset.
+   * @param slot_name The name setting of the slot, ignored for player 1.
+   */
+  REX_XAM_API static std::string PlayerName(u32 user_index, std::string_view gamertag,
+                                            std::string_view slot_name = {});
+
+  /**
    * Sets the content manager that locates the title specific settings.
    *
    * @param content The content manager, which outlives the profile.

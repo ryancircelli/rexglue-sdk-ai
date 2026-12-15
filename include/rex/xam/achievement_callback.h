@@ -48,6 +48,17 @@ typedef void (*RexAchievementUnlockCallback)(
 REX_XAM_API void rex_set_achievement_callback(RexAchievementUnlockCallback cb,
                                               void* user_data);
 
+/**
+ * Renders the achievement chime: a two note crystalline bell, about 0.45 s, mono float samples in
+ * [-1, 1] that start and end at silence. The launcher plays it when the unlock callback fires.
+ *
+ * Returns the number of samples written, at most `capacity`; 0 when out is NULL, sample_rate is not
+ * 8000 to 192000, `capacity` is too small for the whole chime, or REX_AUDIO_MUTE / REX_APU_MUTE is
+ * set. Call with out == NULL and capacity == 0 for no work; the length is about sample_rate * 0.45.
+ */
+REX_XAM_API uint32_t rex_achievement_chime_render(float* out, uint32_t capacity,
+                                                  uint32_t sample_rate);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

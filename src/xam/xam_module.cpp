@@ -37,6 +37,11 @@ class XAMCommands final : public SettingOwner {
  public:
   XAMCommands() : SettingOwner("xam") {}
 
+  REX_SETTING(std::string, gamertag, "",
+              "Gamertag of local profile 1, 15 printable ASCII characters (REX_USER_GAMERTAG also "
+              "sets it; empty is User)",
+              kUntilLaunch);
+
   REX_COMMAND(swap_disc, "Swap to disc N of a multi-disc game (data/disc<N> next to data/game)",
               [](std::string_view args) { return RunSwapDiscCommand(args); });
 };
@@ -111,6 +116,7 @@ Result<void> XAMModule::Init() {
     return Err(local_profile_count.error());
   }
   found.local_profile_count = *local_profile_count;
+  found.gamertag = &g_commands.gamertag;
   for (u32 i = 0; i < 3; ++i) {
     auto name = FindSetting<std::string>(*settings_,
                                          std::format("kernel.local_profile_{}_name", i + 2));

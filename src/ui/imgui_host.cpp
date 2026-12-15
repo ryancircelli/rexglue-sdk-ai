@@ -28,6 +28,7 @@
 #include <rex/utility.h>
 
 #include "ui/imgui_host.h"
+#include "ui/overlay/system_font.h"
 
 #include <imgui.h>
 
@@ -315,8 +316,21 @@ void ImGuiHost::Initialize() {
       0x00FF,
       0,
   };
-  io.Fonts->AddFontFromMemoryCompressedBase85TTF(kProggyTinyCompressedDataBase85, 10.0f,
-                                                 &font_config, kFontGlyphRanges);
+  // Dialogs, prompts and toasts use the Apple system font (San Francisco) where CoreText has one: it is
+  // rasterized at the display density, so 15 pt text stays crisp. Elsewhere ProggyTiny stays the default.
+  ImFont* system_font = nullptr;
+  if (const std::string system_font_path = FindAppleSystemFontPath(false);
+      !system_font_path.empty()) {
+    ImFontConfig system_config;
+    system_config.OversampleH = 2;
+    system_config.OversampleV = 2;
+    system_font = io.Fonts->AddFontFromFileTTF(system_font_path.c_str(), 15.0f, &system_config,
+                                               kFontGlyphRanges);
+  }
+  if (!system_font) {
+    io.Fonts->AddFontFromMemoryCompressedBase85TTF(kProggyTinyCompressedDataBase85, 10.0f,
+                                                   &font_config, kFontGlyphRanges);
+  }
 
 #if REX_PLATFORM_WIN32
   const char* jp_font_path = "C:\\Windows\\Fonts\\msgothic.ttc";
@@ -367,6 +381,8 @@ ImDrawData* ImGuiHost::BuildFrame() {
 
   io.DisplaySize.x = static_cast<f32>(display_width_) / content_scale_;
   io.DisplaySize.y = static_cast<f32>(display_height_) / content_scale_;
+  // Layout is in points; glyphs are rasterized at the pixel density (3x on iPhone Retina).
+  io.DisplayFramebufferScale = ImVec2(content_scale_, content_scale_);
 
   ImGui::NewFrame();
   capture_.Update(io);

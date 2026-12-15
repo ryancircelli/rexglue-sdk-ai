@@ -191,11 +191,16 @@ function (rexglue_audit_host_service_links)
   if (APPLE)
     string(APPEND ui_sdl3_allowed "|-framework CoreFoundation")
   endif ()
+  set(ui_allowed "rexui=rexbase")
+  if (APPLE)
+    # The Guide asks CoreText where the system font file is.
+    string(APPEND ui_allowed "|-framework CoreFoundation|-framework CoreText")
+  endif ()
   set(module_allowed
       "rexfilesystem=rexbase|excrypt|mspack"
       "rexapu=rexbase"
       "rexhid=rexbase"
-      "rexui=rexbase"
+      "${ui_allowed}"
       "rexxbdm=rexbase|rexppc|simde"
       "rexapu-sdl3=rexbase|SDL3::SDL3"
       "rexapu-coreaudio=rexbase|-framework AudioToolbox|-framework CoreAudio|-framework AVFoundation|-framework Foundation"

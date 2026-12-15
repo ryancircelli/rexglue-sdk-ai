@@ -32,6 +32,14 @@ namespace rex::xam {
  */
 std::filesystem::path ResolveUnlockSavePath(const std::filesystem::path& user_root, u32 title_id);
 
+/**
+ * Synthesizes the achievement chime: two sine bells (E6, then B6) with a few decaying partials each,
+ * about 0.45 s, mono, peak 0.6, faded in and out so it starts and ends at exactly 0. Not muted here.
+ *
+ * @param sample_rate Samples per second, 8000 to 192000; anything else returns an empty chime.
+ */
+REX_XAM_API std::vector<float> SynthesizeAchievementChime(u32 sample_rate);
+
 class AchievementManager final : public rex::xam::IAchievementManager {
  public:
   [[nodiscard]] Result<void> RegisterAchievement(Achievement info) override;

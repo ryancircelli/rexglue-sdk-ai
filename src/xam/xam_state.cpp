@@ -100,15 +100,10 @@ XAMState::XAMState(const XAMKernelInterfaces& title) : title_(title) {
   const u32 signed_in_count =
       settings.local_profile_count ? std::clamp<u32>(settings.local_profile_count->Get(), 1, 4) : 1;
   for (u32 i = 0; i < user_profiles_.size(); ++i) {
-    std::string name = "User";
-    if (i > 0) {
-      auto* name_setting = settings.local_profile_names[i - 1];
-      name = rex::xam::UserProfile::SanitizeName(
-          name_setting ? name_setting->Get() : std::format("Player {}", i + 1));
-      if (name.empty()) {
-        name = std::format("Player {}", i + 1);
-      }
-    }
+    const auto* slot_name = i > 0 ? settings.local_profile_names[i - 1] : nullptr;
+    const std::string name = rex::xam::UserProfile::PlayerName(
+        i, settings.gamertag ? settings.gamertag->Get() : std::string(),
+        slot_name ? slot_name->Get() : std::string());
     user_profiles_[i] = std::make_unique<rex::xam::UserProfile>(i, name, i < signed_in_count);
   }
   content_manager_ = std::make_unique<ContentManager>(title_, *user_profiles_[0]);

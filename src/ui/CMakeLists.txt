@@ -20,6 +20,7 @@ add_library(
   overlay/save_states_page.cpp
   overlay/split_screen_page.cpp
   overlay/settings_overlay.cpp
+  overlay/system_font.cpp
   prompt.cpp
   style.cpp
   ui_event.cpp
@@ -49,6 +50,10 @@ foreach (ui_target rexui-objects rexui)
   target_link_libraries(${ui_target} PUBLIC rexbase)
 endforeach ()
 rex_target_pch(rexui-objects)
+if (APPLE)
+  # CoreText finds the system UI font file for the Guide.
+  target_link_libraries(rexui PRIVATE "-framework CoreFoundation" "-framework CoreText")
+endif ()
 rexglue_add_version_resource(rexui DESCRIPTION "ReXGlue UI")
 
 add_subdirectory(sdl3)

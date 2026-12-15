@@ -18,6 +18,7 @@
 #include <rex/chrono.h>
 #include <rex/logging/log_category.h>
 #include <rex/platform/file.h>
+#include <rex/platform/process.h>
 #include <rex/string/text.h>
 #include <rex/xam/achievement_callback.h>
 #include <toml++/toml.hpp>
@@ -621,7 +622,74 @@ extern "C" REX_XAM_API void rex_set_achievement_callback(RexAchievementUnlockCal
   state.user_data = cb ? user_data : nullptr;
 }
 
+extern "C" REX_XAM_API uint32_t rex_achievement_chime_render(float* out, uint32_t capacity,
+                                                              uint32_t sample_rate) {
+  for (const char* name : {"REX_AUDIO_MUTE", "REX_APU_MUTE"}) {
+    if (auto v = rex::platform::GetEnvironmentValue(name)) {
+      if (*v == "1" || *v == "true" || *v == "TRUE" || *v == "True" || *v == "yes" || *v == "on") {
+        return 0;
+      }
+    }
+  }
+  const std::vector<float> chime = rex::xam::SynthesizeAchievementChime(sample_rate);
+  if (!out || chime.empty() || capacity < chime.size()) {
+    return 0;
+  }
+  std::copy(chime.begin(), chime.end(), out);
+  return static_cast<uint32_t>(chime.size());
+}
+
 namespace rex::xam {
+
+std::vector<float> SynthesizeAchievementChime(u32 sample_rate) {
+  if (sample_rate < 8000 || sample_rate > 192000) {
+    return {};
+  }
+  struct Note {
+    double start_s, freq_hz;
+  };
+  constexpr Note kNotes[] = {{0.0, 1318.51}, {0.13, 1975.53}};  // E6, then B6
+  // Bell partials: frequency ratio, level, decay time constant in seconds. Slightly stretched ratios
+  // give the glassy ring.
+  struct Partial {
+    double ratio, level, decay_s;
+  };
+  constexpr Partial kPartials[] = {{1.0, 1.0, 0.11}, {2.76, 0.35, 0.06}, {5.4, 0.12, 0.03}};
+  constexpr double kLengthS = 0.45;
+  constexpr double kAttackS = 0.004;
+  constexpr double kReleaseS = 0.03;
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kPeak = 0.6;
+
+  const size_t count = static_cast<size_t>(kLengthS * sample_rate);
+  std::vector<double> mix(count, 0.0);
+  for (const Note& note : kNotes) {
+    for (size_t i = static_cast<size_t>(note.start_s * sample_rate); i < count; ++i) {
+      const double t = static_cast<double>(i) / sample_rate - note.start_s;
+      const double attack = t >= kAttackS ? 1.0 : 0.5 - 0.5 * std::cos(kPi * t / kAttackS);
+      double value = 0.0;
+      for (const Partial& p : kPartials) {
+        value += p.level * std::exp(-t / p.decay_s) * std::sin(2.0 * kPi * note.freq_hz * p.ratio * t);
+      }
+      mix[i] += attack * value;
+    }
+  }
+  double max_abs = 0.0;
+  for (size_t i = 0; i < count; ++i) {
+    // Fade the tail so the last sample is 0 even when a bell is still ringing.
+    const double left_s = static_cast<double>(count - 1 - i) / sample_rate;
+    if (left_s < kReleaseS) {
+      mix[i] *= 0.5 - 0.5 * std::cos(kPi * left_s / kReleaseS);
+    }
+    max_abs = std::max(max_abs, std::abs(mix[i]));
+  }
+  std::vector<float> out(count);
+  const double gain = max_abs > 0.0 ? kPeak / max_abs : 0.0;
+  for (size_t i = 0; i < count; ++i) {
+    out[i] = static_cast<float>(mix[i] * gain);
+  }
+  return out;
+}
 
 std::filesystem::path ResolveUnlockSavePath(const std::filesystem::path& user_root, u32 title_id) {
   return platform::ResolveEntryCase(platform::ResolveEntryCase(user_root, "achievements"),

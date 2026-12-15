@@ -53,6 +53,7 @@
 #include "ui/overlay/image_decode.h"
 #include "ui/overlay/overlay_context.h"
 #include "ui/overlay/split_screen_page.h"
+#include "ui/overlay/system_font.h"
 
 namespace rex::ui {
 
@@ -344,21 +345,24 @@ void LoadGuideFonts(ImFontAtlas* atlas) {
       "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
   };
   static const ImWchar kRanges[] = {0x0020, 0x00FF, 0x2190, 0x2193, 0x2022, 0x2022, 0x2039, 0x203A, 0};
-  auto load = [&](const char* const* paths, size_t n, float size) -> ImFont* {
-    for (size_t i = 0; i < n; ++i) {
+  auto load = [&](const char* const* paths, size_t n, float size, bool bold) -> ImFont* {
+    auto try_path = [&](const std::string& path) -> ImFont* {
       std::error_code ec;
-      if (!std::filesystem::exists(paths[i], ec)) continue;
+      if (!std::filesystem::exists(path, ec)) return nullptr;
       ImFontConfig config;
       config.OversampleH = 2;
       config.OversampleV = 2;
-      if (ImFont* font = atlas->AddFontFromFileTTF(paths[i], size, &config, kRanges)) {
-        return font;
-      }
+      return atlas->AddFontFromFileTTF(path.c_str(), size, &config, kRanges);
+    };
+    for (size_t i = 0; i < n; ++i) {
+      if (ImFont* font = try_path(paths[i])) return font;
     }
-    return nullptr;
+    // iOS has none of the paths above; CoreText knows where the system font lives.
+    const std::string system_path = FindAppleSystemFontPath(bold);
+    return system_path.empty() ? nullptr : try_path(system_path);
   };
-  g_font_body = load(kBody, std::size(kBody), 30.0f);
-  g_font_head = load(kHead, std::size(kHead), 40.0f);
+  g_font_body = load(kBody, std::size(kBody), 30.0f, false);
+  g_font_head = load(kHead, std::size(kHead), 40.0f, true);
   if (!g_font_body) {
     REXUI_WARN("[guide] no TrueType font found; the Guide uses the default font");
   }

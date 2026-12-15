@@ -15,6 +15,7 @@
 
 #include <rex/instance_env.h>
 #include <rex/logging/log_category.h>
+#include <rex/platform/process.h>
 #include <rex/platform/file.h>
 #include <rex/string/text.h>
 #include <rex/xam/content_manager.h>
@@ -41,6 +42,45 @@ std::string UserProfile::SanitizeName(std::string_view name) {
     }
   }
   return sanitized;
+}
+
+namespace {
+
+std::string CleanName(std::string_view name) {
+  constexpr std::string_view kSpace = " \t\r\n";
+  const size_t first = name.find_first_not_of(kSpace);
+  if (first == std::string_view::npos) {
+    return {};
+  }
+  std::string clean = UserProfile::SanitizeName(name.substr(first));
+  const size_t last = clean.find_last_not_of(' ');
+  clean.resize(last == std::string::npos ? 0 : last + 1);
+  return clean;
+}
+
+}  // namespace
+
+std::string UserProfile::PlayerName(u32 user_index, std::string_view gamertag,
+                                    std::string_view slot_name) {
+  std::string tag = CleanName(gamertag);
+  if (tag.empty()) {
+    if (auto env = rex::platform::GetEnvironmentValue("REX_USER_GAMERTAG")) {
+      tag = CleanName(*env);
+    }
+  }
+  if (user_index == 0) {
+    return tag.empty() ? "User" : tag;
+  }
+  const std::string player = std::format("Player {}", user_index + 1);
+  std::string slot = CleanName(slot_name);
+  if (!slot.empty() && slot != player) {
+    return slot;
+  }
+  if (tag.empty()) {
+    return player;
+  }
+  // " (N)" takes 4 of the 15 characters.
+  return CleanName(std::format("{} ({})", CleanName(tag.substr(0, 11)), user_index + 1));
 }
 
 UserProfile::UserProfile(u32 user_index, std::string_view name, bool signed_in)

@@ -229,6 +229,8 @@ add_executable(
   xam/language_test.cpp
   xam/user_profile_name_test.cpp
   xam/local_profile_signin_test.cpp
+  xam/user_profile_gamertag_test.cpp
+  xam/achievement_chime_test.cpp
   xam/system_link_test.cpp
   xam/system_link_tunnel_test.cpp
   xam/session_info_test.cpp
@@ -263,6 +265,7 @@ add_executable(
   ui/ui_event_test.cpp
   ui/sdl3_ui_test.cpp
   ui/ui_system_test.cpp
+  ui/system_font_test.cpp
   codegen/barrier_test.cpp
   codegen/codegen_writer_test.cpp
   codegen/conditional_branch_test.cpp
@@ -374,7 +377,7 @@ if (WIN32)
   target_link_libraries(unit_tests PRIVATE ws2_32 winmm)
 endif ()
 if (APPLE)
-  target_link_libraries(unit_tests PRIVATE "-framework CoreFoundation")
+  target_link_libraries(unit_tests PRIVATE "-framework CoreFoundation" "-framework CoreText")
 endif ()
 
 target_include_directories(
