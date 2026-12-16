@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -35,11 +36,13 @@ struct SynthEntry {
   std::string mount;
   std::string path;
   std::string data;
-  /** "" = no TOC field (v1 style), else "none" / "zlib" / "lz4" (v2). */
+  /** "" = no TOC field, else "none" / "zlib" / "lz4" / "lzfse" (or any string, written verbatim). */
   std::string compression = {};
   u32 block_size = kM360DefaultBlockSize;
   /** When non-empty, written verbatim as the entry's on-disk bytes (block table + blocks). */
   std::string stored_override = {};
+  /** When set, written as the entry's "crc32" TOC field (the value is not computed from `data`). */
+  std::optional<u32> crc32 = {};
 };
 
 inline void StoreLE16(u8* dst, u16 v) {
@@ -99,7 +102,9 @@ inline std::string EncodeBlocks(std::string_view data, std::string_view codec, u
 #if defined(__APPLE__)
     n = compression_encode_buffer(reinterpret_cast<u8*>(enc.data()), enc.size(),
                                   reinterpret_cast<const u8*>(raw.data()), raw.size(), nullptr,
-                                  codec == "lz4" ? COMPRESSION_LZ4_RAW : COMPRESSION_ZLIB);
+                                  codec == "lz4"     ? COMPRESSION_LZ4_RAW
+                                  : codec == "lzfse" ? COMPRESSION_LZFSE
+                                                     : COMPRESSION_ZLIB);
 #else
     (void)codec;  // No encoder off Apple: every block falls back to raw storage.
 #endif
@@ -121,9 +126,6 @@ inline std::filesystem::path WriteSyntheticM360(const std::filesystem::path& out
                                                 std::string_view title_id = "415608C3") {
   std::vector<u8> buf(align, 0);
   std::vector<std::string> mounts;
-  const bool v2 = std::ranges::any_of(entries, [](const SynthEntry& e) {
-    return !e.compression.empty();
-  });
   std::string entries_json = "[";
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& e = entries[i];
@@ -152,6 +154,9 @@ inline std::filesystem::path WriteSyntheticM360(const std::filesystem::path& out
     } else if (!e.compression.empty()) {
       extra = std::format(R"(,"compression":"{}")", e.compression);
     }
+    if (e.crc32) {
+      extra += std::format(R"(,"crc32":{})", *e.crc32);
+    }
     entries_json += std::format(R"({{"mount":"{}","path":"{}","offset":{},"size":{}{}}})",
                                 EscapeJson(e.mount), EscapeJson(e.path), offset, size, extra);
   }
@@ -172,7 +177,7 @@ inline std::filesystem::path WriteSyntheticM360(const std::filesystem::path& out
       override_toc.empty()
           ? std::format(
                 R"({{"version":{},"game_id":"test","title_id":"{}","display_name":"Test Title","disc_count":1,"mounts":{},"dlc_count":1,"entries":{}}})",
-                v2 ? 2 : 1, title_id, mounts_json, entries_json)
+                kM360Version, title_id, mounts_json, entries_json)
           : std::string(override_toc);
 
   const u32 crc = M360Archive::ComputeCRC32(
@@ -184,7 +189,7 @@ inline std::filesystem::path WriteSyntheticM360(const std::filesystem::path& out
   buf[1] = '3';
   buf[2] = '6';
   buf[3] = '0';
-  StoreLE16(buf.data() + 4, v2 ? kM360VersionCompressed : kM360Version);
+  StoreLE16(buf.data() + 4, kM360Version);
   StoreLE16(buf.data() + 6, 0);
   StoreLE64(buf.data() + 8, toc_offset);
   StoreLE64(buf.data() + 16, toc.size());

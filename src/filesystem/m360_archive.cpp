@@ -309,8 +309,12 @@ bool ValidateNormalizedEntryPath(std::string_view path) {
   return true;
 }
 
-bool IsSupportedVersion(u16 version) {
-  return version == kM360Version || version == kM360VersionCompressed;
+// Newer versions count as recognized so Open() can explain that an upgrade is needed.
+bool IsRecognizedVersion(u16 version) { return version >= kM360Version; }
+
+Error ForwardCompatError(std::string what) {
+  return BuildError(FileSystemError::kUnsupported,
+                    std::format("{} requires a newer version of Metal360", what));
 }
 
 // Clean-room minimal RFC 8259 JSON DOM for .m360 TOC parsing.
@@ -348,6 +352,19 @@ struct JsonValue {
     return nullptr;
   }
 };
+
+std::optional<u32> ParseCrc32Field(const JsonValue& v) {
+  if (const auto n = v.AsU64()) {
+    return *n <= 0xFFFFFFFFull ? std::optional<u32>(static_cast<u32>(*n)) : std::nullopt;
+  }
+  const std::string* s = v.AsString();
+  if (!s || s->size() != 8) {
+    return std::nullopt;
+  }
+  u32 out = 0;
+  const auto [end, ec] = std::from_chars(s->data(), s->data() + 8, out, 16);
+  return ec == std::errc() && end == s->data() + 8 ? std::optional<u32>(out) : std::nullopt;
+}
 
 class JsonParser {
  public:
@@ -767,7 +784,7 @@ bool M360Archive::IsM360File(const std::filesystem::path& path) {
     return false;
   }
   return std::memcmp(prefix.data(), kM360Magic.data(), kM360Magic.size()) == 0 &&
-         IsSupportedVersion(LoadLE16(prefix.data() + 4));
+         IsRecognizedVersion(LoadLE16(prefix.data() + 4));
 }
 
 std::vector<std::filesystem::path> M360Archive::FindSidecarLayers(
@@ -880,9 +897,12 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
   }
   const u16 version = LoadLE16(header.data() + 4);
   const u16 flags = LoadLE16(header.data() + 6);
-  if (!IsSupportedVersion(version)) {
-    return corrupt(std::format("unsupported version {} (expected {} or {})", version, kM360Version,
-                               kM360VersionCompressed));
+  if (version > kM360Version) {
+    return Err<std::shared_ptr<M360Archive>>(
+        ForwardCompatError(std::format("M360 archive version {}", version)));
+  }
+  if (version != kM360Version) {
+    return corrupt(std::format("unsupported version {} (expected {})", version, kM360Version));
   }
   if (flags != 0) {
     return corrupt(std::format("unsupported header flags {:#x}", flags));
@@ -1024,14 +1044,14 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
         compression = M360Compression::kZlib;
       } else if (*comp_s == "lz4") {
         compression = M360Compression::kLZ4;
+      } else if (*comp_s == "lzfse") {
+        compression = M360Compression::kLZFSE;
       } else if (*comp_s != "none") {
-        return corrupt(std::format("TOC entry {} has unknown compression '{}'", i, *comp_s));
+        return Err<std::shared_ptr<M360Archive>>(
+            ForwardCompatError(std::format("M360 compression codec '{}'", *comp_s)));
       }
     }
     const bool compressed = compression != M360Compression::kNone;
-    if (compressed && version < kM360VersionCompressed) {
-      return corrupt(std::format("TOC entry {} is compressed in a version {} archive", i, version));
-    }
     u64 stored_size = *size_u;
     u32 block_size = 0;
     const JsonValue* stored_v = item.Find("stored_size");
@@ -1079,6 +1099,12 @@ Result<std::shared_ptr<M360Archive>> M360Archive::Open(const std::filesystem::pa
     entry.stored_size = stored_size;
     entry.compression = compression;
     entry.block_size = block_size;
+    if (const auto* crc_v = item.Find("crc32")) {
+      entry.crc32 = ParseCrc32Field(*crc_v);
+      if (!entry.crc32) {
+        return corrupt(std::format("TOC entry {} has invalid 'crc32'", i));
+      }
+    }
     if (const auto* disc_v = item.Find("disc"); disc_v && disc_v->AsU64()) {
       entry.disc = static_cast<u32>(*disc_v->AsU64());
     }
@@ -1255,12 +1281,18 @@ Result<void> M360Archive::DecodeBlock(const M360Entry& entry, u64 start, u32 sto
 #if defined(__APPLE__)
   // COMPRESSION_ZLIB is raw RFC 1951 DEFLATE (no zlib header); LZ4_RAW is a bare LZ4 block.
   // libcompression's LZ4 measured ~3x faster than the portable decoder on Apple Silicon.
-  decoded = compression_decode_buffer(
-      out.data(), out.size(), compressed_span.data(), compressed_span.size(), nullptr,
-      entry.compression == M360Compression::kLZ4 ? COMPRESSION_LZ4_RAW : COMPRESSION_ZLIB);
+  const compression_algorithm algo = entry.compression == M360Compression::kLZ4
+                                         ? COMPRESSION_LZ4_RAW
+                                     : entry.compression == M360Compression::kLZFSE
+                                         ? COMPRESSION_LZFSE
+                                         : COMPRESSION_ZLIB;
+  decoded = compression_decode_buffer(out.data(), out.size(), compressed_span.data(),
+                                      compressed_span.size(), nullptr, algo);
 #else
   if (entry.compression == M360Compression::kLZ4) {
     decoded = M360DecodeLZ4Block(compressed_span, out).value_or(0);
+  } else if (entry.compression == M360Compression::kLZFSE) {
+    return Err(ForwardCompatError("M360 compression codec 'lzfse'"));
   } else {
     return Err(BuildError(FileSystemError::kUnsupported,
                           std::format("M360 entry '{}:{}': zlib blocks need Apple libcompression",
@@ -1455,6 +1487,28 @@ Result<std::vector<u8>> M360Archive::ReadEntry(const M360Entry& entry) const {
                     entry.path, data.size(), got)));
   }
   return data;
+}
+
+Result<void> M360Archive::VerifyEntry(const M360Entry& entry) const {
+  if (!entry.crc32) {
+    return Ok();
+  }
+  REX_TRY(std::vector<u8> data, ReadEntry(entry));
+  const u32 actual = ComputeCRC32(data);
+  if (actual != *entry.crc32) {
+    return Err(BuildError(
+        FileSystemError::kCorrupt,
+        std::format("M360 entry '{}:{}': CRC32 mismatch: expected {:#010x}, computed {:#010x}",
+                    entry.mount, entry.path, *entry.crc32, actual)));
+  }
+  return Ok();
+}
+
+Result<void> M360Archive::VerifyAllEntries() const {
+  for (const M360Entry& entry : toc_->entries) {
+    REX_TRY_VOID(VerifyEntry(entry));
+  }
+  return Ok();
 }
 
 Result<std::vector<u8>> M360Archive::ReadLayeredMetaFile(const std::filesystem::path& base_path,

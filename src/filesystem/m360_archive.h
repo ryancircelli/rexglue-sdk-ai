@@ -29,9 +29,8 @@
 namespace rex::filesystem {
 
 inline constexpr size_t kM360HeaderSize = 64;
-inline constexpr u16 kM360Version = 1;
-/** v2 adds optional per-entry block compression; uncompressed v2 entries read exactly like v1. */
-inline constexpr u16 kM360VersionCompressed = 2;
+/** The only supported archive version. Newer versions fail with a "needs a newer Metal360" error. */
+inline constexpr u16 kM360Version = 2;
 inline constexpr u64 kM360MaxTocSize = 64ull * 1024ull * 1024ull;
 inline constexpr u32 kM360DefaultBlockSize = 64u * 1024u;
 inline constexpr u32 kM360MinBlockSize = 4u * 1024u;
@@ -57,7 +56,8 @@ struct M360OpenCacheStats {
   u64 cold_parses = 0; /**< Open() performed a full header + TOC read, CRC32, and JSON parse. */
 };
 
-enum class M360Compression : u8 { kNone, kZlib, kLZ4 };
+/** kLZFSE decodes through Apple libcompression only; elsewhere it reports kUnsupported. */
+enum class M360Compression : u8 { kNone, kZlib, kLZ4, kLZFSE };
 
 struct M360Entry {
   std::string mount;
@@ -68,6 +68,8 @@ struct M360Entry {
   u32 disc = 0;        /**< Optional 1-based disc number, 0 if unspecified. */
   M360Compression compression = M360Compression::kNone;
   u32 block_size = 0; /**< Logical bytes per block; 0 when uncompressed. */
+  /** Optional IEEE CRC32 of the logical (decoded) bytes; absent in archives that omit it. */
+  std::optional<u32> crc32;
 };
 
 /**
@@ -94,8 +96,8 @@ struct M360Metadata {
 };
 
 /**
- * Clean-room reader for 4096-byte-aligned .m360 archives (v1 uncompressed, v2 optional
- * per-entry seekable block compression).
+ * Clean-room reader for 4096-byte-aligned .m360 v2 archives (optional per-entry seekable block
+ * compression: lz4, lzfse, zlib, or none; optional per-entry CRC32).
  *
  * Uses a single shared read-only HostFile handle with positional pread() I/O, thread-safe across
  * concurrent guest threads with zero mmap VA pressure. Uncompressed entries are lock-free;
@@ -115,7 +117,8 @@ class M360Archive final : public NonCopyable {
   M360Archive(Key, std::unique_ptr<HostFile> file, std::shared_ptr<const ParsedToc> toc);
 
   /**
-   * Checks whether `path` is a regular file beginning with the v1 or v2 M360 header magic.
+   * Checks whether `path` is a regular file beginning with the M360 header magic and a version of 2 or newer
+   * (newer versions are recognized so Open() can report a clear upgrade error).
    */
   [[nodiscard]] static bool IsM360File(const std::filesystem::path& path);
 
@@ -166,6 +169,15 @@ class M360Archive final : public NonCopyable {
    * Reads the entire payload of `entry` into a byte vector.
    */
   [[nodiscard]] Result<std::vector<u8>> ReadEntry(const M360Entry& entry) const;
+
+  /**
+   * Reads and decodes `entry` and compares its CRC32 with the TOC value. Entries without a
+   * `crc32` are skipped (returns Ok). A mismatch returns kCorrupt.
+   */
+  [[nodiscard]] Result<void> VerifyEntry(const M360Entry& entry) const;
+
+  /** Runs VerifyEntry() on every entry; stops at and returns the first failure. */
+  [[nodiscard]] Result<void> VerifyAllEntries() const;
 
   /**
    * Reads a file from the `meta` mount across `base_path` and any lexicographically layered

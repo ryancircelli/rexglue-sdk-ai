@@ -418,7 +418,7 @@ REX_TEST_CASE("ContentManager discovers and mounts DLC from an M360 content slic
     std::memcpy(buf.data() + 12288, header_bytes.data(), header_bytes.size());
     const rex::u64 toc_offset = buf.size();
     const std::string toc = std::format(
-        R"({{"version":1,"game_id":"bo2","title_id":"415608C3","display_name":"BO2","disc_count":1,"mounts":["game","content"],"dlc_count":1,"entries":[{{"mount":"game","path":"default_mp.xex","offset":4096,"size":{}}},{{"mount":"content","path":"0000000000000000/415608C3/00000002/{}/dlc1_load_zm.ff","offset":8192,"size":{}}},{{"mount":"content","path":"0000000000000000/415608C3/Headers/00000002/{}.header","offset":12288,"size":{}}}]}})",
+        R"({{"version":2,"game_id":"bo2","title_id":"415608C3","display_name":"BO2","disc_count":1,"mounts":["game","content"],"dlc_count":1,"entries":[{{"mount":"game","path":"default_mp.xex","offset":4096,"size":{}}},{{"mount":"content","path":"0000000000000000/415608C3/00000002/{}/dlc1_load_zm.ff","offset":8192,"size":{}}},{{"mount":"content","path":"0000000000000000/415608C3/Headers/00000002/{}.header","offset":12288,"size":{}}}]}})",
         game_bytes.size(), kDlcName, dlc_bytes.size(), kDlcName, header_bytes.size());
     const rex::u32 crc = rex::filesystem::M360Archive::ComputeCRC32(
         std::span<const rex::u8>(reinterpret_cast<const rex::u8*>(toc.data()), toc.size()));
@@ -438,7 +438,7 @@ REX_TEST_CASE("ContentManager discovers and mounts DLC from an M360 content slic
     buf[1] = '3';
     buf[2] = '6';
     buf[3] = '0';
-    put16(4, 1);
+    put16(4, 2);
     put16(6, 0);
     put64(8, toc_offset);
     put64(16, toc.size());

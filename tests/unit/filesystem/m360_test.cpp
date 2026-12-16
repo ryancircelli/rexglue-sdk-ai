@@ -149,7 +149,7 @@ REX_TEST_CASE_METHOD(Fixture, "M360 rejects truncated, bad-CRC, out-of-bounds, a
   // Out-of-bounds entry slice (offset + size > toc_offset).
   const auto oob = WriteSyntheticM360(
       GetTemp() / "oob.m360", {{"game", "default.xex", "hello"}}, 4096,
-      R"({"version":1,"game_id":"t","title_id":"","display_name":"T","disc_count":1,"mounts":["game"],"dlc_count":0,"entries":[{"mount":"game","path":"default.xex","offset":4096,"size":999999}]})");
+      R"({"version":2,"game_id":"t","title_id":"","display_name":"T","disc_count":1,"mounts":["game"],"dlc_count":0,"entries":[{"mount":"game","path":"default.xex","offset":4096,"size":999999}]})");
   auto oob_res = M360Archive::Open(oob);
   REQUIRE_FALSE(oob_res);
   CHECK(CodeOf(oob_res.error()) == FileSystemError::kCorrupt);
@@ -157,7 +157,7 @@ REX_TEST_CASE_METHOD(Fixture, "M360 rejects truncated, bad-CRC, out-of-bounds, a
   // Path traversal attempt in entry path.
   const auto traversal = WriteSyntheticM360(
       GetTemp() / "traversal.m360", {{"game", "default.xex", "hello"}}, 4096,
-      R"({"version":1,"game_id":"t","title_id":"","display_name":"T","disc_count":1,"mounts":["game"],"dlc_count":0,"entries":[{"mount":"game","path":"../escape.xex","offset":4096,"size":5}]})");
+      R"({"version":2,"game_id":"t","title_id":"","display_name":"T","disc_count":1,"mounts":["game"],"dlc_count":0,"entries":[{"mount":"game","path":"../escape.xex","offset":4096,"size":5}]})");
   auto trav_res = M360Archive::Open(traversal);
   REQUIRE_FALSE(trav_res);
   CHECK(CodeOf(trav_res.error()) == FileSystemError::kCorrupt);
@@ -548,9 +548,9 @@ REX_TEST_CASE_METHOD(Fixture, "M360 v2 decodes interop LZ4 and Python stdlib raw
 
 #if defined(__APPLE__)
 REX_TEST_CASE_METHOD(Fixture,
-                     "M360 v2 zlib/lz4 entries read byte-identical across blocks and threads",
+                     "M360 v2 zlib/lz4/lzfse entries read byte-identical across blocks and threads",
                      "[filesystem][m360]") {
-  const std::string codec = GENERATE(std::string("zlib"), std::string("lz4"));
+  const std::string codec = GENERATE(std::string("zlib"), std::string("lz4"), std::string("lzfse"));
   // 12 MiB + odd tail: exceeds the 4 MiB block cache so eviction is exercised.
   const std::string big = MakeMixedData(12 * 1024 * 1024 + 12345, 42);
   const std::string tiny = "tiny compressible compressible compressible compressible payload";
@@ -579,7 +579,7 @@ REX_TEST_CASE_METHOD(Fixture,
   auto opened = M360Archive::Open(path);
   REQUIRE(opened);
   const M360Archive& archive = **opened;
-  CHECK(archive.GetMetadata().version == kM360VersionCompressed);
+  CHECK(archive.GetMetadata().version == kM360Version);
   const M360Entry* big_e = FindEntry(archive, "big.ff");
   REQUIRE(big_e);
   CHECK(big_e->size == big.size());
@@ -627,23 +627,21 @@ REX_TEST_CASE_METHOD(Fixture,
 
 REX_TEST_CASE_METHOD(Fixture, "M360 v2 rejects malformed compression metadata and corrupt blocks",
                      "[filesystem][m360]") {
-  // `header_v2` picks the header version: a "none" synth entry forces a v2 header.
-  const auto open_toc = [&](std::string_view name, bool header_v2, std::string_view toc) {
-    return M360Archive::Open(WriteSyntheticM360(
-        GetTemp() / name, {{"game", "a.bin", "hello", header_v2 ? "none" : ""}}, 4096, toc));
+  const auto open_toc = [&](std::string_view name, std::string_view toc) {
+    return M360Archive::Open(
+        WriteSyntheticM360(GetTemp() / name, {{"game", "a.bin", "hello"}}, 4096, toc));
   };
   constexpr std::string_view kEntry = R"("mount":"game","path":"a","offset":4096,"size":5)";
-  for (const auto& [name, header_v2, fields] : std::vector<std::tuple<std::string, bool, std::string>>{
-           {"v1c.m360", false, R"("compression":"lz4","stored_size":5)"},
-           {"codec.m360", true, R"("compression":"brotli","stored_size":5)"},
-           {"nostored.m360", true, R"("compression":"lz4")"},
-           {"bs.m360", true, R"("compression":"lz4","stored_size":5,"block_size":3000)"},
-           {"small.m360", true, R"("compression":"lz4","stored_size":7)"},
-           {"plainsize.m360", true, R"("compression":"none","stored_size":9)"},
+  for (const auto& [name, fields] : std::vector<std::tuple<std::string, std::string>>{
+           {"nostored.m360", R"("compression":"lz4")"},
+           {"bs.m360", R"("compression":"lz4","stored_size":5,"block_size":3000)"},
+           {"small.m360", R"("compression":"lz4","stored_size":7)"},
+           {"plainsize.m360", R"("compression":"none","stored_size":9)"},
+           {"crcstr.m360", R"("crc32":"xyz")"},
+           {"crcbig.m360", R"("crc32":4294967296)"},
        }) {
-    const auto toc = std::format(R"({{"version":{},"entries":[{{{},{}}}]}})", header_v2 ? 2 : 1,
-                                 kEntry, fields);
-    auto res = open_toc(name, header_v2, toc);
+    const auto toc = std::format(R"({{"version":2,"entries":[{{{},{}}}]}})", kEntry, fields);
+    auto res = open_toc(name, toc);
     REQUIRE_FALSE(res);
     CHECK(CodeOf(res.error()) == FileSystemError::kCorrupt);
   }
@@ -681,6 +679,118 @@ REX_TEST_CASE_METHOD(Fixture, "M360 v2 rejects malformed compression metadata an
   // Raw block whose length disagrees with its logical size.
   expect_read_error("rawlen.m360",
                     BuildBlockStream({{raw4k, true}, {garbage, true}, {tail, true}}));
+}
+
+namespace {
+void PatchFileBytes(const std::filesystem::path& path, std::streamoff at, std::string_view bytes) {
+  std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+  REQUIRE(f.is_open());
+  f.seekp(at);
+  f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  REQUIRE(f.good());
+}
+}  // namespace
+
+REX_TEST_CASE_METHOD(Fixture, "M360 reports newer versions and codecs as forward-compatible errors",
+                     "[filesystem][m360]") {
+  // Header + TOC both say version 3: recognized as M360, rejected with an upgrade message.
+  const auto v3 = WriteSyntheticM360(
+      GetTemp() / "v3.m360", {{"game", "a.bin", "hello"}}, 4096,
+      R"({"version":3,"entries":[{"mount":"game","path":"a.bin","offset":4096,"size":5}]})");
+  PatchFileBytes(v3, 4, std::string_view("\x03", 1));
+  CHECK(M360Archive::IsM360File(v3));
+  auto v3_res = M360Archive::Open(v3);
+  REQUIRE_FALSE(v3_res);
+  CHECK(CodeOf(v3_res.error()) == FileSystemError::kUnsupported);
+  CHECK(v3_res.error().message == "M360 archive version 3 requires a newer version of Metal360");
+
+  // Version 1 is no longer a supported target: plain corruption, not an upgrade hint.
+  const auto v1 = WriteSyntheticM360(GetTemp() / "v1.m360", {{"game", "a.bin", "hello"}});
+  PatchFileBytes(v1, 4, std::string_view("\x01", 1));
+  CHECK_FALSE(M360Archive::IsM360File(v1));
+  auto v1_res = M360Archive::Open(v1);
+  REQUIRE_FALSE(v1_res);
+  CHECK(CodeOf(v1_res.error()) == FileSystemError::kCorrupt);
+
+  // A codec this build has never heard of.
+  const auto zstd =
+      WriteSyntheticM360(GetTemp() / "zstd.m360", {{"game", "a.bin", std::string(9000, 'z'), "zstd"}});
+  auto zstd_res = M360Archive::Open(zstd);
+  REQUIRE_FALSE(zstd_res);
+  CHECK(CodeOf(zstd_res.error()) == FileSystemError::kUnsupported);
+  CHECK(zstd_res.error().message.find("M360 compression codec 'zstd' requires a newer version of Metal360") !=
+        std::string::npos);
+}
+
+#if !defined(__APPLE__)
+REX_TEST_CASE_METHOD(Fixture, "M360 lzfse entries open but fail reads off Apple platforms",
+                     "[filesystem][m360]") {
+  const std::string logical(100, 'L');
+  const auto path = WriteSyntheticM360(
+      GetTemp() / "lzfse_off_apple.m360",
+      {{"game", "a.bin", logical, "lzfse", 4096, BuildBlockStream({{std::string(10, 'x'), false}})}});
+  auto archive = M360Archive::Open(path);
+  REQUIRE(archive);
+  auto read = (*archive)->ReadEntry((*archive)->GetEntries().front());
+  REQUIRE_FALSE(read);
+  CHECK(CodeOf(read.error()) == FileSystemError::kUnsupported);
+  CHECK(read.error().message.find("requires a newer version of Metal360") != std::string::npos);
+}
+#endif
+
+REX_TEST_CASE_METHOD(Fixture, "M360 per-entry crc32 verifies intact data and detects corruption",
+                     "[filesystem][m360]") {
+  const auto crc_of = [](std::string_view s) {
+    return M360Archive::ComputeCRC32(
+        std::span<const u8>(reinterpret_cast<const u8*>(s.data()), s.size()));
+  };
+  const std::string hello = "hello crc world";
+  const std::string packed(20000, 'P');
+  const auto path = WriteSyntheticM360(
+      GetTemp() / "crc.m360", {
+                                  {"game", "plain.bin", hello, "", 0, {}, crc_of(hello)},
+                                  {"game", "packed.bin", packed, "lz4", 4096, {}, crc_of(packed)},
+                                  {"game", "nocrc.bin", "no crc here"},
+                              });
+  auto archive = M360Archive::Open(path);
+  REQUIRE(archive);
+  const M360Entry* plain = FindEntry(**archive, "plain.bin");
+  REQUIRE(plain);
+  CHECK(plain->crc32 == crc_of(hello));
+  CHECK_FALSE(FindEntry(**archive, "nocrc.bin")->crc32.has_value());
+  CHECK((*archive)->VerifyEntry(*plain));
+  CHECK((*archive)->VerifyEntry(*FindEntry(**archive, "nocrc.bin")));
+  CHECK((*archive)->VerifyAllEntries());
+
+  // Wrong stored checksum -> kCorrupt, and VerifyAllEntries surfaces it.
+  const auto bad_crc = WriteSyntheticM360(GetTemp() / "crc_bad.m360",
+                                          {{"game", "a.bin", hello, "", 0, {}, crc_of(hello) ^ 1u}});
+  auto bad_archive = M360Archive::Open(bad_crc);
+  REQUIRE(bad_archive);
+  auto bad = (*bad_archive)->VerifyAllEntries();
+  REQUIRE_FALSE(bad);
+  CHECK(CodeOf(bad.error()) == FileSystemError::kCorrupt);
+
+  // Flipped payload byte on disk (TOC is untouched, so the archive still opens).
+  const auto flipped = WriteSyntheticM360(GetTemp() / "crc_flip.m360",
+                                          {{"game", "a.bin", hello, "", 0, {}, crc_of(hello)}});
+  PatchFileBytes(flipped, 4096 + 3, "X");
+  auto flipped_archive = M360Archive::Open(flipped);
+  REQUIRE(flipped_archive);
+  auto flip_res = (*flipped_archive)->VerifyEntry((*flipped_archive)->GetEntries().front());
+  REQUIRE_FALSE(flip_res);
+  CHECK(CodeOf(flip_res.error()) == FileSystemError::kCorrupt);
+  CHECK(flip_res.error().message.find("CRC32 mismatch") != std::string::npos);
+
+  // An 8-character hex string is accepted too.
+  const auto hex = WriteSyntheticM360(
+      GetTemp() / "crc_hex.m360", {{"game", "a.bin", hello}}, 4096,
+      std::format(R"({{"version":2,"entries":[{{"mount":"game","path":"a.bin","offset":4096,"size":{},"crc32":"{:08x}"}}]}})",
+                  hello.size(), crc_of(hello)));
+  auto hex_archive = M360Archive::Open(hex);
+  REQUIRE(hex_archive);
+  CHECK((*hex_archive)->GetEntries().front().crc32 == crc_of(hello));
+  CHECK((*hex_archive)->VerifyAllEntries());
 }
 
 REX_TEST_CASE_METHOD(Fixture,
